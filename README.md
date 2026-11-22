@@ -173,8 +173,7 @@ Set `INITIAL_PASSWORD` securely in the invoking environment first. The example u
 - **Multi-provider routing:** explicit model combos and account pools, with quota-aware fallback and cancellation/error handling. No bypass of provider quotas, regional restrictions or terms.
 - **Protocol translation:** Chat Completions, Responses, Anthropic Messages, Gemini and Ollama-compatible surfaces, with route-specific support. Unrepresentable controls or documents may be rejected rather than silently discarded.
 - **Local state:** SQLite configuration/usage plus installation secrets and optional auth/certificate files. Protect the whole data directory; do not assume all stored provider keys are encrypted at rest.
-- **Optional token-saving tools:** RTK, Headroom and related controls can reduce some workloads. Savings, answer quality and latency depend on the workload; no fixed percentage or uninterrupted availability is promised.
-- **Tool integrations:** dashboard presets for coding tools and documented manual configurations. Use `kitsunerouter` as the **client provider key** and `kitsune-router` as the **executable**.
+- **Optional token-saving tools:** the dev checkout tracks stable RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. They reduce some workloads but savings, answer quality and latency depend on the workload; no fixed percentage or uninterrupted availability is promised.
 - **Usage visibility:** measured tokens, known cost subtotals and unknown prices are distinct. Estimates are not invoices; subscription credits are not API-dollar charges.
 
 ## Migrating from ZenRouter / 9Router

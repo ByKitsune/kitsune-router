@@ -1,6 +1,5 @@
 // Minimal TOML-subset parser + declarative filter engine, ported from
-// rtk-ai/rtk src/filters/*.toml (v0.45.x). Supports exactly the constructs
-// upstream filter files use:
+// rtk-ai/rtk src/filters/*.toml (v1.2.1). Supports the stable filter stages:
 //   [filters.name] / [[tests.name]] tables
 //   key = "string" | """multi-line""" | true | false | integer
 //   key = [ "regex", ... ]                     (single or multi-line)
@@ -188,50 +187,68 @@ export function applyTomlFilter(def, input) {
     text = text.replace(/\x1B\[[0-9;]*[A-Za-z]/g, "");
   }
 
-  // match_output short-circuits: pattern found anywhere → fixed message
-  if (Array.isArray(def.match_output)) {
-    for (const rule of def.match_output) {
-      try {
-        if (new RegExp(rule.pattern).test(text)) return rule.message;
-      } catch { /* bad user regex — skip rule */ }
-    }
-  }
-
   let lines = text.split("\n");
 
-  if (Array.isArray(def.keep_lines_matching) && def.keep_lines_matching.length > 0) {
-    const res = compileRegexes(def.keep_lines_matching);
-    lines = lines.filter((l) => res.some((re) => re.test(l)));
-  } else if (Array.isArray(def.strip_lines_matching)) {
-    const res = compileRegexes(def.strip_lines_matching);
-    lines = lines.filter((l) => !res.some((re) => re.test(l)));
-  }
-
+  // RTK v1.2.1 applies replacements before output short-circuits.
   if (Array.isArray(def.replace)) {
     for (const sub of def.replace) {
       try {
         const re = new RegExp(sub.pattern, "g");
-        lines = lines.map((l) => l.replace(re, sub.replacement));
-      } catch { /* skip bad substitution */ }
+        lines = lines.map((line) => line.replace(re, sub.replacement));
+      } catch { /* bad user regex — skip substitution */ }
     }
   }
 
+  // match_output short-circuits after replacements; `unless` preserves errors.
+  if (Array.isArray(def.match_output)) {
+    const blob = lines.join("\n");
+    for (const rule of def.match_output) {
+      try {
+        if (new RegExp(rule.pattern).test(blob)
+          && (!rule.unless || !new RegExp(rule.unless).test(blob))) {
+          return rule.message;
+        }
+      } catch { /* bad user regex — skip rule */ }
+    }
+  }
+
+  if (Array.isArray(def.keep_lines_matching) && def.keep_lines_matching.length > 0) {
+    const res = compileRegexes(def.keep_lines_matching);
+    lines = lines.filter((line) => res.some((re) => re.test(line)));
+  } else if (Array.isArray(def.strip_lines_matching)) {
+    const res = compileRegexes(def.strip_lines_matching);
+    lines = lines.filter((line) => !res.some((re) => re.test(line)));
+  }
+
   if (Number.isInteger(def.truncate_lines_at) && def.truncate_lines_at > 0) {
-    lines = lines.map((l) => (l.length > def.truncate_lines_at ? l.slice(0, def.truncate_lines_at) : l));
+    lines = lines.map((line) => line.length > def.truncate_lines_at
+      ? line.slice(0, def.truncate_lines_at)
+      : line);
   }
 
-  let truncatedBy = 0;
+  // Keep the same omission marker and ordering as RTK's stable TOML engine.
+  const total = lines.length;
+  if (Number.isInteger(def.head_lines) && Number.isInteger(def.tail_lines)
+    && def.head_lines >= 0 && def.tail_lines >= 0
+    && total > def.head_lines + def.tail_lines) {
+    lines = [
+      ...lines.slice(0, def.head_lines),
+      `... (${total - def.head_lines - def.tail_lines} lines omitted)`,
+      ...lines.slice(total - def.tail_lines),
+    ];
+  } else if (Number.isInteger(def.head_lines) && def.head_lines >= 0 && total > def.head_lines) {
+    lines = [...lines.slice(0, def.head_lines), `... (${total - def.head_lines} lines omitted)`];
+  } else if (Number.isInteger(def.tail_lines) && def.tail_lines >= 0 && total > def.tail_lines) {
+    lines = [`... (${total - def.tail_lines} lines omitted)`, ...lines.slice(total - def.tail_lines)];
+  }
+
   if (Number.isInteger(def.max_lines) && def.max_lines > 0 && lines.length > def.max_lines) {
-    truncatedBy = lines.length - def.max_lines;
-    lines = lines.slice(0, def.max_lines);
+    const truncatedBy = lines.length - def.max_lines;
+    lines = [...lines.slice(0, def.max_lines), `... (${truncatedBy} lines truncated)`];
   }
 
-  let out = lines.join("\n").replace(/^\n+/, "").replace(/\s+$/, "");
-
-  if (out === "") {
-    return def.on_empty != null ? def.on_empty : input; // never-worse
-  }
-  if (truncatedBy > 0) out += `\n… +${truncatedBy} more lines`;
+  const out = lines.join("\n").replace(/^\n+/, "").replace(/\s+$/, "");
+  if (out === "") return def.on_empty != null ? def.on_empty : input;
   return out;
 }
 

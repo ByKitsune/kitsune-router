@@ -34,6 +34,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   field when the final body also contains `messages`, avoiding invalid
   synthetic system turns in the Anthropic wire format.
 
+- Synchronize Token Saver adapters with the latest stable upstream releases reviewed on 2026-11-22: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. RTK TOML filters now follow the stable replace, guarded `match_output`, head/tail, and truncation stages; style prompts retain the gateway's supported levels and fail-open wire handling.
+
 ### Fixed
 
 - Recover after repaired database initialization failures, refuse incomplete

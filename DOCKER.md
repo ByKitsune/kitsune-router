@@ -149,7 +149,7 @@ Project-specific variables use `KITSUNE_ROUTER_*`; `DATA_DIR`, `JWT_SECRET`, `AP
 
 ## Optional Headroom sidecar
 
-The gateway image does not bundle Python/Headroom. A separately reviewed sidecar can be reached as `HEADROOM_URL=http://headroom:8787` on a private Compose network. Verify the sidecar's own image, configuration and access policy; don't expose its process-capable API publicly. Enable it deliberately in the dashboard's Token Saver controls. Compression is optional and has no guaranteed savings rate.
+The gateway image does not bundle Python/Headroom. The reviewed integration targets stable Headroom `v0.45.0` and can reach a separately managed sidecar at `HEADROOM_URL=http://headroom:8787` on a private Compose network. Verify the sidecar image and access policy; do not expose its process-capable API publicly. Enable it deliberately in the dashboard's Token Saver controls. Compression is optional and has no guaranteed savings rate.
 
 ## Build from this checkout
 

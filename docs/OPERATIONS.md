@@ -94,6 +94,8 @@ Local-first describes state/control, not a firewall guarantee. The launcher can 
 
 Before exposure, set a strong initial password, configure gateway API keys, and use authenticated HTTPS. Place a reverse proxy on the reviewed trust boundary. Append the actual peer to `X-Forwarded-For` rather than forwarding a client-controlled value verbatim; untrusted `x-kitsune-router-*` fields are not authority. Disable proxy buffering for SSE, choose bounded timeouts/body sizes, and do not publish optional Headroom/MITM control services to the Internet. Inspect current source proxy/auth behavior; a historical audit is not a live security certification.
 
+Token Saver integration versions in this dev checkout: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. The gateway does not install upstream binaries or Python packages automatically; the JavaScript RTK filters and prompt adapters are vendored, while Headroom remains an optional separately managed sidecar.
+
 ## Health and model discovery
 
 ```bash

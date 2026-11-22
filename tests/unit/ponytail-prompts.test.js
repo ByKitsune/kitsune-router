@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { PONYTAIL_LEVELS, PONYTAIL_PROMPTS } from "../../open-sse/rtk/ponytailPrompt.js";
 
-describe("Ponytail prompts v4.10.0 synchronization", () => {
+import { PONYTAIL_PROMPT_VERSION } from "../../open-sse/rtk/ponytailPrompt.js";
+
+describe("Ponytail stable version", () => {
+  it("tracks official v5.3.3", () => {
+    expect(PONYTAIL_PROMPT_VERSION).toBe("5.3.3");
+  });
+});
+
+describe("Ponytail prompts v5.3.3 synchronization", () => {
   it("defines all levels", () => {
     expect(PONYTAIL_LEVELS.LITE).toBe("lite");
     expect(PONYTAIL_LEVELS.FULL).toBe("full");

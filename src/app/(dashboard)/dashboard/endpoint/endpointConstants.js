@@ -1,5 +1,12 @@
 export const WENYAN_LOCALES = ["zh-CN", "zh-TW"];
 
+export const TOKEN_SAVER_VERSIONS = {
+  rtk: "1.2.1",
+  caveman: "4.2.0",
+  ponytail: "5.3.3",
+  headroom: "0.45.0",
+};
+
 export const TUNNEL_BENEFITS = [
   { icon: "public", title: "Access Anywhere", desc: "Use your API from any network" },
   { icon: "group", title: "Share Endpoint", desc: "Share URL with team members" },

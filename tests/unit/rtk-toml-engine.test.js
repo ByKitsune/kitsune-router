@@ -1,5 +1,5 @@
-// TOML filter engine tests — parity verified against upstream's own embedded
-// [[tests]] vectors from rtk-ai/rtk src/filters/*.toml (v0.45.x).
+// TOML filter engine tests — parity verified against upstream's stable
+// [[tests]] vectors from rtk-ai/rtk v1.2.1 src/filters/*.toml.
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +15,32 @@ function builtinTomls() {
     .filter((f) => f.endsWith(".toml"))
     .map((f) => ({ file: f, text: readFileSync(join(BUILTIN_DIR, f), "utf8") }));
 }
+
+describe("RTK v1.2.1 TOML pipeline parity", () => {
+  it("applies replace before match_output and honors unless", () => {
+    const { filters } = parseFilterToml(`
+[filters.demo]
+match_command = "^demo"
+replace = [{ pattern = "done", replacement = "complete" }]
+match_output = [{ pattern = "complete", message = "ok", unless = "error" }]
+`);
+    const def = filters.get("demo");
+    expect(applyTomlFilter(def, "done")).toBe("ok");
+    expect(applyTomlFilter(def, "done\nerror: failed")).toContain("complete");
+  });
+
+  it("supports stable head/tail omission markers", () => {
+    const { filters } = parseFilterToml(`
+[filters.demo]
+match_command = "^demo"
+head_lines = 1
+tail_lines = 1
+`);
+    expect(applyTomlFilter(filters.get("demo"), "one\ntwo\nthree")).toBe(
+      "one\n... (1 lines omitted)\nthree",
+    );
+  });
+});
 
 describe("TOML subset parser", () => {
   it("parses every bundled filter without error", () => {

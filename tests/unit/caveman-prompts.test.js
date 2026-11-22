@@ -10,6 +10,14 @@ const LEVEL_KEYS = [
   CAVEMAN_LEVELS.WENYAN_ULTRA,
 ];
 
+import { CAVEMAN_PROMPT_VERSION } from "../../open-sse/rtk/cavemanPrompts.js";
+
+describe("Caveman stable version", () => {
+  it("tracks official v4.2.0", () => {
+    expect(CAVEMAN_PROMPT_VERSION).toBe("4.2.0");
+  });
+});
+
 describe("Caveman prompt coverage", () => {
   it("every level key has matching prompt and vice versa", () => {
     const levelValues = Object.values(CAVEMAN_LEVELS);
