@@ -45,6 +45,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   pending-request expiry consistent. Automatically canonicalize valid historical
   index timestamps to UTC in bounded migration pages while retaining original
   literals, frozen quotes and monetary history; missing legacy costs remain unknown.
+- **fix(codex): align the client identity pin with official OpenAI Codex `rust-v0.170.0`.** `User-Agent`, `version`, `/models?client_version`, image headers, prompt-cache TTL provenance, Responses tools, web-search tool capability, image input, and encrypted reasoning continuity remain separate contracts; only the verified client/version pin is bumped.
 - Validate native image bytes and output cardinality before committing buffered
   success usage; preserve binary output when the caller also accepts SSE. Retain
   applicable OpenAI image controls and reject unsupported progressive-stream

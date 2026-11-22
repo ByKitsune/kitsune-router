@@ -1,6 +1,6 @@
 import { MAX_OPENAI_IMAGE_COUNT } from "./mediaConfig.js";
 
-// Native Images contract reviewed against openai/codex 9537934ed6d5a6658fc77032b3290650765466a1.
+// Native Images contract reviewed against official Codex rust-v0.170.0 (29eb79e9866b3262a777fdf8195c1b9e63684c91).
 export const CODEX_IMAGES_BASE_URL = "https://chatgpt.com/backend-api/codex/images";
 export const CODEX_IMAGE_DEFAULT_MODEL = "gpt-image-2";
 // Historical gateway aliases selected a text model and injected an image tool.

@@ -64,18 +64,18 @@ export const CLAUDE_STAINLESS = {
 };
 
 // ─── OpenAI Codex ──────────────────────────────────────────────────────
-// 0.167.2 (npm latest / rust-v0.167.2 non-prerelease, 2026-11-12 review). Two surfaces:
+// 0.170.0 (official stable rust-v0.170.0, published 2026-11-18). Two surfaces:
 //   - codex_cli_rs/<v>  → User-Agent header on /responses, /chat, /v1/chat
 //   - ?client_version=  → query param on /backend-api/codex/models (gating)
-export const CODEX_CLI_VERSION = "0.167.2";
+export const CODEX_CLI_VERSION = "0.170.0";
 export const CODEX_USER_AGENT = `codex_cli_rs/${CODEX_CLI_VERSION}`;
 // Antigravity-style codex_cli_rs gating is identical.
 export const CODEX_MODELS_CLIENT_VERSION = CODEX_CLI_VERSION;
 
 // Native Responses cache lifetime is an independent wire contract. The stable
-// rust-v0.169.0 source serializes these exact TTL values in prompt_cache_options;
+// rust-v0.170.0 source keeps these exact TTL values in prompt_cache_options;
 // do not infer other values from the public API or inject a lifetime by default.
-// https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/protocol/src/turn_input.rs
+// https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/protocol/src/turn_input.rs
 export const CODEX_PROMPT_CACHE_TTLS = Object.freeze(["30m", "12h"]);
 
 // ─── GitHub Copilot ────────────────────────────────────────────────────

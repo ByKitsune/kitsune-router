@@ -32,7 +32,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 // Publisher captures: Claude 2026-11-12 npm latest 2.1.322 (delayed stable
-// 2.1.311); Codex rust-v0.167.2 was rechecked on 2026-11-12.
+// 2.1.311); Codex official stable rust-v0.170.0 was rechecked on 2026-11-18.
 // Google expectations retain their own evidence.
 // Literal expectations are
 // independent of the constants under test. These catch stale wire identities,
@@ -85,8 +85,8 @@ describe("refreshed primary client wire identities", () => {
     });
     const request = outbound();
     expect(request.url).toBe("https://chatgpt.com/backend-api/codex/responses");
-    expect(request.headers.get("user-agent")).toBe("codex_cli_rs/0.167.2");
-    expect(request.headers.get("version")).toBe("0.167.2");
+    expect(request.headers.get("user-agent")).toBe("codex_cli_rs/0.170.0");
+    expect(request.headers.get("version")).toBe("0.170.0");
     expect(request.headers.get("originator")).toBe("codex_cli_rs");
     expect(request.headers.get("chatgpt-account-id")).toBe("caller-workspace");
     expect(request.headers.get("authorization")).toBe("Bearer fixture-codex-oauth");
@@ -105,8 +105,8 @@ describe("refreshed primary client wire identities", () => {
 
   it("uses the same stable Codex release on the image header builder", () => {
     const headers = new Headers(codexImages.buildHeaders({ accessToken: "fixture-image-token", providerSpecificData: { chatgptAccountId: "fixture-image-account" } }));
-    expect(headers.get("user-agent")).toBe("codex_cli_rs/0.167.2");
-    expect(headers.get("version")).toBe("0.167.2");
+    expect(headers.get("user-agent")).toBe("codex_cli_rs/0.170.0");
+    expect(headers.get("version")).toBe("0.170.0");
     expect(headers.get("chatgpt-account-id")).toBe("fixture-image-account");
     expect(headers.get("authorization")).toBe("Bearer fixture-image-token");
   });
@@ -118,7 +118,7 @@ describe("refreshed primary client wire identities", () => {
     expect(response.status).toBe(200);
     expect((await response.json()).models).toContainEqual(expect.objectContaining({ id: "fixture-model" }));
     const request = outbound();
-    expect(request.url).toBe("https://chatgpt.com/backend-api/codex/models?client_version=0.167.2");
+    expect(request.url).toBe("https://chatgpt.com/backend-api/codex/models?client_version=0.170.0");
     expect(request.method).toBe("GET");
     expect(request.headers.get("authorization")).toBe("Bearer fixture-codex-oauth");
     expect(request.headers.get("originator")).toBe("codex_cli_rs");

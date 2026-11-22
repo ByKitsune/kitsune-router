@@ -145,6 +145,8 @@ The source contract does not prove availability for every account or rollout.
 Inspect the real sanitized provider diagnostic and account feature access rather
 than assuming a gateway alias grants entitlement.
 
+The Codex request identity pin is official stable `rust-v0.170.0` (`codex_cli_rs/0.170.0`). It supplies `User-Agent`, `version`, and the `/models?client_version` gate, plus the native image header builder. Prompt-cache TTLs (`30m`, `12h`), encrypted reasoning continuity, Responses tool declarations, web-search capability, and image input remain separate contracts; do not infer them from the client version or add undocumented headers/signatures.
+
 The [November 17 source audit](audit/2026-11-17-dependency-runtime-audit.md) records
 new bounded OAuth/SQLite work and video response/cancellation handling. OAuth
 `TOKEN_REFRESH_CAPACITY_EXCEEDED` is transient capacity backpressure for new
