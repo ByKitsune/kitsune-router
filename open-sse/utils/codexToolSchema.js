@@ -1,25 +1,12 @@
 // Codex-specific tool JSON Schema compatibility.
 //
-// `https://chatgpt.com/backend-api/codex/responses` validates every function
-// tool's `parameters` with a regex engine that does not implement Unicode
-// property escapes. A `pattern` such as
+// The Codex backend rejects a small set of otherwise valid JSON Schema
+// constraints. Keep this sanitizer scoped to Codex dispatch; other providers
+// must receive the caller's schema unchanged.
 //
-//   "^(?!__.*__$)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\"\\\\./\\[\\]]{1,200}$"
-//
-// is a perfectly valid ECMAScript `u`-mode regex, but Codex answers
-//
-//   400 Invalid schema for function 'Artifact': '^\p{Cc}...' is not a 'regex'
-//   param: tools[0].parameters
-//
-// The request is deterministically malformed for this provider, so every
-// account fails identically and the combo pays a full failover before landing
-// somewhere that accepts it (#3922).
-//
-// Scope guardrail (#3667): this is NOT a global schema sanitizer. Providers
-// that do support `\p{...}` keep the constraint untouched — the strip runs only
-// on the Codex dispatch path, and only on `pattern` strings that actually
-// contain a property escape. Everything else in the schema (including valid
-// patterns) passes through byte-identical.
+// Unicode property escapes in `pattern` and `uniqueItems` are both rejected by
+// current Codex validators. A rejected keyword makes the complete tool schema
+// fail with HTTP 400, so remove only those unsupported constraints.
 
 // `\p{...}` / `\P{...}` with an odd number of preceding backslashes — an even
 // count means the backslash itself is escaped, so `\\p{Cc}` is a literal "p".
@@ -54,6 +41,11 @@ function stripNode(node, stats) {
       changed = true;
       continue;
     }
+    if (key === "uniqueItems") {
+      stats.removed++;
+      changed = true;
+      continue;
+    }
     if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
       let propsChanged = false;
       const props = {};
@@ -73,7 +65,7 @@ function stripNode(node, stats) {
   return changed ? next : node;
 }
 
-// Remove only the `pattern` constraints Codex's validator rejects.
+// Remove only constraints Codex's validator rejects.
 // Returns the same reference when the schema is already compatible.
 export function stripCodexUnsupportedPatterns(schema, stats = { removed: 0 }) {
   return stripNode(schema, stats);

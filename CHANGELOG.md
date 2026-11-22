@@ -39,6 +39,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 ### Fixed
 - **fix(token-saver): keep the Claude Code identity block at `system[0]` when Caveman or Ponytail injects into a single cached Claude system block.** OAuth-backed Opus/Sonnet routes otherwise receive a bare 429. Regression covers issue #5756 from 9Router.
 
+- **fix(codex): strip `uniqueItems` from tool schemas on the Codex dispatch path.** Codex GPT 6.2 rejects this valid JSON Schema keyword with HTTP 400; the original caller schema remains unchanged for other providers. Regression covers 9Router issue #5750.
 - Recover after repaired database initialization failures, refuse incomplete
   legacy JSON imports before publishing migration markers, and keep parallel
   pending-request expiry consistent. Automatically canonicalize valid historical

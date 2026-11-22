@@ -150,6 +150,21 @@ describe("CodexExecutor tool normalization", () => {
     expect(sourceParameters.properties.artifact.properties.name.pattern).toBe(unicodePattern);
   });
 
+  it("strips Codex-incompatible uniqueItems without changing property data (#5750)", () => {
+    const sourceParameters = {
+      type: "object",
+      properties: {
+        targets: { type: "array", items: { type: "string" }, uniqueItems: true },
+        uniqueItems: { type: "boolean" },
+      },
+    };
+    const tools = normalizeTools([{ type: "function", name: "targets", parameters: sourceParameters }]);
+
+    expect(tools[0].parameters.properties.targets.uniqueItems).toBeUndefined();
+    expect(tools[0].parameters.properties.uniqueItems).toEqual({ type: "boolean" });
+    expect(sourceParameters.properties.targets.uniqueItems).toBe(true);
+  });
+
   it("keeps escaped literal property text and schema identity when no strip is needed", () => {
     const parameters = {
       type: "object",
