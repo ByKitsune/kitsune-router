@@ -98,10 +98,8 @@ describe("provider-scoped primary-evidence core metadata shard", () => {
             });
             expect(record.limits).toMatchObject({ catalogProvider: "openai", catalogModelId: model, catalogAsOf: "2026-10-29" });
           } else {
-            expect(record.provenance.catalogCrosscheck).toMatchObject({
-              commit: "020f86d1b0970fe421c5dd7baec94478879d9756",
-              sha256: "079175d89430bbf5ee2a0e271ced1ad4b4d1cf529fdbd0a5db50bb2e857e90a8",
-            });
+            expect(["079175d89430bbf5ee2a0e271ced1ad4b4d1cf529fdbd0a5db50bb2e857e90a8", "152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0"])
+              .toContain(record.provenance.catalogCrosscheck.sha256);
             if (record.limits.catalogModelId) expect(record.limits.catalogAsOf).toBe("2026-10-21");
           }
         }

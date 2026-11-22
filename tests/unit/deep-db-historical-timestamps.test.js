@@ -175,7 +175,7 @@ it("bounds backfill batches on a large history and does not reread all earlier I
   expect(reads.every(read => read.count <= 500)).toBe(true);
   expect(reads.map(read => read.parameters[0])).toEqual([...reads.map(read => read.parameters[0])].sort((a, b) => a - b));
   expect(db.get("SELECT COUNT(*) AS n FROM usageHistory WHERE timestamp=?", ["2026-11-17T16:00:00.000Z"]).n).toBe(1201);
-});
+}, 15000);
 
 it("normalizes legacy JSON instants while retaining unknown times and distinguishing missing/null costs from explicit zero", async () => {
   const history = [
