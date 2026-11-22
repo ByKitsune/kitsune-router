@@ -32,6 +32,16 @@ describe("system-inject chat messages", () => {
     expect(body.system[0].text).toBe(P1);
   });
 
+  it("uses Claude top-level system when messages are present", () => {
+    const body = {
+      system: "base instruction",
+      messages: [{ role: ROLE.USER, content: "hi" }],
+    };
+    injectSystemPrompt(body, FORMATS.CLAUDE, P1);
+    expect(body.system).toBe(`base instruction${SEP}${P1}`);
+    expect(body.messages).toEqual([{ role: ROLE.USER, content: "hi" }]);
+  });
+
   it("appends Kiro system prompt to user turn and never writes top-level systemPrompt (#3641)", () => {
     const timeCtx = "[Context: Current time is 2026-01-01T00:00:00.000Z]";
     const tail = "user tail content";

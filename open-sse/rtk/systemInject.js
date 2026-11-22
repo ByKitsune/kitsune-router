@@ -19,7 +19,15 @@ export function injectSystemPrompt(body, format, prompt) {
       return;
     }
 
-    // Dispatch by actual wire shape before format label.
+    // Claude keeps system instructions in the top-level `system` field. Its
+    // messages array contains only user/assistant turns, so never treat it as
+    // an OpenAI Chat body even when `messages` is also present.
+    if (format === FORMATS.CLAUDE) {
+      injectClaudeSystem(body, prompt);
+      return;
+    }
+
+    // Dispatch by actual wire shape for the remaining formats.
     // instructions string takes precedence; messages[] means Chat; input[] means Responses.
     if (typeof body.instructions === "string") {
       injectInstructionsSystem(body, prompt);
