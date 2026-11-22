@@ -160,7 +160,7 @@ State is **no longer `db.json`**. It's a SQLite layer under `src/lib/db/` with a
   success is not a successful job or evidence of an unhealthy account.
 
 ### Token Saver modules (`open-sse/rtk/`)
-The checked-in integrations track the latest stable upstream releases reviewed on 2026-11-22: RTK **v1.2.1**, Caveman **v4.2.0**, Ponytail **v5.3.3**, and Headroom **v0.45.0**. Final-provider-body hooks run after translation/native preparation and before dispatch. They mutate request projections in place and fail open: compression or prompt injection errors leave the original body untouched. RTK skips `is_error`/`status:"error"` results to preserve traces. Caveman and Ponytail prompts are adapted from their official stable skills for gateway system-instruction injection; they do not rewrite user prompts.
+The checked-in integrations track the latest stable upstream releases reviewed on 2026-11-22: RTK **v1.2.1**, Caveman **v4.2.0**, Ponytail **v5.3.3**, and Headroom **v0.45.0**. Final-provider-body hooks run after translation/native preparation and before dispatch. They mutate request projections in place and fail open: compression or prompt injection errors leave the original body untouched. RTK skips `is_error`/`status:"error"` results to preserve traces. Caveman and Ponytail prompts are adapted from their official stable skills for gateway system-instruction injection; they do not rewrite user prompts. Claude identity text remains first in a single cached system block so OAuth-backed Opus/Sonnet routes retain their provider contract.
 
 ## Conventions & gotchas
 

@@ -37,6 +37,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Synchronize Token Saver adapters with the latest stable upstream releases reviewed on 2026-11-22: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. RTK TOML filters now follow the stable replace, guarded `match_output`, head/tail, and truncation stages; style prompts retain the gateway's supported levels and fail-open wire handling.
 
 ### Fixed
+- **fix(token-saver): keep the Claude Code identity block at `system[0]` when Caveman or Ponytail injects into a single cached Claude system block.** OAuth-backed Opus/Sonnet routes otherwise receive a bare 429. Regression covers issue #5756 from 9Router.
 
 - Recover after repaired database initialization failures, refuse incomplete
   legacy JSON imports before publishing migration markers, and keep parallel

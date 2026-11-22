@@ -32,6 +32,18 @@ describe("system-inject chat messages", () => {
     expect(body.system[0].text).toBe(P1);
   });
 
+  it("keeps a single cached Claude Code identity block at system[0]", () => {
+    const identity = "You are Claude Code, Anthropic's official CLI for Claude.";
+    const body = {
+      system: [{ type: "text", text: identity, cache_control: { type: "ephemeral", ttl: "1h" } }],
+    };
+    injectSystemPrompt(body, FORMATS.CLAUDE, P1);
+    expect(body.system).toHaveLength(2);
+    expect(body.system[0].text).toBe(identity);
+    expect(body.system[1].text).toBe(P1);
+    expect(body.system[0].cache_control).toBeDefined();
+  });
+
   it("uses Claude top-level system when messages are present", () => {
     const body = {
       system: "base instruction",
