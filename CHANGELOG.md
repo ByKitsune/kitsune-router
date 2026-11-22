@@ -30,6 +30,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   absolute private state path. Existing installations retain their effective
   credentials and data directory.
 
+- Route Caveman and Ponytail instructions into Claude's top-level `system`
+  field when the final body also contains `messages`, avoiding invalid
+  synthetic system turns in the Anthropic wire format.
+
 ### Fixed
 
 - Recover after repaired database initialization failures, refuse incomplete
