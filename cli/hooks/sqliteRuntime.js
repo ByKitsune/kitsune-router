@@ -15,7 +15,7 @@ const { resolveDataDirectory } = require("./dataDirectory");
 const [NODE_MAJOR] = process.versions.node.split(".").map(Number);
 const USE_NAPI_BUILD = Boolean(process.versions.bun) || NODE_MAJOR >= 22;
 const BETTER_SQLITE3_VERSION = USE_NAPI_BUILD ? "13.2.0" : "12.11.1";
-const SQL_JS_VERSION = "1.16.0";
+const SQL_JS_VERSION = "1.17.0";
 
 function getDataDir(env = process.env) {
   return resolveDataDirectory({ env });
@@ -204,7 +204,7 @@ function isSqlJsWasmValid() {
   const bundledWasm = path.join(__dirname, "..", "app", "node_modules", "sql.js", "dist", "sql-wasm.wasm");
   if (fs.existsSync(bundledWasm)) return true;
   const runtimeWasm = path.join(getRuntimeNodeModules(), "sql.js", "dist", "sql-wasm.wasm");
-  return fs.existsSync(runtimeWasm);
+  return hasModule("sql.js", SQL_JS_VERSION) && fs.existsSync(runtimeWasm);
 }
 
 function ensureSqliteRuntime({ silent = false } = {}) {

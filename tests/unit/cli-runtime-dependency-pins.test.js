@@ -13,9 +13,15 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function runtimeInstallRequests({ node = process.versions.node } = {}) {
+function runtimeInstallRequests({ node = process.versions.node, existingSqlJs } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-router-runtime-pins-"));
   tempDirs.push(dataDir);
+  if (existingSqlJs) {
+    const installed = path.join(dataDir, "runtime", "node_modules", "sql.js");
+    fs.mkdirSync(path.join(installed, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(installed, "package.json"), JSON.stringify({ version: existingSqlJs }));
+    fs.writeFileSync(path.join(installed, "dist", "sql-wasm.wasm"), "synthetic existing WASM");
+  }
   const fixtureModule = { exports: {} };
   const calls = [];
   const filename = new URL("../../cli/hooks/sqliteRuntime.js", import.meta.url);
@@ -41,6 +47,11 @@ describe("CLI runtime dependency pins", () => {
   it("installs the same sql.js stable version as the app fallback", () => {
     const calls = runtimeInstallRequests();
     expect(calls.some(({ args }) => args.includes(`sql.js@${rootPackage.dependencies["sql.js"].replace(/^\^/, "")}`))).toBe(true);
+  });
+
+  it("repairs a managed fallback with a version older than the current pin", () => {
+    const calls = runtimeInstallRequests({ existingSqlJs: "1.16.0" });
+    expect(calls.some(({ args }) => args.includes("sql.js@1.17.0"))).toBe(true);
   });
 
   it("keeps the optional bundled N-API SQLite release and skips lifecycle builds", () => {
