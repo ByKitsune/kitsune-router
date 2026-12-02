@@ -94,6 +94,10 @@ Local-first describes state/control, not a firewall guarantee. The launcher can 
 
 Before exposure, set a strong initial password, configure gateway API keys, and use authenticated HTTPS. Place a reverse proxy on the reviewed trust boundary. Append the actual peer to `X-Forwarded-For` rather than forwarding a client-controlled value verbatim; untrusted `x-kitsune-router-*` fields are not authority. Disable proxy buffering for SSE, choose bounded timeouts/body sizes, and do not publish optional Headroom/MITM control services to the Internet. Inspect current source proxy/auth behavior; a historical audit is not a live security certification.
 
+Disabling **Require login** applies to direct loopback dashboard traffic through the bundled server. Remote dashboard pages and management APIs still require authentication. Turning off dashboard access through a configured tunnel also blocks login, SSO, and management endpoints on that tunnel hostname. The model APIs keep their separate gateway authentication.
+
+The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds.
+
 Token Saver integration versions in this dev checkout: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. The gateway does not install upstream binaries or Python packages automatically; the JavaScript RTK filters and prompt adapters are vendored, while Headroom remains an optional separately managed sidecar.
 
 ## Health and model discovery
@@ -174,6 +178,26 @@ image fetch. Do not interpret this local transport limitation as invalid provide
 credentials or expect an automatic direct/account fallback around the policy.
 Remote/generated image asset reads retain the secure image helper's size, type,
 DNS and address restrictions.
+
+Compatible provider nodes use an absolute HTTP(S) base URL with the route prefix
+in its path, such as `http://localhost:11434/v1`. Configure authentication in
+the connection fields. Query strings, fragments and URL user information are
+rejected on save and before requests, including for previously stored nodes.
+Correct those saved values in the dashboard to resume routing. Saved compatible
+catalog checks use the configured account transport with a ten-second deadline
+and an 8 MiB response limit, and refuse redirects.
+
+New Vercel, Cloudflare and Deno relays deployed from Proxy Pools require a
+per-deployment gateway credential and an explicit list of trusted HTTPS origins.
+Include the provider's API and token-refresh origins. Relay requests refuse
+redirects and are bounded to 32 MiB of upload and a five-minute deadline. The
+authenticated pool health check confirms relay reachability without contacting
+a provider. Vercel's deployment protection stays under the operator's control.
+To upgrade an older generated relay, deploy a newly named pool, switch its
+account assignments, and retire the previous deployment in its cloud console.
+Gateway updates affect relay deployments generated after the update.
+Cloudflare uploads use one bounded management operation and save the active pool
+only after enabling its workers.dev endpoint.
 
 The optional Compose Headroom host mapping is `127.0.0.1:8787:8787`; its internal
 Docker URL remains `http://headroom:8787`. Keep the unauthenticated helper on the

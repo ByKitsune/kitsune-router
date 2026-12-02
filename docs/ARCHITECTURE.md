@@ -226,6 +226,11 @@ schema/import stamps, and originals remain available for repair. Once SQLite is
 authoritative, obsolete JSON is not parsed on every restart. A rejected adapter
 initialization can retry after repair; close/reopen serialization prevents a new
 consumer from receiving the closing handle.
+Native lightweight backups pass SQLite's integrity check before publication.
+Retention keeps the newest three completed generations with their expected
+files present. Backups from older versions without completion metadata remain
+available for manual review. Additive schema changes and version stamps are
+committed together on initial setup and upgrade.
 The independent versioned migration ledger is separate from that backup target;
 neither field should be manually rewritten to force an upgrade.
 Versioned migration 3 adds nullable `usageHistory.sourceTimestamp`, canonicalizes
@@ -328,7 +333,7 @@ upstream adaptations and their remaining boundaries are recorded in the
 
 `open-sse/config/clientVersions.js` records publisher-verified app releases separately from SDK/runtime and signed protocol pins. A published app version does not verify its bundled SDK or wire profile. Retain unverified SDK/runtime pins rather than replacing them with public SDK latest. Antigravity IDE, CLI, and Hub are separate release lines.
 
-Native Antigravity gateway requests use the separate minimal `antigravity/cli/1.4.0` profile for transport, usage, project discovery and probes. The real IDE profile remains independent for opt-in MITM compatibility; actual IDE passthrough is not forcibly relabeled. Client identity does not grant model entitlement. Argon availability remains subject to eligible paid Pro, Ultra or Enterprise access on the supported App/CLI/extension surface.
+Native Antigravity uses its established CLI transport profile for inference, usage, project discovery and probes. The IDE has its own profile for opt-in MITM compatibility. The December 2 Antigravity product matrix lists Argon and Gemini 3.8 Flash for Gemini Enterprise. Authenticated account availability remains independent. [December 2 provider review](audit/2026-12-02-provider-contracts.md)
 
 OpenCode native session and parent-session aliases use one canonical request-local identity. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
 
@@ -669,12 +674,12 @@ Zero actionable compared capability mismatches does not mean all routes were
 verified. The historical snapshot is reconstructed from commit
 `22dc88b304dd15ab1c1692794ead3696bc97994d`, separately from current API captures.
 
-Gemini 4 Argon, Carbon, and Hydrogen share a 1,048,576-token window for input,
-thinking, and output. Direct GenerateContent allows up to 65,536 streaming
-output tokens on all three. The non-streaming ceiling is 32,768 on Argon and
-Carbon and 65,536 on Hydrogen. Claude Opus 5.5 has a 1,000,000-token context
-and 128,000 synchronous output tokens. Independent maximum input is unverified
-for these routes. [Google GenerateContent limits](https://aistudio.google.com/docs/long-decode?generate-content=true).
+Gemini 4 Argon, Carbon, Hydrogen, and Neon share a 1,048,576-token window for
+input, thinking, and output. Direct GenerateContent allows up to 65,536
+streaming output tokens. The non-streaming ceiling is 32,768 on Argon and
+Carbon and 65,536 on Hydrogen and Neon. Claude Opus 5.5 and Fable 5.2 have
+1,000,000-token context windows and 128,000 synchronous output tokens.
+Independent maximum input is unverified for these routes. [Google GenerateContent limits](https://aistudio.google.com/docs/long-decode?generate-content=true) · [Neon model guide](https://aistudio.google.com/docs/models/gemini-4-neon) · [Claude model overview](https://platform.claude.com/docs/en/models/overview)
 
 Reviewed pricing fixes preserve literal provider tariffs, cache-write TTLs and
 full model namespaces. Perplexity Agent's Grok tier begins inclusively at 200,000

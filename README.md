@@ -19,6 +19,10 @@ a version header cannot establish provider entitlement or prevent an account ban
 The [upstream reconciliation](docs/audit/2026-11-17-upstream-reconciliation.md)
 records selective fixes from the diverged 9Router history and actual issue
 reports, including STT multipart, model selection/catalogs and tray readiness.
+The [December 2 review](docs/audit/2026-12-02-upstream-reconciliation.md) covers
+November and December releases from 9Router and CLIProxyAPI. The
+[issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) records the
+full GitHub metadata counts and the relevant issue dispositions.
 
 The source dashboard now uses locally bundled DM Sans, a responsive workspace
 layout, smoother Usage interactions and the official ByKitsune artwork. Mobile
@@ -64,6 +68,7 @@ registry failures do not establish current availability or production deployment
 ## Quick start
 
 From source, use **Bun >=1.4.4**. The published 1.0.8 npm launcher supports **Node.js >=22.19.0**.
+The source container and CI pin Bun **1.4.5**.
 
 ```bash
 # Published 1.0.8; see the receipt for integrity and npm 11.17 review:

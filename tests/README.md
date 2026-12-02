@@ -164,6 +164,7 @@ Run the independent documentation and HTTP/2 compatibility checks:
 ```bash
 npm --prefix gitbook test
 npm run test:compat
+bun run test:compat:bun
 ```
 
 Verify the provider, alias and OAuth baselines without replacing snapshots to hide a mismatch:
