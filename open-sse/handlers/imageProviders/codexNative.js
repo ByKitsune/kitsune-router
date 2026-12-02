@@ -1,16 +1,9 @@
-import { readImageProviderJson, readImageUrl, reportedImageUsage } from "./_base.js";
+import { decodeImageBase64, readImageProviderJson, readImageUrl, reportedImageUsage } from "./_base.js";
 import { CODEX_IMAGES_BASE_URL, CODEX_IMAGE_DEFAULT_MODEL, CODEX_IMAGE_NATIVE_MODEL, CODEX_IMAGE_LEGACY_MODEL,
   CODEX_IMAGE_MAX_COUNT, CODEX_IMAGE_MAX_REFERENCES, CODEX_IMAGE_FORMATS, CODEX_IMAGE_QUALITIES, CODEX_IMAGE_BACKGROUNDS } from "../../config/codexImage.js";
 import { parseUpstreamErrorBody } from "../../utils/error.js";
-import { IMAGE_BASE64_PATTERN, IMAGE_SIGNATURES } from "../../config/mediaConfig.js";
-
-function isCompletedRaster(value) {
-  if (typeof value !== "string" || !value || !IMAGE_BASE64_PATTERN.test(value)) return false;
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.length < 12 || bytes.toString("base64") !== value) return false;
-  return IMAGE_SIGNATURES.some(signature => signature.sig.every((byte, index) => bytes[signature.offset + index] === byte)
-    && (!signature.verifyWebp || bytes.toString("ascii", 8, 12) === "WEBP"));
-}
+import { MAX_IMAGE_BYTES } from "../../config/mediaConfig.js";
+import { sanitizeClientError } from "../../utils/clientErrors.js";
 
 function references(body = {}) {
   const images = body.images ?? [];
@@ -23,8 +16,19 @@ function references(body = {}) {
     if (value && typeof value === "object" && typeof value.file_id === "string" && value.file_id) return { file_id: value.file_id };
     const url = typeof value === "string" ? value : value?.image_url;
     if (typeof url !== "string" || !url.trim()) throw new Error("Invalid reference image");
-    return { image_url: /^(?:data:image\/|https?:\/\/)/i.test(url) ? url : `data:image/png;base64,${url}` };
+    return { image_url: url };
   });
+}
+
+function resolveInlineReference(url) {
+  const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(url);
+  const base64 = header ? url.slice(header[0].length) : url;
+  const raster = decodeImageBase64(base64, MAX_IMAGE_BYTES);
+  const declared = header?.[1]?.toLowerCase();
+  if (!raster || (declared && declared !== raster.mimeType && !(declared === "image/jpg" && raster.mimeType === "image/jpeg"))) {
+    throw new Error("Invalid inline reference image");
+  }
+  return { image_url: `data:${raster.mimeType};base64,${base64}` };
 }
 
 export function codexImagesUrl(body) {
@@ -50,7 +54,8 @@ export function buildCodexImageBody(model, body, { clientSignal, transport } = {
     if (typeof body.size !== "string" || !/^(?:auto|[1-9]\d{1,4}x[1-9]\d{1,4})$/.test(body.size)) throw new Error("Invalid image size");
     request.size = body.size;
   }
-  const images = references(body);
+  const images = references(body).map(image => image.file_id || /^https?:\/\//i.test(image.image_url)
+    ? image : resolveInlineReference(image.image_url));
   const finish = refs => refs.length ? { ...request, images: refs } : request;
   if (!images.some(image => /^https?:\/\//i.test(image.image_url || ""))) return finish(images);
   return Promise.all(images.map(async image => {
@@ -70,7 +75,7 @@ async function readNative(response, options) {
       throw Object.assign(new Error(diagnostic.message || "Codex image generation failed"), { ...diagnostic, upstreamStatus: 502 });
     }
     if (!Number.isSafeInteger(value.created) || value.created < 0 || !Array.isArray(value.data) || !value.data.length ||
-      value.data.some(image => !image || !isCompletedRaster(image.b64_json))) {
+      value.data.some(image => !image || !decodeImageBase64(image.b64_json))) {
       throw new Error("Codex Images API did not return a completed image");
     }
   } catch (error) {
@@ -101,8 +106,8 @@ export async function parseNativeCodexImage(response, options) {
         if (cancelled) return;
         if (signal.aborted) destination.error(signal.reason);
         else {
-          const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: { message: error.message, code: error.code } }));
-          destination.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: diagnostic.message || "Image response could not be read", ...(diagnostic.code ? { code: diagnostic.code } : {}) })}\n\n`));
+          const safe = sanitizeClientError(error, { status: 502, providerIds: ["codex"] });
+          destination.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: safe.message, ...(error.code ? { code: safe.code } : {}) })}\n\n`));
           destination.close();
         }
       }

@@ -53,6 +53,19 @@ describe("Codex native image result and terminal accounting integrity", () => {
     expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 }), { status: "success" });
   });
 
+  it("sanitizes native upstream diagnostics in a committed image stream", async () => {
+    const secret = "sk-synthetic-private-image-credential";
+    vi.spyOn(proxyFetch, "proxyAwareFetch").mockResolvedValue(Response.json({
+      error: { message: `Upstream request failed with bearer ${secret}` }, usage: rawUsage,
+    }));
+    const onUsage = vi.fn();
+    const result = await invoke({ streamToClient: true, onUsage });
+    const wire = await result.response.text();
+    expect(wire).toContain("event: error");
+    expect(wire).not.toContain(secret);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.any(Object), { status: "error" });
+  });
+
   const invalid = [
     ["blank", " "],
     ["invalid alphabet", "not base64!"],

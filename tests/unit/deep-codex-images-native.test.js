@@ -193,7 +193,7 @@ describe("Codex native Images API rather than a guessed text-model Responses req
   it("uses JSON image references for edits without losing order or silently generating instead", async () => {
     const route = await relay();
     const first = `data:image/png;base64,${image}`;
-    const second = `data:image/png;base64,${Buffer.from("synthetic-second-reference").toString("base64")}`;
+    const second = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const result = await invoke("gpt-5.5-image", {
       body: { prompt: "Keep the first image and use the second as a palette", images: [first, second], n: 1, output_format: "png" },
     });
@@ -219,6 +219,26 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests[0].body).not.toHaveProperty("tools");
     expect(route.requests[0].body).not.toHaveProperty("instructions");
     expect(route.requests[0].body).not.toHaveProperty("stream");
+  });
+
+  it("detects the actual raster type of bare references", async () => {
+    const route = await relay();
+    const jpeg = Buffer.from("ffd8ffe000104a46494600010101", "hex").toString("base64");
+    const result = await invoke("gpt-image-2", { body: { prompt: "Change the color", image: jpeg } });
+    expect(result.success).toBe(true);
+    expect(route.requests[0].body.images).toEqual([{ image_url: `data:image/jpeg;base64,${jpeg}` }]);
+  });
+
+  it.each([
+    "data:image/png;base64,bm90IGFuIGltYWdl",
+    `data:image/jpeg;base64,${image}`,
+    "data:image/png;base64,====",
+  ])("rejects invalid inline bytes before dispatch", async reference => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", { body: { prompt: "Edit this", image: reference } });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
   });
 
   it("preserves an array under image after the plural references on the public route", async () => {

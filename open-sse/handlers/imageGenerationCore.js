@@ -3,7 +3,7 @@ import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
-import { parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
+import { decodeImageBase64, parseMediaError, reportedImageUsage, readImageUrl, fetchImageProvider, readImageProviderJson } from "./imageProviders/_base.js";
 import { createAccountTransport, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { IMAGE_MODEL_REJECTION_CODES } from "../config/codexImage.js";
 import { IMAGE_OUTPUT_MIME_TYPES } from "../config/mediaConfig.js";
@@ -92,6 +92,7 @@ export async function handleImageGenerationCore({
   const finishBody = async responseBody => {
     observeUsage(responseBody);
     let finalBody;
+    let binary;
     try {
       clientSignal?.throwIfAborted();
       const normalized = adapter.normalize(responseBody, body.prompt);
@@ -101,6 +102,19 @@ export async function handleImageGenerationCore({
         throw new Error("Image provider did not return a completed image");
       }
       if (binaryOutput && finalBody.data.length !== 1) throw new Error("Image provider returned multiple images for a binary response");
+      if (binaryOutput) {
+        const image = finalBody.data[0];
+        if (image.b64_json) binary = decodeImageBase64(image.b64_json);
+        else if (image.url) {
+          const downloaded = await readImageUrl(image.url, clientSignal, transport);
+          binary = {
+            bytes: Buffer.from(downloaded.base64, "base64"),
+            mimeType: downloaded.mimeType,
+            extension: downloaded.mimeType.split("/")[1],
+          };
+        }
+        if (!binary) throw new Error("Image provider did not return a supported binary image");
+      }
       clientSignal?.throwIfAborted();
     } catch (error) {
       await acceptUsage(measured, { status: clientSignal?.aborted ? "aborted" : "error" });
@@ -112,33 +126,12 @@ export async function handleImageGenerationCore({
       if (onRequestSuccess) await onRequestSuccess();
       clientSignal?.throwIfAborted();
     };
-    if (binaryOutput) {
-      const first = finalBody.data?.[0];
-      let b64 = first?.b64_json;
-      let downloadedMime;
-      if (!b64 && first?.url) {
-        try {
-          const downloaded = await readImageUrl(first.url, clientSignal, transport);
-          b64 = downloaded.base64;
-          downloadedMime = downloaded.mimeType;
-        }
-        catch (error) {
-          clientSignal?.throwIfAborted();
-          // A binary request cannot silently become a JSON URL response when
-          // the guarded image download rejects the target or wire bytes.
-          throw error;
-        }
-      }
-      clientSignal?.throwIfAborted();
-      if (b64) {
-        await markSuccess();
-        const fmt = (body.output_format || "png").toLowerCase();
-        const mime = downloadedMime || IMAGE_OUTPUT_MIME_TYPES[fmt] || "image/png";
-        const extension = downloadedMime ? downloadedMime.split("/")[1] : fmt === "jpeg" ? "jpg" : fmt;
-        return { success: true, response: new Response(Buffer.from(b64, "base64"), {
-          headers: { "Content-Type": mime, "Content-Disposition": `inline; filename="image.${extension}"`, "Access-Control-Allow-Origin": "*" },
-        }) };
-      }
+    if (binary) {
+      await markSuccess();
+      const extension = binary.extension || (binary.mimeType === "image/jpeg" ? "jpg" : binary.mimeType.split("/")[1]);
+      return { success: true, response: new Response(binary.bytes, {
+        headers: { "Content-Type": binary.mimeType, "Content-Disposition": `inline; filename="image.${extension}"`, "Access-Control-Allow-Origin": "*" },
+      }) };
     }
     await markSuccess();
     return { success: true, response: new Response(JSON.stringify(finalBody), {
