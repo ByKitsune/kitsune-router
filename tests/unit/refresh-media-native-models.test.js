@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getCapabilitiesForModel, setCatalogSource } from "../../open-sse/providers/capabilities.js";
+import { isValidModel } from "../../open-sse/config/providerModels.js";
 
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => [], getCombos: async () => [],
@@ -44,18 +45,17 @@ describe("native media tariffs on provider-owned wire kinds", () => {
   });
 
   it.each([
-    ["gpt-image-1", { text_input: 5, image_input: 10, image_output: 40 }],
-    ["gpt-image-2", { text_input: 5, image_input: 8, image_output: 30 }],
-    ["gpt-image-2.5-flare", { text_input: 5, image_input: 8, image_output: 30 }],
-  ])("keeps %s's modality prices out of the ordinary flat token tariff", async (id, rates) => {
+    ["gpt-image-1", { text_input: 5, image_input: 10, image_output: 40 }, false],
+    ["gpt-image-2", { text_input: 5, image_input: 8, image_output: 30 }, false],
+    ["gpt-image-2.5-flare", { text_input: 5, image_input: 8, image_output: 30 }, true],
+  ])("keeps %s's modality prices out of the ordinary flat token tariff", async (id, rates, advertised) => {
+    const billing = { rates, unit: "million_tokens_by_modality", tokenPricingSupported: false };
+    expect(getReviewedModelMetadata("openai", id)).toMatchObject({ billing });
+    expect(getCapabilitiesForModel("openai", id)).toMatchObject({ imageOutput: true, vision: false });
+    expect(isValidModel("openai", id)).toBe(true);
     const row = (await buildModelsList(["image"])).find(model => model.id === `openai/${id}`);
-    if (id === "gpt-image-1") {
-      expect(row).toBeUndefined();
-      expect(getReviewedModelMetadata("openai", id)).toMatchObject({ billing: { rates, tokenPricingSupported: false } });
-      expect(getCapabilitiesForModel("openai", id)).toMatchObject({ imageOutput: true, vision: false });
-    } else {
-      expect(row).toMatchObject({ metadata: { billing: { rates, tokenPricingSupported: false } }, capabilities: { imageOutput: true, vision: false } });
-    }
+    if (advertised) expect(row).toMatchObject({ metadata: { billing }, capabilities: { imageOutput: true, vision: false } });
+    else expect(row).toBeUndefined();
     expect(calculateCostFromTokens({ prompt_tokens: 1000000, completion_tokens: 1 }, getPricingForModel("openai", id))).toBeNull();
   });
 
