@@ -54,6 +54,7 @@ export function verifySource({ cwd = process.cwd(), env = process.env, command: 
   execute("node", ["tests/__baseline__/verify-no-regression.mjs", report]);
   const reportSha256 = createHash("sha256").update(readFileSync(report)).digest("hex");
   execute("npm", ["run", "test:compat"]);
+  execute("bun", ["run", "test:compat:bun"]);
   for (const args of [
     ["scripts/generate-provider-identity.mjs", "--check"],
     ["tests/__baseline__/verify-providers.mjs"],

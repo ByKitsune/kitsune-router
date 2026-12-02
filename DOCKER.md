@@ -149,11 +149,11 @@ Project-specific variables use `KITSUNE_ROUTER_*`; `DATA_DIR`, `JWT_SECRET`, `AP
 
 ## Optional Headroom sidecar
 
-The gateway image does not bundle Python/Headroom. The reviewed integration targets stable Headroom `v0.45.0` and can reach a separately managed sidecar at `HEADROOM_URL=http://headroom:8787` on a private Compose network. Verify the sidecar image and access policy; do not expose its process-capable API publicly. Enable it deliberately in the dashboard's Token Saver controls. Compression is optional and has no guaranteed savings rate.
+The Compose gateway starts on its own with `docker compose up -d`. To add Headroom, run `docker compose --profile headroom up -d` and enable it in the dashboard's Token Saver controls. The profile uses the verified `ghcr.io/headroomlabs-ai/headroom:0.45.0` image by digest. The sidecar shares the gateway's network namespace and listens on the internal loopback at `http://127.0.0.1:8787`. Set `HEADROOM_URL` to use a separately managed instance. Compression savings depend on the workload.
 
 ## Build from this checkout
 
-The source image runs Bun 1.4.4 and prefers the bundled `better-sqlite3` N-API driver. Run from the repository root with a disposable state volume for evaluation.
+The source image runs Bun 1.4.5 and prefers the bundled `better-sqlite3` N-API driver. Run from the repository root with a disposable state volume for evaluation.
 
 ```bash
 docker build -t kitsune-router:local .
@@ -164,6 +164,12 @@ docker run --rm -p 127.0.0.1:20128:20128 \
 ```
 
 `./start.sh` builds before stopping the current container and reuses `KITSUNE_ROUTER_DATA_VOLUME` (default `kitsune-router-data`). It reads the selected env file (`KITSUNE_ROUTER_ENV_FILE`, otherwise the checkout's `.env`) without executing it. An exported `DATA_DIR` takes precedence over that file; if neither supplies one, the target is `/app/data`. The script passes the resolved path explicitly to Docker and mounts the same volume at **that exact path**, so a source-style `.env` with `DATA_DIR=/var/lib/kitsune-router` remains persistent. This setting is a path **inside the container**, not a host bind-mount path. Relative, non-normalized and unusable mount targets are rejected before the running container is stopped. Docker env-file values are literal: do not quote or interpolate `DATA_DIR` there.
+
+Compose and `./start.sh` publish the gateway on `127.0.0.1:20128` by default. Set `KITSUNE_ROUTER_BIND_ADDRESS` and `KITSUNE_ROUTER_PORT` for a different host interface or port. The container keeps internal port 20128.
+
+The update script retains the stopped previous container until the replacement passes a local `/api/health` check. On failure it removes the replacement and restores the previous container's name. It restarts a previously running container only when the SQLite schema and migration stamps match the readback taken before startup. If that generation changed or cannot be verified, both the stopped container and current persistent state are available for recovery from your verified full-state backup.
+
+If recovery leaves a stopped container with a `-previous-` suffix, inspect its mount and the replacement's health before removing the stopped container by name. Use `docker container rm <previous-container>` to keep the persistent volume. If the update detected a changed SQLite generation, preserve a separate copy of the current stopped volume and restore a verified backup compatible with the old image before starting it.
 
 When switching from a historical container, set `KITSUNE_ROUTER_CONTAINER` and `KITSUNE_ROUTER_DATA_VOLUME` to the existing stopped installation's names rather than assuming the new defaults migrate it. For a manually invoked `docker run`, keep the `-v` target and `-e DATA_DIR` identical; for the repository Compose file, its explicit `DATA_DIR=/app/data` is authoritative.
 

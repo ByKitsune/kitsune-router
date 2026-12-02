@@ -48,6 +48,13 @@ if (managedShutdown) {
 
 let serverNumber = 0;
 const origCreate = http.createServer.bind(http);
+const MEBIBYTE = 1024 * 1024;
+const H2C_BUFFER_BUDGET = 64 * MEBIBYTE;
+
+function boundedInteger(value, fallback, minimum, maximum) {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : fallback;
+}
 
 // Load a .env sitting next to this file (or in the standalone project root)
 // BEFORE anything reads process.env. Next's standalone server only reads .env
@@ -224,7 +231,8 @@ http.createServer = (...args) => {
     const socketIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : "";
     const xff = req.headers["x-forwarded-for"];
     const xRealIp = req.headers["x-real-ip"];
-    const viaProxy = !!(xff || xRealIp);
+    const viaProxy = Boolean(xff || xRealIp || req.headers["x-forwarded-host"] ||
+      req.headers["x-forwarded-proto"] || req.headers.forwarded);
     const isLoopbackProxy = socketIp === "127.0.0.1" || socketIp === "::1" || socketIp === "::ffff:127.0.0.1";
     // Only a valid rightmost XFF address appended by the loopback proxy is
     // trusted. A lone X-Real-IP must not create attacker-controlled rate-limit
@@ -290,6 +298,9 @@ http.createServer = (...args) => {
     server.once("close", unregister);
   }
   const origEmit = server.emit;
+  const maxH2cBody = boundedInteger(process.env.KITSUNE_ROUTER_H2C_MAX_BODY_BYTES, 16 * MEBIBYTE, 1, H2C_BUFFER_BUDGET);
+  const h2cReadDeadline = boundedInteger(process.env.KITSUNE_ROUTER_H2C_READ_DEADLINE_MS, 30000, 100, 120000);
+  let reservedUpgradeBytes = 0;
   // JBR 25 sends h2c upgrades that the HTTP/1.1 server would otherwise close.
   server.emit = function (event, ...eventArgs) {
     const [req, socket, head] = eventArgs;
@@ -297,42 +308,106 @@ http.createServer = (...args) => {
       return origEmit.call(this, event, ...eventArgs);
     }
 
-    const contentLength = Number(req.headers["content-length"] || 0);
-    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
-      socket.destroy();
+    const reject = status => {
+      socket.once("error", () => socket.destroy());
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    };
+    const rawLength = req.headers["content-length"] ?? "0";
+    const contentLength = Number(rawLength);
+    if (req.headers["transfer-encoding"] || !/^\d+$/.test(rawLength) || !Number.isSafeInteger(contentLength)) {
+      reject("400 Bad Request");
       return true;
     }
-    const chunks = [head];
-    let received = head.length;
+    if (contentLength > maxH2cBody) {
+      reject("413 Content Too Large");
+      return true;
+    }
+    if (reservedUpgradeBytes + contentLength > H2C_BUFFER_BUDGET) {
+      reject("503 Service Unavailable");
+      return true;
+    }
+
+    reservedUpgradeBytes += contentLength;
+    let reserved = true;
+    const release = () => {
+      if (!reserved) return;
+      reserved = false;
+      reservedUpgradeBytes -= contentLength;
+      socket.off("close", release);
+    };
+    socket.once("close", release);
+    delete req.headers.upgrade;
+    delete req.headers["http2-settings"];
+    req.headers.connection = "close";
+
+    // Bun hands off the parsed body on the original IncomingMessage. Node
+    // hands it off as head bytes followed by raw socket reads.
+    const reader = process.versions.bun ? req : socket;
+    let body = Buffer.alloc(0);
+    let received = 0;
+    let timer;
     const serve = () => {
       // Replay the upgraded request through the existing HTTP/1.1 handler.
       const replay = new http.IncomingMessage(socket);
       Object.assign(replay, { method: req.method, url: req.url, headers: req.headers, complete: true });
-      if (received) replay.push(Buffer.concat(chunks, received).subarray(0, contentLength));
+      if (received) replay.push(body.subarray(0, contentLength));
       replay.push(null);
+      replay.once("end", release);
       const res = new http.ServerResponse(replay);
       res.shouldKeepAlive = false;
       res.assignSocket(socket);
-      res.once("finish", () => socket.end());
+      res.once("finish", () => {
+        release();
+        socket.end();
+      });
       Promise.resolve().then(() => wrapped(replay, res)).catch((error) => {
         console.error("Failed to downgrade h2c request", error);
         socket.destroy();
       });
     };
-    if (received >= contentLength) serve();
-    else {
-      socket.on("data", function readBody(chunk) {
-        chunks.push(chunk);
-        received += chunk.length;
-        if (received < contentLength) return;
-        socket.off("data", readBody);
-        serve();
-      });
-      socket.resume();
+
+    function stopReading() {
+      clearTimeout(timer);
+      reader.off("data", readBody);
+      reader.off("end", onReaderClosed);
+      reader.off("error", onReaderClosed);
+      socket.off("close", stopReading);
     }
-    delete req.headers.upgrade;
-    delete req.headers["http2-settings"];
-    req.headers.connection = "close";
+    function onReaderClosed() {
+      stopReading();
+      socket.destroy();
+    }
+    function readBody(chunk) {
+      const length = Math.min(chunk.length, contentLength - received);
+      const nextSize = received + length;
+      if (nextSize > body.length) {
+        // Grow only for actual received bytes and bound allocation even when
+        // the sender splits the body into many tiny chunks.
+        const grown = Buffer.allocUnsafe(Math.min(contentLength, Math.max(nextSize, body.length * 2, 4096)));
+        body.copy(grown, 0, 0, received);
+        body = grown;
+      }
+      chunk.copy(body, received, 0, length);
+      received = nextSize;
+      if (received === contentLength) {
+        stopReading();
+        serve();
+      }
+    }
+
+    readBody(head);
+    if (received < contentLength) {
+      socket.once("close", stopReading);
+      reader.once("end", onReaderClosed);
+      reader.once("error", onReaderClosed);
+      timer = setTimeout(() => {
+        stopReading();
+        reject("408 Request Timeout");
+      }, h2cReadDeadline);
+      timer.unref();
+      reader.on("data", readBody);
+      reader.resume();
+    }
     return true;
   };
   return server;

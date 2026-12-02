@@ -44,6 +44,8 @@ An explicit mounted `DATA_DIR` stays authoritative. Local automatic discovery fr
 
 The checkout's `start.sh` mounts its selected volume at the exact resolved absolute container `DATA_DIR`: exported environment first, then the selected Docker env file, then `/app/data`. Values are not shell-evaluated. Invalid targets are rejected before stopping the current container. Retain the existing volume name when upgrading; a renamed volume is empty state, not a migration.
 
+Compose and `start.sh` bind the gateway to loopback by default. The update script retains the previous container until the replacement passes its health check. A failed update keeps the previous container stopped if SQLite changed or the readback is inconclusive. The Docker guide covers rollback and the optional Headroom profile.
+
 Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) and [Docker guide](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md). Historical 0.x images/packages retain their original names and provenance; they were not published as Kitsune Router 0.x.
 
 ## Security and verification limits

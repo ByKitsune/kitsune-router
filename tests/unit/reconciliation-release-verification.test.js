@@ -99,6 +99,10 @@ if (args[0] === 'install') {
   if (process.env.SCENARIO !== 'browser-missing') fs.writeFileSync(path.join(browser, 'cli.js'), ${JSON.stringify(browserCli)});
   process.exit(0);
 }
+if (args[0] === 'run' && ['check:i18n', 'test:compat:bun', 'test:ui'].includes(args[1])) {
+  if (args[1] === 'test:ui') assert(fs.existsSync('fixture-production-build'));
+  process.exit(args[1] === 'test:compat:bun' && process.env.SCENARIO === 'bun-compat' ? 1 : 0);
+}
 assert.deepEqual(args, ['run', 'build']);
 assert.equal(process.env.NODE_ENV, 'production');
 if (process.env.SCENARIO === 'build') process.exit(1);
@@ -165,10 +169,11 @@ if (args.includes('lint') && process.env.SCENARIO === 'lint') process.exit(1);
   const sourceEnv = `set -a\nsource "$GITHUB_ENV"\nset +a\n`;
   const script = scripts.map(step => `(\n${step}\n)\n${sourceEnv}`).join("\n") + `\n${name === "docker-publish" ? "docker" : "npm"} fixture-publish\n`;
   const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { cwd: dir, env, encoding: "utf8", timeout: 15000 });
+  if (result.error) throw result.error;
   return { dir, sha, result, calls: readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) };
 }
 
-describe("workflow source verification actually gates publication", () => {
+describe("workflow source verification actually gates publication", { timeout: 20_000 }, () => {
   it.each(["release", "docker-publish", "ci"])("%s produces strict exact-SHA evidence and isolates installs as well as tests", name => {
     const f = fixture(name);
     expect(f.result.status, f.result.stderr).toBe(0);
@@ -178,6 +183,7 @@ describe("workflow source verification actually gates publication", () => {
     expect(metadata).toEqual({ sha: f.sha, ref: "refs/tags/v0.9.7", reportSha256: createHash("sha256").update(report).digest("hex") });
     expect(f.calls.filter(c => c.gate).map(c => c.gate)).toEqual(["identity", "providers", "aliases", "oauth", "runtime"]);
     expect(f.calls.some(c => c.args?.includes("test:compat"))).toBe(true);
+    expect(f.calls.some(c => c.args?.includes("test:compat:bun"))).toBe(true);
     expect(f.calls.some(c => c.args?.includes("check:brand"))).toBe(true);
     const dependencies = f.calls.findIndex(c => c.args?.[0] === "install" && c.args.includes("--frozen-lockfile"));
     const browserInstall = f.calls.findIndex(c => c.prerequisite === "browser-install");
@@ -215,7 +221,7 @@ describe("workflow source verification actually gates publication", () => {
     expect(f.calls.some(c => c.args?.includes("tests/unit/upstream-usage-dashboard-browser.test.js"))).toBe(scenario === "browser-test");
   });
 
-  it.each(["release", "docker-publish"].flatMap(name => ["collection", "empty", "inconsistent", "test-exit", "compat", "brand", "identity", "providers", "aliases", "oauth", "lint", "build", "runtime", "changed-report"].map(scenario => [name, scenario])))("%s blocks publication on %s failure", (name, scenario) => {
+  it.each(["release", "docker-publish"].flatMap(name => ["collection", "empty", "inconsistent", "test-exit", "compat", "bun-compat", "brand", "identity", "providers", "aliases", "oauth", "lint", "build", "runtime", "changed-report"].map(scenario => [name, scenario])))("%s blocks publication on %s failure", (name, scenario) => {
     const f = fixture(name, scenario);
     expect(f.result.status, f.result.stdout + f.result.stderr).not.toBe(0);
     expect(f.calls.some(c => c.args?.includes("fixture-publish"))).toBe(false);

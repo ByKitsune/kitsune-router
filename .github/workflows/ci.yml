@@ -37,7 +37,7 @@ jobs:
             tests/package-lock.json
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Isolate application state
         run: node scripts/release-publication-helpers.mjs isolate
       - name: Install locked test and application dependencies
@@ -45,7 +45,7 @@ jobs:
           bun install --frozen-lockfile
           bun install --cwd=tests --frozen-lockfile
       - name: Check UI translation coverage
-        run: npm run check:i18n
+        run: bun run check:i18n
       - name: Install Chromium for isolated browser checks
         run: npm exec -- playwright install --with-deps chromium
       - name: Run synthetic Usage browser regressions first
@@ -53,7 +53,7 @@ jobs:
       - name: Verify exact source with shared release gates
         run: node scripts/release-publication-helpers.mjs verify-source
       - name: Test the production dashboard with synthetic state
-        run: npm run test:ui
+        run: bun run test:ui
       - name: Preserve exact-SHA test evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -93,13 +93,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.19.0
-          cache: npm
-          cache-dependency-path: gitbook/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - name: Isolate application state before dependency lifecycle scripts
         run: node scripts/release-publication-helpers.mjs isolate
-      - run: npm --prefix gitbook ci
-      - run: npm --prefix gitbook test
-      - run: npm --prefix gitbook run build
+      - run: bun install --cwd=gitbook --frozen-lockfile
+      - run: bun --cwd=gitbook run test
+      - run: bun --bun --cwd=gitbook run build
         env:
           NEXT_TELEMETRY_DISABLED: "1"
   candidate-package:
@@ -126,7 +127,7 @@ jobs:
           node-version: 24.19.0
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - name: Isolate application state
         run: node scripts/release-publication-helpers.mjs isolate
       - name: Check exact source and install locked dependencies

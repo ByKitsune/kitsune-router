@@ -21,7 +21,7 @@ function driver(_executable, command, options) {
     const phase = args.at(-1);
     const privateRedactions = [fixture.password, ...canaries];
     if (phase === "initial" && fixture.settings.probeFailure) return response("", canaries[1], 1);
-    if (phase === "-") return fixture.settings.recoverPrivate
+    if (phase === "redaction") return fixture.settings.recoverPrivate
       ? response(JSON.stringify(privateRedactions)) : response("", canaries[2], 1);
     return response(JSON.stringify({ version: "1.0.6", database: "ready", providerAccounts: 0, privateRedactions }));
   }
@@ -112,6 +112,13 @@ describe("published container verification guards", () => {
 
   it("uses a hard subprocess kill deadline without exposing private proof fields", () => {
     expect(run()).toHaveLength(2);
+    const probes = fixture.docker.mock.calls.filter(([, [, operation]]) => operation === "exec");
+    expect(probes.map(([, args]) => args.at(-1))).toEqual(["initial", "restart", "initial", "restart"]);
+    for (const [, args] of probes) {
+      const launch = args[8];
+      expect(launch.indexOf('exec bun --no-env-file - "$1"')).toBeGreaterThan(-1);
+      expect(launch.indexOf('exec node --input-type=module - "$1"')).toBeGreaterThan(launch.indexOf("exec bun"));
+    }
     expect(fixture.docker.mock.calls.every(([, , options]) => options.killSignal === "SIGKILL")).toBe(true);
     assertPrivateAbsent();
     expect(JSON.stringify(cases).includes("privateRedactions")).toBe(false);

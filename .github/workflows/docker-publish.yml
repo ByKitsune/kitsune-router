@@ -37,7 +37,7 @@ jobs:
           node-version: 24.19.0
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Validate release tag and source
         id: version

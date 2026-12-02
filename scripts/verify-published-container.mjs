@@ -9,6 +9,10 @@ const IMAGE = "ghcr.io/bykitsune/kitsune-router";
 const REPOSITORY = "ByKitsune/kitsune-router";
 const SOURCE = `https://github.com/${REPOSITORY}`;
 const exact = (value, pattern) => typeof value === "string" && pattern.exec(value)?.[0] === value;
+const RUN_CONTAINER_JS = `if command -v bun >/dev/null 2>&1; then
+  exec bun --no-env-file - "$1"
+fi
+exec node --input-type=module - "$1"`;
 
 export const RUNTIME_PROBE = String.raw`
 import assert from 'node:assert/strict';
@@ -38,7 +42,7 @@ assert.equal(health.checks.accounts, 0, 'The fixture must have no provider accou
 assert.equal(JSON.parse(readFileSync('/app/package.json', 'utf8')).version, process.env.SMOKE_EXPECT_VERSION);
 const [major, minor] = process.versions.node.split('.').map(Number);
 assert.ok(major > 22 || (major === 22 && minor >= 19), 'Unsupported image Node runtime');
-assert.equal(/^Uid:\s+(\d+)/m.exec(readFileSync('/proc/1/status', 'utf8'))?.[1], '1000', 'Default entrypoint must run the app as node');
+assert.equal(/^Uid:\s+(\d+)/m.exec(readFileSync('/proc/1/status', 'utf8'))?.[1], '1000', 'Default entrypoint must run the app as the unprivileged user');
 assert.equal(process.getuid(), 1000);
 assert.equal(statSync(data + '/secrets.json').mode & 0o777, 0o600);
 assert.equal(statSync(data + '/db/data.sqlite').mode & 0o777, 0o600);
@@ -57,7 +61,7 @@ if (process.argv[2] === 'restart') {
   assert.equal((await request('/api/keys/' + encodeURIComponent(state.id), { method: 'DELETE', headers: { Cookie: state.cookie } })).status, 200);
   const privateRedactions = privateValues(state);
   unlinkSync(stateFile);
-  console.log(JSON.stringify({ version: health.version, node: process.version, database: 'ready', providerAccounts: 0,
+  console.log(JSON.stringify({ version: health.version, bun: process.versions.bun ?? null, node: process.version, database: 'ready', providerAccounts: 0,
     existingSession: 'passed', originalKeyBytes: 'unchanged and active', secretBytes: 'unchanged', keyCleanup: 'passed',
     privateRedactions }));
 } else {
@@ -82,7 +86,7 @@ if (process.argv[2] === 'restart') {
   assert.equal(models.status, 200);
   const catalog = (await models.json()).data;
   assert.ok(Array.isArray(catalog) && catalog.length > 0, 'The model catalog must not be empty');
-  console.log(JSON.stringify({ version: health.version, node: process.version, database: 'ready', providerAccounts: 0,
+  console.log(JSON.stringify({ version: health.version, bun: process.versions.bun ?? null, node: process.version, database: 'ready', providerAccounts: 0,
     unauthenticatedSettings: 'rejected', invalidPassword: 'rejected', login: 'passed', dashboard: 'passed', modelCount: catalog.length,
     databaseMode: '0600', secretMode: '0600', appUid: 1000, privateRedactions: privateValues(state) }));
 }
@@ -118,8 +122,11 @@ export function runContainerChecks({ reference, version, outputDir, cases = [] }
     let containerCreated = false;
     let failure;
     let safeLog;
+    const runJs = (phase, options) => dockerCommand([
+      "exec", "--user", "1000:1000", "-i", name, "sh", "-ec", RUN_CONTAINER_JS, "kitsune-runtime-probe", phase,
+    ], options);
     const probe = phase => {
-      const value = jsonOutput(dockerCommand(["exec", "--user", "1000:1000", "-i", name, "node", "--input-type=module", "-", phase], { input: RUNTIME_PROBE, timeout: 45000 }));
+      const value = jsonOutput(runJs(phase, { input: RUNTIME_PROBE, timeout: 45000 }));
       const { privateRedactions, ...publicResult } = value;
       assert(Array.isArray(privateRedactions) && privateRedactions.length >= 6 && privateRedactions.every(secret => typeof secret === "string" && secret.length > 0), "Invalid private redaction payload");
       redactions.push(...privateRedactions);
@@ -148,7 +155,7 @@ export function runContainerChecks({ reference, version, outputDir, cases = [] }
         if (!redactionsComplete) {
           // This pipe contains only the fixture's own synthetic credentials.
           // Never inherit its stdout/stderr or copy it into proof artifacts.
-          const gathered = dockerCommand(["exec", "--user", "1000:1000", "-i", name, "node", "--input-type=module", "-"], {
+          const gathered = runJs("redaction", {
             allowFailure: true, timeout: 5000, input: String.raw`
 import { readFileSync } from 'node:fs';
 const state = JSON.parse(readFileSync('/tmp/kitsune-published-container-state.json', 'utf8'));

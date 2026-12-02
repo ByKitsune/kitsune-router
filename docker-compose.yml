@@ -4,7 +4,7 @@ services:
     container_name: kitsune-router
     restart: unless-stopped
     ports:
-      - "20128:20128"
+      - "${KITSUNE_ROUTER_BIND_ADDRESS:-127.0.0.1}:${KITSUNE_ROUTER_PORT:-20128}:20128"
     volumes:
       - kitsune-router-data:/app/data
     # Optional: copy .env.example to .env to override secrets/ports. The image
@@ -18,16 +18,20 @@ services:
       PORT: "20128"
       HOSTNAME: "0.0.0.0"
       NODE_ENV: production
-      HEADROOM_URL: http://headroom:8787
-    depends_on:
-      - headroom
+      HEADROOM_URL: ${HEADROOM_URL:-http://127.0.0.1:8787}
 
   headroom:
-    image: ghcr.io/chopratejas/headroom:latest
+    profiles: [headroom]
+    image: ghcr.io/headroomlabs-ai/headroom:0.45.0@sha256:50a43dfeb9d3d2c310a6ced0ff633617d9f5d9909aacfa373ea9c0de31753472
     container_name: headroom
-    restart: always
-    ports:
-      - "127.0.0.1:8787:8787"
+    restart: unless-stopped
+    network_mode: service:kitsune-router
+    depends_on:
+      kitsune-router:
+        condition: service_started
+        restart: true
+    environment:
+      HEADROOM_HOST: "127.0.0.1"
 
 volumes:
   kitsune-router-data:
