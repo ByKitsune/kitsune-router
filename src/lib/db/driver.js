@@ -10,12 +10,20 @@ function stopOnCorruption(error) {
   if (corruption) throw corruption;
 }
 
+function stopOnNativeOpenError(error) {
+  stopOnCorruption(error);
+  // The driver loaded, but SQLite could not open or configure this database.
+  // Switching engines cannot resolve problems like lock contention or disk I/O.
+  const code = String(error?.code ?? "");
+  if (code.startsWith("SQLITE_") || code === "ERR_SQLITE_ERROR") throw error;
+}
+
 async function tryBunSqlite() {
   try {
     const { createBunSqliteAdapter } = await import("./adapters/bunSqliteAdapter.js");
     return await createBunSqliteAdapter(DATA_FILE);
   } catch (e) {
-    stopOnCorruption(e);
+    stopOnNativeOpenError(e);
     console.warn(`[DB] bun:sqlite unavailable: ${e.message}`);
     return null;
   }
@@ -26,7 +34,7 @@ async function tryBetterSqlite() {
     const { createBetterSqliteAdapter } = await import("./adapters/betterSqliteAdapter.js");
     return createBetterSqliteAdapter(DATA_FILE);
   } catch (e) {
-    stopOnCorruption(e);
+    stopOnNativeOpenError(e);
     console.warn(`[DB] better-sqlite3 unavailable: ${e.message}`);
     return null;
   }
@@ -40,7 +48,7 @@ async function tryNodeSqlite() {
     const { createNodeSqliteAdapter } = await import("./adapters/nodeSqliteAdapter.js");
     return await createNodeSqliteAdapter(DATA_FILE);
   } catch (e) {
-    stopOnCorruption(e);
+    stopOnNativeOpenError(e);
     console.warn(`[DB] node:sqlite unavailable: ${e.message}`);
     return null;
   }
@@ -54,7 +62,7 @@ async function trySqlJs() {
     const { createSqlJsAdapter } = await import("./adapters/sqljsAdapter.js");
     return await createSqlJsAdapter(DATA_FILE);
   } catch (e) {
-    if (e.code === "SQLJS_SINGLE_PROCESS_REQUIRED" || e.code === "SQLJS_EXCLUSIVE_OWNER") throw e;
+    if (["SQLJS_SINGLE_PROCESS_REQUIRED", "SQLJS_EXCLUSIVE_OWNER", "SQLJS_WAL_RECOVERY_REQUIRED"].includes(e.code)) throw e;
     stopOnCorruption(e);
     console.warn(`[DB] sql.js unavailable: ${e.message}`);
     return null;
@@ -68,10 +76,12 @@ async function initAdapter() {
     throw Object.assign(new Error("[DB] sql.js exclusive owner exists; refuse native/sql.js mixed writers"), { code: "SQLJS_EXCLUSIVE_OWNER" });
   }
   // Order per runtime:
-  //   Bun:  better-sqlite3 (N-API) → bun:sqlite → sql.js
+  //   Bun:  bun:sqlite → better-sqlite3 (N-API) → sql.js
   //   Node: better-sqlite3 → node:sqlite (≥22.5) → sql.js
-  let adapter = await tryBetterSqlite();
-  if (!adapter) adapter = process.versions.bun ? await tryBunSqlite() : await tryNodeSqlite();
+  const bun = Boolean(process.versions.bun);
+  let adapter = bun ? await tryBunSqlite() : null;
+  if (!adapter) adapter = await tryBetterSqlite();
+  if (!adapter && !bun) adapter = await tryNodeSqlite();
   if (!adapter) adapter = await trySqlJs();
   if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
 
@@ -80,8 +90,8 @@ async function initAdapter() {
     state.logged = true;
   }
 
-  const { runMigrationOnce } = await import("./migrate.js");
   try {
+    const { runMigrationOnce } = await import("./migrate.js");
     await runMigrationOnce(adapter);
     const { initializeUsagePersistence } = await import("./repos/usageRepo.js");
     initializeUsagePersistence(adapter);

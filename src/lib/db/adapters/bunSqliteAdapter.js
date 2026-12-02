@@ -10,36 +10,48 @@ export async function createBunSqliteAdapter(filePath) {
   // Dynamic import — only resolves under Bun runtime
   const { Database } = await import("bun:sqlite");
   const db = new Database(filePath, { create: true });
-  db.exec(PRAGMA_SQL);
-
-  const stmtCache = createStatementCache(db);
-  function prepare(sql) {
-    return stmtCache.prepare(sql);
+  try {
+    db.exec(PRAGMA_SQL);
+  } catch (error) {
+    try { db.close(); } catch {}
+    throw error;
   }
 
-  const checkpointTimer = setInterval(() => {
-    try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
-  }, CHECKPOINT_INTERVAL_MS);
+  const stmtCache = createStatementCache(db);
+  function prepare(sql, params) {
+    const statement = stmtCache.prepare(sql);
+    // Bun treats an omitted set of positional bindings as NULLs. Keep the
+    // native adapter contract so a malformed write fails before executing.
+    if (params.length === 0 && statement.paramsCount > 0) throw new RangeError("Too few parameter values were provided");
+    return statement;
+  }
+
+  function checkpoint() {
+    // PASSIVE checkpoints available frames without waiting for an active reader
+    // or writer on the gateway thread. SQLite can reuse the space on later writes.
+    try { db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch {}
+  }
+  const checkpointTimer = setInterval(checkpoint, CHECKPOINT_INTERVAL_MS);
   if (typeof checkpointTimer.unref === "function") checkpointTimer.unref();
 
   function gracefulClose() {
-    try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
+    clearInterval(checkpointTimer);
     try { stmtCache.clear(); } catch {}
     try { db.close(); } catch {}
   }
-  const releaseShutdown = registerAdapterShutdown(() => { clearInterval(checkpointTimer); gracefulClose(); });
+  const releaseShutdown = registerAdapterShutdown(gracefulClose);
 
   return {
     driver: "bun:sqlite",
     run(sql, params = []) {
-      const r = prepare(sql).run(...params);
+      const r = prepare(sql, params).run(...params);
       return { changes: Number(r.changes ?? 0), lastInsertRowid: Number(r.lastInsertRowid ?? 0) };
     },
     get(sql, params = []) {
-      return prepare(sql).get(...params);
+      return prepare(sql, params).get(...params) ?? undefined;
     },
     all(sql, params = []) {
-      return prepare(sql).all(...params);
+      return prepare(sql, params).all(...params);
     },
     exec(sql) { return db.exec(sql); },
     transaction(fn) {
@@ -51,10 +63,9 @@ export async function createBunSqliteAdapter(filePath) {
         return result;
       }).immediate();
     },
-    checkpoint() { try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {} },
+    checkpoint,
     close() {
       releaseShutdown();
-      clearInterval(checkpointTimer);
       gracefulClose();
     },
     raw: db,

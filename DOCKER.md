@@ -153,7 +153,7 @@ The Compose gateway starts on its own with `docker compose up -d`. To add Headro
 
 ## Build from this checkout
 
-The source image runs Bun 1.4.5 and prefers the bundled `better-sqlite3` N-API driver. Run from the repository root with a disposable state volume for evaluation.
+The source image runs Bun 1.4.5 and uses its built-in `bun:sqlite` driver by default. Run from the repository root with a disposable state volume for evaluation.
 
 ```bash
 docker build -t kitsune-router:local .

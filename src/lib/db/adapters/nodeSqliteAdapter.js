@@ -12,7 +12,12 @@ export async function createNodeSqliteAdapter(filePath) {
   const Database = sqlite.DatabaseSync;
   const db = new Database(filePath);
 
-  db.exec(PRAGMA_SQL);
+  try {
+    db.exec(PRAGMA_SQL);
+  } catch (error) {
+    try { db.close(); } catch {}
+    throw error;
+  }
 
   const stmtCache = createStatementCache(db);
   let transactionDepth = 0;

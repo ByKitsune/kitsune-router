@@ -21,6 +21,14 @@ export async function createSqlJsAdapter(filePath) {
   }
   let db;
   try {
+    // sql.js opens only the main image. A native WAL can contain committed
+    // transactions missing from that image, even after the last writer crashed.
+    const wal = fs.lstatSync(`${filePath}-wal`, { throwIfNoEntry: false });
+    if (wal && (!wal.isFile() || wal.size > 0)) {
+      throw Object.assign(new Error("[sql.js] Native SQLite WAL recovery required. Reopen with a native SQLite driver and cleanly close it before using SQL.js."), {
+        code: "SQLJS_WAL_RECOVERY_REQUIRED",
+      });
+    }
     const buf = fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
     db = new SQLLib.Database(buf);
     db.exec(PRAGMA_SQL);
@@ -171,6 +179,18 @@ export async function createSqlJsAdapter(filePath) {
     if (dirty) persist();
   }
 
+  function verifyBackup(snapshotPath) {
+    const snapshot = new SQLLib.Database(fs.readFileSync(snapshotPath));
+    try {
+      const rows = snapshot.exec("PRAGMA integrity_check")[0]?.values;
+      if (rows?.length !== 1 || rows[0][0] !== "ok") {
+        throw new Error("SQLite backup did not pass its integrity check");
+      }
+    } finally {
+      snapshot.close();
+    }
+  }
+
   function close() {
     if (closed) return;
     flushDurable();
@@ -181,5 +201,5 @@ export async function createSqlJsAdapter(filePath) {
   }
 
   const releaseShutdown = registerAdapterShutdown(close);
-  return { driver: "sql.js", singleProcessOnly: true, run, get, all, exec, transaction, flushDurable, close, raw: db };
+  return { driver: "sql.js", singleProcessOnly: true, persistedPath: filePath, verifyBackup, run, get, all, exec, transaction, flushDurable, close, raw: db };
 }

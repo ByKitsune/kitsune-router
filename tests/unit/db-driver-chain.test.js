@@ -24,6 +24,9 @@ beforeEach(() => {
 afterEach(() => {
   try { global._dbAdapter?.instance?.close?.(); } catch {}
   delete global._dbAdapter;
+  vi.doUnmock("@/lib/db/adapters/betterSqliteAdapter.js");
+  vi.doUnmock("@/lib/db/adapters/nodeSqliteAdapter.js");
+  vi.doUnmock("@/lib/db/adapters/bunSqliteAdapter.js");
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
@@ -81,5 +84,35 @@ describe("Driver fallback chain", () => {
     delete process.env.KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS;
     const { getAdapter } = await import("@/lib/db/driver.js");
     await expect(getAdapter()).rejects.toMatchObject({ code: "SQLJS_SINGLE_PROCESS_REQUIRED" });
+  });
+
+  it("does not switch engines when the selected native database is busy", async () => {
+    const busy = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    const fallback = vi.fn();
+    vi.doMock("@/lib/db/adapters/betterSqliteAdapter.js", () => ({
+      createBetterSqliteAdapter() { throw busy; },
+    }));
+    vi.doMock("@/lib/db/adapters/nodeSqliteAdapter.js", () => ({ createNodeSqliteAdapter: fallback }));
+    vi.doMock("@/lib/db/adapters/bunSqliteAdapter.js", () => ({
+      createBunSqliteAdapter() { throw busy; },
+    }));
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    await expect(getAdapter()).rejects.toBe(busy);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("can use the N-API addon on Bun when the built-in engine is unavailable", async () => {
+    const version = Object.getOwnPropertyDescriptor(process.versions, "bun");
+    if (!version) Object.defineProperty(process.versions, "bun", { configurable: true, value: "fixture" });
+    try {
+      diagnostics.expectWarn("[DB] bun:sqlite unavailable: simulated unavailable");
+      vi.doMock("@/lib/db/adapters/bunSqliteAdapter.js", () => ({
+        createBunSqliteAdapter() { throw new Error("simulated unavailable"); },
+      }));
+      const { getAdapter } = await import("@/lib/db/driver.js");
+      expect((await getAdapter()).driver).toBe("better-sqlite3");
+    } finally {
+      if (!version) delete process.versions.bun;
+    }
   });
 });

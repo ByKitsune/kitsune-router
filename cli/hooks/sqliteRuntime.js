@@ -1,6 +1,6 @@
-// Ensure better-sqlite3 is installed in USER_DATA_DIR/runtime/node_modules
-// (user-writable, avoids Windows EBUSY locks during npm i -g updates).
-// sql.js is bundled in bin/app already; node:sqlite / bun:sqlite are built-in.
+// Prepare SQLite runtime dependencies only when needed. Bun uses its built-in
+// driver first. Managed addons live under USER_DATA_DIR/runtime/node_modules
+// to avoid native file locks when the global CLI package is updated.
 const { execSync, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -195,11 +195,6 @@ function installSqliteDependencies(pkgs, opts = {}) {
   return res.ok;
 }
 
-// Public: ensure better-sqlite3 native module is installed in user-writable
-// runtime dir. Older CLI builds may have traced sql.js without its .wasm file;
-// verify the bundled or managed runtime binary. node:sqlite is
-// built-in. This is purely a *speed optimization* — app works without
-// better-sqlite3 via fallbacks.
 function isSqlJsWasmValid() {
   const bundledWasm = path.join(__dirname, "..", "app", "node_modules", "sql.js", "dist", "sql-wasm.wasm");
   if (fs.existsSync(bundledWasm)) return true;
@@ -207,16 +202,33 @@ function isSqlJsWasmValid() {
   return hasModule("sql.js", SQL_JS_VERSION) && fs.existsSync(runtimeWasm);
 }
 
+function hasBuiltinBunSqlite() {
+  if (!process.versions.bun) return false;
+  try {
+    const { Database } = require("bun:sqlite");
+    const probe = new Database(":memory:");
+    try { probe.exec("SELECT 1"); }
+    finally { probe.close(); }
+    return true;
+  } catch { return false; }
+}
+
 function ensureSqliteRuntime({ silent = false } = {}) {
-  retainRuntimeDependency("better-sqlite3", BETTER_SQLITE3_VERSION);
+  const builtinBun = hasBuiltinBunSqlite();
+  if (!builtinBun) retainRuntimeDependency("better-sqlite3", BETTER_SQLITE3_VERSION);
 
   let sqlJsOk = isSqlJsWasmValid();
   if (!sqlJsOk) {
-    // The retained optional N-API package may also be installed during this
-    // repair; its bundled prebuild must not trigger implicit node-gyp rebuilds.
+    // Older packages may lack the traced WASM. Repair the fallback without
+    // running the managed native addon's implicit rebuild lifecycle.
     if (process.versions.bun) retainRuntimeDependency("sql.js", SQL_JS_VERSION);
     sqlJsOk = installSqliteDependencies([`sql.js@${SQL_JS_VERSION}`], { silent, ignoreScripts: USE_NAPI_BUILD });
     if (sqlJsOk) sqlJsOk = isSqlJsWasmValid();
+  }
+
+  if (builtinBun) {
+    if (!silent) console.log("✅ SQLite engine ready (built-in Bun SQLite)");
+    return { bunSqlite: true, sqlJs: sqlJsOk };
   }
 
   const needBetterSqlite = !hasModule("better-sqlite3", BETTER_SQLITE3_VERSION) || !isBetterSqliteBinaryValid();
