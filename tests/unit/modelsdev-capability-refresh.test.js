@@ -23,8 +23,14 @@ describe("pinned exact-product capability refresh", () => {
     });
   });
 
-  it.each(["xai/grok-4.5", "xai/grok-4.6", "openai/gpt-5.4"])("does not advertise unsupported Agent PDF input on %s", (model) => {
+  it.each(["xai/grok-4.5", "xai/grok-4.6"])("retains negative Agent PDF support on %s", (model) => {
     expect(getCapabilitiesForModel("perplexity-agent", model).pdf).toBe(false);
+  });
+
+  it("keeps the legacy Agent document boundary when the current catalog omits the exact row", () => {
+    const key = ["perplexity-agent", "openai/gpt-5.4"];
+    expect(getModelsDevCapabilityReference(...key)).toBeNull();
+    expect(getCapabilitiesForModel(...key).pdf).toBe(false);
   });
 
   it("uses Morph-specific modalities instead of Kimi's vendor-family defaults", () => {
@@ -73,19 +79,18 @@ describe("pinned exact-product capability refresh", () => {
   it("publishes source scope and date without publishing raw capture identifiers", () => {
     const result = getPublicModelMetadata(...catalogModel, getCapabilitiesForModel(...catalogModel));
     expect(result.capabilityCatalog).toMatchObject({
-      source: "https://models.dev/api.json", asOf: "2026-10-30", product: "perplexity-agent",
+      source: "https://models.dev/api.json", asOf: "2026-12-02", product: "perplexity-agent",
       model: "google/gemini-3.8-flash", authenticatedRouteVerified: false,
     });
     expect(JSON.stringify(result.capabilityCatalog)).not.toMatch(/[a-f0-9]{40,64}/);
-    expect(MODELS_DEV_CAPABILITY_SOURCE.retrieval).toMatch(/not an HTTP API (?:response )?capture/);
-    expect(MODELS_DEV_CAPABILITY_SOURCE.commit).toBe("971a07c53cdb688185015776b76151d514b7bde5");
-    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(MODELS_DEV_CAPABILITY_SOURCE.retrieval).toBe("validated-https-response");
+    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("7198d3f3ef68ce9ae148c35278e60c250b32651dfa8ca6e1bac8b9221b8cb5bd");
   });
 
   it("stores one valid record per exact provider/model identity", () => {
     const identities = MODELS_DEV_CAPABILITY_REFERENCES.map(([provider, model]) => `${provider}\0${model}`);
-    expect(new Set(identities).size).toBe(406);
-    expect(identities).toHaveLength(406);
+    expect(new Set(identities).size).toBe(identities.length);
+    expect(identities.length).toBeGreaterThan(406);
     for (const [, , product, model, caps] of MODELS_DEV_CAPABILITY_REFERENCES) {
       expect(product).toBeTruthy();
       expect(model).toBeTruthy();

@@ -18,8 +18,11 @@ const catalog = JSON.parse(raw);
 const source = JSON.parse(readFileSync(sourcePath, "utf8"));
 const hash = createHash("sha256").update(raw).digest("hex");
 if (source.sha256 !== hash) throw new Error("Snapshot hash does not match the source manifest");
-if (!/^[a-f0-9]{40}$/.test(source.commit) || !Number.isFinite(Date.parse(source.retrievedAtUtc))) {
-  throw new Error("Source manifest requires an exact commit and retrieval time");
+const officialCapture = source.retrieval === "validated-https-response";
+if (source.sourceUrl !== "https://models.dev/api.json" || !Number.isFinite(Date.parse(source.retrievedAtUtc))
+    || (!officialCapture && !/^[a-f0-9]{40}$/.test(source.commit))
+    || (source.commit !== undefined && !/^[a-f0-9]{40}$/.test(source.commit))) {
+  throw new Error("Source manifest requires the official HTTPS capture or an exact reconstruction commit and retrieval time");
 }
 const rows = [];
 const seen = new Map();
