@@ -31,7 +31,7 @@
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
-  "comment_sqlite": "The launcher installs optional better-sqlite3 into the resolved DATA_DIR/runtime. Bundled sql.js and each runtime's built-in SQLite are fallbacks. Legacy state is migrated before setup.",
+  "comment_sqlite": "Bun uses built-in SQLite first. Node can install optional better-sqlite3 into DATA_DIR/runtime, with built-in SQLite and bundled sql.js as fallbacks. Legacy state is migrated before setup.",
   "comment_systray": "systray2 is NOT bundled here. It is lazy-installed into runtime directories by hooks/postinstall.js.",
   "engines": {
     "node": ">=22.19.0"

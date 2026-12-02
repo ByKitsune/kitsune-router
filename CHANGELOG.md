@@ -46,8 +46,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   HTTPS Messages endpoint.
 - Upgrade existing state through additive synchronization to declarative schema/backup target 4, including an
   indexed provider/auth/name lookup, while retaining existing credentials,
-  usage history and backup/integrity safeguards. Schema backup attempts retain
-  their existing best-effort failure policy; unsafe backup permissions fail closed.
+  usage history and backup/integrity safeguards. The schema upgrade requires
+  a verified rollback snapshot for established state.
 - Use the native Codex Images generation/edit JSON endpoints with `gpt-image-2`.
   Explicitly retain old text-image gateway aliases as compatibility routes to
   that image model, without rewriting saved configurations or granting entitlement.

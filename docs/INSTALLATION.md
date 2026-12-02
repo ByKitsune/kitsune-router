@@ -172,9 +172,10 @@ curl http://localhost:20128/v1/models \
 Current Unreleased source adapts existing SQLite state automatically through
 additive synchronization to declarative schema/backup target 4; it adds the indexed provider/auth/name lookup.
 Keep the same absolute `DATA_DIR`, credentials, installation secrets and mounted
-volume when updating. A schema change attempts a pre-change backup; generic
-backup failures retain the existing best-effort policy, while unsafe backup
-permissions fail closed. Keep a verified full-state backup before upgrading.
+volume when updating. Before changing established SQLite state, startup verifies
+a complete rollback snapshot that includes committed WAL changes. Startup
+stops before applying the upgrade if snapshot creation or verification fails.
+Keep a verified full-state backup before upgrading.
 Fresh legacy JSON imports stop on invalid/unreadable input before publishing
 schema stamps or the import marker, preserving the source for repair and retry.
 Established SQLite state does not re-import obsolete retained JSON on every boot.
