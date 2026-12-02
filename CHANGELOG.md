@@ -93,7 +93,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Preserve definitive Codex billing errors before stream commitment. Keep
   usage-bearing events and failures after accepted output on the existing stream.
 - Apply saved dashboard OIDC and SAML choices consistently to login and
-  callback routes. Authenticate changes to the selected sign-in settings.
+  callback routes. Authenticate changes to the selected sign-in settings and
+  test the OIDC draft without persisting it.
 - Bind xAI discovery and exchange endpoints to the official issuer. Bound
   saved model catalog fetches and reject redirects during catalog discovery.
 - Validate compatible base URLs consistently across connection settings,
