@@ -7,10 +7,18 @@ import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/revi
 // platform.claude.com/docs/en/about-claude/pricing.md,
 // docs.x.ai/developers/pricing. Hashes/UTC are in the core audit directory.
 describe("refreshed core tariffs at the cost consumer", () => {
-  it.each(["gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"])("prices the documented %s API alias rather than guessing a family tariff", model => {
+  // The alias cards identify the exact snapshots and a Responses-only surface.
+  // The December 2 price list quotes GPT-5.6 Sol at $5/$0.50/$30 per million
+  // input/cached/output tokens and GPT-5.6 Cyber at $12.50/$1.25/$75.
+  it.each([
+    ["gpt-daybreak-blue-latest", "gpt-5.6-sol", 0.44],
+    ["gpt-daybreak-red-latest", "gpt-5.6-cyber", 1.1],
+  ])("prices the documented %s API alias using its exact default snapshot", (model, snapshot, expected) => {
     const quote = getPricingForModel("openai", model);
-    const expected = model === "gpt-daybreak-blue-latest" ? 0.348 : 1.1;
     expect(calculateCostFromTokens({ prompt_tokens: 100000, cached_tokens: 20000, completion_tokens: 1000 }, quote)).toBeCloseTo(expected, 12);
+    expect(getReviewedModelMetadata("openai", model).limits).toMatchObject({
+      documentedSnapshot: snapshot, supportedApiFormats: ["openai-responses"], lifecycleStatus: "deprecated-alias",
+    });
   });
 
   it.each(["gpt-5.6-cyber", "gpt-daybreak-red-latest"])("does not extrapolate unpublished long-context tariffs for restricted %s", model => {
