@@ -16,10 +16,8 @@
  *
  * Fix has two halves:
  *  1. Drop the org-gated flag from the base set.
- *  2. Self-heal: parse the flags an Anthropic 400 names and retry the same turn
- *     without them, remembering them per connection so later turns never send
- *     them. That way any future entitlement change degrades to a single extra
- *     round-trip instead of a hard failure.
+ *  2. Retry only for optional defaults present on the rejected request.
+ *     Remember those flags per connection so later turns omit them up front.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -28,16 +26,21 @@ import {
   parseRejectedAnthropicBetaFlags,
 } from "../../open-sse/providers/shared.js";
 
-const REJECTION_BODY = JSON.stringify({
-  type: "error",
-  error: {
-    type: "invalid_request_error",
-    message:
-      "Unexpected value(s) `timing-2026-09-09` for the `anthropic-beta` header. " +
-      "Please consult our documentation at platform.claude.com/docs or try again without the header.",
-  },
-  request_id: "req_011CfXhgFyt5VY3gcvmXexdF",
-});
+const REJECTION_BODY = rejectBetas("timing-2026-09-09");
+
+function rejectBetas(...flags) {
+  const names = flags.map(flag => `\`${flag}\``).join(", ");
+  return JSON.stringify({
+    type: "error",
+    error: {
+      type: "invalid_request_error",
+      message:
+        `Unexpected value(s) ${names} for the \`anthropic-beta\` header. ` +
+        "Please consult our documentation at platform.claude.com/docs or try again without the header.",
+    },
+    request_id: "req_011CfXhgFyt5VY3gcvmXexdF",
+  });
+}
 
 describe("anthropic-beta org-gated flag rejection", () => {
   it("never sends timing-2026-09-09 in the default flag set", () => {
@@ -110,63 +113,63 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 }));
 
 describe("DefaultExecutor beta self-heal (claude provider)", () => {
-  it("drops rejected flags and retries the turn once on the same credential", async () => {
+  const temporaryBeta = "inline-tools-2026-09-15";
+  const model = "claude-opus-5-5";
+  const messages = [{ role: "user", content: "hi" }];
+  const success = () => new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
+  const badRequest = payload => new Response(payload, { status: 400, headers: { "content-type": "application/json" } });
+  const dispatch = (executor, credentials) => executor.execute({ model, body: { model, messages }, stream: true, credentials });
+  const sentFlags = index => new Headers(proxyAwareFetch.mock.calls[index][1].headers).get("anthropic-beta").split(",");
+
+  it("drops rejected optional flags that were sent and retries once on the same credential", async () => {
     const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
     const ex = new DefaultExecutor("claude");
+    const optionalFlags = [temporaryBeta, "prompt-caching-scope-2026-01-05"];
+    proxyAwareFetch.mockReset().mockResolvedValueOnce(badRequest(rejectBetas(...optionalFlags))).mockResolvedValueOnce(success());
 
-    const seenBetas = [];
-    proxyAwareFetch.mockReset();
-    proxyAwareFetch.mockImplementation(async (url, init) => {
-      seenBetas.push(init.headers["Anthropic-Beta"]);
-      if (seenBetas.length === 1) {
-        return new Response(REJECTION_BODY, { status: 400, headers: { "content-type": "application/json" } });
-      }
-      return new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
-    });
+    const result = await dispatch(ex, { accessToken: "fixture-token", connectionId: "claude-conn-selfheal" });
 
-    const result = await ex.execute({
-      model: "claude-opus-5-5",
-      body: { model: "claude-opus-5-5", messages: [{ role: "user", content: "hi" }] },
-      stream: true,
-      credentials: { apiKey: "sk-test", connectionId: "claude-conn-selfheal" },
-      signal: null,
-      log: null,
-    });
-
-    expect(seenBetas.length).toBe(2);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
     expect(result.response.status).toBe(200);
-    // The base set no longer carries the org-gated telemetry flag at all.
-    for (const beta of seenBetas) expect(beta).not.toContain("timing-2026-09-09");
+    expect(sentFlags(0)).toEqual(expect.arrayContaining(optionalFlags));
+    expect(sentFlags(1)).toEqual(sentFlags(0).filter(flag => !optionalFlags.includes(flag)));
+    for (const [url, init] of proxyAwareFetch.mock.calls) {
+      expect(url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+      expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture-token");
+      expect(JSON.parse(init.body)).toEqual({ model, messages });
+    }
+  });
+
+  it("returns the original rejection for a telemetry flag absent from the request", async () => {
+    const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
+    proxyAwareFetch.mockReset().mockResolvedValueOnce(badRequest(REJECTION_BODY));
+
+    const result = await dispatch(new DefaultExecutor("claude"), { accessToken: "fixture-token", connectionId: "claude-conn-unsent" });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(sentFlags(0)).not.toContain("timing-2026-09-09");
+    expect(result.response.status).toBe(400);
+    expect(await result.response.text()).toBe(REJECTION_BODY);
   });
 
   it("remembers rejected flags per connection so later turns skip them up front", async () => {
     const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
     const ex = new DefaultExecutor("claude");
-    const credentials = { apiKey: "sk-test", connectionId: "claude-conn-remember" };
+    const credentials = { accessToken: "fixture-token", connectionId: "claude-conn-remember" };
+    proxyAwareFetch.mockReset().mockResolvedValueOnce(badRequest(rejectBetas(temporaryBeta)))
+      .mockImplementation(async () => success());
 
-    // Seed the denylist the way a real rejection would, then confirm buildHeaders
-    // omits that flag without needing another round-trip.
-    const { parseRejectedAnthropicBetaFlags: parse } = await import("../../open-sse/providers/shared.js");
-    expect(parse(REJECTION_BODY)).toEqual(["timing-2026-09-09"]);
+    await dispatch(ex, credentials);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(2);
+    expect(sentFlags(0)).toContain(temporaryBeta);
+    expect(sentFlags(1)).not.toContain(temporaryBeta);
 
-    proxyAwareFetch.mockReset();
-    proxyAwareFetch.mockImplementation(async (url, init) => {
-      const beta = init.headers["Anthropic-Beta"];
-      // Simulate the upstream now rejecting inline-tools for this account.
-      expect(beta).not.toContain("timing-2026-09-09");
-      return new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
-    });
+    await dispatch(ex, credentials);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(3);
+    expect(sentFlags(2)).not.toContain(temporaryBeta);
 
-    await ex.execute({
-      model: "claude-sonnet-5",
-      body: { model: "claude-sonnet-5", messages: [{ role: "user", content: "hi" }] },
-      stream: true,
-      credentials,
-      signal: null,
-      log: null,
-    });
-
-    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    await dispatch(ex, { accessToken: "other-fixture-token", connectionId: "claude-conn-isolated" });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(4);
+    expect(sentFlags(3)).toContain(temporaryBeta);
   });
 
   it("does not retry when the 400 is unrelated to beta flags", async () => {

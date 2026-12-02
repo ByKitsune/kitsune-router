@@ -15,6 +15,7 @@ vi.mock("@/lib/usageDb.js", () => ({
 }));
 
 import { BRAND } from "../../branding/identity.mjs";
+import appPackage from "../../package.json" with { type: "json" };
 import goRegistry from "../../open-sse/providers/registry/opencode-go.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
@@ -138,8 +139,11 @@ describe("Go transport identity and subscription notice", () => {
     expect(resolveTransport("opencode-go", "openai").headers["User-Agent"]).toBe(BRAND.binary);
   });
 
-  it("does not change a different provider's outgoing identity", async () => {
+  it("keeps Go caller forwarding separate from OpenAI's gateway identity", async () => {
     const wire = await dispatch({ provider: "openai", model: "gpt-4o", ua: "real-coding-client/2.4" });
-    expect(wire.headers.get("user-agent") || "").not.toContain(BRAND.binary);
+    expect(wire.url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(wire.headers.get("user-agent")).toBe(`${BRAND.binary}/${appPackage.version}`);
+    expect(wire.headers.get("authorization")).toBe("Bearer synthetic-provider-key");
+    expect(wire.headers.has("x-opencode-session")).toBe(false);
   });
 });
