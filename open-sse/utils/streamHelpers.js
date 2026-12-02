@@ -57,11 +57,15 @@ const RESPONSES_TOKEN_DELTAS = new Set([
 
 const nonEmptyText = (value) => typeof value === "string" && value.length > 0;
 
+export function hasChatDeltaText(delta) {
+  return nonEmptyText(delta?.content) || Boolean(extractReasoningText(delta));
+}
+
 export function hasSemanticContent(chunk, eventName = null) {
   if (!chunk || chunk.error || chunk.response?.error) return false;
   if (Array.isArray(chunk.choices) && chunk.choices.some((choice) => {
     const delta = choice?.delta;
-    return nonEmptyText(delta?.content) || Boolean(extractReasoningText(delta)) ||
+    return hasChatDeltaText(delta) ||
       (Array.isArray(delta?.tool_calls) && delta.tool_calls.some((call) => nonEmptyText(call?.function?.name) || nonEmptyText(call?.function?.arguments)));
   })) return true;
 

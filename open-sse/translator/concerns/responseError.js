@@ -29,12 +29,26 @@ const CLAUDE_ERROR_BY_STATUS = new Map([
 ]);
 const CLAUDE_ERROR_TYPES = new Set(CLAUDE_ERROR_BY_STATUS.values());
 
+// Gemini uses the HTTP code and a google.rpc.Code name in its JSON errors.
+const GEMINI_ERROR_BY_STATUS = new Map([
+  [400, "INVALID_ARGUMENT"], [401, "UNAUTHENTICATED"], [403, "PERMISSION_DENIED"],
+  [404, "NOT_FOUND"], [409, "ABORTED"], [413, "INVALID_ARGUMENT"],
+  [429, "RESOURCE_EXHAUSTED"], [499, "CANCELLED"], [500, "INTERNAL"],
+  [501, "UNIMPLEMENTED"], [502, "UNAVAILABLE"], [503, "UNAVAILABLE"],
+  [504, "DEADLINE_EXCEEDED"], [529, "UNAVAILABLE"],
+]);
+const GEMINI_ERROR_STATUSES = new Set([
+  ...GEMINI_ERROR_BY_STATUS.values(), "UNKNOWN", "ALREADY_EXISTS",
+  "FAILED_PRECONDITION", "OUT_OF_RANGE", "DATA_LOSS",
+]);
+
 function errorStatus(error) {
-  const raw = error.status ?? error.status_code ?? error.statusCode ?? error.code;
   // Some SSE providers serialize the HTTP status as a string. Accept only
   // three decimal digits; malformed values still use the existing safe fallback.
-  const explicit = typeof raw === "string" && /^\d{3}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
-  if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit;
+  for (const raw of [error.status, error.status_code, error.statusCode, error.code]) {
+    const explicit = typeof raw === "string" && /^\d{3}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+    if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit;
+  }
   if (REQUEST_ERROR_CODES.has(error.code)) return 400;
   return STATUS_BY_CODE.get(error.code) || STATUS_BY_TYPE.get(error.type) || 502;
 }
@@ -56,8 +70,17 @@ export function extractResponseError(chunk) {
   return { error, status: errorStatus(error), response: data.response, usage: data.usage, flat };
 }
 
+export function geminiResponseError(error, code, message) {
+  const status = GEMINI_ERROR_STATUSES.has(error.status) ? error.status
+    : GEMINI_ERROR_BY_STATUS.get(code) || "UNKNOWN";
+  return { error: { code, message, status } };
+}
+
 export function responseErrorToClient(format, failure, state) {
   const { error, response } = failure;
+  if (format === FORMATS.GEMINI) {
+    return geminiResponseError(error, failure.status ?? errorStatus(error), error.message);
+  }
   const usage = response?.usage ? toOpenAIUsage(response.usage, "responses") : failure.usage;
   if (format === FORMATS.CLAUDE) {
     const status = Number(failure.status ?? errorStatus(error));

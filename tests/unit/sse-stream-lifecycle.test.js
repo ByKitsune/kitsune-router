@@ -18,6 +18,52 @@ async function until(reader, marker) {
   return text;
 }
 afterEach(() => vi.useRealTimers());
+describe("Gemini native SSE error envelopes", () => {
+  const delta = { candidates: [{ content: { parts: [{ text: "partial" }] } }],
+    usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3, totalTokenCount: 10 } };
+  const payloads = text => text.split("\n").filter(line => line.startsWith("data: {"))
+    .map(line => JSON.parse(line.slice(6)));
+
+  it("preserves native numeric codes and RPC statuses while dropping diagnostics", async () => {
+    const complete = vi.fn();
+    const error = { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota limit reached",
+      details: [{ private: "upstream-only" }] };
+    const stream = createSSEStream({ targetFormat: F.GEMINI, sourceFormat: F.GEMINI, onStreamComplete: complete });
+    const wire = await new Response(source(frame(delta) + frame({ error })).pipeThrough(stream)).text();
+    expect(payloads(wire).at(-1)).toEqual({ error: {
+      code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota limit reached",
+    } });
+    expect(wire).not.toContain("upstream-only");
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete.mock.calls[0][1]).toMatchObject(usage);
+    expect(complete.mock.calls[0][3]).toMatchObject({ failed: true, status: 429 });
+  });
+
+  it("maps translated errors and filters diagnostics at the Gemini boundary", async () => {
+    const response = { status: "failed", error: { code: "503", status: "provider-private",
+      message: "debug: private backend" } };
+    const stream = createSSEStream({ targetFormat: F.OPENAI_RESPONSES, sourceFormat: F.GEMINI });
+    const wire = await new Response(source(frame({ type: "response.failed", response })).pipeThrough(stream)).text();
+    expect(payloads(wire)).toEqual([{ error: {
+      code: 503, status: "UNAVAILABLE", message: expect.any(String),
+    } }]);
+    expect(wire).not.toMatch(/provider-private|private backend/);
+  });
+
+  it("provides the native error envelope for truncation and transport abort", async () => {
+    const native = { targetFormat: F.GEMINI, sourceFormat: F.GEMINI };
+    const wire = await new Response(source(frame(delta)).pipeThrough(createSSEStream(native))).text();
+    expect(payloads(wire).at(-1)).toEqual({ error: {
+      code: 502, status: "UNAVAILABLE", message: expect.any(String),
+    } });
+    const stream = createSSEStream(native);
+    const bytes = await stream.abortTerminalBytes("Upstream connection lost");
+    expect(payloads(new TextDecoder().decode(bytes))).toEqual([{ error: {
+      code: 502, status: "UNAVAILABLE", message: "Upstream connection lost",
+    } }]);
+    stream.dispose();
+  });
+});
 describe.each(["passthrough", "translate"])("%s terminal lifecycle", mode => {
   it.each([
     { delta: { role: "assistant" }, tail: "data: [DONE]\n\n" },

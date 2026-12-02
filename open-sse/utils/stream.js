@@ -2,7 +2,7 @@ import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
-import { hasValuableContent, hasSemanticContent, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
+import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS } from "./sse.js";
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
@@ -12,7 +12,7 @@ import { CLAUDE_BLOCK, OPENAI_FINISH } from "../translator/schema/index.js";
 import { decloakStreamChunk } from "./claudeCloaking.js";
 import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
 import { sanitizeClientError } from "./clientErrors.js";
-import { extractResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
+import { extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
@@ -169,15 +169,16 @@ export function createSSEStream(options = {}) {
   const discardPendingTools = () => { toolNameDeltas.names.clear(); toolNameDeltas.frames = []; };
   const clearCompletionTimer = () => { clearTimeout(completionTimer); completionTimer = null; };
   const captureUsage = chunk => {
-    actualServiceTier = getResponseServiceTier(chunk) ?? actualServiceTier;
+    actualServiceTier = getResponseServiceTier(chunk, undefined, provider) ?? actualServiceTier;
     const extracted = extractUsage(chunk);
-    if (!extracted) return;
+    if (!extracted) return false;
     const raw = chunk?.response?.usage || chunk?.usage;
     const complete = chunk?.usageMetadata || chunk?.response?.usageMetadata ||
       (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
         (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
     usage = complete ? extracted : chunk?.type === "message_delta" && chunk.delta?.stop_reason
       ? { ...usage, ...extracted } : mergeUsage(usage, extracted);
+    return true;
   };
   const accumulateContent = (parsed, eventName) => {
     const append = (text, thinking = false) => {
@@ -214,7 +215,10 @@ export function createSSEStream(options = {}) {
     const failure = extractResponseError(streamEventPayload({ event: eventName }, data));
     if (!failure) return chunk;
     let safe;
-    if (failure.flat) {
+    if (sourceFormat === FORMATS.GEMINI) {
+      const { message } = sanitizeClientError(failure.error, { status: failure.status, providerIds: [provider] });
+      safe = geminiResponseError(failure.error, failure.status, message);
+    } else if (failure.flat) {
       safe = { ...sanitizeClientError(failure.error, { providerIds: [provider] }), type: "error",
         ...(Number.isSafeInteger(data.sequence_number) ? { sequence_number: data.sequence_number } : {}) };
     } else {
@@ -504,10 +508,9 @@ export function createSSEStream(options = {}) {
     }
     const eventName = event.event || parsed.type || null;
     const accountingChunk = !parsed.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...parsed, type: event.event } : parsed;
-    captureUsage(accountingChunk);
-    if (state) {
-      const extracted = extractUsage(accountingChunk);
-      if (extracted) state.usage = mergeUsage(state.usage, extracted);
+    // Translator state can mutate its usage. Keep that copy separate from accounting.
+    if (captureUsage(accountingChunk) && state) {
+      state.usage = mergeUsage(state.usage, extractUsage(accountingChunk));
     }
     const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
@@ -531,7 +534,7 @@ export function createSSEStream(options = {}) {
       const index = choice.index ?? 0;
       const delta = choice.delta;
       const calls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-      const hasOutput = hasSemanticContent({ choices: [{ delta: { ...delta, tool_calls: undefined } }] }) ||
+      const hasOutput = hasChatDeltaText(delta) ||
         typeof delta?.refusal === "string" && delta.refusal.length > 0;
       if (hasOutput || calls.length || delta?.function_call) {
         const evidence = generatedChatChoices.get(index) || { hasOutput: false, legacyFunction: false, tools: new Map() };
