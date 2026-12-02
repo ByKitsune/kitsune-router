@@ -119,7 +119,7 @@ isolated build directory. For example,
 it does not change the runtime file's existing `DATA_DIR`. Do not point automated
 builds/tests at an operator database or copy runtime credentials into the build.
 
-The gateway opens the existing SQLite file with `better-sqlite3` 13.x where its N-API prebuild is available. Otherwise it uses Bun's built-in SQLite. Use the same absolute `DATA_DIR` when switching runtimes.
+On Bun, the gateway opens the existing database with built-in `bun:sqlite`. Node uses `better-sqlite3` where available and can use its built-in SQLite as a fallback. Use the same absolute `DATA_DIR` when switching runtimes. The first schema upgrade of a legacy database verifies a complete rollback snapshot before changing it. [Migration and recovery](MIGRATION.md)
 
 Node.js >=22.19.0 remains available for source compatibility. Install with `npm ci`, use `npm run build:node`, and start with `npm run start:node` after loading your existing configuration. For a CLI installed with npm, `KITSUNE_ROUTER_RUNTIME=node kitsune-router` keeps its server on Node.js when Bun is present.
 

@@ -9,6 +9,8 @@ vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async request => request.
 const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_statsEmitter", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitTimers", "_requestFailureCounts"];
 const events = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 let directory, previousGlobals, previousListeners, adapters, diagnostics;
+const historicalDrivers = ["better-sqlite3", "node:sqlite", "sql.js"];
+if (process.versions.bun) historicalDrivers.push("bun:sqlite");
 
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-deep-db-time-"));
@@ -83,16 +85,16 @@ async function directAdapter(driver, file) {
   let adapter;
   if (driver === "better-sqlite3") adapter = (await import("@/lib/db/adapters/betterSqliteAdapter.js")).createBetterSqliteAdapter(file);
   else if (driver === "node:sqlite") adapter = await (await import("@/lib/db/adapters/nodeSqliteAdapter.js")).createNodeSqliteAdapter(file);
+  else if (driver === "bun:sqlite") adapter = await (await import("@/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(file);
   else adapter = await (await import("@/lib/db/adapters/sqljsAdapter.js")).createSqlJsAdapter(file);
   adapters.add(adapter);
   return adapter;
 }
 
-describe.each(["better-sqlite3", "node:sqlite", "sql.js"])("%s historical timestamp upgrade", driver => {
+describe.each(historicalDrivers)("%s historical timestamp upgrade", driver => {
   it("preserves original instants/quotes/amounts and makes real API date windows correct", async () => {
     const file = await previousDatabase();
     const db = await directAdapter(driver, file);
-    if (driver === "sql.js") diagnostics.expectWarn(expect.stringMatching(/^\[DB\]\[migrate\] pre-schema backup failed \(continuing\): unable to open database:/));
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
     await runMigrationOnce(db);
     expect(db.get("SELECT timestamp FROM usageHistory WHERE model='retained-model'").timestamp).toBe("2026-11-17T16:00:00.000Z");
@@ -111,15 +113,13 @@ describe.each(["better-sqlite3", "node:sqlite", "sql.js"])("%s historical timest
     const response = await GET(new Request("http://localhost/api/usage/stats?period=today", { headers: { "x-kitsune-router-cli-token": "synthetic-history-token" } }));
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ totalRequests: 3, totalPromptTokens: 21, totalCost: null });
-    if (driver !== "sql.js") {
-      const names = fs.readdirSync(path.join(directory, "db", "backups"));
-      expect(names).toHaveLength(1);
-      const backup = new DatabaseSync(path.join(directory, "db", "backups", names[0], "data.sqlite"), { readOnly: true });
-      try {
-        expect(backup.prepare("PRAGMA quick_check").get()).toEqual({ quick_check: "ok" });
-        expect(backup.prepare("SELECT timestamp,cost,meta FROM usageHistory WHERE model='retained-model'").get()).toMatchObject({ timestamp: rawOffset, cost: 0.125, meta: rawQuote });
-      } finally { backup.close(); }
-    }
+    const names = fs.readdirSync(path.join(directory, "db", "backups"));
+    expect(names).toHaveLength(1);
+    const backup = new DatabaseSync(path.join(directory, "db", "backups", names[0], "data.sqlite"), { readOnly: true });
+    try {
+      expect(backup.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      expect(backup.prepare("SELECT timestamp,cost,meta FROM usageHistory WHERE model='retained-model'").get()).toMatchObject({ timestamp: rawOffset, cost: 0.125, meta: rawQuote });
+    } finally { backup.close(); }
     const { CANONICAL_USAGE_TIMESTAMP_SQL } = await import("@/lib/db/helpers/usageTimestamp.js");
     const plan = db.all(`EXPLAIN QUERY PLAN SELECT id FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
       ["2026-11-17T15:00:00.000Z", "2026-11-17T17:00:00.000Z"]).map(row => row.detail).join(" ");

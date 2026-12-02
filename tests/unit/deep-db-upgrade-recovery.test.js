@@ -80,6 +80,16 @@ describe("legacy migration recovery without losing credentials", () => {
     expect(fs.readFileSync(path.join(directory, "db.json"), "utf8")).toBe(bytes);
   });
 
+  it("keeps legacy bytes intact when JSON text contains invalid UTF-8", async () => {
+    const source = path.join(directory, "db.json");
+    const bytes = Buffer.concat([Buffer.from('{"settings":{"label":"'), Buffer.from([0xff]), Buffer.from('"}}')]);
+    fs.writeFileSync(source, bytes);
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    await expect(getAdapter()).rejects.toMatchObject({ code: "DB_LEGACY_INVALID_JSON" });
+    expect(fs.readFileSync(source)).toEqual(bytes);
+    expect(fs.readdirSync(path.join(directory, "db", "backups"))).toEqual([]);
+  });
+
   it("does not re-read obsolete malformed JSON when a valid SQLite database is authoritative", async () => {
     const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
     const db = await getAdapter();
@@ -88,6 +98,23 @@ describe("legacy migration recovery without losing credentials", () => {
     fs.writeFileSync(path.join(directory, "db.json"), "corrupt obsolete JSON");
     const reopened = await getAdapter();
     expect(JSON.parse(reopened.get("SELECT data FROM settings WHERE id=1").data)).toEqual(legacy.settings);
+  });
+
+  it("imports the same JSON generation as the published backup", async () => {
+    const source = path.join(directory, "db.json");
+    fs.writeFileSync(source, JSON.stringify({ settings: { revision: "earlier" } }));
+    const captured = '{ "settings": { "revision": "captured" } }\n';
+    const mkdtemp = fs.mkdtempSync;
+    vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, ...args) => {
+      if (String(prefix).includes("migrate-from-json")) fs.writeFileSync(source, captured);
+      return mkdtemp(prefix, ...args);
+    });
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const db = await getAdapter();
+    const backups = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backups);
+    expect(fs.readFileSync(path.join(backups, generation, "db.json"), "utf8")).toBe(captured);
+    expect(JSON.parse(db.get("SELECT data FROM settings WHERE id=1").data)).toEqual({ revision: "captured" });
   });
 
   it("recovers from a temporary configured-directory failure without resetting singleton globals", async () => {
@@ -234,6 +261,76 @@ describe("safe additive upgrade and indexed account creation", () => {
     await closeDb();
     await getAdapter();
     expect(fs.readdirSync(path.join(directory, "db", "backups"))).toEqual(backups);
+  });
+
+  it("upgrades committed legacy WAL data and preserves a complete independently readable rollback database", async () => {
+    const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
+    const { latestVersion } = await import("@/lib/db/migrations/index.js");
+    const old = await previousDatabase("2");
+    const dbDirectory = path.join(directory, "db");
+    const rawDetails = '{ "request": {"fixture":"old-wal"}, "response": {"text":"retained"} }';
+    try {
+      old.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=19;
+        CREATE INDEX synthetic_request_index ON requestDetails(provider DESC);
+        CREATE TRIGGER synthetic_request_trigger AFTER DELETE ON requestDetails BEGIN SELECT 1; END;`);
+      // The declarative schema already claims to be current while the versioned
+      // migration is pending. This should still require a backup.
+      old.prepare("UPDATE _meta SET value=? WHERE key='backupSchemaVersion'").run(String(SCHEMA_VERSION));
+      old.prepare("INSERT INTO requestDetails(id,timestamp,provider,data) VALUES(?,?,?,?)").run("retained-wal", "2026-01-01T00:00:00Z", "openai", rawDetails);
+      expect(fs.statSync(path.join(dbDirectory, "data.sqlite-wal")).size).toBeGreaterThan(32);
+
+      const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
+      const upgraded = await getAdapter();
+      if (process.versions.bun) expect(upgraded.driver).toBe("bun:sqlite");
+      expect(upgraded.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe(String(latestVersion()));
+      expect(upgraded.get("SELECT data FROM requestDetails WHERE id='retained-wal'").data).toBe(rawDetails);
+
+      const backupRoot = path.join(dbDirectory, "backups");
+      const [generation] = fs.readdirSync(backupRoot);
+      expect(fs.readdirSync(path.join(backupRoot, generation)).sort()).toEqual([".complete.json", "data.sqlite"]);
+      const rollback = path.join(directory, "rollback.sqlite");
+      fs.copyFileSync(path.join(backupRoot, generation, "data.sqlite"), rollback);
+      const restored = new DatabaseSync(rollback, { readOnly: true });
+      try {
+        expect(restored.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+        expect(restored.prepare("PRAGMA user_version").get()).toEqual({ user_version: 19 });
+        expect(restored.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("2");
+        expect(restored.prepare("SELECT key FROM apiKeys").get().key).toBe("synthetic-client-key");
+        expect(restored.prepare("SELECT data FROM requestDetails WHERE id='retained-wal'").get().data).toBe(rawDetails);
+        expect(restored.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'synthetic_request_*' ORDER BY name").all()).toEqual([
+          { name: "synthetic_request_index" }, { name: "synthetic_request_trigger" },
+        ]);
+      } finally { restored.close(); }
+      await closeDb();
+    } finally { old.close(); }
+  });
+
+  it("keeps unstamped SQLite authoritative over unrelated legacy JSON", async () => {
+    const old = await previousDatabase();
+    old.exec("DROP TABLE _meta");
+    old.prepare("INSERT INTO settings(id,data) VALUES(1,?)").run('{"source":"sqlite"}');
+    old.close();
+    fs.writeFileSync(path.join(directory, "db.json"), '{"settings":{"source":"obsolete-json"}}');
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const db = await getAdapter();
+    expect(JSON.parse(db.get("SELECT data FROM settings WHERE id=1").data)).toEqual({ source: "sqlite" });
+    expect(db.get("SELECT key FROM apiKeys").key).toBe("synthetic-client-key");
+    const backups = path.join(directory, "db", "backups");
+    expect(fs.readdirSync(backups)).toEqual([expect.stringMatching(/^schema-0-to-/)]);
+    expect(fs.existsSync(path.join(directory, "db", ".migrated-from-json"))).toBe(false);
+  });
+
+  it("keeps forward-version database stamps and data intact when an older binary starts", async () => {
+    const old = await previousDatabase("99");
+    old.close();
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    await expect(getAdapter()).rejects.toMatchObject({ code: "DB_SCHEMA_TOO_NEW" });
+    const database = new DatabaseSync(path.join(directory, "db", "data.sqlite"), { readOnly: true });
+    try {
+      expect(database.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("99");
+      expect(database.prepare("SELECT key FROM apiKeys").get().key).toBe("synthetic-client-key");
+    } finally { database.close(); }
+    expect(fs.readdirSync(path.join(directory, "db", "backups"))).toEqual([]);
   });
 
   it("does not count or load the whole account pool when inserting a named API-key connection", async () => {

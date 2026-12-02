@@ -198,6 +198,52 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     }
   });
 
+  it("leaves the old database unchanged when snapshot verification fails and allows a safe retry", async () => {
+    const { adapter, backups } = await nativeMigrationFixture();
+    await seedVersionOneSchema(adapter);
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["backupSchemaVersion", "1"]);
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["schemaVersion", "1"]);
+    const { runMigrationOnce } = await import("@/lib/db/migrate.js");
+    const all = adapter.all.bind(adapter);
+    const failedCheck = vi.spyOn(adapter, "all").mockImplementation(sql => {
+      return sql === "PRAGMA migration_backup.integrity_check" ? [{ integrity_check: "synthetic integrity failure" }] : all(sql);
+    });
+
+    await expect(runMigrationOnce(adapter)).rejects.toMatchObject({ code: "DB_SCHEMA_BACKUP_FAILED" });
+    expect(fs.readdirSync(backups)).toEqual([]);
+    expect(adapter.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe("1");
+    expect(adapter.all("PRAGMA table_info(usageHistory)").map(column => column.name)).not.toContain("eventId");
+    failedCheck.mockRestore();
+    await expect(runMigrationOnce(adapter)).resolves.toBeUndefined();
+    expect(fs.readdirSync(backups)).toHaveLength(1);
+    expect(adapter.all("PRAGMA table_info(usageHistory)").map(column => column.name)).toContain("eventId");
+  });
+
+  it("checks the backup is current under the migration write lock when another connection commits", async () => {
+    const { adapter, file } = await nativeMigrationFixture();
+    await seedVersionOneSchema(adapter);
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["backupSchemaVersion", "1"]);
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["schemaVersion", "1"]);
+    adapter.run("INSERT INTO settings VALUES (?, ?)", [1, '{"writer":"earlier"}']);
+    const writer = new DatabaseSync(file);
+    const all = adapter.all.bind(adapter);
+    const duringCheck = vi.spyOn(adapter, "all").mockImplementation(sql => {
+      if (sql === "PRAGMA migration_backup.integrity_check") {
+        writer.prepare("UPDATE settings SET data=? WHERE id=1").run('{"writer":"later"}');
+      }
+      return all(sql);
+    });
+    try {
+      const { runMigrationOnce } = await import("@/lib/db/migrate.js");
+      await expect(runMigrationOnce(adapter)).rejects.toMatchObject({ code: "DB_MIGRATION_SOURCE_CHANGED" });
+      expect(adapter.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe("1");
+      expect(adapter.get("SELECT data FROM settings WHERE id=1").data).toBe('{"writer":"later"}');
+      duringCheck.mockRestore();
+      await expect(runMigrationOnce(adapter)).resolves.toBeUndefined();
+      expect(adapter.get("SELECT data FROM settings WHERE id=1").data).toBe('{"writer":"later"}');
+    } finally { writer.close(); }
+  });
+
   it("rolls the schema and version stamps back when an established database cannot add a required index", async () => {
     const { adapter } = await nativeMigrationFixture();
     await seedVersionOneSchema(adapter);
@@ -233,9 +279,10 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     const backup = path.join(backupDir, "data.sqlite");
     fs.writeFileSync(backup, "synthetic-prior-backup");
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
-    diagnostics.expectWarn("[DB][migrate] pre-schema backup failed (continuing): Backup already exists; refusing overwrite");
-    await runMigrationOnce(adapter);
-    expect(fs.readFileSync(backup, "utf8") === "synthetic-prior-backup").toBe(true);
+    await expect(runMigrationOnce(adapter)).rejects.toMatchObject({ code: "DB_SCHEMA_BACKUP_FAILED" });
+    expect(fs.readFileSync(backup, "utf8")).toBe("synthetic-prior-backup");
+    expect(adapter.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe("1");
+    expect(adapter.all("PRAGMA table_info(usageHistory)").map(column => column.name)).not.toContain("eventId");
   });
 
   it("does not overwrite an existing legacy backup before import", async () => {
@@ -251,8 +298,8 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     expect(fs.readFileSync(backup, "utf8")).toBe("synthetic-prior-legacy-backup");
   });
 
-  it("retains sql.js best-effort backup semantics without blocking fallback schema synchronization", async () => {
-    const { ensureDirs, DATA_FILE } = await import("@/lib/db/paths.js");
+  it("verifies a host backup before SQL.js schema synchronization", async () => {
+    const { ensureDirs, DATA_FILE, BACKUPS_DIR } = await import("@/lib/db/paths.js");
     ensureDirs();
     const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
     const adapter = await createSqlJsAdapter(DATA_FILE);
@@ -262,10 +309,31 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     adapter.run("INSERT INTO _meta VALUES (?, ?)", ["schemaVersion", "1"]);
     adapter.run("INSERT INTO settings VALUES (?, ?)", [1, '{"synthetic":"preserved"}']);
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
-    diagnostics.expectWarn(expect.stringMatching(/^\[DB\]\[migrate\] pre-schema backup failed \(continuing\): unable to open database: .*\/db\/backups\/schema-1-to-\d+-.*\/data\.sqlite$/));
     await expect(runMigrationOnce(adapter)).resolves.toBeUndefined();
     expect(adapter.get("SELECT data FROM settings WHERE id = 1").data).toBe('{"synthetic":"preserved"}');
     expect(adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(row => row.name)).toContain("usageHistory");
+    const [backupDir] = fs.readdirSync(BACKUPS_DIR);
+    const snapshot = new DatabaseSync(path.join(BACKUPS_DIR, backupDir, "data.sqlite"), { readOnly: true });
+    try {
+      expect(snapshot.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("1");
+      expect(snapshot.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    } finally { snapshot.close(); }
+  });
+
+  it("flushes the SQL.js import before writing the one-time marker", async () => {
+    const { ensureDirs, DATA_FILE, DB_DIR } = await import("@/lib/db/paths.js");
+    ensureDirs();
+    fs.writeFileSync(path.join(process.env.DATA_DIR, "db.json"), '{"settings":{"synthetic":"flushed"}}');
+    const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
+    const adapter = await createSqlJsAdapter(DATA_FILE);
+    adapters.push(adapter);
+    const { runMigrationOnce } = await import("@/lib/db/migrate.js");
+    await runMigrationOnce(adapter);
+    expect(fs.existsSync(path.join(DB_DIR, ".migrated-from-json"))).toBe(true);
+    const persisted = new DatabaseSync(DATA_FILE, { readOnly: true });
+    try {
+      expect(persisted.prepare("SELECT data FROM settings WHERE id=1").get().data).toBe('{"synthetic":"flushed"}');
+    } finally { persisted.close(); }
   });
 
   it("fails before schema changes when a backup cannot be made owner-only", async () => {

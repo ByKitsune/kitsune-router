@@ -1,11 +1,5 @@
-// DB safety backups — taken ONLY before a schema change (see migrate.js).
-//
-// ⚠️ AGENT/DEV NOTES:
-// - Backups are a best-effort safety net before schema migrations. There is NO
-//   automated restore path; recovery is manual (copy a backup file back).
-// - Backups intentionally EXCLUDE the `requestDetails` table (observability log,
-//   auto-pruned, non-critical) so a multi-hundred-MB DB backs up as a few MB.
-// - Retention applies to completed backup generations.
+// Verified safety snapshots before JSON import and schema changes. Recovery is
+// manual and retention applies only to completed backup generations.
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,9 +10,6 @@ const KEEP_BACKUPS = 3;
 const COMPLETION_FILE = ".complete.json";
 const MAX_COMPLETION_BYTES = 1024;
 const BACKUP_FILES = new Set(["data.sqlite", ...Object.values(LEGACY_FILES).map(file => path.basename(file))]);
-
-// Tables excluded from safety backups (large, non-critical, reproducible).
-const BACKUP_EXCLUDE_TABLES = ["requestDetails"];
 
 function backupName(name) {
   if (typeof name !== "string" || !name || name === "." || name === ".." || /[\\/:\0]/.test(name)) {
@@ -170,8 +161,10 @@ export function backupFile(srcPath, destDir, destName = null) {
     // copyFile may restore the source mode. Copy via descriptors instead, using
     // bounded memory and the already-private destination, without reopening it.
     const buffer = Buffer.alloc(64 * 1024);
+    let total = 0;
     let count;
     while ((count = fs.readSync(source, buffer, 0, buffer.length, null)) > 0) {
+      total += count;
       let offset = 0;
       while (offset < count) {
         const written = fs.writeSync(created.fd, buffer, offset, count - offset, null);
@@ -180,6 +173,11 @@ export function backupFile(srcPath, destDir, destName = null) {
       }
     }
     fs.fsyncSync(created.fd);
+    const current = fs.lstatSync(srcPath);
+    if (!current.isFile() || current.nlink > 1 || current.ino !== stat.ino || current.dev !== stat.dev ||
+        current.size !== total || total !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) {
+      throw new Error("Backup source changed during copy");
+    }
     return dest;
   } catch (error) {
     if (created) {
@@ -194,41 +192,42 @@ export function backupFile(srcPath, destDir, destName = null) {
   }
 }
 
-// Lightweight DB backup via ATTACH: create an empty sqlite file, copy every
-// table EXCEPT the excluded ones into it. Avoids duplicating the huge
-// observability log, so the backup stays small regardless of DB size.
-export function backupDbLite(adapter, destDir, destName = "data.sqlite") {
-  const dest = path.join(destDir, backupName(destName));
+export function backupDatabase(adapter, destDir) {
+  const dest = path.join(destDir, "data.sqlite");
+  if (adapter.singleProcessOnly) {
+    // The SQL.js owner lock makes its flushed host image a stable snapshot.
+    adapter.flushDurable();
+    const snapshot = backupFile(adapter.persistedPath, destDir, "data.sqlite");
+    if (!snapshot) throw new Error("SQLite backup source is missing");
+    adapter.verifyBackup(snapshot);
+    return snapshot;
+  }
+
   validateBackupDir(destDir);
   const created = createPrivateBackup(dest);
-  fs.closeSync(created.fd);
   const escaped = dest.replace(/'/g, "''");
 
   try {
-    adapter.exec(`ATTACH DATABASE '${escaped}' AS bak`);
+    // SQLite includes committed WAL changes and all tables and schema objects.
+    // The private, empty destination already exists before SQLite writes it.
+    adapter.exec(`VACUUM main INTO '${escaped}'`);
+    adapter.exec(`ATTACH DATABASE '${escaped}' AS migration_backup`);
     try {
-      adapter.transaction(() => {
-        const tables = adapter.all(`SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`);
-        for (const table of tables) {
-          if (BACKUP_EXCLUDE_TABLES.includes(table.name)) continue;
-          // Recreate table structure in backup DB, then copy rows.
-          const identifier = '"' + table.name.replaceAll('"', '""') + '"';
-          const createSql = table.sql.replace(/CREATE TABLE\s+/i, "CREATE TABLE bak.");
-          adapter.exec(createSql);
-          adapter.exec(`INSERT INTO bak.${identifier} SELECT * FROM main.${identifier}`);
-        }
-      });
-      const check = adapter.all("PRAGMA bak.quick_check");
-      if (check.length !== 1 || check[0].quick_check !== "ok") {
+      const check = adapter.all("PRAGMA migration_backup.integrity_check");
+      if (check.length !== 1 || check[0].integrity_check !== "ok") {
         throw new Error("SQLite backup did not pass its integrity check");
       }
     } finally {
-      adapter.exec("DETACH DATABASE bak");
+      adapter.exec("DETACH DATABASE migration_backup");
     }
+    // VACUUM INTO does not always sync its output before returning.
+    fs.fsyncSync(created.fd);
   } catch (error) {
+    fs.closeSync(created.fd);
     removeCreatedBackup(dest, created.stat);
     throw error;
   }
+  fs.closeSync(created.fd);
   return dest;
 }
 

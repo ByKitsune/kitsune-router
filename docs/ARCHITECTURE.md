@@ -197,9 +197,9 @@ The process-isolated regression harness does not relax this production boundary:
 
 Startup recognizes legacy-prefixed operator settings at the migration boundary without rewriting environment files; explicit current names win. Process-only trusted-peer proof tokens are never imported. An existing implicit legacy SAML entity ID is persisted when no custom issuer was saved; fresh installations use `urn:kitsunerouter:sp`. Do not replace an existing IdP configuration to make its name look new.
 
-Primary state is **SQLite** under `src/lib/db/`. Bun and Node prefer the optional
-N-API `better-sqlite3` driver. Bun falls back to `bun:sqlite` and Node falls back
-to `node:sqlite` (Node ≥22.5). The same SQLite file works with all three drivers.
+Primary state is **SQLite** under `src/lib/db/`. Bun prefers its built-in
+`bun:sqlite` driver. Node prefers the optional N-API `better-sqlite3` driver
+and can fall back to `node:sqlite`. The same SQLite file works with all three.
 Pure-JS `sql.js` requires `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive
 single-process DATA_DIR ownership; native/sql.js mixed writers fail closed.
 A crash-left owner directory requires confirming the old process is gone before
@@ -218,15 +218,16 @@ operator recovery. Repos live in `src/lib/db/repos/*`; schema/migrations in
   adapter. Recovery is manual — verify a candidate under
   `${DATA_DIR}/db/backups` with `PRAGMA quick_check`, then restore it.
 
-Declarative schema/backup target 4 adds the `(provider, authType, name)` lookup index through the existing
-additive synchronization path. A pre-change backup is attempted automatically;
-generic backup failures retain existing best-effort behavior, while unsafe
-permissions fail closed. Fresh legacy JSON sources are validated together before
-schema/import stamps, and originals remain available for repair. Once SQLite is
+Declarative schema/backup target 4 adds the `(provider, authType, name)` lookup
+index through additive synchronization. Schema upgrades for established
+databases require a complete verified rollback snapshot. Fresh legacy JSON
+sources are staged and validated together before schema/import stamps. SQLite
+imports the same generation that was saved for rollback. Once SQLite is
 authoritative, obsolete JSON is not parsed on every restart. A rejected adapter
 initialization can retry after repair; close/reopen serialization prevents a new
 consumer from receiving the closing handle.
-Native lightweight backups pass SQLite's integrity check before publication.
+Native upgrade snapshots include committed WAL changes and pass SQLite's
+integrity check before publication.
 Retention keeps the newest three completed generations with their expected
 files present. Backups from older versions without completion metadata remain
 available for manual review. Additive schema changes and version stamps are

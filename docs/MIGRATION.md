@@ -63,7 +63,7 @@ understand the new migration lock. Ownership and content are checked repeatedly,
 but the source lock cannot stop an unmodified old binary from being restarted.
 Windows requires a clean shutdown with no leftover WAL; macOS fails closed if
 open-file ownership cannot be established. Linux tests and synthetic platform
-fixtures are not claims of native Windows/macOS/Bun execution.
+fixtures do not establish behavior on native Windows or macOS.
 On restricted Linux systems, an unreadable same-user/root process descriptor
 also prevents automatic relocation: permissions are not evidence of a stopped
 database. After stopping the old gateway and taking a verified full backup,
@@ -117,9 +117,42 @@ signing/API/identity secrets rather than following fresh-install generation step
 - ByKitsune sponsors the project but no ByKitsune account or hosted API purchase
   is required. Provider choice and existing connection ordering are preserved.
 
+## SQLite schema upgrades
+
+An existing SQLite installation upgrades in place even when `DATA_DIR` opts out
+of directory relocation. Before a schema change, startup creates a private
+`db/backups/schema-*-to-*/data.sqlite` snapshot and verifies it with SQLite
+`PRAGMA integrity_check`. The snapshot includes committed WAL changes, settings,
+credentials, usage, queued accounting, request details, indexes and triggers.
+Allow disk space for a full database copy during the upgrade. Automatic rotation
+keeps the three most recent completed generations. Retain your separate full
+data-directory backup for recovery beyond this window.
+
+The schema and its version stamps commit in one transaction. If the snapshot
+cannot be verified or another writer changes the database during preparation,
+startup stops before changing the schema. Resolve the reported storage or writer
+issue and restart. Existing SQLite data takes precedence over old JSON files.
+A first JSON import uses the verified snapshot copies of the original files and
+keeps those originals in place.
+
+The single-process SQL.js fallback stops at `SQLJS_WAL_RECOVERY_REQUIRED`
+when the database has a nonempty native WAL. Keep the database and sidecars
+together. Open the database with a supported native SQLite runtime and shut
+that process down cleanly before retrying with SQL.js.
+
 ## Rollback
 
 Stop Kitsune Router before restarting the original application with its original
 data directory. New activity written after migration is not automatically merged
 back. Keep both directories and your verified backup until the new installation
 has been checked; do not run concurrent writers or delete either copy blindly.
+
+For a schema rollback within the same installation, stop all writers and
+preserve the current data directory. Copy your full pre-upgrade data directory
+to a private rollback location, or use a private copy of the matching state
+files and the pre-schema SQLite snapshot. Verify the snapshot with
+`PRAGMA integrity_check` before putting it at `db/data.sqlite` in that copy.
+Use a fresh database directory in the rollback copy so WAL and SHM sidecars
+from the newer database cannot be paired with the older snapshot. Start the
+previous release with `DATA_DIR` pointing to the rollback copy and check that
+the saved credentials, settings and usage are readable there.
