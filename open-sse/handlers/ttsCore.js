@@ -4,6 +4,7 @@ import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { getTtsAdapter, synthesizeViaConfig } from "./ttsProviders/index.js";
 import { getTtsTransport } from "./ttsProviders/_base.js";
 import { isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { MediaBodyError } from "../utils/mediaBody.js";
 
 // Re-export voice fetchers + voices APIs for backward compat with existing routes
 export {
@@ -15,8 +16,6 @@ export {
 
 // ── Response Formatter (DRY) ───────────────────────────────────
 function createTtsResponse(base64Audio, format, responseFormat) {
-  const audioBuffer = Buffer.from(base64Audio, "base64");
-
   // JSON format: return base64 encoded audio
   if (responseFormat === "json") {
     return {
@@ -31,6 +30,7 @@ function createTtsResponse(base64Audio, format, responseFormat) {
   }
 
   // Binary format (default): return raw audio
+  const audioBuffer = Buffer.from(base64Audio, "base64");
   return {
     success: true,
     response: new Response(audioBuffer, {
@@ -78,6 +78,10 @@ export async function handleTtsCore({ provider, model, input, credentials, respo
   } catch (err) {
     if (signal?.aborted) return createErrorResult(499, "Client closed request");
     if (err.code === "TTS_HEADER_TIMEOUT") return { ...createErrorResult(408, "TTS response headers timed out"), localFailure: true };
+    if (err instanceof MediaBodyError) {
+      const status = err.code === "media_body_timeout" ? 504 : HTTP_STATUS.BAD_GATEWAY;
+      return { ...createErrorResult(status, err.message), localFailure: true };
+    }
     if (isAccountRoutingFailure(err)) return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Configured TTS account route is unavailable"), localFailure: true };
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, err.message || "TTS synthesis failed");
   }

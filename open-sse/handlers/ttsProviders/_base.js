@@ -2,6 +2,9 @@
 import { Buffer } from "node:buffer";
 import { createAccountTransport } from "../../utils/accountTransport.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "../../config/runtimeConfig.js";
+import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_BUFFERED_TTS_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
+import { MediaBodyError, mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
 
 export function discardTtsBody(response, reason) {
   try { void response?.body?.cancel(reason).catch(() => {}); } catch {}
@@ -45,38 +48,18 @@ export function getTtsTransport(credentials, options = {}) {
   });
 }
 
-export async function* ttsBodyChunks(response, signal) {
-  signal?.throwIfAborted();
-  const reader = response.body?.getReader?.();
-  if (!reader) { yield new Uint8Array(await response.arrayBuffer()); signal?.throwIfAborted(); return; }
-  let completed = false, cancelled = false;
-  const cancel = reason => {
-    if (cancelled) return;
-    cancelled = true;
-    try { void reader.cancel(reason).catch(() => {}); } catch {}
-  };
-  const onAbort = () => cancel(signal.reason);
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    if (signal?.aborted) onAbort();
-    signal?.throwIfAborted();
-    for (;;) {
-      const { done, value } = await reader.read();
-      signal?.throwIfAborted();
-      if (done) { completed = true; break; }
-      yield value;
-    }
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-    if (!completed) cancel();
-    reader.releaseLock();
-  }
+function ttsBodyLimits(response, signal) {
+  return response.ok === false
+    ? { signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: MEDIA_ERROR_BODY_TIMEOUT_MS }
+    : { signal, maxBytes: MAX_BUFFERED_TTS_BYTES, timeoutMs: AUDIO_RESPONSE_BODY_TIMEOUT_MS };
+}
+
+export function ttsBodyChunks(response, signal) {
+  return mediaBodyChunks(response, ttsBodyLimits(response, signal));
 }
 
 export async function readTtsBuffer(response, signal) {
-  const chunks = [];
-  for await (const chunk of ttsBodyChunks(response, signal)) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks);
+  return readMediaBody(response, ttsBodyLimits(response, signal));
 }
 
 export async function readTtsText(response, signal) {
@@ -110,13 +93,26 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0) 
     output?.error(signal.reason);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
+  const read = async () => {
+    let timer;
+    try {
+      const stalled = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new MediaBodyError("media_body_timeout", "TTS audio stream stalled")), FETCH_CONNECT_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      return await Promise.race([reader.read(), stalled]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   try {
     signal?.throwIfAborted();
     let bytes = 0;
     while (bytes < minBytes) {
-      const { done, value } = await reader.read();
+      const { done, value } = await read();
       signal?.throwIfAborted();
       if (done) throw new Error("Upstream returned empty audio");
+      if (!value.byteLength) continue;
       prefix.push(value);
       bytes += value.byteLength;
     }
@@ -129,7 +125,7 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0) 
     async pull(controller) {
       try {
         if (prefix.length) { controller.enqueue(prefix.shift()); return; }
-        const { done, value } = await reader.read();
+        const { done, value } = await read();
         if (finished) return;
         signal?.throwIfAborted();
         if (done) { finish(); controller.close(); }

@@ -1,9 +1,11 @@
 import { Buffer } from "node:buffer";
 import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
-import { createErrorResult } from "../utils/error.js";
+import { createErrorResult, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { KITSUNE_API_USER_AGENT } from "../config/clientVersions.js";
-import { createAccountTransport, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../config/mediaConfig.js";
+import { MediaBodyError, readMediaBody } from "../utils/mediaBody.js";
 
 // Build auth headers from sttConfig + token
 function buildAuthHeaders(cfg, token) {
@@ -35,12 +37,30 @@ function resolveAudioContentType(file) {
   return map[ext] || "application/octet-stream";
 }
 
-async function upstreamError(res) {
+async function upstreamError(res, signal) {
   let txt = "";
-  try { txt = await res.text(); } catch {}
+  try {
+    txt = (await readMediaBody(res, { signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: MEDIA_ERROR_BODY_TIMEOUT_MS })).toString("utf8");
+  } catch { signal?.throwIfAborted(); }
   let msg = txt || `Upstream error (${res.status})`;
   try { const j = JSON.parse(txt); msg = j?.error?.message || j?.error || j?.message || msg; } catch {}
   return createErrorResult(res.status, typeof msg === "string" ? msg : JSON.stringify(msg));
+}
+
+async function readTranscriptText(response, signal) {
+  const body = await readMediaBody(response, {
+    signal, maxBytes: MAX_TRANSCRIPTION_RESPONSE_BYTES, timeoutMs: AUDIO_RESPONSE_BODY_TIMEOUT_MS,
+  });
+  return body.toString("utf8");
+}
+
+async function readTranscriptJson(response, signal) {
+  const text = await readTranscriptText(response, signal);
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch { /* Invalid provider data. */ }
+  throw new MediaBodyError("invalid_media_body", "Invalid transcription provider response");
 }
 
 // Deepgram: raw binary POST + model query param
@@ -59,8 +79,8 @@ async function transcribeDeepgram(cfg, file, model, token, formData, transport) 
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
     body: buf,
   });
-  if (!res.ok) return upstreamError(res);
-  const data = await res.json();
+  if (!res.ok) return upstreamError(res, transport.signal);
+  const data = await readTranscriptJson(res, transport.signal);
   const text = data.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "";
   return jsonResponse({ text });
 }
@@ -72,27 +92,34 @@ async function transcribeAssemblyAI(cfg, file, model, token, transport) {
   const up = await transport.fetch("https://api.assemblyai.com/v2/upload", {
     method: "POST", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: buf,
   });
-  if (!up.ok) return upstreamError(up);
-  const { upload_url } = await up.json();
+  if (!up.ok) return upstreamError(up, transport.signal);
+  const { upload_url } = await readTranscriptJson(up, transport.signal);
+  if (typeof upload_url !== "string" || !upload_url) {
+    throw new MediaBodyError("invalid_media_body", "Transcription provider returned no audio upload URL");
+  }
 
   const sub = await transport.fetch(cfg.baseUrl, {
     method: "POST",
     headers: { ...auth, "Content-Type": "application/json" },
     body: JSON.stringify({ audio_url: upload_url, speech_models: [model], language_detection: true }),
   });
-  if (!sub.ok) return upstreamError(sub);
-  const { id } = await sub.json();
-
-  const start = Date.now();
-  while (Date.now() - start < 120_000) {
-    await transport.sleep(2000);
-    const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth });
-    if (!poll.ok) continue;
-    const r = await poll.json();
-    if (r.status === "completed") return jsonResponse({ text: r.text || "" });
-    if (r.status === "error") return createErrorResult(500, r.error || "AssemblyAI failed");
+  if (!sub.ok) return upstreamError(sub, transport.signal);
+  const { id } = await readTranscriptJson(sub, transport.signal);
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
+    throw new MediaBodyError("invalid_media_body", "Transcription provider returned an invalid job ID");
   }
-  return createErrorResult(504, "AssemblyAI timeout after 120s");
+
+  const deadline = AbortSignal.timeout(AUDIO_RESPONSE_BODY_TIMEOUT_MS);
+  const signal = transport.signal ? AbortSignal.any([transport.signal, deadline]) : deadline;
+  for (;;) {
+    await transport.sleep(2000);
+    signal.throwIfAborted();
+    const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth, signal });
+    if (!poll.ok) { discardAccountResponse(poll); continue; }
+    const r = await readTranscriptJson(poll, signal);
+    if (r.status === "completed") return jsonResponse({ text: r.text || "" });
+    if (r.status === "error") return { ...createErrorResult(500, r.error || "AssemblyAI failed"), localFailure: true };
+  }
 }
 
 // Nvidia NIM: multipart, normalize response
@@ -101,8 +128,8 @@ async function transcribeNvidia(cfg, file, model, token, transport) {
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
   const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
-  if (!res.ok) return upstreamError(res);
-  const data = await res.json();
+  if (!res.ok) return upstreamError(res, transport.signal);
+  const data = await readTranscriptJson(res, transport.signal);
   return jsonResponse({ text: data.text || data.transcript || "" });
 }
 
@@ -126,8 +153,8 @@ async function transcribeGemini(cfg, file, model, token, formData, transport) {
       contents: [{ parts: [{ text: promptText }, { inline_data: { mime_type: mime, data: b64 } }] }],
     }),
   });
-  if (!res.ok) return upstreamError(res);
-  const data = await res.json();
+  if (!res.ok) return upstreamError(res, transport.signal);
+  const data = await readTranscriptJson(res, transport.signal);
   const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).filter(Boolean).join("") || "";
   return jsonResponse({ text });
 }
@@ -142,8 +169,8 @@ async function transcribeHuggingFace(cfg, file, model, token, transport) {
     headers: { ...buildAuthHeaders(cfg, token), "Content-Type": resolveAudioContentType(file) },
     body: buf,
   });
-  if (!res.ok) return upstreamError(res);
-  const data = await res.json();
+  if (!res.ok) return upstreamError(res, transport.signal);
+  const data = await readTranscriptJson(res, transport.signal);
   return jsonResponse({ text: data.text || "" });
 }
 
@@ -164,9 +191,9 @@ async function transcribeOpenAICompatible(cfg, file, model, token, formData, tra
     }
   }
   const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
-  if (!res.ok) return upstreamError(res);
+  if (!res.ok) return upstreamError(res, transport.signal);
   const ct = res.headers.get("content-type") || "application/json";
-  const txt = await res.text();
+  const txt = await readTranscriptText(res, transport.signal);
   return { success: true, response: new Response(txt, { status: 200, headers: { "Content-Type": ct, "Access-Control-Allow-Origin": "*" } }) };
 }
 
@@ -188,7 +215,7 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   const cancelled = () => createErrorResult(499, "Client closed request");
   if (signal?.aborted) return cancelled();
   const file = formData.get("file");
-  if (!file) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
+  if (!file || typeof file.arrayBuffer !== "function") return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
 
   let cfg = sttConfig;
   if (!cfg) return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Provider '${provider}' does not support STT`);
@@ -220,6 +247,12 @@ export async function handleSttCore({ provider, model, formData, credentials, st
     return signal?.aborted ? cancelled() : result;
   } catch (err) {
     if (signal?.aborted) return cancelled();
+    if (err.name === "TimeoutError" || err.code === "media_body_timeout") {
+      return { ...createErrorResult(504, "Transcription provider response timed out"), localFailure: true };
+    }
+    if (err instanceof MediaBodyError) {
+      return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, err.message), localFailure: true };
+    }
     if (isAccountRoutingFailure(err)) return {
       ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "STT upstream routing unavailable"), localFailure: true,
     };
