@@ -50,7 +50,7 @@ function createTtsResponse(base64Audio, format, responseFormat) {
  *
  * @returns {Promise<{success, response, status?, error?}>}
  */
-export async function handleTtsCore({ provider, model, input, credentials, responseFormat = "mp3", language, style, signal, proxyOptions }) {
+export async function handleTtsCore({ provider, model, input, credentials, responseFormat = "mp3", language, style, signal, proxyOptions, voice }) {
   if (signal?.aborted) return createErrorResult(499, "Client closed request");
   if (typeof input !== "string" || !input.trim()) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
@@ -61,7 +61,7 @@ export async function handleTtsCore({ provider, model, input, credentials, respo
     // Special-case adapters (google-tts, edge-tts, local-device, elevenlabs, openai, openrouter, gemini, xiaomi-mimo)
     const adapter = getTtsAdapter(provider);
     if (adapter) {
-      const result = await adapter.synthesize(input.trim(), model, credentials, responseFormat, { language, style, ...transport });
+      const result = await adapter.synthesize(input.trim(), model, credentials, responseFormat, { language, style, ...transport, voice });
       signal?.throwIfAborted();
       // Adapter may return a full {success, response} (legacy) or {base64, format}
       if (result.success !== undefined) return result;

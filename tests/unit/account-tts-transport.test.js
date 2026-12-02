@@ -25,6 +25,7 @@ import { GET as storedVoices } from "../../src/app/api/media-providers/tts/eleve
 import { GET as deepgramVoices } from "../../src/app/api/media-providers/tts/deepgram/voices/route.js";
 import { GET as inworldVoices } from "../../src/app/api/media-providers/tts/inworld/voices/route.js";
 import { GET as minimaxVoices } from "../../src/app/api/media-providers/tts/minimax/voices/route.js";
+import { GET as publicVoices } from "../../src/app/api/v1/audio/voices/route.js";
 import { closeUpstreamPools } from "../../open-sse/utils/proxyFetch.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "../../open-sse/config/runtimeConfig.js";
 import { getTtsAdapter } from "../../open-sse/handlers/ttsProviders/index.js";
@@ -81,9 +82,9 @@ async function routingFixture(shape = "openai") {
 }
 
 const credentials = policy => ({ connectionId: "synthetic-account", apiKey: "synthetic-key", providerSpecificData: policy });
-const request = (provider, model, signal) => new Request("http://localhost/v1/audio/speech?response_format=json", {
+const request = (provider, model, signal, fields = {}) => new Request("http://localhost/v1/audio/speech?response_format=json", {
   method: "POST", headers: { "Content-Type": "application/json" }, signal,
-  body: JSON.stringify({ model: `${provider}/${model}`, input: "Synthetic speech fixture" }),
+  body: JSON.stringify({ model: `${provider}/${model}`, input: "Synthetic speech fixture", ...fields }),
 });
 
 beforeEach(() => { state.credentials = null; state.health = []; state.selections = 0; state.pool = null; state.poolCalls = 0; });
@@ -100,6 +101,48 @@ afterEach(async () => {
 afterAll(() => closeUpstreamPools({ timeoutMs: 1000 }));
 
 describe("TTS account transport", () => {
+  it.each([
+    ["eleven_multilingual_v2", "selected-voice", "eleven_multilingual_v2", "selected-voice"],
+    ["eleven_multilingual_v2/route-voice", "ignored-voice", "eleven_multilingual_v2", "route-voice"],
+    ["legacy-voice", "ignored-voice", "eleven_flash_v2_5", "legacy-voice"],
+  ])("preserves ElevenLabs model and voice precedence for %s", async (model, voice, modelId, voiceId) => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("elevenlabs", model, undefined, { voice }));
+    expect(response.status).toBe(200);
+    const [[url, init]] = dispatch.mock.calls;
+    expect(String(url)).toBe(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`);
+    expect(JSON.parse(init.body).model_id).toBe(modelId);
+  });
+
+  it("validates an explicit ElevenLabs voice before account selection", async () => {
+    const response = await handleTts(request("elevenlabs", "eleven_multilingual_v2", undefined, { voice: 12 }));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.param).toBe("voice");
+    expect(state.selections).toBe(0);
+  });
+
+  it.each([400, 404, 422])("keeps ElevenLabs HTTP %i speech rejection local to the request", async status => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => Response.json({ detail: { message: "Invalid voice" } }, { status }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("elevenlabs", "eleven_multilingual_v2", undefined, { voice: "unknown-voice" }));
+    expect(response.status).toBe(400);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(state.health).toEqual([]);
+  });
+
+  it("serves the public voice catalog without self-fetching a dashboard endpoint", async () => {
+    const fixture = await routingFixture("catalog-deepgram");
+    state.credentials = credentials({ vercelRelayUrl: fixture.relay, strictProxy: true });
+    const response = await publicVoices(new Request("http://localhost/v1/audio/voices?provider=deepgram&lang=en"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ object: "list", data: [{ id: "aura-synthetic-en", model: "dg/aura-synthetic-en" }] });
+    expect(fixture.relayCalls).toHaveLength(1);
+    expect(fixture.directCalls).toEqual([]);
+  });
+
   it.each([
     ["openai", "tts-1/alloy"], ["elevenlabs", "eleven_v4/synthetic"], ["selfhosted-tts", "kokoro/af_heart"],
   ])("preserves the legacy direct %s adapter base64 result when output mode is omitted", async (provider, model) => {

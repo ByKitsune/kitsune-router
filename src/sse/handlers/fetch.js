@@ -49,10 +49,8 @@ export async function handleFetch(request) {
 
   const reqUrl = new URL(request.url);
   // Accept either `provider` or `model` (UI sends `model` since provider IS the model for webFetch)
-  const providerInput = body.provider || body.model;
-  const targetUrl = body.url;
-  const format = body.format;
-  const maxCharacters = body.max_characters;
+  const providerInput = body?.provider || body?.model;
+  const targetUrl = body?.url;
 
   log.request("POST", `${reqUrl.pathname} | ${providerInput}`);
 
@@ -150,8 +148,9 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
   const targetUrl = body.url;
   const format = body.format;
   const maxCharacters = body.max_characters;
-  const providerId = resolveProviderId(providerInput);
-  const resolvedProvider = AI_PROVIDERS[providerId];
+  const discoveredAlias = /^([^/]+)\/fetch$/.exec(providerInput)?.[1];
+  const providerId = resolveProviderId(discoveredAlias ?? providerInput);
+  const resolvedProvider = Object.hasOwn(AI_PROVIDERS, providerId) ? AI_PROVIDERS[providerId] : null;
 
   if (!resolvedProvider) {
     log.warn("FETCH", "Unknown provider", { provider: providerInput });

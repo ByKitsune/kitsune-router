@@ -4,6 +4,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { SKILLS, getSkillRawUrl, getSkillBlobUrl } from "@/shared/constants/skills.js";
 
+// Node's --check parses stdin as JavaScript. Bun's --check type-checks the project.
+const jsSyntaxRuntime = process.versions.bun ? "node" : process.execPath;
 const root = path.resolve(import.meta.dirname, "../..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 const guide = (id) => read(`skills/${id}/SKILL.md`);
@@ -53,7 +55,7 @@ describe("published agent skills are usable without paid smoke calls", () => {
           // Syntax checking only: no provider calls, file writes or credential reads.
           const check = language === "bash"
             ? spawnSync("bash", ["-n"], { input: code, encoding: "utf8", timeout: 5000 })
-            : spawnSync(process.execPath, ["--input-type=module", "--check"], { input: code, encoding: "utf8", timeout: 5000 });
+            : spawnSync(jsSyntaxRuntime, ["--input-type=module", "--check"], { input: code, encoding: "utf8", timeout: 5000 });
           expect(check.error, `${skill.id}: ${check.stderr}`).toBeUndefined();
           expect(check.status, `${skill.id}: ${check.stderr}`).toBe(0);
         }
@@ -108,13 +110,12 @@ describe("published agent skills are usable without paid smoke calls", () => {
     }
   });
 
-  it("documents the fetch selector and direct response contract used by its handler", () => {
-    const wrapper = read("src/sse/handlers/fetch.js");
-    expect(wrapper).toContain("const providerInput = body.provider || body.model;");
-    expect(wrapper).toContain("const providerId = resolveProviderId(providerInput);");
-    expect(wrapper).toContain("JSON.stringify(result.data)");
+  it("documents discovered fetch IDs, legacy aliases, exact combos and direct responses", () => {
     const source = guide("kitsune-router-web-fetch");
-    expect(source).toContain("without `/fetch`");
+    expect(source).toContain("`provider/fetch`");
+    expect(source).toContain("the provider alias in `owned_by` remains supported");
+    expect(source).toContain("exact fetch-combo `id`");
+    expect(source).toContain("`model` or `provider`");
     expect(source).toContain("not inside a `data` property");
     const response = blocks(source).find(({ language }) => language === "json");
     expect(JSON.parse(response.code)).toMatchObject({ content: { format: "markdown", text: expect.any(String), length: expect.any(Number) } });
