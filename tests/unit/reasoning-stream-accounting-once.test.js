@@ -88,7 +88,7 @@ describe("request-level streaming accounting once", () => {
       expect(streamController.signal.aborted).toBe(true);
       expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
       expect(db.enqueueRequestUsage.mock.calls[0][0].tokens).toMatchObject(storedUsage);
-      expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["success", "success"]);
+      expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "success"]);
       expect(db.saveRequestDetail.mock.calls.every(([detail]) => detail.id === callbacks.streamDetailId)).toBe(true);
     },
   );
@@ -98,7 +98,7 @@ describe("request-level streaming accounting once", () => {
     expect(await response.text()).toContain("event: response.incomplete\n");
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
     expect(db.enqueueRequestUsage.mock.calls[0][0].tokens).toMatchObject(storedUsage);
-    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["success", "success"]);
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "success"]);
     expect(streamController.signal.aborted).toBe(false);
     expect(cancelUpstream).not.toHaveBeenCalled();
   });
@@ -117,7 +117,7 @@ describe("request-level streaming accounting once", () => {
     expect(streamController.signal.aborted).toBe(true);
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
     expect(db.enqueueRequestUsage.mock.calls[0][0].tokens).toMatchObject(storedUsage);
-    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["success", "aborted"]);
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "aborted"]);
     expect(db.saveRequestDetail.mock.calls[1][0].response.finish_reason).toContain("preterminal disconnect");
   });
 
@@ -141,8 +141,9 @@ describe("request-level streaming accounting once", () => {
   it("claims persistence synchronously before the first write can reenter", async () => {
     const callbacks = buildOnStreamComplete(context());
     let reentrant;
-    db.saveRequestDetail.mockImplementationOnce(async () => {
+    db.enqueueRequestUsage.mockImplementationOnce(async entry => {
       reentrant = callbacks.onStreamAborted({ content: "Partial", usage: actual }, "reentrant disconnect");
+      return { accepted: true, eventId: entry.eventId };
     });
     const winner = callbacks.onStreamComplete({ content: "Partial" }, actual);
     expect(reentrant).toBe(winner);
@@ -161,7 +162,9 @@ describe("request-level streaming accounting once", () => {
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(2);
     await Promise.all([complete, abort]);
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(2);
-    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.id)).toEqual([first.streamDetailId, second.streamDetailId]);
+    expect(db.saveRequestDetail).toHaveBeenCalledTimes(2);
+    expect(db.saveRequestDetail).toHaveBeenCalledWith(expect.objectContaining({ id: first.streamDetailId, status: "success" }));
+    expect(db.saveRequestDetail).toHaveBeenCalledWith(expect.objectContaining({ id: second.streamDetailId, status: "aborted" }));
     expect(first.streamDetailId).not.toBe(second.streamDetailId);
     for (const [row] of db.enqueueRequestUsage.mock.calls) expect(row.tokens).toMatchObject(storedUsage);
   });

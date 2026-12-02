@@ -88,7 +88,7 @@ describe("aborted streaming usage (#3488)", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].snapshot.content).toContain("Counting");
-    expect(saved.details.map((detail) => detail.status)).toEqual(["success", "aborted"]);
+    expect(saved.details.map((detail) => detail.status)).toEqual(["streaming", "aborted"]);
     expect(saved.details[0].id).toBe(callbacks.streamDetailId);
     expect(saved.details[1].id).toBe(callbacks.streamDetailId);
     expect(saved.usage).toHaveLength(1);
