@@ -1,7 +1,7 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { adjustMaxTokens, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
-import { normalizeMediaPart } from "../concerns/multimodal.js";
+import { normalizeMediaPart, normalizeGoogleInlineText } from "../concerns/multimodal.js";
 import { convertGeminiFunctionResponseContent, copyGeminiRequestControls, geminiSchemaToJSONSchema, collapseGeminiParts } from "../formats/gemini.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK } from "../schema/index.js";
 import { budgetToEffort } from "../concerns/thinking.js";
@@ -11,6 +11,7 @@ import { geminiToolHistory } from "../concerns/geminiToolHistory.js";
 // Antigravity body: { project, model, userAgent, requestType, requestId, request: { contents, systemInstruction, tools, toolConfig, generationConfig, sessionId } }
 export function antigravityToOpenAIRequest(model, body, stream) {
   const req = body.request || body;
+  const contentsPath = body.request ? "request.contents" : "contents";
   const result = {
     model: model,
     messages: [],
@@ -51,8 +52,8 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
     const toolIds = geminiToolHistory(req.contents);
-    for (const content of req.contents) {
-      const converted = convertContent(content, toolIds);
+    for (const [contentIndex, content] of req.contents.entries()) {
+      const converted = convertContent(content, toolIds, `${contentsPath}.${contentIndex}.parts`);
       if (converted) {
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -88,7 +89,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
 
 // Convert Antigravity content to OpenAI message
 // Handles: text, thought, thoughtSignature, functionCall, functionResponse, inlineData
-function convertContent(content, toolIds) {
+function convertContent(content, toolIds, partsPath) {
   const role = content.role === GEMINI_ROLE.MODEL ? ROLE.ASSISTANT : content.role === GEMINI_ROLE.USER ? ROLE.USER : content.role;
 
   if (!content.parts || !Array.isArray(content.parts)) {
@@ -100,7 +101,7 @@ function convertContent(content, toolIds) {
   const toolResults = [];
   let reasoningContent = "";
 
-  for (const part of content.parts) {
+  for (const [partIndex, part] of content.parts.entries()) {
     // Thinking content (thought: true)
     if (part.thought === true && part.text) {
       reasoningContent += part.text;
@@ -121,10 +122,13 @@ function convertContent(content, toolIds) {
       textParts.push({ type: OPENAI_BLOCK.TEXT, text: part.text });
     }
 
-    const media = normalizeMediaPart(part);
-    if (media) {
+    const inlineText = (part.inlineData || part.inline_data) && normalizeGoogleInlineText(part, `${partsPath}.${partIndex}`);
+    if (inlineText) {
+      textParts.push(inlineText);
+    } else {
+      const media = normalizeMediaPart(part);
       const signature = part.thoughtSignature ?? part.thought_signature;
-      textParts.push(typeof signature === "string" ? { ...media, extra_content: { google: { thought_signature: signature } } } : media);
+      if (media) textParts.push(typeof signature === "string" ? { ...media, extra_content: { google: { thought_signature: signature } } } : media);
     }
 
     // Function call

@@ -1,7 +1,7 @@
 // Gemini helper functions for translator
 
 import { safeParseJSON } from "../concerns/json.js";
-import { normalizeMediaPart, splitToolResultContent, isExplicitToolMediaPart } from "../concerns/multimodal.js";
+import { normalizeMediaPart, splitToolResultContent, isExplicitToolMediaPart, googleInlineTextBlob } from "../concerns/multimodal.js";
 import { GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { isGemini4Model } from "../../config/models.js";
@@ -65,7 +65,10 @@ export function convertOpenAIContentToParts(content) {
   } else if (Array.isArray(content)) {
     for (const item of content) {
       const start = parts.length;
-      if (item.type === OPENAI_BLOCK.TEXT && item.text && item.text.trim() !== "") {
+      const inlineText = googleInlineTextBlob(item);
+      if (inlineText) {
+        parts.push({ inlineData: inlineText });
+      } else if (item.type === OPENAI_BLOCK.TEXT && item.text && item.text.trim() !== "") {
         parts.push({ text: item.text });
       } else if (item.type === OPENAI_BLOCK.IMAGE_URL && item.image_url?.url?.startsWith("data:")) {
         const url = item.image_url.url;
@@ -138,7 +141,7 @@ export function convertOpenAIContentToParts(content) {
 // Native Google pivots must not join separately signed text Parts. Final Chat
 // lowering still applies its ordinary string-safe content policy afterward.
 export function collapseGeminiParts(parts) {
-  return parts.some(part => typeof part.extra_content?.google?.thought_signature === "string") ? parts : collapseTextParts(parts);
+  return parts.some(part => googleInlineTextBlob(part) || typeof part.extra_content?.google?.thought_signature === "string") ? parts : collapseTextParts(parts);
 }
 
 // Proto JSON can encode int64 values as strings, including exponent notation.

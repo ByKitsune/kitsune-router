@@ -132,3 +132,44 @@ it.each(["audio/wav", "application/pdf", "video/mp4"])("rejects unsupported nati
   expect(() => translateRequest(FORMATS.GEMINI, FORMATS.OPENAI, "gpt-4o", body)).toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "contents.0.parts.0" }));
   expect(translateRequest(FORMATS.GEMINI, FORMATS.GEMINI, "gemini-2.5-flash", body).contents).toEqual(body.contents);
 });
+
+it.each([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY])("translates %s UTF-8 inline attachments to text while preserving adjacent content and images", source => {
+  const attachment = "# attachment π\nsecond line";
+  const req = { contents: [{ role: "user", parts: [
+    { text: "Before" },
+    { inline_data: { mime_type: 'text/markdown; charset="UTF-8"', data: Buffer.from(attachment).toString("base64url") } },
+    { text: "After" },
+    { inlineData: { mimeType: "image/png", data: png } },
+  ] }] };
+  const request = freeze(source === FORMATS.GEMINI ? req : { request: req });
+  const original = structuredClone(request);
+  for (const target of [FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE]) {
+    const result = translateRequest(source, target, models[target], request);
+    const holder = target === FORMATS.OPENAI_RESPONSES ? result.input.find(value => value.role === "user") : result.messages.find(value => value.role === "user");
+    expect(holder.content.slice(0, 3).map(part => part.text)).toEqual(["Before", attachment, "After"]);
+    expect(JSON.stringify(holder.content[3])).toContain(png);
+    expect(JSON.stringify(holder)).not.toContain("text/markdown");
+    expect(request).toEqual(original);
+  }
+});
+
+it("keeps MIME, payload, and the original signature together on a Google-to-Google pivot", () => {
+  const blob = { mimeType: 'application/vnd.test+json; charset=UTF-8', data: Buffer.from('{"fixture":true}').toString("base64") };
+  const parts = [{ text: "Before" }, { inlineData: blob, thoughtSignature: Buffer.from("opaque fixture only").toString("base64") }, { text: "After" }];
+  const request = freeze({ request: { contents: [{ role: "user", parts }] } });
+  const result = translateRequest(FORMATS.ANTIGRAVITY, FORMATS.GEMINI, models[FORMATS.GEMINI], request);
+  expect(result.contents[0].parts).toEqual(parts);
+});
+
+it.each([
+  ["text/plain", "invalid??"],
+  ["application/json", "YR=="],
+  ["application/xml", Buffer.from([0xc3, 0x28]).toString("base64")],
+  ["text/plain; charset=iso-8859-1", "dGV4dA=="],
+  ["text/plain", Buffer.alloc(1024 * 1024 + 1, 65).toString("base64")],
+])("rejects an invalid or oversized Google inline attachment before translating %s", (mimeType, data) => {
+  const body = { contents: [{ role: "user", parts: [{ inlineData: { mimeType, data } }] }] };
+  expect(() => translateRequest(FORMATS.GEMINI, FORMATS.OPENAI, "gpt-4o", body))
+    .toThrow(expect.objectContaining({ code: "unsupported_parameter", param: "contents.0.parts.0" }));
+  expect(translateRequest(FORMATS.GEMINI, FORMATS.GEMINI, "gemini-2.5-flash", body).contents).toEqual(body.contents);
+});

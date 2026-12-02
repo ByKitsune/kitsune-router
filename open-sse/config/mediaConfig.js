@@ -2,6 +2,7 @@
 
 // Max bytes accepted from a remote image fetch (reject larger to prevent memory DoS).
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
+export const MAX_INLINE_TEXT_BYTES = 1024 * 1024;
 // Includes base64 JSON for a multi-image response; individual remote assets
 // still use the smaller MAX_IMAGE_BYTES guard.
 export const MAX_IMAGE_RESPONSE_BYTES = 64 * 1024 * 1024;

@@ -1,5 +1,5 @@
 import { ROLE, CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../schema/index.js";
-import { normalizeMediaPart, isExplicitToolMediaPart } from "./multimodal.js";
+import { normalizeMediaPart, isExplicitToolMediaPart, isGoogleInlineTextPart } from "./multimodal.js";
 import { FORMATS } from "../formats.js";
 import { parseDataUri } from "./image.js";
 
@@ -86,6 +86,7 @@ export function rejectUnsupportedTranslationMedia(body, sourceFormat, targetForm
   const google = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY];
   const responses = [FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI_RESPONSE, FORMATS.CODEX];
   visitRequestMedia(body, (part, path, toolResult) => {
+    if (!toolResult && sourceFormat !== FORMATS.VERTEX && google.includes(sourceFormat) && isGoogleInlineTextPart(part)) return;
     const native = part.inlineData || part.inline_data || part.fileData || part.file_data;
     const mime = native?.mimeType || native?.mime_type;
     let unsupported = typeof mime === "string" && !mime.toLowerCase().startsWith("image/") && google.includes(sourceFormat);
