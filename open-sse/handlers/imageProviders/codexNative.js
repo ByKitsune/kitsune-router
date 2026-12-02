@@ -13,10 +13,13 @@ function isCompletedRaster(value) {
 }
 
 function references(body = {}) {
-  if (body.images != null && !Array.isArray(body.images)) throw new Error("images must be an array");
-  const values = [...(body.images || []), ...(body.image != null ? [body.image] : [])];
-  if (values.length > CODEX_IMAGE_MAX_REFERENCES) throw new Error("Too many reference images");
-  return values.map(value => {
+  const images = body.images ?? [];
+  if (!Array.isArray(images)) throw new Error("images must be an array");
+  const image = body.image;
+  const additional = image == null ? [] : Array.isArray(image) ? image : [image];
+  if (Array.isArray(image) && !additional.length) throw new Error("Invalid reference image");
+  if (images.length + additional.length > CODEX_IMAGE_MAX_REFERENCES) throw new Error("Too many reference images");
+  return [...images, ...additional].map(value => {
     if (value && typeof value === "object" && typeof value.file_id === "string" && value.file_id) return { file_id: value.file_id };
     const url = typeof value === "string" ? value : value?.image_url;
     if (typeof url !== "string" || !url.trim()) throw new Error("Invalid reference image");

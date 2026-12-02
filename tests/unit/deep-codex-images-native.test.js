@@ -36,6 +36,7 @@ vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: state.enqueueRequestUs
 vi.mock("@/sse/utils/logger.js", () => ({ request() {}, debug() {}, info() {}, warn() {}, error() {} }));
 
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
+import { CODEX_IMAGE_MAX_REFERENCES } from "open-sse/config/codexImage.js";
 import { handleImageGeneration } from "@/sse/handlers/imageGeneration.js";
 
 const servers = [];
@@ -218,6 +219,37 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests[0].body).not.toHaveProperty("tools");
     expect(route.requests[0].body).not.toHaveProperty("instructions");
     expect(route.requests[0].body).not.toHaveProperty("stream");
+  });
+
+  it("preserves an array under image after the plural references on the public route", async () => {
+    const route = await relay();
+    const inline = `data:image/png;base64,${image}`;
+    const first = { file_id: "fixture-first" };
+    const last = { file_id: "fixture-last" };
+    const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "codex/gpt-image-2", prompt: "Combine the references", images: [first], image: [inline, last] }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(responseBody);
+    expect(route.requests).toHaveLength(1);
+    expect(route.requests[0].path).toBe("/backend-api/codex/images/edits");
+    expect(route.requests[0].body.images).toEqual([first, { image_url: inline }, last]);
+    expect(unexpectedEgress).toEqual([]);
+  });
+
+  it.each([
+    { image: [], message: "Invalid reference image" },
+    { image: [[{ file_id: "fixture-nested" }]], message: "Invalid reference image" },
+    { image: [{ file_id: "fixture-over-limit" }], images: Array(CODEX_IMAGE_MAX_REFERENCES).fill({ file_id: "fixture-existing" }), message: "Too many reference images" },
+  ])("rejects malformed or over-limit array references before dispatch (%s)", async ({ image, images, message }) => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", { body: { prompt: "Edit the references", image, images } });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect((await result.response.json()).error.message).toContain(message);
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
   });
 
   it("retains every native result and generation ID instead of returning only the first image", async () => {
