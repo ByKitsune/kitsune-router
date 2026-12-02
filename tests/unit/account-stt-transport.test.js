@@ -129,7 +129,9 @@ describe("account STT routing policy", () => {
     } else if (format === "gemini-stt") {
       const content = JSON.parse(request.bytes).contents[0].parts;
       expect(content[1]).toEqual({ inline_data: { mime_type: "audio/wav", data: Buffer.from(audio).toString("base64") } });
-      expect(request.headers["x-relay-path"]).toContain("/fixture-transcriber:generateContent?key=synthetic-stt-credential");
+      expect(request.headers["x-relay-path"]).toBe("/transcribe/fixture-transcriber:generateContent");
+      expect(request.headers["x-goog-api-key"]).toBe("synthetic-stt-credential");
+      expect(request.headers["user-agent"]).toMatch(/^kitsune-router\//);
     } else {
       expect(new Uint8Array(request.bytes)).toEqual(audio);
       expect(request.headers["content-type"]).toBe("audio/wav");

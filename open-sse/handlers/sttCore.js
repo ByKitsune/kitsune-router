@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
 import { createErrorResult } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { KITSUNE_API_USER_AGENT } from "../config/clientVersions.js";
 import { createAccountTransport, isAccountRoutingFailure } from "../utils/accountTransport.js";
 
 // Build auth headers from sttConfig + token
@@ -117,10 +118,10 @@ async function transcribeGemini(cfg, file, model, token, formData, transport) {
     : "Generate a transcript of the speech. Return only the transcribed text, no commentary.";
   if (typeof lang === "string" && lang.trim()) promptText += ` Language: ${lang.trim()}.`;
 
-  const url = `${cfg.baseUrl}/${model}:generateContent?key=${token}`;
+  const url = `${cfg.baseUrl}/${model}:generateContent`;
   const res = await transport.fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT, "x-goog-api-key": token },
     body: JSON.stringify({
       contents: [{ parts: [{ text: promptText }, { inline_data: { mime_type: mime, data: b64 } }] }],
     }),

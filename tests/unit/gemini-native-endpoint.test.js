@@ -118,12 +118,13 @@ describe("Gemini native v1beta endpoint", () => {
     expect(options.method).toBe("POST");
     expect(JSON.parse(options.body)).toEqual(body);
     expect(options.headers["x-goog-api-key"]).toBe("real-gemini-key");
+    expect(options.headers["User-Agent"]).toMatch(/^kitsune-router\/\d+\.\d+\.\d+$/);
     expect(options.headers.Authorization).toBeUndefined();
   });
 
   it("accepts Google-style client keys without forwarding them upstream", async () => {
     const request = makeGeminiRequest(
-      "gemini-2.5-flash-preview-tts:generateContent?key=query-router-key",
+      "gemini-2.5-flash-preview-tts:generateContent?key=query-router-key&access_token=client-request-token&fields=candidates",
       audioBody(),
       {
         Authorization: "",
@@ -135,6 +136,7 @@ describe("Gemini native v1beta endpoint", () => {
     });
 
     expect(mocks.isValidApiKey).toHaveBeenCalledWith("client-router-key");
+    expect(new URL(global.fetch.mock.calls[0][0]).search).toBe("?fields=candidates");
     expect(global.fetch.mock.calls[0][1].headers["x-goog-api-key"]).toBe("real-gemini-key");
     expect(global.fetch.mock.calls[0][1].headers["x-goog-api-key"]).not.toBe("client-router-key");
   });
@@ -258,6 +260,28 @@ describe("Gemini native v1beta endpoint", () => {
     });
 
     expect(mocks.handleChat).toHaveBeenCalledTimes(1);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["openrouter/namespace/model:streamGenerateContent:generateContent", "openrouter/namespace/model:streamGenerateContent", false],
+    ["openrouter/namespace/model:generateContent:streamGenerateContent", "openrouter/namespace/model:generateContent", true],
+    ["gemini-ordinary", "gemini-ordinary", false],
+  ])("selects the final action and forwards the full alias for %s", async (path, model, stream) => {
+    const body = { contents: [{ parts: [{ text: "hello" }] }] };
+    const response = await POST(makeGeminiRequest(path, body), { params: { path: path.split("/") } });
+    expect(response.status).toBe(200);
+    expect(mocks.handleChat).toHaveBeenCalledOnce();
+    expect(await mocks.handleChat.mock.calls[0][0].json()).toEqual({ ...body, model, stream });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unsupported action before entering the provider pipeline", async () => {
+    const path = "model:streamGenerateContent:unsupported";
+    const response = await POST(makeGeminiRequest(path, {}), { params: { path: [path] } });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: 404, status: "NOT_FOUND" } });
+    expect(mocks.handleChat).not.toHaveBeenCalled();
     expect(global.fetch).not.toHaveBeenCalled();
   });
 

@@ -8,6 +8,7 @@ import {
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { PROVIDER_MODELS } from "@/shared/constants/models";
 import { GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { KITSUNE_API_USER_AGENT } from "open-sse/config/clientVersions.js";
 import { initTranslators } from "open-sse/translator/index.js";
 import { publicMessage, sanitizeClientError } from "open-sse/utils/clientErrors.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
@@ -22,6 +23,7 @@ let initialized = false;
 const GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 // Gemini model id charset (matches sanitizeGeminiFunctionName); blocks path traversal in upstream URL.
 const GEMINI_NATIVE_MODEL_PATTERN = /^[a-zA-Z0-9_.:-]+$/;
+const GEMINI_AUTH_QUERY_PARAMS = new Set(["key", "api_key", "access_token", "oauth_token"]);
 const GEMINI_NATIVE_ERROR_STATUSES = new Set([
   "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND",
   "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
@@ -67,31 +69,14 @@ export async function POST(request, { params }) {
 
   try {
     const { path } = await params;
-    // path = ["provider", "model:action"] or ["model:action"]
-
-    let model;
-    let action; // ":generateContent" | ":streamGenerateContent"
-
-    if (path.length >= 2) {
-      // Preserve provider-specific model namespaces as well as the action.
-      const provider = path[0];
-      const modelAction = path.slice(1).join("/");
-      action = modelAction.includes(":streamGenerateContent")
-        ? ":streamGenerateContent"
-        : ":generateContent";
-      const modelName = modelAction
-        .replace(":streamGenerateContent", "")
-        .replace(":generateContent", "");
-      model = provider + "/" + modelName;
-    } else {
-      // Format: /v1beta/models/model:generateContent
-      const modelAction = path[0];
-      action = modelAction.includes(":streamGenerateContent")
-        ? ":streamGenerateContent"
-        : ":generateContent";
-      model = modelAction
-        .replace(":streamGenerateContent", "")
-        .replace(":generateContent", "");
+    const modelAction = path.join("/");
+    // Model aliases can contain colons and namespaces. Only the final
+    // colon introduces an action. Older paths without an action use JSON.
+    const separator = modelAction.lastIndexOf(":");
+    const model = separator < 0 ? modelAction : modelAction.slice(0, separator);
+    const action = separator < 0 ? ":generateContent" : modelAction.slice(separator);
+    if (!model || (action !== ":generateContent" && action !== ":streamGenerateContent")) {
+      return Response.json({ error: { code: 404, message: "Unsupported Gemini model action", status: "NOT_FOUND" } }, { status: 404 });
     }
 
     const body = await request.json();
@@ -173,7 +158,7 @@ function buildGeminiNativeUrl(requestUrl, model, action) {
   const upstreamUrl = new URL(`${GEMINI_NATIVE_BASE_URL}/${normalizeGeminiNativeModel(model)}${action}`);
 
   for (const [key, value] of sourceUrl.searchParams.entries()) {
-    if (key === "key") continue;
+    if (GEMINI_AUTH_QUERY_PARAMS.has(key.toLowerCase())) continue;
     upstreamUrl.searchParams.append(key, value);
   }
 
@@ -514,6 +499,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
         method: "POST",
         headers: {
           "Content-Type": request.headers.get("Content-Type") || "application/json",
+          "User-Agent": KITSUNE_API_USER_AGENT,
           ...authHeaders,
         },
         body: bodyText,

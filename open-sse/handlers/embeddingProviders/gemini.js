@@ -1,4 +1,6 @@
 // Google Gemini embeddings — embedContent / batchEmbedContents
+import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
+
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
 function modelPath(model) {
@@ -6,13 +8,15 @@ function modelPath(model) {
 }
 
 export default {
-  buildUrl: (model, creds, { input } = {}) => {
-    const apiKey = creds.apiKey || creds.accessToken;
+  buildUrl: (model, _credentials, { input } = {}) => {
     const path = modelPath(model);
     const op = Array.isArray(input) ? "batchEmbedContents" : "embedContent";
-    return `${BASE}/${path}:${op}?key=${encodeURIComponent(apiKey)}`;
+    return `${BASE}/${path}:${op}`;
   },
-  buildHeaders: () => ({ "Content-Type": "application/json" }),
+  buildHeaders: (credentials) => ({
+    "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT,
+    "x-goog-api-key": credentials.apiKey || credentials.accessToken,
+  }),
   buildBody: (model, { input, dimensions }) => {
     const m = modelPath(model);
     const outputDimensionality = Number(dimensions);

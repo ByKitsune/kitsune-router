@@ -83,16 +83,16 @@ export default {
   ttsConfig: {
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/models",
     authType: "apikey",
-    authHeader: "key",
+    authHeader: "x-goog-api-key",
     format: "gemini-tts",
   },
   sttConfig: {
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/models",
     authType: "apikey",
-    authHeader: "key",
+    authHeader: "x-goog-api-key",
     format: "gemini-stt",
   },
-  embeddingConfig: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/models", authType: "apikey", authHeader: "key" },
+  embeddingConfig: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/models", authType: "apikey", authHeader: "x-goog-api-key" },
   imageConfig: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/models" },
   searchViaChat: {
     defaultModel: "gemini-3.8-flash",

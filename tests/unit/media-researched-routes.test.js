@@ -47,7 +47,8 @@ describe("researched media: exact IDs through existing text embedding routes", (
     const result = await handleEmbeddingsCore({ modelInfo: { provider: "gemini", model }, credentials, body: { input, dimensions: 768 } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${batch ? "batchEmbedContents" : "embedContent"}?key=offline-fixture`);
+    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${batch ? "batchEmbedContents" : "embedContent"}`);
+    expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     const request = { model: `models/${model}`, content: { parts: [{ text: "sample" }] }, outputDimensionality: 768 };
     expect(JSON.parse(init.body)).toEqual(batch ? { requests: [request] } : request);
     expect((await result.response.json()).data).toEqual([{ object: "embedding", index: 0, embedding: [0.1] }]);
@@ -80,7 +81,8 @@ describe("researched media: basic image JSON generation", () => {
     const result = await handleImageGenerationCore({ modelInfo: { provider: "gemini", model }, credentials, body: { prompt: "sample" } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=offline-fixture`);
+    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+    expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "sample" }] }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } });
     expect((await result.response.json()).data).toEqual([{ b64_json: "fixture" }]);
   });
@@ -94,7 +96,8 @@ describe("researched media: TTS IDs, known-model parsing and voice tables", () =
       fetch.mockResolvedValueOnce(jsonResponse({ candidates: [{ content: { parts: [{ inlineData: { data: "AAECAw==" } }] } }] }));
       const audio = await getTtsAdapter("gemini").synthesize("sample", model + suffix, credentials);
       const [url, init] = fetch.mock.calls.at(-1);
-      expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=offline-fixture`);
+      expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+      expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
       expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "Say: sample" }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: suffix ? "Puck" : "Kore" } } } } });
       expect(audio.format).toBe("wav");
       expect(Buffer.from(audio.base64, "base64").subarray(0, 4).toString()).toBe("RIFF");
