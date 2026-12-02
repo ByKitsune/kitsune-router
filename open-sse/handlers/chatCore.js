@@ -569,7 +569,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let providerResponseFormat = targetFormat;
   const upstreamHeadersDone = startRequestPhase("upstream_headers");
   try {
-    const result = await executor.execute({ model, body: translatedBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
+    const result = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+      credentials, signal: streamController.signal, log, proxyOptions });
     providerResponse = result.response;
     providerUrl = result.url;
     providerHeaders = result.headers;
@@ -669,7 +670,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         try {
           usageEventId = crypto.randomUUID();
           usageTimestamp = new Date().toISOString();
-          const retryResult = await executor.execute({ model, body: translatedBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
+          const retryResult = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+            credentials, signal: streamController.signal, log, proxyOptions });
           providerResponse = retryResult.response;
           providerErrorDiagnostics = null;
           incurredUsage = null;

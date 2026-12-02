@@ -66,3 +66,38 @@ it("emits Codex Chat text before the synthetic upstream finishes", async () => {
     if (reader) await reader.cancel().catch(() => {});
   }
 });
+
+it("emits the native Codex Responses startup event while the upstream waits to generate content", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const startup = { type: "response.created", response: { id: "resp_startup", status: "in_progress" } };
+  const bodyStream = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(startup)}\n\n`)); },
+  });
+  io.fetch.mockReset();
+  io.fetch.mockResolvedValueOnce(new Response(bodyStream, { headers: { "content-type": "text/event-stream" } }));
+  const body = { model: "gpt-6.1-sol", input: "offline fixture", stream: true };
+  const abort = new AbortController();
+  let result, read, reader;
+  const pending = handleChatCore({
+    body, modelInfo: { provider: "codex", model: "gpt-6.1-sol" }, credentials: { accessToken: "offline-token" },
+    sourceFormatOverride: FORMATS.OPENAI_RESPONSES, connectionId: "offline-connection", clientSignal: abort.signal,
+    clientRawRequest: { endpoint: "/v1/responses", body, headers: {} },
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+  }).then(value => { result = value; });
+  try {
+    // The normal preheader timeout is 1000ms; no semantic frame or EOF is sent.
+    await vi.waitFor(() => expect(result?.success).toBe(true), { timeout: 100, interval: 5 });
+    reader = result.response.body.getReader();
+    const first = reader.read().then(value => { read = value; });
+    await vi.waitFor(() => expect(read?.done).toBe(false), { timeout: 100, interval: 5 });
+    const data = new TextDecoder().decode(read.value).split("\n").find(line => line.startsWith("data: "));
+    expect(JSON.parse(data.slice(6))).toMatchObject(startup);
+    await first;
+    expect(io.fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    abort.abort(new Error("offline test finished"));
+    await pending;
+    await reader?.cancel().catch(() => {});
+    vi.useRealTimers();
+  }
+});

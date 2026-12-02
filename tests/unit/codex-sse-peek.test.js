@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
@@ -8,15 +9,19 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 
 const encoder = new TextEncoder();
 const openStreams = [];
+const nativeStreaming = { sourceFormat: FORMATS.OPENAI_RESPONSES, clientWantsStream: true };
 
 function frame(type, fields = {}, newline = "\n") {
   return `event: ${type}${newline}data: ${JSON.stringify({ type, ...fields })}${newline}${newline}`;
 }
 
-function upstream(prefix = "", contentType = "text/event-stream") {
+function upstream(prefix = "", contentType = "text/event-stream", acknowledgeCancel) {
   let controller;
   let closed = false;
-  const cancel = vi.fn(() => { closed = true; });
+  const cancel = vi.fn(() => {
+    closed = true;
+    return acknowledgeCancel?.();
+  });
   const body = new ReadableStream({
     start(value) {
       controller = value;
@@ -39,13 +44,14 @@ function upstream(prefix = "", contentType = "text/event-stream") {
   return source;
 }
 
-function execute(executor = new CodexExecutor(), signal) {
+function execute(executor = new CodexExecutor(), signal, options = {}) {
   return executor.execute({
     model: "gpt-5.5",
     body: { input: "hello" },
     stream: true,
     credentials: { accessToken: "test-token" },
     signal,
+    ...options,
   });
 }
 
@@ -61,6 +67,102 @@ afterEach(() => {
 });
 
 describe("Codex preheader SSE inspection", () => {
+  it.each(["response.created", "response.in_progress"])("releases a complete native %s without waiting for semantic output", async type => {
+    const created = frame(type, { response: { id: "resp_startup", status: "in_progress" } }, "\r\n");
+    const source = upstream(created.slice(0, -2));
+    const translated = upstream(created);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response).mockResolvedValueOnce(translated.response);
+    let nativeResult, chatResult;
+    const native = execute(new CodexExecutor(), undefined, nativeStreaming).then(result => { nativeResult = result; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(nativeResult).toBeUndefined();
+    source.enqueue("\r\n");
+    const chat = execute().then(result => { chatResult = result; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(nativeResult?.response.status).toBe(200);
+    expect(chatResult).toBeUndefined();
+    await native;
+    const reader = nativeResult.response.body.getReader();
+    const first = await reader.read();
+    const second = await reader.read();
+    expect(new TextDecoder().decode(first.value) + new TextDecoder().decode(second.value)).toBe(created);
+
+    // The upstream's first content is deliberately delayed for 400 virtual ms.
+    await vi.advanceTimersByTimeAsync(400);
+    expect(chatResult).toBeUndefined();
+    const semantic = frame("response.output_text.delta", { delta: "Answer" });
+    source.enqueue(semantic);
+    translated.enqueue(semantic);
+    source.close();
+    translated.close();
+    await chat;
+    expect(await chatResult.response.text()).toBe(created + semantic);
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(semantic);
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it.each([true, false])("honors native startup and overload wire order in a single chunk (startup first: %s)", async startupFirst => {
+    const created = frame("response.created", { response: { id: "resp_order", status: "in_progress" } });
+    const overload = frame("error", { error: { code: "server_is_overloaded", message: "Busy" } });
+    const wire = startupFirst ? created + overload : overload + created;
+    const source = upstream(wire);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const executor = new CodexExecutor();
+    executor.config = { ...executor.config, retry: { 503: { attempts: 2, delayMs: 10 } } };
+    const { response } = await execute(executor, undefined, nativeStreaming);
+    expect(response.status).toBe(startupFirst ? 200 : 503);
+    if (startupFirst) expect(await response.text()).toBe(wire);
+    else expect(await response.json()).toMatchObject({ error: { message: "Busy" } });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat a Responses JSON caller as a native streaming client", async () => {
+    const created = frame("response.created", { response: { id: "resp_json", status: "in_progress" } });
+    const source = upstream(created);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    let result;
+    const request = execute(new CodexExecutor(), undefined, { ...nativeStreaming, clientWantsStream: false }).then(value => { result = value; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toBeUndefined();
+    source.close();
+    await request;
+    expect(await result.response.text()).toBe(created);
+  });
+
+  it.each([false, true])("settles cancellation independently of upstream acknowledgement (after startup: %s)", async afterStartup => {
+    const cancellation = Promise.withResolvers();
+    const source = upstream(afterStartup ? frame("response.created", { response: { id: "resp_cancel", status: "in_progress" } }) : "",
+      "text/event-stream", () => cancellation.promise);
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const controller = new AbortController();
+    const reason = new DOMException("Client left", "AbortError");
+    let outcome;
+    const pending = execute(new CodexExecutor(), controller.signal, nativeStreaming).then(value => { outcome = value; }, error => { outcome = error; });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      if (afterStartup) {
+        expect(outcome?.response.status).toBe(200);
+        const reader = outcome.response.body.getReader();
+        await reader.read();
+        const next = reader.read();
+        controller.abort(reason);
+        await expect(next).rejects.toBe(reason);
+      } else {
+        controller.abort(reason);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBe(reason);
+      }
+      expect(source.cancel).toHaveBeenCalledExactlyOnceWith(reason);
+      expect(source.response.body.locked).toBe(false);
+      expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      if (!controller.signal.aborted) controller.abort(reason);
+      cancellation.resolve();
+      await pending;
+    }
+  });
+
   it("returns during opening/reasoning silence and preserves the outstanding read exactly", async () => {
     const prefix = frame("response.created", { response: { id: "resp_1" } })
       + frame("response.reasoning_summary_text.delta", { delta: "Thinking..." });
