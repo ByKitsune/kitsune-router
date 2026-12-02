@@ -121,11 +121,13 @@ describe("account STT routing policy", () => {
     expect(request.headers["x-relay-target"]).toBe(direct);
     if (format === "openai" || format === "nvidia-asr") {
       expect(request.headers["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+      expect(request.bytes.toString("latin1")).toMatch(/\r\ncontent-disposition: form-data; name="file"; filename="speech\.wav"\r\ncontent-type: audio\/wav\r\n\r\n/i);
       const multipart = await new NativeResponse(request.bytes, { headers: { "content-type": request.headers["content-type"] } }).formData();
       const file = multipart.get("file");
       expect(new Uint8Array(await file.arrayBuffer())).toEqual(audio);
       expect(file.name).toBe("speech.wav");
-      expect(file.type).toBe("audio/wav");
+      // Bun's native multipart reader normalizes the wire MIME to audio/x-wav.
+      expect(["audio/wav", "audio/x-wav"]).toContain(file.type);
       expect(multipart.get("model")).toBe("fixture-transcriber");
       expect(request.headers.authorization).toBe("Bearer synthetic-stt-credential");
     } else if (format === "gemini-stt") {
