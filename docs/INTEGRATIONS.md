@@ -82,6 +82,8 @@ Use a route you have configured and verified for Messages. Shell variables affec
 
 For a route using a first-party Anthropic API key, a Messages client can send `anthropic-version: 2026-10-21` to opt into the current public API contract. Requests without that header use `2023-06-01`. The newer contract rejects `temperature`, `top_p`, and `top_k` on all models and adds content restrictions. Claude OAuth and compatible routes use their configured API versions. [Anthropic migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21)
 
+On that API-key route, sending `speed: "fast"` with `claude-opus-5` adds the provider's documented Fast preview beta header. The upstream validates account availability. Stable Fast models such as Opus 5.5 and Fable 5.2 use the `speed` field directly. [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)
+
 ## OpenCode
 
 For OpenCode V2, add the provider to your existing `opencode.jsonc`, preserving

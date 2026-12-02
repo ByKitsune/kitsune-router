@@ -19,6 +19,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   commits and issues in the [upstream reconciliation](docs/audit/2026-12-02-upstream-reconciliation.md).
   Cross-check all 6,971 visible issues by state and record the relevant dispositions
   in the [issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md).
+- Index and triage all 1,168 November issues and link the publisher notes for every
+  November release. [Issue triage](docs/audit/2026-11-upstream-issue-triage.md) ·
+  [Release artifacts](docs/audit/2026-11-upstream-release-artifacts.md)
 - Record publisher releases for Codex CLI 0.173.0, Claude Code 2.1.334,
   Antigravity IDE 2.9.0 and CLI 1.5.22, and Gemini CLI 0.72.0. Refresh public
   model and plan metadata using the [provider contract review](docs/audit/2026-12-02-provider-contracts.md).
@@ -26,6 +29,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   to the Gemini Developer API catalog with documented capabilities and rates.
 - Accept the published `2026-10-21` Anthropic Messages API version as an
   explicit request option on the first-party API-key endpoint.
+- Identify verified first-party API-key requests and catalog probes with the
+  installed Kitsune version. Pair the documented Anthropic Fast preview flag
+  with the explicit Opus 5 Fast request and scope beta handling to the official
+  HTTPS Messages endpoint.
 - Upgrade existing state through additive synchronization to declarative schema/backup target 4, including an
   indexed provider/auth/name lookup, while retaining existing credentials,
   usage history and backup/integrity safeguards. Schema backup attempts retain
@@ -73,6 +80,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Carry bounded UTF-8 inline text from Gemini and Antigravity across
   request formats. Keep MIME type, bytes and signatures on Google-shaped
   targets and return a validation error for invalid encodings.
+- Route native Gemini requests by the final operation suffix while preserving
+  the complete model alias. Default role-less prompts to user input and
+  filter blank enum members from the legacy Google tool schema.
+- Send official Gemini media credentials in the Google API-key header.
+  Strip caller credential parameters from native audio URLs while forwarding
+  permitted request options such as response field selection.
+- Preserve ordered Codex Images references from both `images` and `image`
+  arrays and validate the combined reference limit before dispatch.
+- Recover verified Codex quota cooldowns for the same active account and
+  model after a provider quota check. Guard the write against a newer lock.
+- Preserve definitive Codex billing errors before stream commitment. Keep
+  usage-bearing events and failures after accepted output on the existing stream.
+- Apply saved dashboard OIDC and SAML choices consistently to login and
+  callback routes. Authenticate changes to the selected sign-in settings.
+- Bind xAI discovery and exchange endpoints to the official issuer. Bound
+  saved model catalog fetches and reject redirects during catalog discovery.
 - Validate compatible base URLs consistently across connection settings,
   discovery, tests and inference. Serialize Cloudflare Worker upload
   multipart explicitly and start using the relay only after enablement succeeds.
