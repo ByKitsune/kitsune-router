@@ -714,12 +714,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           entitlementContext
         );
       },
-      onRequestSuccess: async () => {
-        await clearAccountError(credentials.connectionId, credentials, model, entitlementContext);
+      onRequestSuccess: async ({ completedStream } = {}) => {
+        const clearResult = completedStream
+          ? await clearAccountError(credentials.connectionId, credentials, model, entitlementContext, { preserveNewerHealth: true })
+          : await clearAccountError(credentials.connectionId, credentials, model, entitlementContext);
         // Antigravity: success resets "consecutive" strike counter so a future
         // 429-burst must re-accumulate 3 strikes from scratch. Also clears any
         // synthesized 15m block (but keeps a real upstream 0% block intact).
-        if (provider === "antigravity") {
+        if (provider === "antigravity" && clearResult !== false) {
           try {
             clearAntigravityStrikes(credentials.connectionId, model);
           } catch {

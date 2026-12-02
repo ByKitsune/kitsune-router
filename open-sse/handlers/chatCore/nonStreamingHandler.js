@@ -233,6 +233,16 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
     return createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error);
   }
+  const requestedChoices = body.n;
+  if (sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI && !contentType.includes("text/event-stream")
+    && Number.isSafeInteger(requestedChoices) && requestedChoices > 1 && (finalBody || translatedBody || body).n === requestedChoices) {
+    const returnedChoices = Array.isArray(responseBody?.choices) ? responseBody.choices.length : 0;
+    if (returnedChoices < requestedChoices) {
+      appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream returned ${returnedChoices} of ${requestedChoices} requested choices.`, null,
+        { code: "upstream_incomplete_choices" });
+    }
+  }
   // Detect upstream gateway errors masked as HTTP 200 (e.g. OpenRouter
   // sending choices[0].native_finish_reason:"network_error" with empty content).
   const rawChoice = responseBody?.choices?.[0];

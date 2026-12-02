@@ -325,7 +325,7 @@ export async function createProviderConnection(data) {
   return result;
 }
 
-export async function updateProviderConnection(id, data, { expected, expectedValues } = {}) {
+export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks } = {}) {
   const db = await getAdapter();
   const runtimeOnly = Object.keys(data).length > 0 && Object.keys(data).every(key => RUNTIME_FIELDS.has(key));
   let result = null;
@@ -342,8 +342,11 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
         throw error;
       }
     }
-    if (expectedValues && Object.entries(expectedValues).some(([field, value]) =>
-      JSON.stringify(value) !== JSON.stringify(existing[field]))) {
+    const modelLocks = expectedModelLocks && Object.entries(existing).filter(([field]) => field.startsWith(MODEL_LOCK_PREFIX));
+    if ((expectedValues && Object.entries(expectedValues).some(([field, value]) =>
+      JSON.stringify(value) !== JSON.stringify(existing[field])))
+      || (modelLocks && (modelLocks.length !== Object.keys(expectedModelLocks).length
+        || modelLocks.some(([field, value]) => value !== expectedModelLocks[field])))) {
       const error = new Error("Provider connection state changed before write");
       error.code = "STALE_CONNECTION_WRITE";
       throw error;

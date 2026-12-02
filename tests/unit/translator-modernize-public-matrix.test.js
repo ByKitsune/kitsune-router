@@ -1,13 +1,15 @@
 import http from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const network = vi.hoisted(() => ({ origin: "", requests: [], reply: null }));
+const network = vi.hoisted(() => ({ origin: "", requests: [], reply: null, declared: null }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}),
   saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
   enqueueRequestUsage: vi.fn(async entry => ({ accepted: true, eventId: entry.eventId })),
 }));
-vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
+vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async (provider, model) =>
+  network.declared?.provider === provider && network.declared?.model === model ? network.declared.caps : undefined,
+}));
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
   logClientRawRequest() {}, logRawRequest() {}, logTargetRequest() {}, logOpenAIRequest() {},
   logProviderResponse() {}, logConvertedResponse() {}, logError() {},
@@ -28,6 +30,7 @@ vi.mock("../../open-sse/executors/index.js", async () => {
 
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { enqueueRequestUsage } from "@/lib/usageDb.js";
 
 const formats = [F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES, F.GEMINI];
 const targets = [
@@ -248,9 +251,9 @@ beforeAll(async () => {
     const bytes = [];
     for await (const chunk of request) bytes.push(chunk);
     network.requests.push({ path: request.url, body: JSON.parse(Buffer.concat(bytes).toString("utf8")) });
-    const { target, stream } = network.reply;
+    const { target, stream, payload } = network.reply;
     response.writeHead(200, { "content-type": stream ? "text/event-stream" : "application/json" });
-    const bytesOut = Buffer.from(stream ? sseBody(target) : JSON.stringify(jsonBody(target)));
+    const bytesOut = Buffer.from(stream ? sseBody(target) : JSON.stringify(payload ?? jsonBody(target)));
     for (let offset = 0; offset < bytesOut.length; offset += 17) response.write(bytesOut.subarray(offset, offset + 17));
     response.end();
   });
@@ -258,7 +261,48 @@ beforeAll(async () => {
   network.origin = `http://127.0.0.1:${server.address().port}`;
 });
 afterAll(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-beforeEach(() => { vi.clearAllMocks(); network.requests = []; network.reply = null; });
+beforeEach(() => { vi.clearAllMocks(); network.requests = []; network.reply = null; network.declared = null; });
+
+it.each([1, 2])("enforces explicitly forwarded Chat choice counts with %s returned choices", async (returnedChoices) => {
+  const target = targets[0];
+  const payload = jsonBody(F.OPENAI);
+  payload.choices = Array.from({ length: returnedChoices }, (_, index) => ({ ...payload.choices[0], index }));
+  network.reply = { target: F.OPENAI, stream: false, payload };
+  const body = { model: target.model, n: 2, stream: false, messages: [{ role: "user", content: "Give two choices" }] };
+  const onRequestSuccess = vi.fn();
+  const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
+    sourceFormatOverride: F.OPENAI, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    clientRawRequest: { endpoint: "/v1/chat/completions", body, headers: {} }, onRequestSuccess });
+  expect(network.requests).toHaveLength(1);
+  expect(network.requests[0].body.n).toBe(2);
+  expect(enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tokens: expect.objectContaining(chatUsage) }));
+  const json = await result.response.json();
+  if (returnedChoices < 2) {
+    expect(result).toMatchObject({ success: false, status: 502 });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(json.error).toMatchObject({ code: "upstream_incomplete_choices", message: "Upstream returned 1 of 2 requested choices." });
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+  } else {
+    expect(result.success).toBe(true);
+    expect(json.choices).toHaveLength(2);
+    expect(onRequestSuccess).toHaveBeenCalledOnce();
+  }
+});
+
+it.each([[4096, 1000], [700, 700], [undefined, 1000]])("enforces the declared Claude cap for a Responses request of %s", async (maxTokens, expected) => {
+  const target = targets[1];
+  network.declared = { provider: target.provider, model: target.model, caps: { maxOutput: 1000 } };
+  network.reply = { target: F.CLAUDE, stream: false };
+  const body = { model: target.model, input: "A bounded response", stream: false,
+    ...(maxTokens === undefined ? {} : { max_output_tokens: maxTokens }) };
+  const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
+    sourceFormatOverride: F.OPENAI_RESPONSES, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    clientRawRequest: { endpoint: "/v1/responses", body, headers: {} } });
+  expect(result.success).toBe(true);
+  expect(network.requests).toHaveLength(1);
+  expect(network.requests[0].body.max_tokens).toBe(expected);
+  expect(body.max_output_tokens).toBe(maxTokens);
+});
 
 for (const target of targets) describe(`${target.format} actual upstream protocol`, () => {
   for (const source of formats) it.each([true, false])(`${source} client stream=%s retains outbound history and client wire contract`, async stream => {

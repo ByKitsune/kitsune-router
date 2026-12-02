@@ -154,26 +154,19 @@ describe("request details — tab crash-risk cases", () => {
   });
 });
 
-describe("backupDbLite — excludes requestDetails, keeps critical data", () => {
-  it("backup file omits requestDetails rows but keeps other tables", async () => {
-    const { backupDbLite } = await import("@/lib/db/backup.js");
+describe("pre-schema database backup", () => {
+  it("retains request detail rows and other application tables", async () => {
+    const { backupDatabase } = await import("@/lib/db/backup.js");
     await saveDetail({ id: "bk-1", provider: "openai", model: "m", status: "ok", tokens: {}, request: {}, response: {} });
 
-    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsunerouter-bklite-"));
-    const dest = backupDbLite(adapter, backupDir);
+    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsunerouter-backup-"));
+    const dest = backupDatabase(adapter, backupDir);
     expect(fs.existsSync(dest)).toBe(true);
 
-    // Open backup and assert requestDetails is empty, settings present.
-    // node:sqlite is used instead of better-sqlite3 so verification works on
-    // machines where the optional native build is unavailable (the driver
-    // chain falls back to node:sqlite there anyway).
     const { DatabaseSync } = await import("node:sqlite");
     const bak = new DatabaseSync(dest);
     try {
-      // requestDetails is fully excluded — table must not exist in the backup
-      const rdTable = bak.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='requestDetails'").get();
-      expect(rdTable).toBeUndefined();
-      // Critical data preserved
+      expect(bak.prepare("SELECT id FROM requestDetails WHERE id = ?").get("bk-1")).toEqual({ id: "bk-1" });
       const st = bak.prepare("SELECT COUNT(*) c FROM settings").get();
       expect(Number(st.c)).toBeGreaterThanOrEqual(1);
     } finally {

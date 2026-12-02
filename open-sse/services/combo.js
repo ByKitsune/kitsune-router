@@ -705,7 +705,9 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
           return cancelledResponse();
         }
         if (peek.hasContent || noRetry) {
-          if (peek.hasContent) log.info("COMBO", `Model ${modelStr} succeeded`);
+          if (peek.hasContent && result.headers?.get("content-type")?.toLowerCase().includes(SSE_CONTENT_TYPE)) {
+            log.info("COMBO", `Model ${modelStr} stream selected`);
+          } else if (peek.hasContent) log.info("COMBO", `Model ${modelStr} succeeded`);
           else log.warn("COMBO", `Model ${modelStr} returned a terminal empty stream`);
           const response = new Response(peek.body, {
             status: result.status,

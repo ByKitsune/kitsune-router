@@ -793,7 +793,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
  * @param {object} currentConnection - credentials object (has _connection) or raw connection
  * @param {string|null} model - model that succeeded
  */
-export async function clearAccountError(connectionId, currentConnection, model = null, entitlementContext = null) {
+export async function clearAccountError(connectionId, currentConnection, model = null, entitlementContext = null, { preserveNewerHealth = false } = {}) {
   if (!connectionId || connectionId === "noauth" || connectionId.startsWith(NO_AUTH_PROXY_PREFIX)) return;
   let entitlementFence;
   // Only a success from this same Codex account/import revision proves the
@@ -847,11 +847,24 @@ export async function clearAccountError(connectionId, currentConnection, model =
   }
 
   try {
+    if (preserveNewerHealth) {
+      // A long-running stream may finish after a different request or an
+      // operator adds a newer cooldown. Compare the entire observed lock set
+      // and health fields inside the write transaction before resetting them.
+      const fields = ["provider", "isActive", "testStatus", "lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "backoffLevel"];
+      const updated = await updateProviderConnection(connectionId, clearObj, {
+        expected: entitlementFence,
+        expectedValues: Object.fromEntries(fields.map(key => [key, conn[key]])),
+        expectedModelLocks: Object.fromEntries(allLockKeys.map(key => [key, conn[key]])),
+      });
+      return Boolean(updated);
+    }
     await updateProviderConnection(connectionId, clearObj, entitlementContext ? { expected: entitlementFence } : undefined);
   } catch (error) {
     // The transaction fence also covers an import/re-auth committed after the
     // row read above. A stale accounting callback must not fail a valid answer.
-    if (!entitlementContext || error?.code !== "STALE_CONNECTION_WRITE") throw error;
+    if ((!entitlementContext && !preserveNewerHealth) || error?.code !== "STALE_CONNECTION_WRITE") throw error;
+    if (preserveNewerHealth) return false;
   }
 }
 

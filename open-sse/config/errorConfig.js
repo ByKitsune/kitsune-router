@@ -47,7 +47,7 @@ export const REQUEST_SAFETY_ERROR_MESSAGES = {
   provider_project_required: "The selected connection is missing a required project binding. Reconnect the account or complete project setup before retrying.",
 };
 export const REQUEST_SAFETY_ERROR_CODES = new Set(Object.keys(REQUEST_SAFETY_ERROR_MESSAGES));
-export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", ...REQUEST_SAFETY_ERROR_CODES]);
+export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices", ...REQUEST_SAFETY_ERROR_CODES]);
 export const NONFINAL_CHAT_FINISH_REASONS = new Set([null, undefined, "in_progress", "incomplete"]);
 
 // Exponential backoff config for rate limits

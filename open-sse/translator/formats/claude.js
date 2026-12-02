@@ -575,6 +575,10 @@ export function hoistToolResultImages(body) {
   return touched ? { ...body, messages } : body;
 }
 
+export function clampClaudeOutputTokens(body, ceiling) {
+  if (Number.isSafeInteger(ceiling) && ceiling > 0 && body.max_tokens > ceiling) body.max_tokens = ceiling;
+}
+
 // Prepare request for Claude format endpoints
 // - Cleanup cache_control
 // - Filter empty messages
@@ -593,10 +597,7 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
   // declare a higher maxOutput (e.g. Opus 4.8 / Sonnet 4.6 = 128000) are allowed
   // up to it, so max-effort thinking gets full budget; others fall back to the
   // conservative 64000 default.
-  if (body.max_tokens) {
-    const ceiling = modelCaps.maxOutput || DEFAULT_MAX_TOKENS;
-    if (body.max_tokens > ceiling) body.max_tokens = ceiling;
-  }
+  clampClaudeOutputTokens(body, modelCaps.maxOutput || DEFAULT_MAX_TOKENS);
   if (provider === "claude" || modelCaps.thinkingFormat === "claude-budget" || modelCaps.thinkingFormat === "claude-adaptive") {
     reconcileClaudeThinkingBudget(body, supportsClaudeManualInterleaving(body, body.model));
   }

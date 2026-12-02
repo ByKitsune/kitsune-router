@@ -2,7 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport } from "../services/pro
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
@@ -335,6 +335,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (passthrough) {
     log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
+    if (targetFormat === FORMATS.CLAUDE) clampClaudeOutputTokens(translatedBody, capabilities.maxOutput);
     const thinkingContext = getThinkingContext(body);
     if (thinkingContext) setThinkingContext(translatedBody, thinkingContext);
     // Gateway suffixes and injected defaults need native wire fields even when

@@ -7,6 +7,7 @@ import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 import { createResponsesApiTransformStream } from "../../open-sse/transformer/responsesTransformer.js";
 import { convertResponsesStreamToJson } from "../../open-sse/transformer/streamToJsonConverter.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../../open-sse/config/runtimeConfig.js";
 const encoder = new TextEncoder();
 const frame = value => `data: ${JSON.stringify(value)}\r\n\r\n`;
 const usage = { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 };
@@ -34,6 +35,32 @@ describe("actual streaming request path", () => {
   });
   it("retains compatibility with genuine SSE mislabeled application/json", async () => {
     const result = await handleStreamingResponse(context(upstream(frame(chunk("answer", "stop")) + "data: [DONE]\n\n", "application/json", true))); expect(result.success).toBe(true); expect(await result.response.text()).toContain("answer");
+  });
+  it.each(["disconnect", "deadline"])("settles JSON stream inspection on %s without waiting for upstream cancellation", async (stop) => {
+    if (stop === "deadline") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const cancelAcknowledged = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const cancel = vi.fn(() => cancelAcknowledged.promise);
+    const body = new ReadableStream({ pull() { started.resolve(); }, cancel }, { highWaterMark: 0 });
+    const ctx = context(new Response(body, { headers: { "content-type": "application/json" } }));
+    let result;
+    const pending = handleStreamingResponse(ctx).then(value => { result = value; });
+    try {
+      await started.promise;
+      if (stop === "disconnect") {
+        ctx.streamController.handleDisconnect("caller left");
+        await vi.waitFor(() => expect(result?.status).toBe(499));
+      } else {
+        await vi.advanceTimersByTimeAsync(STREAM_FIRST_CHUNK_TIMEOUT_MS);
+        expect(result?.status).toBe(502);
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(body.locked).toBe(false);
+    } finally {
+      cancelAcknowledged.resolve();
+      await pending;
+      vi.useRealTimers();
+    }
   });
   it("rejects HTML without buffering or leaking its payload", async () => {
     const cancel = vi.fn(); let reads = 0; const input = new ReadableStream({ pull(controller) { reads++; controller.enqueue(encoder.encode("private upstream diagnostics")); }, cancel }, { highWaterMark: 0 });

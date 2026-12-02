@@ -1,6 +1,6 @@
 import { FORMATS } from "./formats.js";
 import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
-import { prepareClaudeRequest, ensureTrailingUserTurn } from "./formats/claude.js";
+import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn } from "./formats/claude.js";
 import { cloakClaudeTools, decloakStreamChunk } from "../utils/claudeCloaking.js";
 import { compressToolNames, decloakOpenAIChunk } from "../utils/toolCompressor.js";
 import { filterToOpenAIFormat } from "./formats/openai.js";
@@ -237,6 +237,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Kiro's GenerateAssistantResponse request does not accept the generic top-level
   // `thinking` field; its translators map thinking intent to KAS-compatible
   // systemPrompt/additionalModelRequestFields instead.
+  if (targetFormat === FORMATS.CLAUDE) clampClaudeOutputTokens(result, capabilities?.maxOutput);
   const kiroThinkingMappedByTranslator = targetFormat === FORMATS.KIRO;
   if (sourceThinkingContext) setThinkingContext(result, sourceThinkingContext);
   if (gatewayReasoning) {

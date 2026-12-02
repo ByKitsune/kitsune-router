@@ -10,7 +10,7 @@ import { sanitizeProviderResponse } from "@/shared/utils/sanitizeProviderRespons
 // are replaced; upstream responses come from the local fixture server.
 const fixture = vi.hoisted(() => ({
   origin: "", nativeFetch: null, requests: [], usageReads: [], usageAccounts: [], denied: new Set(), exhausted: new Set(),
-  quotaLimited: new Set(), recoveryUsage: null, hold: null, holdUsage: null,
+  quotaLimited: new Set(), recoveryUsage: null, hold: null, holdUsage: null, stream: null,
 }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {},
@@ -141,6 +141,7 @@ beforeEach(async () => {
   fixture.recoveryUsage = null;
   fixture.hold = null;
   fixture.holdUsage = null;
+  fixture.stream = null;
   server = createServer((request, response) => {
     const serve = async () => {
       const token = String(request.headers.authorization || "").replace(/^Bearer /, "");
@@ -166,6 +167,16 @@ beforeEach(async () => {
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
       fixture.requests.push({ token, account: request.headers["chatgpt-account-id"], model: body.model });
+      if (fixture.stream?.token === token) {
+        const frame = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+        const completion = answer(body.model);
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(frame("response.created", { response: { ...completion, status: "in_progress", output: [], usage: null } }));
+        response.write(frame("response.output_text.delta", { item_id: "msg_fixture", output_index: 0, content_index: 0, delta: "partial" }));
+        await fixture.stream.wait;
+        response.end(frame("response.completed", { response: completion }));
+        return;
+      }
       let status = fixture.denied.has(token) && body.model === ASTRA ? 400 : 200;
       if (fixture.quotaLimited.has(token)) status = 429;
       if (fixture.hold?.token === token) {
@@ -423,6 +434,54 @@ describe("Codex entitlement hints across real import and re-authentication", () 
       accessToken: A_NEW, [lockKey]: futureLock, testStatus: "unavailable", lastError: "replacement synthetic quota", errorCode: 429,
     });
     expectNoAccountWrites();
+  });
+
+  it.each([null, ASTRA, LUNA])("conditionally resets observed health after a genuine stream completes (newer lock: %s)", async newerModel => {
+    fixture.denied.clear();
+    const oldKey = `modelLock_${ASTRA}`;
+    const expired = new Date(Date.now() - 60_000).toISOString();
+    await db.updateProviderConnection("account-a", { [oldKey]: expired, testStatus: "unavailable", lastError: "expired synthetic quota", errorCode: 429 });
+    const { promise: wait, resolve: release } = Promise.withResolvers();
+    fixture.stream = { token: A_OLD, wait };
+    releases.push(release);
+    const clear = vi.spyOn(auth, "clearAccountError");
+    const response = await handleChat(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: `codex/${ASTRA}`, stream: true, input: "Synthetic stream lifecycle" }),
+    }));
+    expect(response.status).toBe(200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let wire = "";
+    try {
+      while (!wire.includes("partial")) {
+        const next = await reader.read();
+        expect(next.done).toBe(false);
+        wire += decoder.decode(next.value);
+      }
+      expect(clear).not.toHaveBeenCalled();
+      const nextKey = `modelLock_${newerModel}`;
+      const future = new Date(Date.now() + 3600_000).toISOString();
+      if (newerModel) await db.updateProviderConnection("account-a", { [nextKey]: future });
+      resetRecordedTraffic();
+      release();
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        wire += decoder.decode(next.value);
+      }
+      expect(wire).toContain("response.completed");
+      await vi.waitFor(() => expect(clear).toHaveBeenCalledOnce());
+      expect(await clear.mock.results[0].value).toBe(!newerModel);
+      const row = await db.getProviderConnectionById("account-a");
+      if (newerModel) {
+        expect(row).toMatchObject({ [nextKey]: future, testStatus: "unavailable", lastError: "expired synthetic quota", errorCode: 429 });
+        expectNoAccountWrites();
+      } else expect(row).toMatchObject({ [oldKey]: null, testStatus: "active", lastError: null });
+    } finally {
+      release();
+      await reader.cancel().catch(() => {});
+    }
   });
 
   it("keeps cancellation terminal without learning a denied hint from the abandoned request", async () => {
