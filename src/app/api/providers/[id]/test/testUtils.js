@@ -4,6 +4,7 @@ import { testProxyUrl } from "@/lib/network/proxyTest";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { getDefaultModel, getProviderModels } from "open-sse/config/providerModels.js";
 import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
 import {
@@ -494,12 +495,15 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
 
 export async function testApiKeyConnection(connection, effectiveProxy = null) {
   if (isOpenAICompatibleProvider(connection.provider)) {
-    const modelsBase = connection.providerSpecificData?.baseUrl;
-    if (!modelsBase) return { valid: false, error: "Missing base URL" };
+    const modelsBase = normalizeProviderNodeBaseUrl(connection.providerSpecificData?.baseUrl);
+    if (!modelsBase) return { valid: false, error: PROVIDER_NODE_URL_ERROR };
     try {
-      const res = await fetchWithConnectionProxy(`${modelsBase.replace(/\/$/, "")}/models`, {
+      const res = await fetchWithConnectionProxy(`${modelsBase}/models`, {
         headers: { "Authorization": `Bearer ${connection.apiKey}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
       }, effectiveProxy);
+      await res.body?.cancel();
       return { valid: res.ok, error: res.ok ? null : "Invalid API key or base URL" };
     } catch (err) {
       return { valid: false, error: err.message };
@@ -507,15 +511,15 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
   }
 
   if (isAnthropicCompatibleProvider(connection.provider)) {
-    let modelsBase = connection.providerSpecificData?.baseUrl;
-    if (!modelsBase) return { valid: false, error: "Missing base URL" };
+    const modelsBase = normalizeProviderNodeBaseUrl(connection.providerSpecificData?.baseUrl, "/messages");
+    if (!modelsBase) return { valid: false, error: PROVIDER_NODE_URL_ERROR };
     try {
-      modelsBase = modelsBase.replace(/\/$/, "");
-      if (modelsBase.endsWith("/messages")) modelsBase = modelsBase.slice(0, -9);
-      const messagesUrl = `${modelsBase}/v1/messages`;
+      const messagesUrl = `${modelsBase.endsWith("/v1") ? modelsBase : `${modelsBase}/v1`}/messages`;
       const model = connection.defaultModel || getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id;
       const res = await fetchWithConnectionProxy(messagesUrl, {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
         headers: {
           "x-api-key": connection.apiKey,
           "anthropic-version": "2023-06-01",
@@ -528,6 +532,7 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
           messages: [{ role: "user", content: "test" }],
         }),
       }, effectiveProxy);
+      await res.body?.cancel();
       // 400/529 still confirms key accepted; only 401/403 = bad key
       const valid = res.status !== 401 && res.status !== 403;
       return { valid, error: valid ? null : "Invalid API key or base URL" };

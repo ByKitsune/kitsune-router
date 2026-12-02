@@ -2,19 +2,10 @@ import { NextResponse } from "next/server";
 import { assertPublicUrl, assertNotCloudMetadata, fetchPublic, fetchTrustedLocal } from "@/shared/utils/ssrfGuard.js";
 import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
 import { isLocalRequest } from "@/dashboardGuard";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 
 const TIMEOUT_MS = 10000;
 const MAX_EMBEDDING_RESPONSE_BYTES = 1024 * 1024;
-
-// Validate URL format
-const isValidUrl = (url) => {
-  try {
-    new URL(url);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 // Parse error details for user-friendly messages
 const getErrorMessage = (error) => {
@@ -50,15 +41,16 @@ export async function POST(request) {
   let timer;
   try {
     const body = await request.json();
-    const { baseUrl, apiKey, type, modelId } = body;
+    const { baseUrl: rawBaseUrl, apiKey, type, modelId } = body;
 
-    if (typeof baseUrl !== "string" || !baseUrl || typeof apiKey !== "string" || !apiKey) {
+    if (typeof rawBaseUrl !== "string" || !rawBaseUrl || typeof apiKey !== "string" || !apiKey) {
       return NextResponse.json({ error: "Base URL and API key required" }, { status: 400 });
     }
 
-    // Validate URL format
-    if (!isValidUrl(baseUrl)) {
-      return NextResponse.json({ error: "Invalid URL format" }, { status: 400 });
+    const suffix = type === "anthropic-compatible" ? "/messages" : type === "custom-embedding" ? "/embeddings" : "";
+    const baseUrl = normalizeProviderNodeBaseUrl(rawBaseUrl, suffix);
+    if (!baseUrl) {
+      return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
     }
 
     // SSRF guard: remote callers are restricted to public URLs.
@@ -86,11 +78,10 @@ export async function POST(request) {
 
     // Custom Embedding Validation - test POST /embeddings directly
     if (type === "custom-embedding") {
-      const normalizedBase = baseUrl.trim().replace(/\/$/, "");
       if (!modelId?.trim()) {
         return NextResponse.json({ valid: false, error: "Model ID required for embedding validation" });
       }
-      const embedRes = await fetchNode(`${normalizedBase}/embeddings`, {
+      const embedRes = await fetchNode(`${baseUrl}/embeddings`, {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${apiKey}`,
@@ -117,12 +108,7 @@ export async function POST(request) {
 
     // Anthropic Compatible Validation
     if (type === "anthropic-compatible") {
-      let normalizedBase = baseUrl.trim().replace(/\/$/, "");
-      if (normalizedBase.endsWith("/messages")) {
-        normalizedBase = normalizedBase.slice(0, -9);
-      }
-
-      const modelsUrl = `${normalizedBase}/models`;
+      const modelsUrl = `${baseUrl}/models`;
       const res = await fetchNode(modelsUrl, {
         method: "GET",
         headers: {
@@ -142,7 +128,7 @@ export async function POST(request) {
 
       // Fallback: try chat/completions if modelId provided
       if (modelId) {
-        const chatRes = await fetchNode(`${normalizedBase}/chat/completions`, {
+        const chatRes = await fetchNode(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
             "Authorization": `Bearer ${apiKey}`,
@@ -171,7 +157,7 @@ export async function POST(request) {
     }
 
     // OpenAI Compatible Validation (Default)
-    const modelsUrl = `${baseUrl.replace(/\/$/, "")}/models`;
+    const modelsUrl = `${baseUrl}/models`;
     const res = await fetchNode(modelsUrl, {
       headers: { "Authorization": `Bearer ${apiKey}` },
     });
@@ -186,7 +172,7 @@ export async function POST(request) {
 
     // Fallback: try chat/completions if modelId provided
     if (modelId) {
-      const chatRes = await fetchNode(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+      const chatRes = await fetchNode(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${apiKey}`,

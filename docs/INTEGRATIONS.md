@@ -80,6 +80,8 @@ claude --model my-route
 
 Use a route you have configured and verified for Messages. Shell variables affect that process; do not globally overwrite a working provider setup without review. The dashboard writes Claude settings under `env` in `~/.claude/settings.json`, not top-level `baseUrl`/`defaultModel` properties. Claude Desktop is a separate product; an arbitrary `~/.claude/config.json` is not a supported universal desktop routing recipe.
 
+For a route using a first-party Anthropic API key, a Messages client can send `anthropic-version: 2026-10-21` to opt into the current public API contract. Requests without that header use `2023-06-01`. The newer contract rejects `temperature`, `top_p`, and `top_k` on all models and adds content restrictions. Claude OAuth and compatible routes use their configured API versions. [Anthropic migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21)
+
 ## OpenCode
 
 For OpenCode V2, add the provider to your existing `opencode.jsonc`, preserving

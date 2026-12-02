@@ -17,6 +17,8 @@ import { resolveQoderModels } from "open-sse/services/qoderModels.js";
 import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveGoogleOAuthModels } from "open-sse/services/googleOAuthModels.js";
 import { resolveCodexModels } from "open-sse/services/codexModels.js";
@@ -27,6 +29,9 @@ import {
   COPILOT_USER_AGENT,
   COPILOT_API_VERSION,
 } from "open-sse/config/clientVersions.js";
+
+const MAX_COMPATIBLE_CATALOG_BYTES = 8 * 1024 * 1024;
+const COMPATIBLE_CATALOG_TIMEOUT_MS = 10000;
 
 const parseOpenAIStyleModels = (data) => {
   if (Array.isArray(data)) return data;
@@ -440,74 +445,35 @@ export async function GET(request, { params }) {
     const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
     request.signal?.throwIfAborted();
 
-    if (isOpenAICompatibleProvider(connection.provider)) {
-      const baseUrl = connection.providerSpecificData?.baseUrl;
+    const anthropicCompatible = isAnthropicCompatibleProvider(connection.provider);
+    if (anthropicCompatible || isOpenAICompatibleProvider(connection.provider)) {
+      const baseUrl = normalizeProviderNodeBaseUrl(connection.providerSpecificData?.baseUrl, anthropicCompatible ? "/messages" : "");
       if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for OpenAI compatible provider" }, { status: 400 });
+        return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
       }
-      const url = `${baseUrl.replace(/\/$/, "")}/models`;
-      const response = await proxyAwareFetch(url, {
-        method: "GET",
+      const timeout = AbortSignal.timeout(COMPATIBLE_CATALOG_TIMEOUT_MS);
+      const response = await proxyAwareFetch(`${baseUrl}/models`, {
+        redirect: "error",
+        signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${connection.apiKey}`,
+          ...(anthropicCompatible ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" } : {}),
         },
       }, proxyOptions);
 
       if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
+        await response.body?.cancel();
         return NextResponse.json(
           { error: `Failed to fetch models: ${response.status}` },
           { status: response.status }
         );
       }
 
-      const data = await response.json();
-      const models = (data.data || data.models || []).map((m) => {
-        if (!m || typeof m !== "object") return { id: String(m), name: String(m) };
-        return { ...m, name: m.name || m.label || m.id };
-      });
-
-      return NextResponse.json({
-        provider: connection.provider,
-        connectionId: connection.id,
-        models
-      });
-    }
-
-    if (isAnthropicCompatibleProvider(connection.provider)) {
-      let baseUrl = connection.providerSpecificData?.baseUrl;
-      if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for Anthropic compatible provider" }, { status: 400 });
+      const data = await readJsonResponse(response, MAX_COMPATIBLE_CATALOG_BYTES).catch(() => null);
+      if (!data || typeof data !== "object") {
+        return NextResponse.json({ error: "Invalid compatible provider catalog response" }, { status: 502 });
       }
-
-      baseUrl = baseUrl.replace(/\/$/, "");
-      if (baseUrl.endsWith("/messages")) {
-        baseUrl = baseUrl.slice(0, -9);
-      }
-
-      const url = `${baseUrl}/models`;
-      const response = await proxyAwareFetch(url, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": connection.apiKey,
-          "anthropic-version": "2023-06-01",
-          "Authorization": `Bearer ${connection.apiKey}`
-        },
-      }, proxyOptions);
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status}` },
-          { status: response.status }
-        );
-      }
-
-      const data = await response.json();
       const models = (data.data || data.models || []).map((m) => {
         if (!m || typeof m !== "object") return { id: String(m), name: String(m) };
         return { ...m, name: m.name || m.label || m.id };

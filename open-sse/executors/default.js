@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
-import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, selectAnthropicBeta, parseRejectedAnthropicBetaFlags, parseAnthropicBetaFlags, requiredAnthropicBetaFlags } from "../providers/shared.js";
+import { ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_API_VERSIONS, selectAnthropicBeta, parseRejectedAnthropicBetaFlags, parseAnthropicBetaFlags, requiredAnthropicBetaFlags } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
@@ -193,16 +193,8 @@ export class DefaultExecutor extends BaseExecutor {
     if (rt?.baseUrl) {
       return rt.urlSuffix ? `${rt.baseUrl}${rt.urlSuffix}` : rt.baseUrl;
     }
-    if (this.provider?.startsWith?.("openai-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || OPENAI_COMPAT_BASE;
-      const normalized = baseUrl.replace(/\/$/, "");
-      const path = resolveOpenAICompatibleApiType(this.provider, credentials) === "responses" ? "/responses" : "/chat/completions";
-      return `${normalized}${path}`;
-    }
-    if (this.provider?.startsWith?.("anthropic-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || ANTHROPIC_COMPAT_BASE;
-      const normalized = baseUrl.replace(/\/$/, "");
-      return `${normalized}/messages`;
+    if (this.provider?.startsWith?.("openai-compatible-") || this.provider?.startsWith?.("anthropic-compatible-")) {
+      return super.buildUrl(model, stream, urlIndex, credentials);
     }
     // urlSuffix (e.g. ?beta=true) declared per-provider in registry
     if (this.config.urlSuffix) {
@@ -245,11 +237,22 @@ export class DefaultExecutor extends BaseExecutor {
     for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
     applyAuth(headers, desc, credentials);
 
-    let isOfficialAnthropic = false;
+    let endpoint;
     try {
-      const endpoint = url || this.buildUrl(model, stream, 0, credentials);
-      isOfficialAnthropic = new URL(endpoint).hostname === "api.anthropic.com";
+      endpoint = new URL(url || this.buildUrl(model, stream, 0, credentials));
     } catch { /* No valid endpoint: do not forward client identity. */ }
+    const isOfficialAnthropic = endpoint?.hostname === "api.anthropic.com";
+    if (this.provider === "anthropic" && credentials.apiKey && endpoint?.origin === "https://api.anthropic.com" && endpoint.pathname === "/v1/messages") {
+      const version = this.readClientHeader(credentials, "anthropic-version");
+      if (version != null) {
+        if (!ANTHROPIC_MESSAGES_API_VERSIONS.includes(version)) {
+          throw Object.assign(new Error(`The requested API version must be ${ANTHROPIC_MESSAGES_API_VERSIONS.join(" or ")}.`),
+            { code: "unsupported_parameter", param: "anthropic-version" });
+        }
+        delete headers["Anthropic-Version"];
+        headers["anthropic-version"] = version;
+      }
+    }
     if ((this.provider === "claude" || this.provider === "anthropic") && isOfficialAnthropic) {
       const blocked = rejectedBetaFlags(credentials);
       // Native API keys retain their API feature defaults, without acquiring the

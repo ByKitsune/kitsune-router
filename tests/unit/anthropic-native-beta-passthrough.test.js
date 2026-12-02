@@ -1,9 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("@/lib/usageDb.js", () => ({
+  trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {},
+  enqueueRequestUsage: async entry => ({ accepted: true, eventId: entry.eventId }),
+}));
+vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
+import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
@@ -68,5 +74,51 @@ describe("native Anthropic API-key body/header capability pairing", () => {
     expect(result.response.status).toBe(400);
     expect(await result.response.json()).toEqual(payload);
     expect(new Headers(proxyAwareFetch.mock.calls[0][1].headers).get("anthropic-beta").split(",")).toContain(beta);
+  });
+});
+
+describe("first-party Anthropic Messages API version selection", () => {
+  const dispatch = (provider, version, credentials) => {
+    const body = { model, max_tokens: 64, messages: [{ role: "user", content: "Reply briefly." }] };
+    return handleChatCore({
+      modelInfo: { provider, model }, body, credentials, sourceFormatOverride: FORMATS.CLAUDE,
+      clientRawRequest: { endpoint: "/v1/messages", headers: version == null ? {} : { "AnThRoPiC-VeRsIoN": version } },
+      log: { debug() {}, info() {}, warn() {} },
+    });
+  };
+
+  it.each([[null, "2023-06-01"], ["2023-06-01", "2023-06-01"], ["2026-10-21", "2026-10-21"]])(
+    "uses %s only on the selected first-party API-key request", async (requested, expected) => {
+      expect((await dispatch("anthropic", requested, { apiKey: "first-party-fixture" })).success).toBe(true);
+      expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+      const [url, options] = proxyAwareFetch.mock.calls[0];
+      expect(url).toBe("https://api.anthropic.com/v1/messages");
+      const headers = new Headers(options.headers);
+      expect(headers.get("anthropic-version")).toBe(expected);
+      expect(headers.get("x-api-key")).toBe("first-party-fixture");
+      expect(headers.has("authorization")).toBe(false);
+    },
+  );
+
+  it.each(["2026-10-22", "2026-10-21, 2023-06-01"])("rejects unsupported version %j before the upstream call", async version => {
+    const result = await dispatch("anthropic", version, { apiKey: "first-party-fixture" });
+    expect(result.response.status).toBe(400);
+    expect((await result.response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "anthropic-version" });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it("retains the deployed OAuth contract even when the caller asks for the new API-key version", async () => {
+    expect((await dispatch("claude", "2026-10-21", { accessToken: "oauth-fixture" })).success).toBe(true);
+    const headers = new Headers(proxyAwareFetch.mock.calls[0][1].headers);
+    expect(headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(headers.get("authorization")).toBe("Bearer oauth-fixture");
+    expect(headers.has("x-api-key")).toBe(false);
+  });
+
+  it("does not forward the requested version to a custom Anthropic-compatible endpoint", () => {
+    const headers = new Headers(new DefaultExecutor("anthropic-compatible-fixture").buildHeaders({
+      apiKey: "compatible-fixture", rawHeaders: { "anthropic-version": "2026-10-21" },
+    }, false, "https://compatible.invalid/v1/messages"));
+    expect(headers.get("anthropic-version")).toBe("2023-06-01");
   });
 });
