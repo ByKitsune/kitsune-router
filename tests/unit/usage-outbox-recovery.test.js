@@ -95,6 +95,44 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");
   });
 
+  it("reports each committed attempt with its own identity and measured details in both recent views", async () => {
+    await usage.getActiveRequests();
+    const first = request({
+      eventId: "recent-first", apiKey: "synthetic-not-for-export", endpoint: "/v1/responses",
+      latency: { ttft: 18.4, total: 230.7 },
+    });
+    const { id: firstId } = await usage.saveRequestUsage(first);
+    const { id: secondId } = await usage.saveRequestUsage(request({ ...first, eventId: "recent-second", latency: { ttft: 21, total: 280 } }));
+    await usage.saveRequestUsage(first);
+    const { id: thirdId } = await usage.saveRequestUsage(request({
+      eventId: "recent-unmeasured", status: "error", tokens: { usage_invalid: true },
+    }));
+
+    const stats = await usage.getUsageStats("all");
+    const active = await usage.getActiveRequests();
+    expect(active.recentRequests).toEqual(stats.recentRequests);
+    expect(stats.recentRequests).toMatchObject([
+      { id: thirdId, status: "error", promptTokens: 0, completionTokens: 0, cost: null, ttftMs: null, totalMs: null },
+      { id: secondId, endpoint: "/v1/responses", promptTokens: 1000, completionTokens: 500, cachedTokens: 100, ttftMs: 21, totalMs: 280 },
+      { id: firstId, endpoint: "/v1/responses", promptTokens: 1000, completionTokens: 500, cachedTokens: 100, ttftMs: 18, totalMs: 231 },
+    ]);
+    expect(JSON.stringify(stats.recentRequests)).not.toContain(first.apiKey);
+  });
+
+  it("limits the live view to 20 attempts and reads legacy rows with no token JSON", async () => {
+    await usage.getActiveRequests();
+    let lastId;
+    for (let i = 0; i < 21; i++) {
+      const result = adapter.run("INSERT INTO usageHistory(timestamp, provider, model, promptTokens, completionTokens) VALUES(?, ?, ?, ?, ?)",
+        [new Date().toISOString(), provider, model, i, 1]);
+      lastId = Number(result.lastInsertRowid);
+    }
+    const { recentRequests } = await usage.getActiveRequests();
+    expect(recentRequests).toHaveLength(20);
+    expect(recentRequests[0]).toMatchObject({ id: lastId, promptTokens: 20, completionTokens: 1 });
+    expect(recentRequests.at(-1).id).toBe(lastId - 19);
+  });
+
   it("rolls history/daily/lifetime back together and retries without premature JS markers or repricing", async () => {
     const entry = request();
     const run = adapter.run.bind(adapter);
@@ -145,8 +183,10 @@ describe("durable usage acceptance and exactly-once projection", () => {
     adapter = await (await import("@/lib/db/driver.js")).getAdapter();
     await usage.flushUsageQueue();
     expect(await usage.getUsageHistory()).toHaveLength(1);
+    expect((await usage.getActiveRequests()).recentRequests).toHaveLength(1);
     const projected = await crashAfterAccept({ project: true });
     expect(await usage.getUsageHistory()).toHaveLength(2);
+    expect((await usage.getActiveRequests()).recentRequests).toHaveLength(2);
     await usage.saveRequestUsage(projected);
     expect(await usage.getUsageHistory()).toHaveLength(2);
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");

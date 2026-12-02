@@ -41,13 +41,12 @@ function accountUsageKey(connectionId, model, provider) {
 }
 
 const PENDING_TIMEOUT_MS = 60 * 1000;
-const RING_CAP = 50;
+const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 const USAGE_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
 const COMPONENT_COST_FIELDS = ["inputCost", "cachedCost", "outputCost"];
 const PRICING_RECOVERY_BATCH_SIZE = 128;
-const PRICING_RECOVERY_SCOPE = "usagePricingRecovery";
 const acceptedQuoteTimestamp = Symbol.for("kitsunerouter.usage.acceptedQuoteTimestamp");
 const pricingRecoveries = globalThis[Symbol.for("kitsunerouter.db.pricingRecoveries")] ||= new WeakMap();
 
@@ -63,7 +62,6 @@ if (!global._statsEmitter) {
   hardenEmitter(global._statsEmitter, { name: "statsEmitter", cap: 50, warnAt: 40 });
 }
 if (!global._pendingTimers) global._pendingTimers = {};
-if (!global._recentRing) global._recentRing = { items: [], initialized: false };
 if (!global._connectionMapCache) global._connectionMapCache = { map: {}, ts: 0 };
 if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update: null };
 // Only terminal HTTP failure counts, never request payloads or identities. At
@@ -77,7 +75,6 @@ if (!pendingRequests[pendingBucketKey]) Object.defineProperty(pendingRequests, p
 const pendingBuckets = pendingRequests[pendingBucketKey];
 const lastErrorProvider = global._lastErrorProvider;
 const pendingTimers = global._pendingTimers;
-const recentRing = global._recentRing;
 const connCache = global._connectionMapCache;
 const statsEmitTimers = global._statsEmitTimers;
 const requestFailureCounts = global._requestFailureCounts;
@@ -179,13 +176,6 @@ function aggregateEntryToDay(day, entry) {
   addToCounter(day.byEndpoint, epKey, { ...vals, meta: { endpoint, rawModel: entry.model, provider: entry.provider } });
 }
 
-function pushToRing(entry) {
-  recentRing.items.push(entry);
-  if (recentRing.items.length > RING_CAP) {
-    recentRing.items = recentRing.items.slice(-RING_CAP);
-  }
-}
-
 export function invalidateUsageConnectionCache() {
   connCache.map = {};
   connCache.ts = 0;
@@ -210,21 +200,24 @@ async function getConnectionMapCached() {
   return connCache.map;
 }
 
-async function ensureRingInitialized() {
-  try {
-    const db = await getAdapter();
-    const revision = readScopeRevision(db, [PRICING_RECOVERY_SCOPE]);
-    if (recentRing.initialized && recentRing.revision === revision) return;
-    const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ORDER BY id DESC LIMIT ?`, [RING_CAP]);
-    recentRing.items = rows.reverse().map((r) => ({
-      timestamp: r.timestamp, provider: r.provider, model: r.model, connectionId: r.connectionId,
-      apiKey: r.apiKey, endpoint: r.endpoint, cost: r.cost, status: r.status,
-      tokens: parseJson(r.tokens, {}),
-      ...readCostComponents(r.meta),
-    }));
-    recentRing.initialized = true;
-    recentRing.revision = revision;
-  } catch {}
+function readRecentUsage(db) {
+  // The outbox commits each attempt once. The row identity distinguishes equal
+  // requests, including rows committed by another process or recovered at startup.
+  const rows = db.all(`SELECT id, timestamp, provider, model, endpoint, status, promptTokens, completionTokens,
+      cost, tokens, meta, ttftMs, totalMs FROM usageHistory ORDER BY id DESC LIMIT ?`,
+    [RECENT_USAGE_LIMIT]);
+  return rows.map(row => {
+    const tokens = parseJson(row.tokens, {}) || {};
+    return {
+      id: Number(row.id), timestamp: row.timestamp, model: row.model, provider: row.provider || "",
+      endpoint: row.endpoint, status: row.status || "ok",
+      promptTokens: tokens.prompt_tokens ?? tokens.input_tokens ?? row.promptTokens ?? 0,
+      completionTokens: tokens.completion_tokens ?? tokens.output_tokens ?? row.completionTokens ?? 0,
+      cachedTokens: tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? tokens.prompt_cache_hit_tokens ?? 0,
+      ttftMs: row.ttftMs, totalMs: row.totalMs,
+      cost: row.cost, ...readCostComponents(row.meta),
+    };
+  });
 }
 
 async function calculateCost(provider, model, tokens, timestamp) {
@@ -336,39 +329,13 @@ export async function getActiveRequests() {
     }
   }
 
-  await ensureRingInitialized();
-  const seen = new Set();
-  const recentRequests = [...recentRing.items]
-    .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-    .map((e) => {
-      const t = e.tokens || {};
-      return {
-        timestamp: e.timestamp, model: e.model, provider: e.provider || "",
-        promptTokens: t.prompt_tokens ?? t.input_tokens ?? 0,
-        completionTokens: t.completion_tokens ?? t.output_tokens ?? 0,
-        status: e.status || "ok",
-        cost: e.cost, inputCost: e.inputCost, cachedCost: e.cachedCost, outputCost: e.outputCost,
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
-
+  const recentRequests = readRecentUsage(await getAdapter());
   const errorProvider = (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "";
   return { activeRequests, recentRequests, errorProvider };
 }
 
 export function initializeUsagePersistence(db) {
-  return initializeOutbox(db, projectUsageEvent, entry => {
-    pushToRing({ ...entry, apiKey: null });
-    scheduleStatsEvent("update", 250);
-  });
+  return initializeOutbox(db, projectUsageEvent, () => scheduleStatsEvent("update", 250));
 }
 
 function projectUsageEvent(db, entry) {
@@ -377,7 +344,7 @@ function projectUsageEvent(db, entry) {
   const canonical = canonicalUsageTimestamp(entry.timestamp);
   const timestamp = canonical ?? entry.timestamp ?? "";
   const sourceTimestamp = entry.sourceTimestamp ?? (canonical !== null && canonical !== entry.timestamp ? entry.timestamp : null);
-  const result = db.run(
+  db.run(
     `INSERT INTO usageHistory(eventId, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, ttftMs, totalMs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [entry.eventId, timestamp, sourceTimestamp, entry.provider, entry.model, entry.connectionId, entry.apiKey, entry.endpoint,
       tokens.prompt_tokens ?? tokens.input_tokens ?? 0, tokens.completion_tokens ?? tokens.output_tokens ?? 0,
@@ -396,7 +363,7 @@ function projectUsageEvent(db, entry) {
     db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
   }
   db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`);
-  return { ...entry, timestamp, _persistedUsageId: Number(result.lastInsertRowid) };
+  return true;
 }
 
 function agreesWithRecordedCosts(recorded, next) {
@@ -512,7 +479,6 @@ async function recoverUsagePricing(db, signal) {
           FROM usageHistory WHERE id > ? AND id <= ? AND cost IS NULL ORDER BY id LIMIT ?`,
         [afterId, maximum, PRICING_RECOVERY_BATCH_SIZE]);
         const changes = rows.filter(row => recoverUsageRow(db, row, resolveTariff, calculateCostBreakdown)).length;
-        if (changes) db.run("INSERT INTO _meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1", [`cacheRevision:${PRICING_RECOVERY_SCOPE}`]);
         return { checked: rows.length, recovered: changes, lastId: rows.at(-1)?.id };
       });
       checked += result.checked;
@@ -752,31 +718,6 @@ export async function getUsageStats(period = "all") {
   const apiKeyMap = {};
   for (const k of allApiKeys) apiKeyMap[k.key] = { name: k.name, id: k.id, createdAt: k.createdAt };
 
-  // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = db.all(`SELECT timestamp, provider, model, tokens, status, cost, meta FROM usageHistory ORDER BY id DESC LIMIT 100`);
-  const seen = new Set();
-  const recentRequests = recentRows
-    .map((r) => {
-      const t = parseJson(r.tokens, {}) || {};
-      return {
-        timestamp: r.timestamp, model: r.model, provider: r.provider || "",
-        promptTokens: t.prompt_tokens ?? t.input_tokens ?? 0,
-        completionTokens: t.completion_tokens ?? t.output_tokens ?? 0,
-        cachedTokens: t.cached_tokens ?? t.cache_read_input_tokens ?? t.prompt_cache_hit_tokens ?? 0,
-        status: r.status || "ok",
-        cost: r.cost, ...readCostComponents(r.meta),
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
-
   const stats = {
     totalRequests: 0,
     totalPromptTokens: 0, totalCompletionTokens: 0, totalCachedTokens: 0, totalCost: 0,
@@ -785,7 +726,7 @@ export async function getUsageStats(period = "all") {
     last10Minutes: [],
     pending: pendingRequests,
     activeRequests: [],
-    recentRequests,
+    recentRequests: readRecentUsage(db),
     errorProvider: (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
   };
 

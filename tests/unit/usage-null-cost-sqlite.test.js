@@ -130,7 +130,8 @@ describe("SQLite usage consumers preserve unknown cost", () => {
         quote: { timestamp: when, pricing: null, breakdown: { totalCost: null } },
         recoveredQuote: { timestamp: "2026-10-17T12:34:45.000Z", pricing: { provenance: { sha256: "a".repeat(64) } }, breakdown: { totalCost: 0.006 } },
       });
-      expect((await usage.getActiveRequests()).recentRequests.find(row => row.model === model).cost).toBe(0.006);
+      const { recentRequests } = await usage.getActiveRequests();
+      expect(recentRequests.filter(row => row.model === model).map(row => row.cost)).toEqual([null, 0.006, null]);
       const stats = await usage.getUsageStats("all");
       expect(stats.byModel[`${model} (${provider})`]).toMatchObject({ requests: 3, cost: null,
         costCoverage: { totalCost: { knownCost: 0.006, unknownRequests: 2 } } });
@@ -202,7 +203,7 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     expect(db.get("SELECT cost FROM usageHistory").cost).toBe(0.0075);
   });
 
-  it("persists an unpriced request as NULL and retains unused zero components after history and ring reload", async () => {
+  it("persists an unpriced request as NULL and retains unused zero components in recent usage", async () => {
     const entry = request();
     await usage.saveRequestUsage(entry);
 
@@ -212,12 +213,9 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     expect((await usage.getUsageHistory())[0])
       .toMatchObject({ cost: null, inputCost: null, cachedCost: 0, outputCost: null });
 
-    global._recentRing.items = [];
-    global._recentRing.initialized = false;
     const active = await usage.getActiveRequests();
     expect(active.recentRequests).toHaveLength(1);
     expect(active.recentRequests[0]).toMatchObject({ cost: null, inputCost: null, cachedCost: 0, outputCost: null });
-    expect(global._recentRing.items[0]).toMatchObject({ cost: null, inputCost: null, cachedCost: 0, outputCost: null });
   });
 
   it("keeps a known input subtotal when a used output tariff is unknown", async () => {
@@ -352,8 +350,10 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     entry.endpoint = "/v1/chat/completions";
     await usage.saveRequestUsage(entry);
     expect(entry.cost).toBeCloseTo(0.006, 12);
-    expect(global._recentRing.items).toHaveLength(1);
-    expect(global._recentRing.items[0].cost).toBeCloseTo(0.006, 12);
+    const { recentRequests } = await usage.getActiveRequests();
+    expect(recentRequests).toHaveLength(1);
+    expect(recentRequests[0]).toMatchObject({ endpoint: "/v1/chat/completions" });
+    expect(recentRequests[0].cost).toBeCloseTo(0.006, 12);
     expect((await usage.getUsageHistory())[0]).toMatchObject({ endpoint: "/v1/chat/completions" });
     expect((await usage.getUsageHistory())[0].cost).toBeCloseTo(0.006, 12);
     expect((await usage.getUsageStats("all")).totalRequests).toBe(1);
