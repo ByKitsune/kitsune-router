@@ -750,16 +750,21 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const recovery = resolveProviderId(provider) === "codex"
     ? await markRecoverableCodexQuota(connectionId, model, status, errorText, resetsAtMs, lockUpdate, entitlementContext) : {};
   if (!recovery) return { shouldFallback: true, cooldownMs: 0 };
+  const update = {
+    ...lockUpdate,
+    ...recovery.patch,
+    testStatus: needsReauth ? "needs_reauth" : "unavailable",
+    lastError: reason,
+    errorCode: status,
+    lastErrorAt: new Date().toISOString(),
+    backoffLevel: newBackoffLevel ?? backoffLevel
+  };
   try {
-    await updateProviderConnection(connectionId, {
-      ...lockUpdate,
-      ...recovery.patch,
-      testStatus: needsReauth ? "needs_reauth" : "unavailable",
-      lastError: reason,
-      errorCode: status,
-      lastErrorAt: new Date().toISOString(),
-      backoffLevel: newBackoffLevel ?? backoffLevel
-    }, recovery.expected ? { expected: recovery.expected, expectedValues: recovery.expectedValues } : undefined);
+    if (recovery.expected) {
+      await updateProviderConnection(connectionId, update, { expected: recovery.expected, expectedValues: recovery.expectedValues });
+    } else {
+      await updateProviderConnection(connectionId, update);
+    }
   } catch (error) {
     if (error.code !== "STALE_CONNECTION_WRITE" || !recovery.expected) throw error;
     return { shouldFallback: true, cooldownMs: 0 };
