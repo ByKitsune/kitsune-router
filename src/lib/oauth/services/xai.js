@@ -9,6 +9,8 @@ import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "open
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 import { CACHE_LIMITS, setBounded } from "open-sse/utils/boundedCache.js";
 import { createOAuthEndpointError } from "../endpointErrors.js";
+import { buildXaiAuthorizeUrl, readXaiTokenResponse, requestXaiDiscovery, validateXaiOAuthEndpoint } from "../xaiEndpoints.js";
+export { validateXaiOAuthEndpoint as validateOAuthEndpoint } from "../xaiEndpoints.js";
 
 /**
  * xAI (Grok) OAuth Service
@@ -26,29 +28,6 @@ import { createOAuthEndpointError } from "../endpointErrors.js";
 const BASE64_BLOCK_SIZE = 4;
 
 const discoveryByPolicy = new Map();
-
-export function validateOAuthEndpoint(rawUrl, field) {
-  const value = String(rawUrl || "").trim();
-  if (!value) throw new Error(`xai discovery ${field} is empty`);
-
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch (err) {
-    throw new Error(`xai discovery ${field} is invalid: ${err.message}`);
-  }
-
-  if (parsed.protocol !== "https:") {
-    throw new Error(`xai discovery ${field} must use https: ${value}`);
-  }
-
-  const host = parsed.hostname.toLowerCase().trim();
-  if (host !== "x.ai" && !host.endsWith(".x.ai")) {
-    throw new Error(`xai discovery ${field} host ${host} is not on x.ai`);
-  }
-
-  return value;
-}
 
 /**
  * Discover authorization + token endpoints. Cache and in-flight work are scoped
@@ -68,24 +47,16 @@ export async function discoverEndpoints(proxyOptions = null, signal = null) {
     sharedSignal.throwIfAborted();
     const requestSignal = AbortSignal.any([sharedSignal, AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS)]);
     try {
-      const res = await fetchRequest(XAI_CONFIG.discoveryUrl, {
-        headers: { Accept: "application/json" }, signal: requestSignal,
-      }, proxyOptions);
-      if (res.ok) {
-        const data = await res.json();
-        sharedSignal.throwIfAborted();
-        return {
-          authorizeUrl: validateOAuthEndpoint(data.authorization_endpoint, "authorization_endpoint"),
-          tokenUrl: validateOAuthEndpoint(data.token_endpoint, "token_endpoint"),
-        };
-      }
+      const discovered = await requestXaiDiscovery(fetchRequest, XAI_CONFIG, requestSignal, proxyOptions);
+      sharedSignal.throwIfAborted();
+      if (discovered) return discovered;
     } catch {
       // Cancellation is not discovery failure and must not enable a token
       // request against static fallback endpoints after the caller has left.
       sharedSignal.throwIfAborted();
     }
     sharedSignal.throwIfAborted();
-    return { authorizeUrl: XAI_CONFIG.authorizeUrl, tokenUrl: XAI_CONFIG.tokenUrl };
+    return Object.freeze({ authorizeUrl: XAI_CONFIG.authorizeUrl, tokenUrl: XAI_CONFIG.tokenUrl });
   });
   setBounded(discoveryByPolicy, key, operation, CACHE_LIMITS.providerMutexes);
   const cleanup = result => {
@@ -139,10 +110,7 @@ export class XaiService extends OAuthService {
       plan: "generic",
       referrer: "cli-proxy-api",
     };
-    const qs = Object.entries(params)
-      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-      .join("&");
-    return `${authorizeUrl}?${qs}`;
+    return buildXaiAuthorizeUrl(authorizeUrl, params);
   }
 
   /**
@@ -151,7 +119,7 @@ export class XaiService extends OAuthService {
    */
   async exchangeXaiCode({ tokenUrl, code, redirectUri, codeVerifier }) {
     const signal = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
-    const res = await fetch(tokenUrl, {
+    const res = await fetch(validateXaiOAuthEndpoint(tokenUrl, "token_endpoint"), {
       signal,
       method: "POST",
       headers: {
@@ -171,7 +139,7 @@ export class XaiService extends OAuthService {
     if (!res.ok) {
       throw await createOAuthEndpointError(res, "xAI token exchange", signal);
     }
-    return await res.json();
+    return readXaiTokenResponse(res, signal);
   }
 
   /**
@@ -187,7 +155,7 @@ export class XaiService extends OAuthService {
     signal?.throwIfAborted();
     const deadline = AbortSignal.timeout(FETCH_CONNECT_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const res = await fetchRequest(tokenUrl, {
+    const res = await fetchRequest(validateXaiOAuthEndpoint(tokenUrl, "token_endpoint"), {
       signal: requestSignal,
       redirect: "error",
       method: "POST",
@@ -204,7 +172,7 @@ export class XaiService extends OAuthService {
     if (!res.ok) {
       throw await createOAuthEndpointError(res, "xAI token refresh", requestSignal);
     }
-    return await res.json();
+    return readXaiTokenResponse(res, requestSignal);
   }
 
   /**

@@ -1,5 +1,6 @@
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
+import { fetch as fixtureFetch } from "undici/index.js";
 import claude from "../../src/lib/oauth/providers/claude.js";
 import codex from "../../src/lib/oauth/providers/codex.js";
 import gemini from "../../src/lib/oauth/providers/gemini-cli.js";
@@ -30,13 +31,26 @@ afterEach(async () => {
 });
 afterAll(async () => { const { closeUpstreamPools } = await import("../../open-sse/utils/proxyFetch.js"); await closeUpstreamPools(); });
 const config = source => ({ tokenUrl: `${source}/source`, deviceCodeUrl: `${source}/source`, validationUrl: `${source}/source`, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" });
-const codeCases = [["Claude", claude], ["Codex", codex], ["Gemini", gemini], ["Antigravity", antigravity], ["iFlow", iflow], ["xAI", xai]]
+const codeCases = [["Claude", claude], ["Codex", codex], ["Gemini", gemini], ["Antigravity", antigravity], ["iFlow", iflow]]
   .map(([name, provider]) => [`${name} code exchange`, source => provider.exchangeToken(config(source), "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier", "synthetic-state")]);
+const xaiTokenUrl = "https://auth.x.ai/oauth2/token";
+async function xaiFixture(source, invoke) {
+  // Validate the production endpoint and redirect policy before connecting the
+  // synthetic request to the two real loopback fixture servers.
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementationOnce((url, options) => {
+    expect(url).toBe(xaiTokenUrl);
+    return fixtureFetch(`${source}/source`, options);
+  });
+  try { return await invoke(); } finally { spy.mockRestore(); }
+}
 const cases = [
   ...codeCases,
   ["GitLab code exchange", source => gitlab.exchangeToken({ tokenUrlPath: "/source", userInfoUrlPath: "/user" }, "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier", "synthetic-state", { baseUrl: source, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" })],
   ["generic CLI code exchange", source => new OAuthService(config(source)).exchangeCode("synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier")],
-  ["xAI CLI code exchange", source => new XaiService().exchangeXaiCode({ tokenUrl: `${source}/source`, code: "synthetic-code", codeVerifier: "synthetic-verifier", redirectUri: "http://127.0.0.1/callback" })],
+  ["xAI dashboard code exchange", source => xaiFixture(source, () =>
+    xai.exchangeToken({ ...config(source), tokenUrl: xaiTokenUrl }, "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier"))],
+  ["xAI CLI code exchange", source => xaiFixture(source, () =>
+    new XaiService().exchangeXaiCode({ tokenUrl: xaiTokenUrl, code: "synthetic-code", codeVerifier: "synthetic-verifier", redirectUri: "http://127.0.0.1/callback" }))],
   ["Kimi device poll", source => kimi.pollToken(config(source), "synthetic-device-code")],
   ["GitHub device poll", source => github.pollToken(config(source), "synthetic-device-code")],
   ["Grok device poll", source => grok.pollToken(config(source), "synthetic-device-code")],
