@@ -26,6 +26,16 @@ it("times out the stalled body after response headers", async () => {
   expect(response.body.locked).toBe(false);
 });
 
+it("keeps a failed upstream reader distinct from caller cancellation", async () => {
+  const response = new Response(new ReadableStream({ pull(controller) {
+    controller.error(new Error("Private transport diagnostic"));
+  } }));
+  await expect(readMediaBody(response, { maxBytes: 100, timeoutMs: 1000 })).rejects.toMatchObject({
+    code: "media_body_unreadable", message: "Media body ended unexpectedly",
+  });
+  expect(response.body.locked).toBe(false);
+});
+
 function audioFrame(encoded) {
   return `data: ${JSON.stringify({ choices: [{ delta: { audio: { data: encoded } } }] })}\r\n\r\n`;
 }

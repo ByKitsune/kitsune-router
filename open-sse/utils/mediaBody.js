@@ -41,6 +41,10 @@ export async function* mediaBodyChunks(message, { signal: callerSignal, maxBytes
       if (bytes > maxBytes) throw tooLarge();
       if (value.byteLength) yield value;
     }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof MediaBodyError) throw error;
+    throw new MediaBodyError("media_body_unreadable", "Media body ended unexpectedly");
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);

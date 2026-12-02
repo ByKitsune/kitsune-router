@@ -83,7 +83,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   usage and error status.
 - Authenticate and rate-limit audio uploads before parsing, bound buffered
   audio and transcription responses, and join independently encoded OpenRouter
-  audio chunks without losing bytes.
+  audio chunks without losing bytes. Stop account fallback after an accepted
+  transcription when its response body fails.
 
 - Require dashboard authentication on remote connections even when local login
   is optional. Apply the configured tunnel policy to the dashboard and its

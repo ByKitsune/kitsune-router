@@ -241,6 +241,22 @@ describe("STT application cancellation and account health", () => {
     expect(auth.getProviderCredentials).toHaveBeenCalledOnce();
   });
 
+  it("does not resubmit transcription after successful headers and a broken body", async () => {
+    let submitted = 0;
+    const relay = await listen(async (incoming, response) => {
+      await body(incoming);
+      submitted++;
+      response.writeHead(200, { "content-type": "application/json", "content-length": 1024 });
+      response.write('{"text":');
+      setTimeout(() => response.destroy(), 10);
+    });
+    auth.getProviderCredentials.mockResolvedValueOnce(credentials({ vercelRelayUrl: relay, strictProxy: true, baseUrl: `${direct}/transcribe` }));
+    expect((await handleStt(request())).status).toBe(502);
+    expect(submitted).toBe(1);
+    expect(auth.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(auth.getProviderCredentials).toHaveBeenCalledOnce();
+  });
+
   it("does not mark accounts unavailable or select a fallback for a local routing failure", async () => {
     auth.getProviderCredentials.mockResolvedValue(credentials({ strictProxy: true, baseUrl: `${direct}/transcribe` }));
     const response = await handleStt(request());

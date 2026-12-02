@@ -52,7 +52,8 @@ export async function handleStt(request) {
     catch (error) {
       if (request.signal?.aborted) return cancelledResponse();
       if (error instanceof MediaBodyError) {
-        return errorResponse(error.code === "media_body_timeout" ? 408 : 413, error.message);
+        const status = error.code === "media_body_timeout" ? 408 : error.code === "media_body_too_large" ? 413 : 400;
+        return errorResponse(status, error.message);
       }
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid multipart form data");
     }
