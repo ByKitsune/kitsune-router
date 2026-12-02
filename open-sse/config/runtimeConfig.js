@@ -63,6 +63,9 @@ export const SSE_KEEPALIVE_MS = envMs("SSE_KEEPALIVE_MS", 15 * 1000);
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
 
+// Bounds a full provider usage probe, including response bodies and legacy fallback.
+export const UPSTREAM_QUOTA_TIMEOUT_MS = 8_000;
+
 export const UPSTREAM_TRANSPORT_CONFIG = {
   connectionsPerOrigin: envMs("UPSTREAM_CONNECTIONS_PER_ORIGIN", 50),
   maxOriginsPerRoute: envMs("UPSTREAM_MAX_ORIGINS_PER_ROUTE", 32),

@@ -1,7 +1,15 @@
 import { NextResponse } from "next/server";
 import { getDisabledModels, disableModels, enableModels } from "@/lib/disabledModelsDb";
+import { getProviderNodeById } from "@/lib/localDb";
+import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers.js";
+import { disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 
 export const dynamic = "force-dynamic";
+
+async function nodePrefix(providerAlias) {
+  if (!isOpenAICompatibleProvider(providerAlias) && !isAnthropicCompatibleProvider(providerAlias)) return null;
+  return (await getProviderNodeById(providerAlias))?.prefix;
+}
 
 // GET /api/models/disabled?providerAlias=xxx
 export async function GET(request) {
@@ -9,7 +17,10 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const providerAlias = searchParams.get("providerAlias");
     const all = await getDisabledModels();
-    if (providerAlias) return NextResponse.json({ ids: all[providerAlias] || [] });
+    if (providerAlias) {
+      const ids = disabledModelIdsByProvider(all, providerAlias, await nodePrefix(providerAlias));
+      return NextResponse.json({ ids: [...new Set(ids)] });
+    }
     return NextResponse.json({ disabled: all });
   } catch (error) {
     console.log("Error fetching disabled models:", error);
@@ -41,7 +52,7 @@ export async function DELETE(request) {
     if (!providerAlias) {
       return NextResponse.json({ error: "providerAlias required" }, { status: 400 });
     }
-    await enableModels(providerAlias, id ? [id] : []);
+    await enableModels(providerAlias, id ? [id] : [], [await nodePrefix(providerAlias)]);
     return NextResponse.json({ success: true });
   } catch (error) {
     console.log("Error enabling models:", error);

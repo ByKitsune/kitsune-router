@@ -4,6 +4,7 @@
 
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { ANTHROPIC_API_VERSION } from "../../providers/shared.js";
+import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { U, parseResetTime } from "./shared.js";
 import { setBounded, sweepExpired, CACHE_LIMITS } from "../../utils/boundedCache.js";
 import { getRefreshProxyKey } from "../tokenRefresh/dedup.js";
@@ -47,9 +48,10 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   }
 
   const entry = {};
+  const signal = options?.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
   const promise = (async () => {
     try {
-      const result = await fetchClaudeUsageRaw(accessToken, proxyOptions);
+      const result = await fetchClaudeUsageRaw(accessToken, proxyOptions, signal);
       // A forced refresh may supersede this read while it is awaiting HTTP.
       // Only the current operation may publish cache state for this identity.
       if (cacheKey && result?.quotas && usageCache.get(cacheKey) === entry) {
@@ -71,12 +73,12 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   return promise;
 }
 
-async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
+async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
   try {
     // Skip OAuth usage call while this token is cooling down from a recent 429
     const cooldownUntil = oauthCooldown.get(accessToken);
     if (cooldownUntil && Date.now() < cooldownUntil) {
-      return await getClaudeUsageLegacy(accessToken, proxyOptions);
+      return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
     }
     // Expired cooldown: sweep so a rotated token cannot leave a permanent entry.
     if (cooldownUntil) sweepExpired(oauthCooldown, (until) => until);
@@ -84,6 +86,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
     // Primary: OAuth usage endpoint (Claude Code consumer OAuth tokens)
     const oauthResponse = await proxyAwareFetch(CLAUDE_CONFIG.oauthUsageUrl, {
       method: "GET",
+      signal,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "anthropic-beta": "oauth-2025-04-20",
@@ -93,6 +96,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
 
     if (oauthResponse.ok) {
       const data = await oauthResponse.json();
+      signal.throwIfAborted();
       const quotas = {};
 
       // utilization = % USED (e.g. 87 means 87% used, 13% remaining)
@@ -151,6 +155,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
       };
     }
 
+    void oauthResponse.body?.cancel().catch(() => {});
     // Cool down OAuth usage polling after a 429 (quota endpoint only)
     if (oauthResponse.status === 429) {
       setBounded(oauthCooldown, accessToken, Date.now() + OAUTH_429_COOLDOWN_MS, CACHE_LIMITS.oauthCooldown);
@@ -158,7 +163,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
 
     // Fallback: legacy settings + org usage endpoint
     console.warn(`[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`);
-    return await getClaudeUsageLegacy(accessToken, proxyOptions);
+    return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
   } catch (error) {
     return { message: `Claude connected. Unable to fetch usage: ${error.message}` };
   }
@@ -167,10 +172,11 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions = null) {
 /**
  * Legacy Claude usage for API key / org admin users
  */
-async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
+async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
   try {
     const settingsResponse = await proxyAwareFetch(CLAUDE_CONFIG.settingsUrl, {
       method: "GET",
+      signal,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "anthropic-version": CLAUDE_CONFIG.apiVersion,
@@ -179,12 +185,14 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
 
     if (settingsResponse.ok) {
       const settings = await settingsResponse.json();
+      signal.throwIfAborted();
 
       if (settings.organization_id) {
         const usageResponse = await proxyAwareFetch(
           CLAUDE_CONFIG.usageUrl.replace("{org_id}", settings.organization_id),
           {
             method: "GET",
+            signal,
             headers: {
               "Authorization": `Bearer ${accessToken}`,
               "anthropic-version": CLAUDE_CONFIG.apiVersion,
@@ -195,12 +203,14 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
 
         if (usageResponse.ok) {
           const usage = await usageResponse.json();
+          signal.throwIfAborted();
           return {
             plan: settings.plan || "Unknown",
             organization: settings.organization_name,
             quotas: usage,
           };
         }
+        void usageResponse.body?.cancel().catch(() => {});
       }
 
       return {
@@ -210,6 +220,7 @@ async function getClaudeUsageLegacy(accessToken, proxyOptions = null) {
       };
     }
 
+    void settingsResponse.body?.cancel().catch(() => {});
     return { message: "Claude connected. Usage API requires admin permissions." };
   } catch (error) {
     return { message: `Claude connected. Unable to fetch usage: ${error.message}` };

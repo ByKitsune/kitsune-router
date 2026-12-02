@@ -82,12 +82,12 @@ vi.mock("@/sse/services/antigravityQuota.js", () => ({
 
 import { handleChat } from "@/sse/handlers/chat.js";
 
-function makeRequest(headers = {}) {
+function makeRequest(headers = {}, model = "codex/gpt-6-sol") {
   return new Request("http://localhost/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
-      model: "codex/gpt-6-sol",
+      model,
       messages: [{ role: "user", content: "hi" }],
     }),
   });
@@ -150,5 +150,33 @@ describe("chat x-connection-id account pinning (#4718)", () => {
       "gpt-6-sol",
       expect.objectContaining({ preferredConnectionId: "does-not-exist" }),
     );
+  });
+
+  it("retries the selected account before following the caller's soft pin", async () => {
+    mocks.handleChatCore.mockResolvedValueOnce({
+      success: false, status: 503, error: "temporary gateway error", response: new Response(null, { status: 503 }),
+    });
+    const response = await handleChat(makeRequest({ "x-connection-id": "conn-unavailable" }));
+    expect(response.status).toBe(200);
+    expect(mocks.getProviderCredentials).toHaveBeenNthCalledWith(2, "codex", expect.any(Set), "gpt-6-sol", expect.objectContaining({
+      preferredConnectionId: "conn-unavailable", retryConnectionId: "conn-pinned",
+    }));
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("blocks the wire model when its legacy short provider alias disabled it", async () => {
+    mocks.getDisabledByProvider.mockImplementation(async (_provider, aliases) => aliases.includes("cx") ? ["gpt-6-sol"] : []);
+    mocks.getModelInfo.mockResolvedValue({ provider: "codex", model: "gpt-6-sol-review(max)" });
+    const response = await handleChat(makeRequest({}, "codex/gpt-6-sol-review(max)"));
+    expect(response.status).toBe(403);
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
+
+  it.each([42, false, ["codex", "gpt-6-sol"], { id: "codex/gpt-6-sol" }])("rejects a non-string model before resolution (%j)", async model => {
+    const response = await handleChat(makeRequest({}, model));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toMatchObject({ param: "model" });
+    expect(mocks.getModelInfo).not.toHaveBeenCalled();
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
   });
 });

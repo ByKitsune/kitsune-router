@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { handleComboChat } from "open-sse/services/combo.js";
+import { describe, expect, it, vi } from "vitest";
+import { handleComboChat, peekStreamForContent } from "open-sse/services/combo.js";
 
 function sse(text) {
   return new Response(text, { headers: { "Content-Type": "text/event-stream" } });
@@ -21,5 +21,22 @@ describe("combo empty stream fallback (#3463)", () => {
 
     expect(calls).toEqual(["first/model", "second/model"]);
     expect(result.ok).toBe(true);
+  });
+
+  it("inspects each JSON frame once and recognizes an empty explicit stop", async () => {
+    const frames = [
+      JSON.stringify({ type: "response.created", response: { id: "fixture" } }),
+      JSON.stringify({ choices: [{ delta: { role: "assistant" } }] }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] }),
+    ];
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const wire = frames.map(frame => `data: ${frame}\n\n`).join("");
+      const peek = await peekStreamForContent(sse(wire));
+      expect(peek.hasContent).toBe(false);
+      expect(parse.mock.calls.filter(([raw]) => frames.includes(raw)).map(([raw]) => raw)).toEqual(frames);
+    } finally {
+      parse.mockRestore();
+    }
   });
 });

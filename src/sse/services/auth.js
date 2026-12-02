@@ -15,6 +15,7 @@ import {
   normalizeQuotasToSnapshot,
   sortConnectionsByRemaining,
   DEFAULT_QUOTA_CACHE_TTL_MS,
+  DEFAULT_STALE_OK_MS,
 } from "./quotaAwareSelection.js";
 import * as log from "../utils/logger.js";
 import { getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
@@ -28,11 +29,41 @@ export { captureCodexEntitlementContext } from "./codexEntitlementScope.js";
 // Keep live tails until their final queued owner releases. Cache eviction would
 // permit a second selection for the same provider while its first one runs.
 const providerMutexes = new Map(); // providerId -> Promise
-function getProviderMutex(providerId) {
-  return providerMutexes.get(providerId) || Promise.resolve();
-}
-function setProviderMutex(providerId, promise) {
-  providerMutexes.set(providerId, promise);
+function queueProviderSelection(providerId) {
+  const previous = providerMutexes.get(providerId);
+  let complete;
+  const tail = new Promise(resolve => { complete = resolve; });
+  providerMutexes.set(providerId, tail);
+  let acquired = !previous;
+  const finish = () => {
+    complete();
+    if (providerMutexes.get(providerId) === tail) providerMutexes.delete(providerId);
+  };
+  return {
+    async acquire(signal) {
+      if (acquired || signal?.aborted) return !signal?.aborted;
+      if (!signal) {
+        await previous;
+        acquired = true;
+        return true;
+      }
+      let onAbort;
+      const aborted = new Promise(resolve => { onAbort = () => resolve(false); });
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (!signal.aborted) acquired = await Promise.race([previous.then(() => true), aborted]);
+        return acquired && !signal.aborted;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+    release() {
+      // An aborted waiter can return immediately. Its queued successor still
+      // waits for the earlier owner to finish, even if this waiter skipped it.
+      if (acquired) finish();
+      else void previous.then(finish);
+    },
+  };
 }
 
 const quotaSnapshotCaches = new Map();
@@ -49,6 +80,15 @@ const NO_AUTH_PROXY_PREFIX = "noauth:";
 // in-flight request indefinitely. Re-read current rows so deactivation, locks,
 // refreshed credentials and import fences still take effect on every attempt.
 const codexRequestPools = new WeakMap();
+
+function restrictCodexRequestPool(connections, excludeSet) {
+  let initialIds = codexRequestPools.get(excludeSet);
+  if (!initialIds) {
+    initialIds = new Set(connections.map(connection => connection.id));
+    codexRequestPools.set(excludeSet, initialIds);
+  }
+  return connections.filter(connection => initialIds.has(connection.id));
+}
 
 function noAuthProxyConnectionId(providerId, poolId) {
   return `${NO_AUTH_PROXY_PREFIX}${providerId}:${poolId}`;
@@ -132,6 +172,61 @@ const USAGE_FETCHERS = {
   claude: getClaudeUsage,
   codex: getCodexUsage,
 };
+// Quota is advisory and must not consume the inference request's whole budget.
+const QUOTA_SELECTION_BUDGET_MS = 1500;
+const QUOTA_PROBE_CONCURRENCY = 4;
+
+function getQuotaTtl(settings, provider) {
+  if (!Object.hasOwn(USAGE_FETCHERS, provider) || settings.quotaAwareSelection === false) return null;
+  const providers = Array.isArray(settings.quotaAwareProviders) ? settings.quotaAwareProviders : ["claude", "codex"];
+  if (!providers.includes(provider)) return null;
+  const configured = Number(settings.quotaCacheTtlMs);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_QUOTA_CACHE_TTL_MS;
+}
+
+async function getConnectionQuotaCache(ttlMs, provider, connection) {
+  const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+  const proxyOptions = {
+    connectionProxyEnabled: proxy.connectionProxyEnabled === true,
+    connectionProxyUrl: proxy.connectionProxyUrl || "",
+    connectionNoProxy: proxy.connectionNoProxy || "",
+    vercelRelayUrl: proxy.vercelRelayUrl || "",
+    strictProxy: proxy.strictProxy === true,
+  };
+  return { ...getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions), proxy, proxyOptions };
+}
+
+async function primeQuotaSnapshots(provider, targets, callerSignal) {
+  const budget = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
+  const waitSignal = callerSignal ? AbortSignal.any([budget, callerSignal]) : budget;
+  let nextConnection = 0;
+  const probe = async () => {
+    while (nextConnection < targets.length && !waitSignal.aborted) {
+      const { cache, key, proxyOptions, accessToken } = targets[nextConnection++];
+      await cache.getOrFetch(key, async () => {
+        // Each shared probe owns its timeout. A caller can stop waiting without
+        // cancelling an observation that another request is already using.
+        const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
+        const usage = await USAGE_FETCHERS[provider](accessToken, proxyOptions, { force: false, signal });
+        signal.throwIfAborted();
+        if (!usage?.quotas) throw new Error("Quota observation unavailable");
+        return { usage };
+      });
+    }
+  };
+
+  let stopWaiting;
+  const stopped = new Promise(resolve => { stopWaiting = resolve; });
+  waitSignal.addEventListener("abort", stopWaiting, { once: true });
+  try {
+    if (!waitSignal.aborted) {
+      const workers = Array.from({ length: Math.min(QUOTA_PROBE_CONCURRENCY, targets.length) }, probe);
+      await Promise.race([Promise.allSettled(workers), stopped]);
+    }
+  } finally {
+    waitSignal.removeEventListener("abort", stopWaiting);
+  }
+}
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -177,18 +272,14 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
-  // Acquire per-provider mutex (was global before #3629)
-  const earlyProviderId = resolveProviderId(provider);
-  const currentMutex = getProviderMutex(earlyProviderId);
-  let resolveMutex;
-  const nextMutex = new Promise(resolve => { resolveMutex = resolve; });
-  setProviderMutex(earlyProviderId, nextMutex);
+  const retryConnectionId = options?.retryConnectionId || null;
+  const providerId = resolveProviderId(provider);
+  if (options?.signal?.aborted) return null;
+
+  let mutex = queueProviderSelection(providerId);
 
   try {
-    await currentMutex;
-
-    // Resolve alias to provider ID (e.g., "kc" -> "kilocode")
-    const providerId = resolveProviderId(provider);
+    if (!await mutex.acquire(options?.signal)) return null;
 
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
@@ -260,16 +351,44 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       };
     }
 
-    const codexScope = providerId === "codex" ? Object.freeze({ database: codexDatabaseScope, generation: getDbImportGeneration() }) : null;
-    let connections = structuredClone(await getProviderConnections({ provider: providerId, isActive: true }));
-    if (codexScope) {
-      let initialIds = codexRequestPools.get(excludeSet);
-      if (!initialIds) {
-        initialIds = new Set(connections.map(connection => connection.id));
-        codexRequestPools.set(excludeSet, initialIds);
+    let codexScope;
+    const readConnections = async () => {
+      codexScope = providerId === "codex" ? Object.freeze({ database: codexDatabaseScope, generation: getDbImportGeneration() }) : null;
+      const rows = structuredClone(await getProviderConnections({ provider: providerId, isActive: true }));
+      return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
+    };
+    let connections = await readConnections();
+    let selectionSettings;
+    let quotaScopes;
+    if (connections.length && Object.hasOwn(USAGE_FETCHERS, providerId)) {
+      selectionSettings = await getSettings();
+      const ttlMs = getQuotaTtl(selectionSettings, providerId);
+      const candidates = ttlMs === null ? [] : connections.filter(conn =>
+        conn.accessToken && !excludeSet.has(conn.id) && !isModelLockActive(conn, model, providerId));
+      quotaScopes = new Map();
+      const targets = [];
+      for (const connection of candidates) {
+        if (options?.signal?.aborted) return null;
+        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
+        quotaScopes.set(connection.id, scope);
+        const snapshot = scope.cache.get(scope.key);
+        if (!snapshot || Date.now() - snapshot.fetchedAt >= ttlMs) targets.push({ ...scope, accessToken: connection.accessToken });
       }
-      connections = connections.filter(connection => initialIds.has(connection.id));
+      if (targets.length && !options?.signal?.aborted) {
+        // Snapshot selector state under the canonical mutex, then release it
+        // for upstream I/O. Re-read eligibility and rotation state on return.
+        mutex.release();
+        mutex = null;
+        await primeQuotaSnapshots(providerId, targets, options?.signal);
+        if (options?.signal?.aborted) return null;
+        mutex = queueProviderSelection(providerId);
+        if (!await mutex.acquire(options?.signal)) return null;
+        connections = await readConnections();
+        selectionSettings = undefined;
+        quotaScopes = undefined;
+      }
     }
+    if (options?.signal?.aborted) return null;
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
 
     if (connections.length === 0) {
@@ -335,35 +454,26 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       return null;
     }
 
-    const settings = await getSettings();
-    const quotaAwareOn = settings.quotaAwareSelection !== false;
-    const quotaProviders = Array.isArray(settings.quotaAwareProviders)
-      ? settings.quotaAwareProviders
-      : ["claude", "codex"];
-    const configuredTtlMs = Number(settings.quotaCacheTtlMs);
-    const ttlMs = Number.isFinite(configuredTtlMs) && configuredTtlMs > 0
-      ? configuredTtlMs
-      : DEFAULT_QUOTA_CACHE_TTL_MS;
+    const settings = selectionSettings ?? await getSettings();
+    const ttlMs = getQuotaTtl(settings, providerId);
 
     let selectable = availableConnections;
-    let quotaBlockedResets = [];
-    if (quotaAwareOn && quotaProviders.includes(providerId) && USAGE_FETCHERS[providerId]) {
-      const fetchUsage = USAGE_FETCHERS[providerId];
+    const quotaBlockedResets = [];
+    if (ttlMs !== null) {
+      quotaScopes ??= new Map();
       const annotated = [];
       for (const conn of availableConnections) {
-        const proxy = await resolveConnectionProxyConfig(conn.providerSpecificData || {});
-        const proxyOptions = {
-          connectionProxyEnabled: proxy.connectionProxyEnabled === true,
-          connectionProxyUrl: proxy.connectionProxyUrl || "",
-          connectionNoProxy: proxy.connectionNoProxy || "",
-          vercelRelayUrl: proxy.vercelRelayUrl || "",
-          strictProxy: proxy.strictProxy === true,
-        };
-        const { key, cache } = getQuotaCache(ttlMs, providerId, conn, proxy, proxyOptions);
-        const snap = await cache.getOrFetch(key, async () => {
-          const usage = await fetchUsage(conn.accessToken, proxyOptions, { force: false });
-          return normalizeQuotasToSnapshot(providerId, usage);
-        });
+        // Re-resolve the scope from current rows after taking the lock. An
+        // import, credential or proxy change must not reuse an old probe.
+        let scope = quotaScopes.get(conn.id);
+        if (!scope && conn.accessToken) {
+          scope = await getConnectionQuotaCache(ttlMs, providerId, conn);
+          quotaScopes.set(conn.id, scope);
+        }
+        const snapshot = scope?.cache.get(scope.key);
+        const now = Date.now();
+        const snap = snapshot && now - snapshot.fetchedAt < Math.max(ttlMs, DEFAULT_STALE_OK_MS)
+          ? normalizeQuotasToSnapshot(providerId, snapshot.usage, model, now) : null;
         if (snap?.blockingExhausted) {
           if (snap.blockingResetAt) quotaBlockedResets.push(snap.blockingResetAt);
           log.info(
@@ -386,7 +496,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
 
-    if (selectable.length === 0 && quotaAwareOn && quotaProviders.includes(providerId) && USAGE_FETCHERS[providerId]) {
+    if (selectable.length === 0 && ttlMs !== null) {
       const earliest = quotaBlockedResets.filter(value => typeof value === "string" && Date.parse(value) > Date.now()).sort((a, b) => Date.parse(a) - Date.parse(b))[0] || null;
       log.warn("AUTH", `${provider} | all accounts blocked by quota-aware filter${earliest ? ` (${formatRetryAfter(earliest)})` : ""}`);
       return {
@@ -400,7 +510,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
     // Prefer non-denied accounts among the genuinely eligible pool. Hints must
     // not manufacture quota exhaustion by hiding the only selectable account.
-    if (codexScope && model && codexEntitlementDenials.size > 0) {
+    const retryConnection = selectable.find(connection => connection.id === retryConnectionId);
+    if (!retryConnection && codexScope && model && codexEntitlementDenials.size > 0) {
       const preferred = [];
       for (const connection of selectable) {
         if (!await isCodexEntitlementDenied(connection, model, codexScope)) preferred.push(connection);
@@ -412,9 +523,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
 
-    let connection;
+    let connection = retryConnection;
     // Pin to preferred connection if specified and available
-    if (preferredConnectionId) {      connection = selectable.find((c) => c.id === preferredConnectionId);
+    if (!connection && preferredConnectionId) {
+      connection = selectable.find((c) => c.id === preferredConnectionId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${redactAccountName(connection.name, connection.id)})`);
       }
@@ -485,7 +597,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connection = selectable[0];
     }
 
-    const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    const resolvedProxy = quotaScopes?.get(connection.id)?.proxy ?? await resolveConnectionProxyConfig(connection.providerSpecificData || {});
 
     const selected = {
       authType: connection.authType,
@@ -518,8 +630,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     if (codexScope) Object.defineProperty(selected, "_codexEntitlementScope", { value: codexScope });
     return selected;
   } finally {
-    if (resolveMutex) resolveMutex();
-    if (providerMutexes.get(earlyProviderId) === nextMutex) providerMutexes.delete(earlyProviderId);
+    mutex?.release();
   }
 }
 

@@ -11,6 +11,7 @@ import { captureCodexEntitlementContext } from "../services/codexEntitlementScop
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { getSettings, isApiKeyRequired, getProviderConnectionById } from "@/lib/localDb";
 import { getDisabledByProvider } from "@/lib/disabledModelsDb";
+import { createDisabledModelMatcher, disabledModelProviderKeys } from "@/shared/utils/disabledModels.js";
 import { getModelInfo, getComboModels, resolveModelCapabilities } from "../services/model.js";
 import { getOpenCodeFreeCooldown, recordOpenCodeFreeCooldown } from "../services/opencodeFreeCooldown.js";
 import { handleChatCore, createChatRoutingFailure } from "open-sse/handlers/chatCore.js";
@@ -264,6 +265,9 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   }
 
   let modelStr = body.model;
+  if (modelStr != null && typeof modelStr !== "string") {
+    return withRateLimitHeaders(errorResponse(HTTP_STATUS.BAD_REQUEST, "Model must be a string", { param: "model" }), rateLimit);
+  }
   // Claude Code 1M-context beta appends "[1m]" to model name (e.g. "claude-opus-5[1m]")
   // while the capability rides in anthropic-beta header. Strip the marker for routing
   // so combo lookup and provider/model parsing succeed. See decolua/9router#3690.
@@ -276,7 +280,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
 
   // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
 
-  if (!modelStr) {
+  if (!modelStr?.trim()) {
     log.warn("CHAT", "Missing model");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
@@ -456,19 +460,23 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+  if (typeof model !== "string" || !model.trim()) {
+    return withRateLimitHeaders(errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format", { param: "model" }), rateLimit);
+  }
 
-  // Disabled models are gated at routing time, not just hidden in listings:
-  // a dashboard-disabled model must not reach an upstream account (#4249).
-  // Combo members funnel through here too, so each member is gated in turn.
+  // Dashboard rows may be stored by canonical provider, short alias, or a
+  // legacy provider-node prefix. Match them before any upstream selection.
   try {
-    const disabled = await getDisabledByProvider(provider);
-    if (Array.isArray(disabled) && disabled.includes(model)) {
-      log.warn("CHAT", `Model disabled by operator: ${provider}/${model}`);
+    const routePrefix = modelStr.includes("/") ? modelStr.slice(0, modelStr.indexOf("/")) : null;
+    const [key, ...aliases] = disabledModelProviderKeys(provider, routePrefix);
+    const disabled = await getDisabledByProvider(key, aliases);
+    if (createDisabledModelMatcher(provider, disabled)(model)) {
       log.warn("CHAT", `Model ${provider}/${model} is disabled by configuration`);
       return errorResponse(HTTP_STATUS.FORBIDDEN, publicMessage("model_disabled"));
     }
   } catch {
-    // Fail-open: a disabled-list read failure must not block routing.
+    log.warn("CHAT", "Unable to read the disabled-model policy");
+    return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, publicMessage("all_accounts_unavailable"));
   }
 
   // Reject only proven runtime retirements, after alias resolution but before
@@ -500,6 +508,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const excludeConnectionIds = new Set();
   // Accounts already granted one immediate retry for a sporadic 5xx.
   const retriedConnectionIds = new Set();
+  let pendingRetry = null;
   let lastError = null;
   let lastStatus = null;
   // Structured error response built by the engine for the last failure. Its
@@ -523,14 +532,19 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     const selectionDone = startRequestPhase("provider_selection");
+    const retry = pendingRetry;
+    pendingRetry = null;
     let credentials;
     try {
-      credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { sessionKey, preferredConnectionId });
+      credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+        sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
+      });
     } finally { selectionDone(); }
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
+      if (retry?.response) return withRateLimitHeaders(retry.response, rateLimit);
       // Locally known tier ineligibility is not quota exhaustion. If no
       // eligible account was attempted, retain the actionable tier error.
       if (lastServiceTierDenial && !lastResponse) return withRateLimitHeaders(lastServiceTierDenial, rateLimit);
@@ -758,6 +772,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       && !(credentials.id === "noauth" && credentials.providerSpecificData?.connectionProxyPoolId);
     if (retryable5xx && !retriedConnectionIds.has(credentials.connectionId) && !request?.signal?.aborted) {
       retriedConnectionIds.add(credentials.connectionId);
+      pendingRetry = { connectionId: credentials.connectionId, response: result.response };
       log.warn("RETRY", `transient ${result.status} on ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} — one immediate retry before fallback`);
       continue;
     }

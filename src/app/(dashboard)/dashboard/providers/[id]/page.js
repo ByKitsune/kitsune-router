@@ -18,6 +18,7 @@ import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { translate } from "@/i18n/runtime";
 import { fetchSuggestedModels } from "@/shared/utils/providerModelsFetcher";
 import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
+import { createDisabledModelMatcher } from "@/shared/utils/disabledModels.js";
 import ModelRow from "./ModelRow";
 import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
@@ -232,6 +233,7 @@ function ProviderDetailPage() {
       : `${serviceTierLabel} is not supported for this model. Choose another processing speed; no fallback is applied.`;
   };
   const providerStorageAlias = isCompatible ? providerId : providerAlias;
+  const isModelDisabled = useMemo(() => createDisabledModelMatcher(providerStorageAlias, disabledModelIds), [providerStorageAlias, disabledModelIds]);
   const modelTestContext = JSON.stringify([providerId, providerStorageAlias, thinkingMode, serviceTierMode]);
   const getModelTestStatus = (modelId) => {
     const result = modelTestResults[modelId];
@@ -1362,17 +1364,16 @@ function ProviderDetailPage() {
       ...models,
       ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
     ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; });
-    const disabledSet = new Set(disabledModelIds);
     const lowerQuery = modelSearch.trim().toLowerCase();
     const matchesQuery = (m) =>
       !lowerQuery ||
       m.id.toLowerCase().includes(lowerQuery) ||
       String(m.name || "").toLowerCase().includes(lowerQuery);
     const displayModels = allModels
-      .filter((m) => !disabledSet.has(m.id))
+      .filter((m) => !isModelDisabled(m.id))
       .filter(matchesQuery);
     const disabledDisplayModels = allModels
-      .filter((m) => disabledSet.has(m.id))
+      .filter((m) => isModelDisabled(m.id))
       .filter(matchesQuery);
     const customModelRows = getProviderCustomModelRows({
       customModels,
@@ -2027,7 +2028,7 @@ function ProviderDetailPage() {
               ...models,
               ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
             ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
-            const activeIds = allIds.filter((id) => !disabledModelIds.includes(id));
+            const activeIds = allIds.filter((id) => !isModelDisabled(id));
             return (
               <div className="flex gap-2">
                 {disabledModelIds.length > 0 && (

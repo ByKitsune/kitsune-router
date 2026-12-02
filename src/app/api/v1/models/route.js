@@ -7,6 +7,7 @@ import {
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getProviderNodes } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels } from "open-sse/services/qoderModels.js";
@@ -247,7 +248,6 @@ export async function buildModelsList(kindFilter) {
   } catch (e) {
     console.log("Could not fetch disabled models");
   }
-  const isDisabled = (alias, modelId) => Array.isArray(disabledByAlias[alias]) && disabledByAlias[alias].includes(modelId);
 
   const activeConnectionByProvider = new Map();
   for (const conn of connections) {
@@ -315,6 +315,7 @@ export async function buildModelsList(kindFilter) {
       || (!hasConfiguredConnections ? staticAlias : getProviderAlias(providerId))
       || staticAlias
     ).trim();
+    const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
     const providerModels = [...getModelsByProviderId(providerId)];
     // Ollama's TTS candidates are stored under ttsConfig, not the unfiltered
     // general model table used by chat pickers. Keep their kind in this index,
@@ -453,7 +454,7 @@ export async function buildModelsList(kindFilter) {
         || (k === LLM_KIND && kindFilter.includes("imageToText")));
       if (!kind) continue;
       const allowAsLlm = kind === "imageToText" && kindFilter.includes(LLM_KIND);
-      if (isDisabled(outputAlias, modelId) || isDisabled(staticAlias, modelId) || isDisabled(providerId, modelId)) continue;
+      if (isDisabled(modelId)) continue;
 
       // Do not advertise a model its own registry entry marks deprecated.
       // Without this the flag was UI-only and the id still reached clients (e.g.
@@ -535,7 +536,7 @@ export async function buildModelsList(kindFilter) {
 
     // Web search/fetch — provider IS the model, expose as {alias}/search and/or {alias}/fetch with explicit kind
     const providerInfo = AI_PROVIDERS[providerId];
-    if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled(outputAlias, "search") && !isDisabled(staticAlias, "search") && !isDisabled(providerId, "search")) {
+    if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled("search")) {
       models.push({
         id: `${outputAlias}/search`,
         object: "model",
@@ -543,7 +544,7 @@ export async function buildModelsList(kindFilter) {
         owned_by: outputAlias,
       });
     }
-    if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled(outputAlias, "fetch") && !isDisabled(staticAlias, "fetch") && !isDisabled(providerId, "fetch")) {
+    if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled("fetch")) {
       models.push({
         id: `${outputAlias}/fetch`,
         object: "model",

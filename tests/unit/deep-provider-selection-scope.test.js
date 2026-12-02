@@ -19,7 +19,11 @@ vi.mock("@/sse/services/quotaAwareSelection.js", async importOriginal => {
   return { ...actual, createQuotaSnapshotCache: options => {
     const cache = actual.createQuotaSnapshotCache(options);
     const getOrFetch = cache.getOrFetch;
-    return { ...cache, getOrFetch(key, fetcher) { state.keys.push(key); return getOrFetch(key, fetcher); } };
+    return {
+      ...cache,
+      get(key) { state.keys.push(key); return cache.get(key); },
+      getOrFetch(key, fetcher) { state.keys.push(key); return getOrFetch(key, fetcher); },
+    };
   } };
 });
 
@@ -68,8 +72,8 @@ function deferred() {
   return { promise, resolve };
 }
 
-function select(provider) {
-  const result = auth.getProviderCredentials(provider);
+function select(provider, options) {
+  const result = auth.getProviderCredentials(provider, null, null, options);
   state.pending.push(result);
   return result;
 }
@@ -156,6 +160,25 @@ describe("provider selection retains only live per-provider promise tails", () =
     expect(calls).toBe(2);
     expect(auth.getProviderSelectionCacheMetrics().activeProviders).toBe(0);
   });
+
+  it("returns a cancelled waiter before the lock opens without letting other waiters overtake", async () => {
+    const gate = deferred();
+    let calls = 0;
+    mocks.read.mockImplementation(async () => ++calls === 1 ? gate.promise : []);
+    const first = select("cc");
+    const controller = new AbortController();
+    const cancelled = select("claude", { signal: controller.signal });
+    const next = select("cc");
+    await microtasks();
+    controller.abort();
+    expect(await cancelled).toBeNull();
+    await microtasks();
+    expect(calls).toBe(1);
+    gate.resolve([]);
+    await Promise.all([first, next]);
+    expect(calls).toBe(2);
+    expect(auth.getProviderSelectionCacheMetrics().activeProviders).toBe(0);
+  });
 });
 
 describe("quota routing snapshots belong to a complete credential and transport scope", () => {
@@ -209,9 +232,15 @@ describe("quota routing snapshots belong to a complete credential and transport 
     account();
     state.proxy.connectionProxyUrl = "http://synthetic-proxy-secret@proxy.invalid:8080";
     expect(await select("claude")).toMatchObject({ connectionId: "shared-synthetic-account" });
+    mocks.read.mockClear();
+    mocks.settings.mockClear();
+    mocks.resolve.mockClear();
     expect(await select("cc")).toMatchObject({ connectionId: "shared-synthetic-account" });
     expect(mocks.claude).toHaveBeenCalledTimes(1);
-    expect(state.keys.length).toBe(2);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.settings).toHaveBeenCalledTimes(1);
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
+    expect(new Set(state.keys).size).toBe(1);
     for (const key of state.keys) {
       expect(key).toMatch(/^[a-f\d]{64}$/);
       expect(key).not.toContain("synthetic-access-token");
