@@ -21,6 +21,7 @@ import * as log from "../utils/logger.js";
 import { getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { codexDatabaseScope, codexCredentialIdentity, codexEntitlementKey, codexContextMatches } from "./codexEntitlementScope.js";
+import { getCodexQuotaRecoveryTargets, markRecoverableCodexQuota, recoverCodexQuotaLocks } from "./codexQuotaRecovery.js";
 export { captureCodexEntitlementContext } from "./codexEntitlementScope.js";
 
 // Per-provider mutexes to prevent race conditions without cross-provider serialization (#3629)
@@ -266,11 +267,15 @@ export function describeProviderError(errorText) {
  * @param {Set<string>|string|null} excludeConnectionIds - Connection ID(s) to exclude (for retry with next account)
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
-export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+export function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
+  return selectProviderCredentials(provider, excludeSet, model, options, true);
+}
+
+async function selectProviderCredentials(provider, excludeSet, model, options, mayRecoverCodexQuota) {
   const preferredConnectionId = options?.preferredConnectionId || null;
   const retryConnectionId = options?.retryConnectionId || null;
   const providerId = resolveProviderId(provider);
@@ -425,6 +430,29 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     });
 
+    const recoverIfExhausted = async unavailable => {
+      if (!mayRecoverCodexQuota || providerId !== "codex") return unavailable;
+      const targets = getCodexQuotaRecoveryTargets(connections, model, excludeSet);
+      if (!targets.length) return unavailable;
+      const ttlMs = getQuotaTtl(selectionSettings ?? await getSettings(), providerId);
+      if (ttlMs === null || options?.signal?.aborted) return unavailable;
+
+      mutex.release();
+      mutex = null;
+      const recovered = await recoverCodexQuotaLocks(targets, options?.signal, async (connection, recoveryAccountId, signal) => {
+        const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
+        signal.throwIfAborted();
+        const usage = await getCodexUsage(connection.accessToken, scope.proxyOptions, { recoveryAccountId, signal });
+        return { scope, usage };
+      });
+      if (options?.signal?.aborted) return null;
+      if (!recovered.length) return unavailable;
+      for (const item of recovered) {
+        item.scope.cache.set(item.scope.key, { usage: item.usage, fetchedAt: Date.now() });
+      }
+      return selectProviderCredentials(provider, excludeSet, model, options, false);
+    };
+
     if (availableConnections.length === 0) {
       // Each account must outlast every applicable lock/quota window; across
       // accounts the first truly selectable one determines the retry deadline.
@@ -442,13 +470,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         const earliest = new Date(blocked[0].until).toISOString();
         const earliestConn = blocked[0].connection;
         log.warn("AUTH", `${provider} | accounts locked for ${model || "all"} (${formatRetryAfter(earliest)})`);
-        return {
+        return await recoverIfExhausted({
           allRateLimited: true,
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
           lastError: earliestConn.lastError || null,
           lastErrorCode: blocked.every(item => item.quota) ? 429 : 503,
-        };
+        });
       }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);
       return null;
@@ -499,13 +527,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     if (selectable.length === 0 && ttlMs !== null) {
       const earliest = quotaBlockedResets.filter(value => typeof value === "string" && Date.parse(value) > Date.now()).sort((a, b) => Date.parse(a) - Date.parse(b))[0] || null;
       log.warn("AUTH", `${provider} | all accounts blocked by quota-aware filter${earliest ? ` (${formatRetryAfter(earliest)})` : ""}`);
-      return {
+      return await recoverIfExhausted({
         allRateLimited: true,
         retryAfter: earliest,
         retryAfterHuman: earliest ? formatRetryAfter(earliest) : "",
         lastError: "blocking quota exhausted",
         lastErrorCode: 429,
-      };
+      });
     }
 
     // Prefer non-denied accounts among the genuinely eligible pool. Hints must
@@ -719,14 +747,23 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // which is why a dead account could sit in the pool for hours unnoticed.
   const needsReauth = needsOperatorReauth(status, errorText);
 
-  await updateProviderConnection(connectionId, {
-    ...lockUpdate,
-    testStatus: needsReauth ? "needs_reauth" : "unavailable",
-    lastError: reason,
-    errorCode: status,
-    lastErrorAt: new Date().toISOString(),
-    backoffLevel: newBackoffLevel ?? backoffLevel
-  });
+  const recovery = resolveProviderId(provider) === "codex"
+    ? await markRecoverableCodexQuota(connectionId, model, status, errorText, resetsAtMs, lockUpdate, entitlementContext) : {};
+  if (!recovery) return { shouldFallback: true, cooldownMs: 0 };
+  try {
+    await updateProviderConnection(connectionId, {
+      ...lockUpdate,
+      ...recovery.patch,
+      testStatus: needsReauth ? "needs_reauth" : "unavailable",
+      lastError: reason,
+      errorCode: status,
+      lastErrorAt: new Date().toISOString(),
+      backoffLevel: newBackoffLevel ?? backoffLevel
+    }, recovery.expected ? { expected: recovery.expected, expectedValues: recovery.expectedValues } : undefined);
+  } catch (error) {
+    if (error.code !== "STALE_CONNECTION_WRITE" || !recovery.expected) throw error;
+    return { shouldFallback: true, cooldownMs: 0 };
+  }
 
   const lockKey = Object.keys(lockUpdate)[0];
   // Never log the raw identity: connection labels are usually the account email.

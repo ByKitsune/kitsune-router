@@ -98,15 +98,44 @@ function getCodexSparkRateLimit(data) {
   }) || null;
 }
 
+// Only the official usage schema can prove availability for recovery. The
+// dashboard's permissive aliases and inferred defaults are display data.
+function confirmsCodexAllowance(rateLimit, now) {
+  if (rateLimit?.allowed !== true || rateLimit.limit_reached !== false) return false;
+  const windows = [rateLimit.primary_window, rateLimit.secondary_window].filter(window => window != null);
+  return windows.length > 0 && windows.every(window =>
+    Number.isInteger(window?.used_percent) && window.used_percent >= 0 && window.used_percent < 100
+    && Number.isSafeInteger(window.reset_at) && window.reset_at * 1000 > now);
+}
+
+function codexQuotaRecoveryEvidence(data, accountId, now = Date.now()) {
+  if ([data.account_id, data.chatgpt_account_id].some(id => id != null && id !== accountId)
+    || data.spend_control?.reached === true || !confirmsCodexAllowance(data.rate_limit, now)) return null;
+  const families = ["normal"];
+  for (const [family, ids] of [["review", ["code_review", "codex_review", "review"]], ["spark", ["gpt-5.3-codex-spark", "gpt_5_3_codex_spark", "spark"]]]) {
+    const limits = Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : [];
+    const matching = limits.filter(entry => [entry?.limit_name, entry?.metered_feature].some(id =>
+      typeof id === "string" && ids.includes(id.toLowerCase())));
+    const named = family === "review" ? data.code_review_rate_limit : data.spark_rate_limit;
+    const applicable = [named, ...matching.map(entry => entry.rate_limit)].filter(limit => limit != null);
+    if (applicable.length && matching.every(entry => entry.rate_limit != null)
+      && applicable.every(limit => confirmsCodexAllowance(limit, now))) families.push(family);
+  }
+  return { accountId, families };
+}
+
 export async function getCodexUsage(accessToken, proxyOptions = null, options = {}) {
   const signal = options?.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+  const recoveryAccountId = options?.recoveryAccountId;
   try {
     const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
       method: "GET",
       signal,
+      ...(recoveryAccountId ? { redirect: "error" } : {}),
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
+        ...(recoveryAccountId ? { "ChatGPT-Account-ID": recoveryAccountId } : {}),
       },
     }, proxyOptions);
 
@@ -134,6 +163,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
       sparkLimitReached: getCodexRateLimitBody(sparkRateLimit)?.limit_reached || false,
       resetCredits: { availableCount: availableResetCredits },
       quotas,
+      ...(recoveryAccountId ? { recoveryEvidence: codexQuotaRecoveryEvidence(data, recoveryAccountId) } : {}),
     };
   } catch (error) {
     throw new Error(`Failed to fetch Codex usage: ${error.message}`);

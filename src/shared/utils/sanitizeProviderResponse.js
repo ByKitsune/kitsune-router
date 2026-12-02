@@ -76,6 +76,7 @@ export function sanitizeProviderResponse(value, credentialContainer = false) {
   if (Array.isArray(value)) return value.map(item => sanitizeProviderResponse(item, credentialContainer)).filter(item => item !== undefined);
   if (!isRecord(value)) return credentialContainer && typeof value === "string" ? undefined : value;
   return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+    if (key.startsWith("codexQuotaLock_")) return [];
     const name = normalize(key);
     if (SECRET_FIELDS.has(name)) return [];
     if ((typeof item === "string" || Array.isArray(item) || isRecord(item)) && !key.includes("/") && /(?:token|secret|password|privatekey|secretaccesskey|apikey)$/.test(name)) return [];
