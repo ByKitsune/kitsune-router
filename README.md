@@ -26,7 +26,7 @@ full GitHub metadata counts and the relevant issue dispositions.
 November has a [complete issue triage](docs/audit/2026-11-upstream-issue-triage.md)
 and [per-release upstream notes](docs/audit/2026-11-upstream-release-artifacts.md).
 The [production roadmap](docs/audit/2026-12-02-production-roadmap.md) links
-273 reports to Kitsune routes and the checks needed to reconcile them.
+274 reports to Kitsune routes and the checks needed to reconcile them.
 
 The source dashboard now uses locally bundled DM Sans, a responsive workspace
 layout, smoother Usage interactions and the official ByKitsune artwork. Mobile

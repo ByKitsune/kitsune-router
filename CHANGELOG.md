@@ -16,7 +16,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   observation. Retain the November price observation for historical lookups.
   Reconcile current provider model IDs, pricing tiers, capability limits, and
   retirement dates with publisher evidence.
-- Publish a production roadmap with 273 linked reports spanning routing,
+- Publish a production roadmap with 274 linked reports spanning routing,
   protocol, identity, signatures, media, persistence, and model catalogs.
   [Production roadmap](docs/audit/2026-12-02-production-roadmap.md)
 
@@ -28,8 +28,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
   imported tooling and keep the managed CLI SQLite versions aligned.
 - Record the November 1–December 2 review of 9Router and CLIProxyAPI releases,
   commits and issues in the [upstream reconciliation](docs/audit/2026-12-02-upstream-reconciliation.md).
-  Cross-check all 6,971 visible issues by state and record the relevant dispositions
-  in the [issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md).
+  Cross-check the 6,971-issue inventory snapshot by state. The subsequent issue
+  check counted 6,972 visible issues and updated the relevant dispositions.
+  [Issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) ·
+  [Issue delta](docs/audit/2026-12-02-production-roadmap.md#source-refresh)
 - Index and triage all 1,168 November issues and link the publisher notes for every
   November release. [Issue triage](docs/audit/2026-11-upstream-issue-triage.md) ·
   [Release artifacts](docs/audit/2026-11-upstream-release-artifacts.md)

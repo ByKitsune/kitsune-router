@@ -1,9 +1,23 @@
 {
   "asOfUtc": "2026-12-02T14:17:17+00:00",
   "universe": 6971,
-  "uniqueIssues": 273,
-  "linkedIssues": 273,
-  "sourceCompared": 50,
+  "uniqueIssues": 274,
+  "linkedIssues": 274,
+  "sourceCompared": 51,
+  "subsequentIssueCheck": {
+    "asOfUtc": "2026-12-02T14:53Z",
+    "universe": 6972,
+    "open": 1644,
+    "closed": 5328,
+    "sourcing": [
+      {"repository":"decolua/9router","total":2372,"open":1570,"closed":802,"issueDelta":0},
+      {"repository":"router-for-me/CLIProxyAPI","total":4600,"open":74,"closed":4526,"issueDelta":1}
+    ],
+    "changes": [
+      {"repo":"cliproxyapi","issue":8678,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8678","state":"CLOSED","stateReason":"not_planned","closedAtUtc":"2026-12-02T14:27:54Z"},
+      {"repo":"cliproxyapi","issue":8682,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8682","state":"OPEN","createdAtUtc":"2026-12-02T14:52:31Z"}
+    ]
+  },
   "sourcing": [
     {
       "repository": "decolua/9router",
@@ -52,6 +66,7 @@
     "routing-stability": {
       "referencePaths": ["src/sse/handlers/chat.js", "src/sse/services/auth.js", "open-sse/services/combo.js", "tests/unit/codex-sse-peek.test.js", "tests/unit/quota-aware-auth-routing.test.js"],
       "issues": [
+        {"repo":"cliproxyapi","issue":8682,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8682","created":"2026-12-02","upstreamState":"OPEN","status":"deployment-context-needed","basis":"source-comparison","note":"The report concerns credential-wide Devin Pro OAuth cooldown in a third-party CLIProxyAPI container. Kitsune's active registry excludes Devin CLI, and its retained executor uses ACP/stdio through the local CLI. A comparable routed deployment is needed to evaluate local applicability.","localEvidence":["open-sse/providers/registry/index.js","open-sse/executors/devin-cli.js"]},
         {"repo":"cliproxyapi","issue":8680,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8680","created":"2026-12-02","upstreamState":"OPEN","status":"upstream-specific-comparator","basis":"source-comparison","note":"The upstream Go test's scheduler timing differs. Verify local quota fixtures on the local clock.","localEvidence":["tests/unit/quota-aware-auth-routing.test.js"]},
         {"repo":"9router","issue":5937,"url":"https://github.com/decolua/9router/issues/5937","created":"2026-12-02","upstreamState":"OPEN","status":"routed-validation-needed","basis":"source-comparison","note":"Exercise the ambiguous Ollama 503 through a real local combo before changing cooldown behavior.","localEvidence":["src/sse/handlers/chat.js"]},
         {"repo":"9router","issue":5936,"url":"https://github.com/decolua/9router/issues/5936","created":"2026-12-02","upstreamState":"OPEN","status":"deployment-context-needed","basis":"source-comparison","note":"Kitsune checks local readiness and success after provider termination. The reported older deployment and compression layers require matching environment evidence.","localEvidence":["tests/unit/reasoning-stream-terminal-usage.test.js"]},
@@ -147,7 +162,7 @@
       "referencePaths": ["open-sse/utils/stream.js", "open-sse/translator/concerns/responseError.js", "open-sse/handlers/chatCore/nonStreamingHandler.js", "tests/unit/reasoning-stream-terminal-usage.test.js"],
       "issues": [
         {"repo":"cliproxyapi","issue":8679,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8679","created":"2026-12-02","upstreamState":"OPEN","status":"already-present","basis":"source-comparison","note":"The added regression verifies that the Kitsune Gemini HTTP path preserves observed usage after terminal failure.","localEvidence":["tests/unit/reasoning-stream-terminal-usage.test.js"]},
-        {"repo":"cliproxyapi","issue":8678,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8678","created":"2026-12-02","upstreamState":"OPEN","status":"adapted-and-tested","basis":"source-comparison","note":"The tested Chat route forwards n=2, rejects one returned choice with a non-retryable 502, and records observed usage once. Two choices succeed.","localEvidence":["open-sse/handlers/chatCore/nonStreamingHandler.js","tests/unit/translator-modernize-public-matrix.test.js"]},
+        {"repo":"cliproxyapi","issue":8678,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8678","created":"2026-12-02","upstreamState":"CLOSED","status":"adapted-and-tested","basis":"source-comparison","note":"Upstream closed the report as not planned. The tested Kitsune Chat route forwards n=2, rejects one returned choice with a non-retryable 502, and records observed usage once. Two choices succeed.","localEvidence":["open-sse/handlers/chatCore/nonStreamingHandler.js","tests/unit/translator-modernize-public-matrix.test.js"]},
         {"repo":"cliproxyapi","issue":8677,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8677","created":"2026-12-02","upstreamState":"OPEN","status":"already-present","basis":"source-comparison","note":"The added regression verifies native Responses EOF without a terminal emits a failed attempt.","localEvidence":["tests/unit/reasoning-stream-terminal-usage.test.js"]},
         {"repo":"cliproxyapi","issue":8676,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8676","created":"2026-12-02","upstreamState":"OPEN","status":"already-present","basis":"source-comparison","note":"The added regression verifies an early usage frame leaves Claude output and its later terminal ordered.","localEvidence":["tests/unit/reasoning-stream-terminal-usage.test.js"]},
         {"repo":"cliproxyapi","issue":8629,"url":"https://github.com/router-for-me/CLIProxyAPI/issues/8629","created":"2026-11-30","upstreamState":"CLOSED","status":"already-present","basis":"source-comparison","note":"The Claude-to-Chat bridge emits incremental tool argument fragments.","localEvidence":["tests/unit/translator-stream-contracts.test.js"]},
