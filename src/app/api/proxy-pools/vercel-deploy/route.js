@@ -1,43 +1,8 @@
 import { NextResponse } from "next/server";
 import { createProxyPool } from "@/models";
+import { getRelayProjectName, managedRelaySource, prepareManagedRelay, publicProxyPool } from "@/lib/network/managedRelayDeployment";
 
 const VERCEL_API = "https://api.vercel.com";
-
-// Relay function source code deployed to Vercel
-// Forwards requests to target URL specified in x-relay-target header
-const RELAY_FUNCTION_CODE = `
-export const config = { runtime: "edge" };
-
-export default async function handler(req) {
-  const target = req.headers.get("x-relay-target");
-  const relayPath = req.headers.get("x-relay-path") || "/";
-  if (!target) {
-    return new Response(JSON.stringify({ error: "Missing x-relay-target header" }), {
-      status: 400,
-      headers: { "content-type": "application/json" },
-    });
-  }
-
-  const targetUrl = target.replace(/\\/$/, "") + relayPath;
-
-  const headers = new Headers(req.headers);
-  headers.delete("x-relay-target");
-  headers.delete("x-relay-path");
-  headers.delete("host");
-
-  const response = await fetch(targetUrl, {
-    method: req.method,
-    headers,
-    body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined,
-    duplex: "half",
-  });
-
-  return new Response(response.body, {
-    status: response.status,
-    headers: response.headers,
-  });
-}
-`;
 
 async function pollDeployment(deploymentId, token, maxMs = 120000) {
   const start = Date.now();
@@ -60,11 +25,15 @@ export async function POST(request) {
   try {
     const body = await request.json();
     const vercelToken = body.vercelToken;
-    const projectName = body.projectName?.trim() || `relay-${Date.now().toString(36)}`;
+    const projectName = getRelayProjectName(body.projectName);
 
     if (!vercelToken) {
       return NextResponse.json({ error: "Vercel API token is required" }, { status: 400 });
     }
+    if (!projectName) return NextResponse.json({ error: "Invalid relay project name" }, { status: 400 });
+
+    const relay = prepareManagedRelay(body.allowedOrigins);
+    if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
 
     // Deploy relay function to Vercel
     const deployRes = await fetch(`${VERCEL_API}/v13/deployments`, {
@@ -78,7 +47,7 @@ export async function POST(request) {
         files: [
           {
             file: "api/relay.js",
-            data: RELAY_FUNCTION_CODE,
+            data: managedRelaySource("vercel", relay),
           },
           {
             file: "package.json",
@@ -109,32 +78,28 @@ export async function POST(request) {
     const deployment = await deployRes.json();
     const deploymentId = deployment.id || deployment.uid;
 
-    // Disable deployment protection (Vercel Authentication)
-    const projectId = deployment.projectId || projectName;
-    await fetch(`${VERCEL_API}/v9/projects/${projectId}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${vercelToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ ssoProtection: null }),
-    });
-
     // Poll until deployment is ready
     const ready = await pollDeployment(deploymentId, vercelToken);
-    const deployUrl = `https://${ready.url}`;
+    const productionAlias = `${projectName}.vercel.app`;
+    const hostname = Array.isArray(ready.alias) && ready.alias.includes(productionAlias) ? productionAlias : ready.url;
+    if (typeof hostname !== "string" || !/^[a-z0-9-]+\.vercel\.app$/.test(hostname)) {
+      return NextResponse.json({ error: "Vercel returned an invalid relay URL" }, { status: 502 });
+    }
+    const deployUrl = `https://${hostname}`;
 
     // Create proxy pool entry with type vercel
     const proxyPool = await createProxyPool({
       name: projectName,
       proxyUrl: deployUrl,
+      relayToken: relay.token,
+      allowedOrigins: relay.allowedOrigins,
       type: "vercel",
       noProxy: "",
       isActive: true,
       strictProxy: false,
     });
 
-    return NextResponse.json({ proxyPool, deployUrl }, { status: 201 });
+    return NextResponse.json({ proxyPool: publicProxyPool(proxyPool), deployUrl }, { status: 201 });
   } catch (error) {
     console.log("Error deploying Vercel relay:", error);
     return NextResponse.json({ error: error.message || "Deploy failed" }, { status: 500 });

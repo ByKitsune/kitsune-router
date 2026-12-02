@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
+import { MANAGED_RELAY, unwrapManagedRelay } from "../config/managedRelay.js";
 import { getUpstreamDispatcher, trackBypassRequest } from "./transportPool.js";
 
 export { closeUpstreamPools, configureUpstreamPools, getUpstreamPoolStats } from "./transportPool.js";
@@ -292,12 +293,16 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   if (relayUrl) {
     try {
       const parsed = new URL(targetUrl);
+      const relay = unwrapManagedRelay(relayUrl);
       const headers = new Headers(options.headers);
-      headers.set("x-relay-target", `${parsed.protocol}//${parsed.host}`);
-      headers.set("x-relay-path", `${parsed.pathname}${parsed.search}`);
-      const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relayUrl).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
+      headers.set(MANAGED_RELAY.targetHeader, parsed.origin);
+      headers.set(MANAGED_RELAY.pathHeader, `${parsed.pathname}${parsed.search}`);
+      headers.delete(MANAGED_RELAY.authHeader);
+      headers.delete(MANAGED_RELAY.healthHeader);
+      if (relay.token) headers.set(MANAGED_RELAY.authHeader, relay.token);
+      const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relay.url).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
       throwIfCancelled(options.signal);
-      return await fetchWithDispatcher(fetchImpl, relayUrl, { ...options, headers, dispatcher, redirect: "error" });
+      return await fetchWithDispatcher(fetchImpl, relay.url, { ...options, headers, dispatcher, redirect: "error" });
     } catch (error) {
       throwIfCancelled(options.signal, error);
       throw new Error(`[ProxyFetch] Relay required but failed${proxyOptions?.strictProxy === true ? " (strictProxy=true)" : ""}; direct egress is disabled`);

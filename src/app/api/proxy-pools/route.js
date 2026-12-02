@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createProxyPool, getProviderConnections, getProxyPools } from "@/models";
+import { publicProxyPool } from "@/lib/network/managedRelayDeployment";
 
 function toBoolean(value) {
   if (value === "true") return true;
@@ -53,7 +54,7 @@ export async function GET(request) {
       filter.isActive = isActive;
     }
 
-    const proxyPools = await getProxyPools(filter);
+    const proxyPools = (await getProxyPools(filter)).map(publicProxyPool);
 
     if (!includeUsage) {
       return NextResponse.json({ proxyPools });

@@ -1,55 +1,15 @@
 import { NextResponse } from "next/server";
 import { createProxyPool } from "@/models";
+import { getRelayProjectName, managedRelaySource, prepareManagedRelay, publicProxyPool } from "@/lib/network/managedRelayDeployment";
 
 const DENO_V2_API = "https://api.deno.com/v2";
-
-const DENO_RELAY_CODE = `Deno.serve(async (request) => {
-  const target = request.headers.get("x-relay-target");
-  const relayPath = request.headers.get("x-relay-path") || "/";
-
-  if (!target) {
-    return new Response(JSON.stringify({ error: "Missing x-relay-target header" }), {
-      status: 400,
-      headers: { "content-type": "application/json" },
-    });
-  }
-
-  const targetUrl = target.replace(/\\/$/, "") + relayPath;
-  const newHeaders = new Headers(request.headers);
-  newHeaders.delete("x-relay-target");
-  newHeaders.delete("x-relay-path");
-  newHeaders.delete("host");
-
-  const init = {
-    method: request.method,
-    headers: newHeaders,
-  };
-
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    init.body = request.body;
-    init.duplex = "half";
-  }
-
-  try {
-    const response = await fetch(targetUrl, init);
-    return new Response(response.body, {
-      status: response.status,
-      headers: response.headers,
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 502,
-      headers: { "content-type": "application/json" },
-    });
-  }
-});`;
 
 export async function POST(request) {
   try {
     const body = await request.json();
     const denoToken = body.denoToken?.trim();
     const orgDomain = body.orgDomain?.trim();
-    const projectName = body.projectName?.trim() || `relay-${Date.now().toString(36)}`;
+    const projectName = getRelayProjectName(body.projectName);
 
     if (!orgDomain) {
       return NextResponse.json({ error: "Organization domain is required" }, { status: 400 });
@@ -58,6 +18,13 @@ export async function POST(request) {
     if (!denoToken) {
       return NextResponse.json({ error: "Deno Deploy API token is required" }, { status: 400 });
     }
+    if (!projectName) return NextResponse.json({ error: "Invalid relay project name" }, { status: 400 });
+    if (!/^[a-z0-9-]+\.deno\.net$/.test(orgDomain)) {
+      return NextResponse.json({ error: "Invalid Deno organization domain" }, { status: 400 });
+    }
+
+    const relay = prepareManagedRelay(body.allowedOrigins);
+    if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
 
     const headers = {
       Authorization: `Bearer ${denoToken}`,
@@ -103,7 +70,7 @@ export async function POST(request) {
         assets: {
           "main.ts": {
             kind: "file",
-            content: DENO_RELAY_CODE,
+            content: managedRelaySource("deno", relay),
             encoding: "utf-8",
           },
         },
@@ -161,13 +128,15 @@ export async function POST(request) {
     const proxyPool = await createProxyPool({
       name: projectName,
       proxyUrl: deployUrl,
+      relayToken: relay.token,
+      allowedOrigins: relay.allowedOrigins,
       type: "deno",
       noProxy: "",
       isActive: true,
       strictProxy: false,
     });
 
-    return NextResponse.json({ proxyPool, deployUrl }, { status: 201 });
+    return NextResponse.json({ proxyPool: publicProxyPool(proxyPool), deployUrl }, { status: 201 });
   } catch (error) {
     console.log("Error deploying Deno Deploy relay:", error);
     return NextResponse.json({ error: error.message || "Deploy failed" }, { status: 500 });

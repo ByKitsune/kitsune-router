@@ -2,31 +2,40 @@ import { NextResponse } from "next/server";
 import { getProxyPoolById, updateProxyPool } from "@/models";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { fetch as undiciFetch } from "undici/index.js";
+import { MANAGED_RELAY, unwrapManagedRelay, withManagedRelayToken } from "open-sse/config/managedRelay.js";
 
-async function testVercelRelay(relayUrl, timeoutMs = 10000) {
+async function testRelay(pool, signal) {
   const controller = new AbortController();
   const startedAt = Date.now();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await undiciFetch(relayUrl, {
+    const relay = pool.relayToken
+      ? unwrapManagedRelay(withManagedRelayToken(pool.proxyUrl, pool.relayToken))
+      : { url: pool.proxyUrl, token: null };
+    const res = await undiciFetch(relay.url, {
       method: "GET",
-      headers: {
-        "x-relay-target": "https://httpbin.org",
-        "x-relay-path": "/get",
+      headers: relay.token ? {
+        [MANAGED_RELAY.authHeader]: relay.token,
+        [MANAGED_RELAY.healthHeader]: "1",
+      } : {
+        [MANAGED_RELAY.targetHeader]: "https://httpbin.org",
+        [MANAGED_RELAY.pathHeader]: "/get",
       },
-      signal: controller.signal,
+      redirect: "error",
+      signal: AbortSignal.any([controller.signal, signal]),
     });
+    await res.body?.cancel();
     return {
-      ok: res.ok,
+      ok: relay.token ? res.status === 204 : res.ok,
       status: res.status,
       statusText: res.statusText,
       elapsedMs: Date.now() - startedAt,
     };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       status: 500,
-      error: err?.name === "AbortError" ? "Relay test timed out" : (err?.message || String(err)),
+      error: controller.signal.aborted ? "Relay test timed out" : "Relay test failed",
     };
   } finally {
     clearTimeout(timer);
@@ -44,7 +53,7 @@ export async function POST(request, { params }) {
     }
 
     const result = proxyPool.type === "vercel" || proxyPool.type === "cloudflare" || proxyPool.type === "deno"
-      ? await testVercelRelay(proxyPool.proxyUrl)
+      ? await testRelay(proxyPool, request.signal)
       : await testProxyUrl({ proxyUrl: proxyPool.proxyUrl });
     const now = new Date().toISOString();
 
