@@ -18,7 +18,7 @@ import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
-import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
+import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveGoogleOAuthModels } from "open-sse/services/googleOAuthModels.js";
 import { resolveCodexModels } from "open-sse/services/codexModels.js";
@@ -28,10 +28,29 @@ import {
   COPILOT_CHAT_VERSION,
   COPILOT_USER_AGENT,
   COPILOT_API_VERSION,
+  KITSUNE_API_USER_AGENT,
+  PUBLIC_API_ORIGINS,
 } from "open-sse/config/clientVersions.js";
 
-const MAX_COMPATIBLE_CATALOG_BYTES = 8 * 1024 * 1024;
-const COMPATIBLE_CATALOG_TIMEOUT_MS = 10000;
+const SAVED_CATALOG_TIMEOUT_MS = 10000;
+
+async function fetchSavedCatalog(url, options, proxyOptions, callerSignal) {
+  const timeout = AbortSignal.timeout(SAVED_CATALOG_TIMEOUT_MS);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+  const response = await proxyAwareFetch(url, { ...options, redirect: "error", cache: "no-store", signal }, proxyOptions);
+  if (!response.ok || signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+    const status = response.status >= 400 ? response.status : 502;
+    return { error: `Failed to fetch models: ${status}`, status };
+  }
+  try {
+    return { data: await readModelCatalogResponse(response, signal) };
+  } catch {
+    signal.throwIfAborted();
+    return { error: "Invalid provider catalog response", status: 502 };
+  }
+}
 
 const parseOpenAIStyleModels = (data) => {
   if (Array.isArray(data)) return data;
@@ -451,26 +470,15 @@ export async function GET(request, { params }) {
       if (!baseUrl) {
         return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
       }
-      const timeout = AbortSignal.timeout(COMPATIBLE_CATALOG_TIMEOUT_MS);
-      const response = await proxyAwareFetch(`${baseUrl}/models`, {
-        redirect: "error",
-        signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
+      const result = await fetchSavedCatalog(`${baseUrl}/models`, {
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${connection.apiKey}`,
           ...(anthropicCompatible ? { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01" } : {}),
         },
-      }, proxyOptions);
-
-      if (!response.ok) {
-        await response.body?.cancel();
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status}` },
-          { status: response.status }
-        );
-      }
-
-      const data = await readJsonResponse(response, MAX_COMPATIBLE_CATALOG_BYTES).catch(() => null);
+      }, proxyOptions, request.signal);
+      if (result.error) return NextResponse.json({ error: result.error }, { status: result.status });
+      const data = result.data;
       if (!data || typeof data !== "object") {
         return NextResponse.json({ error: "Invalid compatible provider catalog response" }, { status: 502 });
       }
@@ -492,7 +500,7 @@ export async function GET(request, { params }) {
       // their registry entry (nvidia, openrouter, groq, ...). The caller falls
       // back to the static list when this returns empty.
       if (connection.apiKey) {
-        const live = await fetchProviderLiveModels(connection.provider, connection.apiKey, { useCache: !refresh, proxyOptions });
+        const live = await fetchProviderLiveModels(connection.provider, connection.apiKey, { useCache: !refresh, proxyOptions, signal: request.signal });
         if (live?.length) {
           return NextResponse.json({
             provider: connection.provider,
@@ -522,22 +530,19 @@ export async function GET(request, { params }) {
       });
     }
 
-    // Get auth token
-    const token = connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey;
+    const token = connection.provider === "github"
+      ? connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey
+      : connection.apiKey || connection.accessToken;
     if (!token) {
       return NextResponse.json({ error: "No valid token found" }, { status: 401 });
     }
 
-    // Build request URL
-    let url = config.url;
-    if (config.authQuery) {
-      url += `?${config.authQuery}=${token}`;
-    }
-
-    // Build headers
     const headers = { ...config.headers };
-    if (config.authHeader && !config.authQuery) {
+    if (config.authHeader) {
       headers[config.authHeader] = (config.authPrefix || "") + token;
+    }
+    if (connection.apiKey && token === connection.apiKey && new URL(config.url).origin === PUBLIC_API_ORIGINS[connection.provider]) {
+      headers["User-Agent"] = KITSUNE_API_USER_AGENT;
     }
 
     // Make request
@@ -550,18 +555,9 @@ export async function GET(request, { params }) {
       fetchOptions.body = JSON.stringify(config.body);
     }
 
-    const response = await proxyAwareFetch(url, fetchOptions, proxyOptions);
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.log(`Error fetching models from ${connection.provider}:`, errorText);
-      return NextResponse.json(
-        { error: `Failed to fetch models: ${response.status}` },
-        { status: response.status }
-      );
-    }
-
-    const data = await response.json();
+    const result = await fetchSavedCatalog(config.url, fetchOptions, proxyOptions, request.signal);
+    if (result.error) return NextResponse.json({ error: result.error }, { status: result.status });
+    const data = result.data;
     const models = config.parseResponse(data).map((model) => normalizeLiveModel(connection.provider, model));
 
     return NextResponse.json({

@@ -8,6 +8,7 @@ vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.fetch }));
 vi.mock("@/sse/services/tokenRefresh", () => ({ refreshGoogleToken: vi.fn(), refreshCodexToken: vi.fn(), updateProviderCredentials: vi.fn() }));
 import { GET } from "@/app/api/providers/[id]/models/route.js";
 import { clearProviderLiveModelsCache } from "@/shared/utils/providerLiveModels.js";
+import { KITSUNE_API_USER_AGENT } from "open-sse/config/clientVersions.js";
 
 beforeEach(() => {
   clearProviderLiveModelsCache();
@@ -39,6 +40,8 @@ describe("native API model-list dashboard and public parser parity", () => {
     expect(options.headers[header]).toBe(auth);
     expect(options.redirect).toBe("error");
     expect(proxy).toBe(io.proxy);
+    if (provider === "mistral") expect(options.headers["User-Agent"]).toBeUndefined();
+    else expect(options.headers["User-Agent"]).toBe(KITSUNE_API_USER_AGENT);
     expect(new URL(url).searchParams.has("key")).toBe(false);
     expect(JSON.stringify(options.headers)).not.toContain("not-an-api-key");
     if (provider === "mistral") expect(data.models[0].capabilities).toMatchObject({ contextWindow: 240000, tools: false });
@@ -73,5 +76,61 @@ describe("native API model-list dashboard and public parser parity", () => {
     const result = await response();
     expect(result.status).toBe(status);
     expect(await result.text()).not.toContain("private-upstream-proof");
+  });
+});
+
+describe("saved declarative model catalogs", () => {
+  it("uses only the selected provider's API key and does not follow a catalog redirect", async () => {
+    connect("openai");
+    io.connection.providerSpecificData = { copilotToken: "unrelated-copilot-proof" };
+    const cancel = vi.fn();
+    io.fetch.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), {
+      status: 307, headers: { location: "https://catalog.example/models" },
+    }));
+    const result = await response();
+    expect(result.status).toBe(502);
+    expect(io.fetch).toHaveBeenCalledOnce();
+    expect(io.fetch.mock.calls[0]).toEqual([
+      "https://api.openai.com/v1/models",
+      expect.objectContaining({
+        redirect: "error", cache: "no-store",
+        headers: expect.objectContaining({
+          "Authorization": "Bearer synthetic-native-key", "User-Agent": KITSUNE_API_USER_AGENT,
+        }),
+      }),
+      io.proxy,
+    ]);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a pending catalog body when the dashboard caller leaves", async () => {
+    connect("openai");
+    const caller = new AbortController();
+    const cancel = vi.fn();
+    io.fetch.mockResolvedValueOnce(new Response(new ReadableStream({ cancel })));
+    const pending = response(caller.signal);
+    await vi.waitFor(() => expect(io.fetch).toHaveBeenCalledOnce());
+    caller.abort(new Error("dashboard caller disconnected"));
+    expect((await pending).status).toBe(500);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("preserves the GitHub-specific Copilot catalog credential", async () => {
+    connect("github");
+    io.connection.providerSpecificData = { copilotToken: "selected-copilot-proof" };
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [
+      { id: "fixture-copilot", capabilities: { type: "chat" } },
+    ] }));
+    expect((await response()).status).toBe(200);
+    expect(io.fetch.mock.calls[0][1].headers.Authorization).toBe("Bearer selected-copilot-proof");
+  });
+
+  it("preserves an access-token-only catalog connection without the API-key identity", async () => {
+    connect("openai");
+    delete io.connection.apiKey;
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [] }));
+    expect((await response()).status).toBe(200);
+    expect(io.fetch.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer not-an-api-key" });
+    expect(io.fetch.mock.calls[0][1].headers["User-Agent"]).toBeUndefined();
   });
 });

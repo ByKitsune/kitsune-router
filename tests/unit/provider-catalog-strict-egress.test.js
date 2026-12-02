@@ -167,7 +167,7 @@ describe("provider catalog account egress", () => {
       expect(response.status).toBe(200);
       expect((await response.json()).models).toContainEqual(expect.objectContaining({ id: "relay-model", name: "Relay model" }));
       expect(requests).toHaveLength(1);
-      expect(requests[0].authorization).toBe(`Bearer ${provider === "openai" ? "expired-access" : "synthetic-key"}`);
+      expect(requests[0].authorization).toBe("Bearer synthetic-key");
       expect(requests[0].target).toBe(provider === "openai" ? "https://api.openai.com" : "https://catalog.example");
       expect(state.directRequests).toEqual([]);
     });
