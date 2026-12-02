@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+import { createErrorResult, parseUpstreamError } from "../../open-sse/utils/error.js";
+import { classifyAvailabilityError } from "../../open-sse/services/accountFallback.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: vi.fn(),
@@ -114,6 +116,43 @@ describe("Codex preheader SSE inspection", () => {
     expect(response.status).toBe(startupFirst ? 200 : 503);
     if (startupFirst) expect(await response.text()).toBe(wire);
     else expect(await response.json()).toMatchObject({ error: { message: "Busy" } });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["credit_balance_exhausted", "error", { type: "insufficient_quota", code: "credit_balance_exhausted" }, true],
+    ["insufficient_quota", "response.failed", { type: "insufficient_quota" }, false],
+  ])("hands off a structured precommit %s error as billing without a same-account retry", async (code, type, error, native) => {
+    const generated = frame("response.created", { response: { id: "resp_billing", status: "in_progress" } });
+    const fields = type === "error" ? { error } : { response: { status: "failed", error } };
+    const source = upstream((native ? "" : generated) + frame(type, fields));
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const executor = new CodexExecutor();
+    const { response } = await execute(executor, undefined, native ? nativeStreaming : {});
+    expect(response.status).toBe(402);
+    expect(await response.clone().json()).toMatchObject({ error: { type: "billing_error", code } });
+    const { statusCode, message, resetsAtMs, ...diagnostics } = await parseUpstreamError(response, executor);
+    const routed = createErrorResult(statusCode, message, resetsAtMs, diagnostics);
+    expect(routed.status).toBe(503);
+    expect(classifyAvailabilityError(routed.status, routed.error, routed.diagnostics).kind).toBe("billing");
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(source.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["native startup", frame("response.created", { response: { id: "resp_billing", status: "in_progress" } }), {}, true],
+    ["text snapshot", frame("response.output_text.done", { text: "Accepted" }), {}, false],
+    ["completed output item", frame("response.output_item.done", { item: { type: "message", content: [{ type: "output_text", text: "Accepted" }] } }), {}, false],
+    ["tool announcement", frame("response.output_item.added", { item: { type: "function_call", call_id: "call_once", name: "lookup" } }), {}, false],
+    ["measured usage", "", { usage: { input_tokens: 7, output_tokens: 2 } }, false],
+  ])("replays a later billing error after %s without another attempt", async (_case, prefix, metadata, native) => {
+    const wire = prefix + frame("error", { error: { type: "insufficient_quota", code: "credit_balance_exhausted" }, ...metadata });
+    const source = upstream(wire);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute(new CodexExecutor(), undefined, native ? nativeStreaming : {});
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(wire);
     expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
   });
 

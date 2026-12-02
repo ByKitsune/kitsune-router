@@ -27,6 +27,7 @@ import { captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
 const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
+const CODEX_SSE_BILLING_CODES = new Set(["credit_balance_exhausted", "insufficient_quota"]);
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = [
   "selected model is at capacity",
   "model_at_capacity",
@@ -35,6 +36,7 @@ const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = [
 ];
 const CODEX_SSE_USER_OUTPUT_EVENTS = new Set([
   "response.output_text.delta",
+  "response.refusal.delta",
   "response.function_call_arguments.delta",
   "response.custom_tool_call_input.delta",
   "response.reasoning_summary_text.delta",
@@ -193,19 +195,19 @@ function findNestedMessage(value, depth = 0) {
 }
 
 
-function codexSseErrorResponse(status, message, clientError = false) {
+function codexSseErrorResponse(status, message, { clientError = false, billingCode = null } = {}) {
   // Keep the error `code` meaningful so callers can branch on it. The previous
   // single "upstream_error" value made a context overflow indistinguishable
   // from a genuine gateway fault.
-  const code = clientError
+  const code = billingCode ?? (clientError
     ? "invalid_request_error"
     : status === HTTP_STATUS.SERVICE_UNAVAILABLE
       ? "service_unavailable"
-      : "upstream_error";
+      : "upstream_error");
   return new Response(JSON.stringify({
     error: {
       message,
-      type: status >= 500 ? "server_error" : "invalid_request_error",
+      type: billingCode ? "billing_error" : status >= 500 ? "server_error" : "invalid_request_error",
       code,
     }
   }), {
@@ -347,7 +349,11 @@ export class CodexExecutor extends BaseExecutor {
       // credential is healthy and the identical request would fail on every one.
       if (peek.clientError) {
         args.log?.warn?.("RETRY", `CODEX | SSE client error "${peek.message}" — not an account fault`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, true);
+        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, { clientError: true });
+        return result;
+      }
+      if (peek.billingCode) {
+        result.response = codexSseErrorResponse(HTTP_STATUS.PAYMENT_REQUIRED, peek.message, { billingCode: peek.billingCode });
         return result;
       }
       if (peek.accountFallback || nativeResponsesStream) {
@@ -390,6 +396,7 @@ export class CodexExecutor extends BaseExecutor {
     let message = null;
     let accountFallback = false;
     let clientError = false;
+    let billingCode = null;
     const reasoningState = {};
 
     const inspectFrame = () => {
@@ -403,12 +410,23 @@ export class CodexExecutor extends BaseExecutor {
       const type = getOpenAIResponsesEventName(name, data);
       if (CODEX_SSE_USER_OUTPUT_EVENTS.has(type)
         && typeof data?.delta === "string" && data.delta.length > 0) return true;
+      if ((type === "response.output_text.done" && typeof data?.text === "string" && data.text.length > 0)
+        || (type === "response.refusal.done" && typeof data?.refusal === "string" && data.refusal.length > 0)) return true;
       if (captureResponsesReasoning({ event: type, data }, reasoningState)) return true;
       const items = data?.item ? [data.item] : data?.response?.output;
       if (Array.isArray(items) && items.some(item => item?.type === RESPONSES_ITEM.REASONING &&
         typeof item.encrypted_content === "string" && item.encrypted_content.length > 0)) return true;
 
       const error = data?.error || data?.response?.error;
+      // Commit as soon as the provider supplies usage or generates a tool call.
+      // Replaying the exact stream preserves accounting and avoids repeating work.
+      if ([data, data?.response, error].some(value => value?.usage != null || value?.usageMetadata != null)
+        || (Array.isArray(items) && items.some(item => typeof item?.type === "string" && /_call(?:_output)?$/.test(item.type)))
+        || (type === "response.output_item.done" && Array.isArray(data?.item?.content)
+          && data.item.content.some(part => (typeof part?.text === "string" && part.text.length > 0)
+            || (typeof part?.refusal === "string" && part.refusal.length > 0)))
+        || /^response\.\w+_call\.(?:in_progress|searching|interpreting|generating|completed|done)$/.test(type)
+        || ["response.completed", "response.incomplete", "response.done"].includes(type)) return true;
       if (!error && type !== "error" && type !== "response.failed") {
         return nativeResponsesStream && (type === "response.created" || type === "response.in_progress") &&
           typeof data?.response?.id === "string" && data.response.id.length > 0 &&
@@ -425,6 +443,15 @@ export class CodexExecutor extends BaseExecutor {
         accountFallback = false;
         message = findNestedMessage(error || data) || clientHit;
         return true;
+      }
+      if (type === "error" || type === "response.failed") {
+        const diagnostic = error || data;
+        billingCode = [diagnostic.code, diagnostic.type].find(value => CODEX_SSE_BILLING_CODES.has(value)) || null;
+        if (billingCode) {
+          matched = billingCode;
+          message = "The Codex account has insufficient credits.";
+          return true;
+        }
       }
       const accountHit = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find(pattern => lowerError.includes(pattern));
       matched = accountHit || (type === "response.failed" ? "response.failed" : null);
@@ -510,7 +537,7 @@ export class CodexExecutor extends BaseExecutor {
 
     if (matched) {
       cancelReader();
-      return { matched, message, accountFallback, clientError, replacementBody: null };
+      return { matched, message, accountFallback, clientError, billingCode, replacementBody: null };
     }
 
     let finished = false;
