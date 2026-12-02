@@ -133,21 +133,21 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     }
   });
 
-  it("omits unrepresentable empty enum values on the final native wire (#4973)", () => {
+  it("omits unsupported blank enum values on the final legacy wire (#4973, CLIProxyAPI #8571)", () => {
     const schema = {
       type: "object",
       properties: {
-        calendarId: { type: "string", enum: ["", "primary", "secondary"] },
+        calendarId: { type: "string", enum: ["", " \t", "primary", " secondary "] },
         emptyEnum: { type: "string", enum: [] },
         emptyConst: { type: "string", const: "" },
         nullConst: { type: "string", const: null },
-        noValues: { type: "string", enum: ["", null, undefined] },
+        noValues: { type: "string", enum: ["", "\n", null, undefined] },
       },
     };
     const expected = {
       type: "object",
       properties: {
-        calendarId: { type: "string", enum: ["primary", "secondary"] },
+        calendarId: { type: "string", enum: ["primary", " secondary "] },
         emptyEnum: { type: "string" },
         emptyConst: { type: "string" },
         nullConst: { type: "string" },
@@ -441,7 +441,7 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
       };
       const expected = {
         type: "object",
-        properties: { [name]: { type: "string", enum: ["0", "false", " ", "value"] } },
+        properties: { [name]: { type: "string", enum: ["0", "false", "value"] } },
         required: [name],
       };
       expect(clean(schema)).toEqual(expected);

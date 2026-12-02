@@ -79,18 +79,23 @@ export function geminiToOpenAIRequest(model, body, stream) {
 
 // Convert Gemini content to OpenAI message
 function convertGeminiContent(content, toolIds, partsPath) {
-  const role = content.role === GEMINI_ROLE.USER ? ROLE.USER : ROLE.ASSISTANT;
-  
-  if (!content.parts || !Array.isArray(content.parts)) {
+  const { role: nativeRole, parts: nativeParts } = content;
+  if (!Array.isArray(nativeParts)) {
     return null;
   }
 
+  // Gemini permits an omitted role on input prompts. Thought parts and
+  // call blocks identify model output independently of that default.
+  const modelThought = !nativeRole && nativeParts.some(part => part?.thought === true);
+  const userRole = !nativeRole || nativeRole === GEMINI_ROLE.USER ||
+    nativeRole === ROLE.TOOL || nativeRole === OPENAI_BLOCK.FUNCTION;
+  const role = userRole && !modelThought ? ROLE.USER : ROLE.ASSISTANT;
   const parts = [];
   const toolCalls = [];
   const toolResults = [];
   const reasoningChunks = [];
 
-  for (const [partIndex, part] of content.parts.entries()) {
+  for (const [partIndex, part] of nativeParts.entries()) {
     if (part.text !== undefined) {
       if (part.thought === true) {
         if (role === ROLE.ASSISTANT && typeof part.text === "string") reasoningChunks.push(part.text);

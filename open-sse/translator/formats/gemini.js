@@ -411,9 +411,9 @@ function convertConstToEnum(obj) {
   forEachChildSchema(obj, convertConstToEnum);
 }
 
-// Google's legacy tool Schema only carries nonempty string enum members.
+// Google's legacy tool Schema only carries nonblank string enum members.
 // This compatibility path is already lossy: numeric/boolean literals become
-// strings and explicit types are retained. Omit null/undefined/empty members
+// strings and explicit types are retained. Omit null/undefined/blank members
 // rather than inventing literals ("null", "undefined"); never trim valid values.
 // Filtering narrows a mixed enum; omitting an exhausted/invalid enum broadens it
 // (including const:""/null after conversion). This is NOT strict JSON Schema
@@ -423,7 +423,7 @@ function convertEnumValuesToStrings(obj) {
 
   if (obj.enum !== undefined) {
     const values = Array.isArray(obj.enum)
-      ? obj.enum.filter(v => v !== null && v !== undefined).map(v => String(v)).filter(v => v.length > 0)
+      ? obj.enum.filter(v => v !== null && v !== undefined).map(v => String(v)).filter(v => v.trim().length > 0)
       : [];
     if (values.length > 0) obj.enum = values;
     else delete obj.enum;

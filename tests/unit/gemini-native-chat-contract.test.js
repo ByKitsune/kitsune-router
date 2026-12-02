@@ -163,3 +163,26 @@ describe("Google SDK credentials on native Gemini chat", () => {
     expect(body.candidates[0].content.parts.find((part) => part.functionCall)?.functionCall).toEqual({ id: "call_next", name: "read_page", args: { page: 2 } });
   });
 });
+
+it("defaults role-less prompts to the user and keeps matched model tool history", async () => {
+  const path = "openrouter/openai/gpt-5.5:generateContent";
+  const body = {
+    contents: [
+      { parts: [{ text: "First prompt" }] },
+      { parts: [{ functionCall: { id: "lookup-1", name: "lookup", args: { key: "a" } } }] },
+      { role: "function", parts: [{ functionResponse: { id: "lookup-1", name: "lookup", response: { result: "found" } } }, { text: "Use this result" }] },
+      { role: "model", parts: [{ text: "Earlier answer" }] },
+      { parts: [{ text: "Follow-up without a role" }] },
+    ],
+  };
+  const response = await POST(new Request(`http://router.test/v1beta/models/${path}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }), { params: { path: path.split("/") } });
+  expect(response.status, await response.text()).toBe(200);
+  const messages = fixture.requests[0].messages;
+  expect(messages.map(message => message.role)).toEqual(["user", "assistant", "tool", "user", "assistant", "user"]);
+  expect(messages[0]).toMatchObject({ content: "First prompt" });
+  expect(messages[1].tool_calls[0].id).toBe(messages[2].tool_call_id);
+  expect(messages[3]).toMatchObject({ content: "Use this result" });
+  expect(messages.at(-1)).toMatchObject({ content: "Follow-up without a role" });
+});
