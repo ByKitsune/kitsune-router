@@ -12,6 +12,19 @@ const requestBody = () => ({ request: { contents: [{ role: "user", parts: [{ tex
 afterEach(() => setCatalogSource(null));
 
 describe("Antigravity Argon native request contract", () => {
+  it.each([
+    { parts: [null, { text: "Valid sibling" }] },
+    { parts: ["text"] },
+    { parts: { text: "wrong shape" } },
+  ])("rejects malformed native instruction parts", ({ parts }) => {
+    const body = requestBody();
+    body.request.systemInstruction = { parts };
+    let failure;
+    try { new AntigravityExecutor().transformRequest(ARGON, body, true, credentials); }
+    catch (error) { failure = error; }
+    expect(failure).toMatchObject({ code: "unsupported_parameter", param: "request.systemInstruction.parts" });
+  });
+
   it("reaches the CLI-only native surface instead of the unsupported IDE surface", async () => {
     const server = createServer((request, response) => {
       request.resume();

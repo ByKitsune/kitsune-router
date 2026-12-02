@@ -348,11 +348,18 @@ export class AntigravityExecutor extends BaseExecutor {
     // Strip tools/toolConfig (handled separately) and blacklisted fields that Google rejects
     const { tools: _originalTools, toolConfig: _originalToolConfig, ...requestWithoutTools } = body.request || {};
     stripBlacklisted(requestWithoutTools);
-    
+
+    const systemParts = requestWithoutTools.systemInstruction?.parts;
+    if (systemParts !== undefined && (!Array.isArray(systemParts) || systemParts.some(part =>
+      !part || typeof part !== "object" || Array.isArray(part)))) {
+      throw Object.assign(new Error("systemInstruction.parts must be an array of objects"), {
+        code: "unsupported_parameter", param: "request.systemInstruction.parts",
+      });
+    }
     // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
     // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
-    if (requestWithoutTools.systemInstruction?.parts) {
-      for (const part of requestWithoutTools.systemInstruction.parts) {
+    if (systemParts) {
+      for (const part of systemParts) {
         if (typeof part.text !== "string") continue;
         for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) {
           part.text = part.text.replaceAll(from, to);
