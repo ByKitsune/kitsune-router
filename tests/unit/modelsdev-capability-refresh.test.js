@@ -29,8 +29,11 @@ describe("pinned exact-product capability refresh", () => {
 
   it("keeps the legacy Agent document boundary when the current catalog omits the exact row", () => {
     const key = ["perplexity-agent", "openai/gpt-5.4"];
-    expect(getModelsDevCapabilityReference(...key)).toBeNull();
-    expect(getCapabilitiesForModel(...key).pdf).toBe(false);
+    const caps = getCapabilitiesForModel(...key);
+    expect(caps.pdf).toBe(false);
+    expect(getPublicModelMetadata(...key, caps).capabilityCatalog).toMatchObject({
+      product: "perplexity-agent", model: "openai/gpt-5.4", asOf: "2026-10-30", authenticatedRouteVerified: false,
+    });
   });
 
   it("uses Morph-specific modalities instead of Kimi's vendor-family defaults", () => {

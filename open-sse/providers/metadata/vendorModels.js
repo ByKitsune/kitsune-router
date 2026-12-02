@@ -574,8 +574,7 @@ export default {
     "openai/gpt-5.6-terra": agentGpt(2, 12, 0.2, 4, 18, 0.4),
     "openai/gpt-5.6-luna": agentGpt(0.2, 1.2, 0.02, 0.4, 1.8, 0.04),
     "openai/gpt-5.5": agentGpt(5, 30, 0.5, 10, 45, 1),
-    // Keep the Agent route's document boundary when its exact catalog row is absent.
-    "openai/gpt-5.4": { ...agentLegacy, capabilities: { pdf: false } }, "openai/gpt-5.4-mini": agentLegacy,
+    "openai/gpt-5.4": agentLegacy, "openai/gpt-5.4-mini": agentLegacy,
     "google/gemini-3.6-flash": { pricing: { input: 1.5, output: 7.5, cached: 0.15 } },
     "google/gemini-3.7-flash": { pricing: { input: 0.75, output: 3.75, cached: 0.075 } },
     "google/gemini-3.8-flash": { pricing: { input: 0.75, output: 3.75, cached: 0.075 } },

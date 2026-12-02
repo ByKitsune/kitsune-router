@@ -22,6 +22,9 @@ models.dev row alone does not establish vendor retirement.
 The comparison covers 1,486 registry rows, including 445 exact matches and
 119 non-chat routes measured separately. It reports 36 conflicts against
 primary-source declarations and 455 explicitly unknown fields.
+The new observation omits 45 exact route rows present in the October capture.
+Those earlier capabilities retain their original reference date and stay
+subordinate to documented route changes, including model retirement.
 [Capability generator](../../scripts/generate-modelsdev-capabilities.mjs) · [Route comparison](../../scripts/verify-catalog-against-modelsdev.mjs)
 
 Publisher reconciliation covers OpenAI GPT-5.6 Sol tariffs and its confirmed

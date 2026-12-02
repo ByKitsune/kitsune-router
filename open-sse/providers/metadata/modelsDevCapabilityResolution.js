@@ -1,12 +1,23 @@
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
 import { MODELS_DEV_CAPABILITY_REFERENCES, MODELS_DEV_CAPABILITY_SOURCE } from "./modelsDevCapabilities.js";
+import {
+  MODELS_DEV_CAPABILITY_REFERENCES as historicalReferences,
+  MODELS_DEV_CAPABILITY_SOURCE as historicalSource,
+} from "./modelsDevCapabilities20261030.js";
 
 const key = (provider, model) => `${provider}\0${model}`;
 const references = new Map();
-for (const [provider, model, product, sourceModel, capabilities] of MODELS_DEV_CAPABILITY_REFERENCES) {
-  const identity = key(provider, model);
-  if (references.has(identity)) throw new Error(`Duplicate capability reference: ${provider}/${model}`);
-  references.set(identity, { provider, model, product, sourceModel, capabilities });
+for (const { rows, source } of [
+  { rows: historicalReferences, source: historicalSource },
+  { rows: MODELS_DEV_CAPABILITY_REFERENCES, source: MODELS_DEV_CAPABILITY_SOURCE },
+]) {
+  const seen = new Set();
+  for (const [provider, model, product, sourceModel, capabilities] of rows) {
+    const identity = key(provider, model);
+    if (seen.has(identity)) throw new Error(`Duplicate capability reference: ${provider}/${model}`);
+    seen.add(identity);
+    references.set(identity, { provider, model, product, sourceModel, capabilities, source });
+  }
 }
 
 export function getModelsDevCapabilityReference(provider, model) {
@@ -47,9 +58,9 @@ export function applyExactCatalogCapabilities(base, provider, model, reviewed, p
 export function getPublicCapabilityCatalogReference(provider, model) {
   const reference = getModelsDevCapabilityReference(provider, model);
   return reference ? {
-    source: MODELS_DEV_CAPABILITY_SOURCE.sourceUrl,
-    repository: MODELS_DEV_CAPABILITY_SOURCE.repository,
-    asOf: MODELS_DEV_CAPABILITY_SOURCE.retrievedAtUtc.slice(0, 10),
+    source: reference.source.sourceUrl,
+    repository: reference.source.repository,
+    asOf: reference.source.retrievedAtUtc.slice(0, 10),
     product: reference.product,
     model: reference.sourceModel,
     kind: "exact-product-catalog-reference",
