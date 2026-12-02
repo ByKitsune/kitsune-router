@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getCapabilitiesForModel, setCatalogSource } from "../../open-sse/providers/capabilities.js";
 import { PROVIDER_MODELS } from "../../open-sse/providers/index.js";
+import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 
 const fixture = vi.hoisted(() => ({ customModels: [] }));
 vi.mock("@/lib/localDb", () => ({
@@ -65,11 +66,25 @@ describe("October registry metadata reaches effective consumers", () => {
     ["morph", "morph-v3-fast", { contextWindow: 262144, maxOutput: 131072, tools: false }],
     ["sambanova", "DeepSeek-V3.2", { contextWindow: 32768, maxOutput: 7168 }],
     ["siliconflow", "openai/gpt-oss-120b", { contextWindow: 131000, maxOutput: 8000 }],
-    ["together", "MiniMaxAI/MiniMax-M3", { contextWindow: 524288, maxOutput: 524288 }],
     ["venice", "hermes-3-llama-3.1-405b", { tools: false, maxOutput: 16384 }],
     ["alicode-intl", "glm-5", { contextWindow: 202752, maxOutput: 16384 }],
   ])("uses exact %s/%s route facts instead of generic family guesses", (provider, model, expected) => {
     expect(getCapabilitiesForModel(provider, model)).toMatchObject(expected);
+  });
+
+  it("hides Together's retired serverless MiniMax M3 while keeping historical limits and explicit operator routes", async () => {
+    const id = "MiniMaxAI/MiniMax-M3";
+    const routedId = `together/${id}`;
+    expect(PROVIDER_MODELS.together.find(row => row.id === id)).toMatchObject({ deprecated: true, deprecationDate: "2026-11-07" });
+    expect(getCapabilitiesForModel("together", id)).toMatchObject({ contextWindow: null, maxInput: null, maxOutput: null });
+    expect(getReviewedModelMetadata("together", id).limits).toMatchObject({
+      routeAvailable: false,
+      lifecycle: { status: "retired", scope: "serverless-inference", retirementDate: "2026-11-07", dedicatedEndpointSupported: true },
+      historicalServerlessLimits: { contextWindow: 524288, maxOutput: 524288, asOf: "2026-10-29" },
+    });
+    expect((await buildModelsList(["llm"])).some(model => model.id === routedId)).toBe(false);
+    fixture.customModels = [{ providerAlias: "together", id, type: "llm", caps: { maxOutput: 12000 } }];
+    expect((await buildModelsList(["llm"])).find(model => model.id === routedId)).toMatchObject({ max_completion_tokens: 12000 });
   });
 
   it("does not turn embedding dimensions into context or completion tokens", async () => {

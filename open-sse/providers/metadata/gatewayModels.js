@@ -3603,7 +3603,8 @@ const gatewayModels = {
     },
     "MiniMaxAI/MiniMax-M3": {
       "sources": [
-        "https://models.dev/api.json"
+        "https://models.dev/api.json",
+        "https://docs.together.ai/docs/deprecations"
       ],
       "billing": {
         "kind": "catalog-metadata-only",
@@ -3614,11 +3615,28 @@ const gatewayModels = {
         "authenticatedRouteVerified": false,
         "catalogProvider": "togetherai",
         "catalogModelId": "MiniMaxAI/MiniMax-M3",
-        "catalogAsOf": "2026-10-17"
+        "catalogAsOf": "2026-10-17",
+        "routeAvailable": false,
+        "routeUnavailableReason": "removed-from-together-serverless-inference",
+        "unverifiedCapabilityFields": ["contextWindow", "maxInput", "maxOutput"],
+        "lifecycle": {
+          "status": "retired",
+          "scope": "serverless-inference",
+          "retirementDate": "2026-11-07",
+          "dedicatedEndpointSupported": true,
+          "source": "https://docs.together.ai/docs/deprecations"
+        },
+        "historicalServerlessLimits": {
+          "contextWindow": 524288,
+          "maxOutput": 524288,
+          "asOf": "2026-10-29",
+          "source": "https://models.dev/api.json"
+        }
       },
       "capabilities": {
-        "contextWindow": 524288,
-        "maxOutput": 250000,
+        "contextWindow": null,
+        "maxInput": null,
+        "maxOutput": null,
         "reasoning": true,
         "tools": true,
         "structuredOutput": true,
