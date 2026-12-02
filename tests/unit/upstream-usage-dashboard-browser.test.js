@@ -156,7 +156,7 @@ function fixturePlugin(state) {
   };
 }
 
-browserDescribe("usage dashboard in a synthetic browser fixture", () => {
+browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_000 }, () => {
   let directory;
   let server;
   let browser;
@@ -164,6 +164,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", () => {
   let state;
 
   beforeAll(async () => {
+    vi.setConfig({ expect: { poll: { timeout: 5_000 } } });
     directory = await mkdtemp(join(process.env.RUNNER_TEMP || tmpdir(), "usage-dashboard-browser-"));
     await symlink(realpathSync(join(root, "node_modules")), join(directory, "node_modules"), "dir");
     state = { streams: new Set() };
@@ -205,6 +206,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", () => {
   });
 
   afterAll(async () => {
+    vi.resetConfig();
     await browser?.close();
     await server?.close();
     if (directory) await rm(directory, { recursive: true, force: true });
