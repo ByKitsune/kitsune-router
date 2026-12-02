@@ -127,8 +127,10 @@ import p122 from "./xquik.js";
 import p124 from "./paraloncloud.js";
 import bykitsune from "./bykitsune.js";
 
+import ftstoresz from "./ftstoresz.js";
 export default [
   bykitsune,
+  ftstoresz,
   p0,
   p1,
   p2,
