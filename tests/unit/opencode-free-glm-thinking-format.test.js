@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
+import { filterAdvertisedModels, getProviderModels, isValidModel } from "../../open-sse/config/providerModels.js";
 
 const MODEL = "glm-5.3-flash-free";
 const formats = ["openai", "openai-responses", "claude"];
@@ -63,11 +64,26 @@ describe("hosted free GLM dialect is scoped to the exact route", () => {
     expect(sent.thinking).toEqual({ type: "enabled" });
   });
 
-  it("inherits existing hosted model flags and limits instead of copying native or paid-route facts", () => {
+  it("preserves the exact hosted free catalog facts and scopes them to the OpenCode route", () => {
+    // OpenCode's retained Zen free-model observation and the exact models.dev
+    // reference agree on these limits. Account availability and effort enums
+    // are separate from the recorded model capabilities.
     const hosted = getCapabilitiesForModel("opencode", MODEL);
-    const unmodifiedFallback = getCapabilitiesForModel("openai-compatible-fixture", MODEL);
-    const { thinkingFormat: _hostedFormat, ...hostedFacts } = hosted;
-    const { thinkingFormat: _fallbackFormat, ...fallbackFacts } = unmodifiedFallback;
-    expect(hostedFacts).toEqual(fallbackFacts);
+    expect(hosted).toMatchObject({
+      thinkingFormat: "openai", thinkingEffortSupported: true, thinkingEfforts: null,
+      contextWindow: 200000, maxInput: null, maxOutput: 32000,
+      vision: true, videoInput: true, pdf: false, temperature: true, structuredOutput: true,
+    });
+    expect(getCapabilitiesForModel("oc", MODEL)).toEqual(hosted);
+    expect(getCapabilitiesForModel("openai-compatible-fixture", MODEL)).toMatchObject({
+      thinkingFormat: "zai", contextWindow: 1000000, maxOutput: 131072,
+    });
+  });
+
+  it("keeps the former limited-time ID available to explicit routes", () => {
+    const models = getProviderModels("oc");
+    expect(models.find(model => model.id === MODEL)).toMatchObject({ deprecated: true, targetFormat: "openai" });
+    expect(isValidModel("oc", MODEL)).toBe(true);
+    expect(filterAdvertisedModels("oc", models).map(model => model.id)).not.toContain(MODEL);
   });
 });

@@ -38,6 +38,10 @@ const provider = {
     { id: "longcat-2.5-preview-free", name: "LongCat 2.5 Preview Free", targetFormat: "openai", supportedFormats: ["openai"] },
     { id: "space-bunny-free", name: "Space Bunny Free", targetFormat: "openai", supportedFormats: ["openai"] },
     { id: "mimo-v2.6-flash-free", name: "MiMo-V2.6-Flash Free", targetFormat: "openai", supportedFormats: ["openai"] },
+    // OpenCode described this free listing as limited-time. Its December 2
+    // Zen catalog and current model docs omit it, while models.dev marks it
+    // deprecated. Keep the exact route and avoid inferring a shutdown date.
+    { id: "glm-5.3-flash-free", name: "GLM-5.3-Flash Free", targetFormat: "openai", supportedFormats: ["openai"], deprecated: true },
     // Exact hosted routes from official OpenCode v1.19.5 documentation.
     {"id": "cat-jam-free", "name": "Cat Jam Free", "targetFormat": "openai", "supportedFormats": ["openai"]},
     {"id": "step-5-preview-free", "name": "Step 5 Preview Free", "targetFormat": "openai", "supportedFormats": ["openai"]},
