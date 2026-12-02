@@ -221,10 +221,19 @@ describe("STT application cancellation and account health", () => {
     auth.getSettings.mockResolvedValueOnce({ requireApiKey: true });
     expect((await handleStt(unauthorized)).status).toBe(401);
     expect(read).toBe(false);
+
+    // Model a socket upload whose size is rejected before any body bytes arrive.
+    const oversizedPull = vi.fn(controller => controller.close());
+    const oversizedCancel = vi.fn();
+    const oversizedBody = new ReadableStream({ pull: oversizedPull, cancel: oversizedCancel }, { highWaterMark: 0 });
     const oversized = new NativeRequest("http://localhost/v1/audio/transcriptions", {
-      method: "POST", body: inputForm(), headers: { "content-length": String(MAX_AUDIO_UPLOAD_BYTES + 1) },
+      method: "POST", body: oversizedBody, duplex: "half",
+      headers: { "content-type": "multipart/form-data; boundary=fixture", "content-length": String(MAX_AUDIO_UPLOAD_BYTES + 1) },
     });
     expect((await handleStt(oversized)).status).toBe(413);
+    expect(oversizedPull).not.toHaveBeenCalled();
+    expect(oversizedCancel).toHaveBeenCalledOnce();
+    expect(oversized.body.locked).toBe(false);
     expect(auth.getProviderCredentials).not.toHaveBeenCalled();
   });
 
