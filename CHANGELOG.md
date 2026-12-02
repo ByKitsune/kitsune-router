@@ -9,6 +9,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Changed
 
+- Use the built-in SQLite driver first on Bun. Avoid installing the optional
+  addon from a healthy Bun runtime and use passive checkpoints while serving
+  requests. Retain Node and single-process SQL.js compatibility.
+- Rebuild bundled catalog and pricing references from the December 2 models.dev
+  observation. Retain the November price observation for historical lookups.
+  Reconcile current provider model IDs, pricing tiers, capability limits, and
+  retirement dates with publisher evidence.
+- Publish a production roadmap with 273 linked reports spanning routing,
+  protocol, identity, signatures, media, persistence, and model catalogs.
+  [Production roadmap](docs/audit/2026-12-02-production-roadmap.md)
+
 - Pin Bun 1.4.5 for the source container, installer provisioning and current CI.
   Verify the h2c compatibility path in Bun and keep the Node compatibility check.
 - Refresh locked dependencies for the app, tests and docs, including Next.js
@@ -55,6 +66,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Synchronize Token Saver adapters with the latest stable upstream releases reviewed on 2026-11-22: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. RTK TOML filters now follow the stable replace, guarded `match_output`, head/tail, and truncation stages; style prompts retain the gateway's supported levels and fail-open wire handling.
 
 ### Fixed
+
+- Verify a complete SQLite rollback snapshot before upgrading established
+  state. Include committed WAL changes and import the same staged legacy JSON
+  generation that was saved for rollback.
+- Show distinct committed usage attempts in the dashboard, including reported
+  zero-token failures and available timing, cache, and endpoint details.
+- Wait for terminal stream evidence before clearing account cooldowns. Preserve
+  a newer lock written during the stream and retain measured usage when an
+  accepted Chat result has fewer choices than requested.
+- Honor operator-declared Claude output limits across Responses translation.
+  Return a request error for malformed Antigravity instruction parts before
+  dispatch.
+- Validate Codex inline image references and label binary responses using their
+  detected MIME type. Record unsuccessful binary delivery with the observed
+  usage and error status.
+- Authenticate and rate-limit audio uploads before parsing, bound buffered
+  audio and transcription responses, and join independently encoded OpenRouter
+  audio chunks without losing bytes.
 
 - Require dashboard authentication on remote connections even when local login
   is optional. Apply the configured tunnel policy to the dashboard and its
