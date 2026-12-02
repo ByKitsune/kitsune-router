@@ -6,6 +6,7 @@ import { isOidcConfigured } from "@/lib/auth/oidc";
 import { isSamlConfigured } from "@/lib/auth/saml.js";
 import { checkLock, recordFail, recordSuccess, getClientIp } from "@/lib/auth/loginLimiter";
 import { isDashboardLocalRequest, isDashboardTunnelBlocked } from "@/dashboardGuard";
+import { resolveDashboardAuthMode } from "@/shared/utils/dashboardAuthMode.js";
 
 const RESET_HINT = "Forgot password? Reset to default via Kitsune Router CLI → Settings → Reset Password to Default.";
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
@@ -26,12 +27,12 @@ export async function POST(request) {
       return NextResponse.json({ error: "Dashboard access via tunnel is disabled" }, { status: 403 });
     }
 
-    if (settings.authMode === "sso" || settings.authMode === "saml" || settings.authMode === "oidc") {
-      const ssoType = settings.ssoType || (settings.authMode === "saml" ? "saml" : "oidc");
-      if (ssoType === "saml" && isSamlConfigured(settings)) {
+    const { authMode, activeSsoType } = resolveDashboardAuthMode(settings);
+    if (authMode !== "both") {
+      if (activeSsoType === "saml" && isSamlConfigured(settings)) {
         return NextResponse.json({ error: "Password login is disabled. Use SAML SSO sign in." }, { status: 403 });
       }
-      if (ssoType === "oidc" && isOidcConfigured(settings)) {
+      if (activeSsoType === "oidc" && isOidcConfigured(settings)) {
         return NextResponse.json({ error: "Password login is disabled. Use OIDC sign in." }, { status: 403 });
       }
     }

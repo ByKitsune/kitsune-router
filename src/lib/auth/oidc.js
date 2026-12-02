@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import { getSettings } from "@/lib/localDb";
 import { assertPublicUrlAsync, fetchPublic } from "@/shared/utils/ssrfGuard";
+import { resolveDashboardAuthMode } from "@/shared/utils/dashboardAuthMode.js";
+import { isDashboardTunnelBlocked } from "@/dashboardGuard";
 
 export const OIDC_COOKIE_NAMES = {
   state: "oidc_state",
@@ -49,9 +51,10 @@ export function isOidcConfigured(settings) {
   );
 }
 
-export async function getOidcRuntimeConfig() {
+export async function getOidcRuntimeConfig(request) {
   const settings = await getSettings();
-  if (!["oidc", "both"].includes(settings.authMode) || !isOidcConfigured(settings)) return null;
+  if (resolveDashboardAuthMode(settings).activeSsoType !== "oidc" || !isOidcConfigured(settings)
+      || (request && isDashboardTunnelBlocked(request, settings))) return null;
 
   const issuerUrl = trimTrailingSlashes(settings.oidcIssuerUrl);
   return {
@@ -135,8 +138,21 @@ export function createPkcePair() {
   return { verifier, challenge };
 }
 
-export function createOidcState() {
-  return crypto.randomBytes(16).toString("base64url");
+function oidcStateScope(config, redirectUri) {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    config.issuerUrl, config.clientId, redirectUri,
+  ])).digest("base64url");
+}
+
+export function createOidcState(config, redirectUri) {
+  const random = crypto.randomBytes(16).toString("base64url");
+  return random + "." + oidcStateScope(config, redirectUri);
+}
+
+export function matchesOidcStateScope(state, config, redirectUri) {
+  // A login started before this update still has the original unscoped state.
+  const separator = state.indexOf(".");
+  return separator < 0 || state.slice(separator + 1) === oidcStateScope(config, redirectUri);
 }
 
 export function createOidcNonce() {

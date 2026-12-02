@@ -5,6 +5,7 @@ import { isOidcConfigured } from "@/lib/auth/oidc";
 import { isSamlConfigured } from "@/lib/auth/saml.js";
 import { getDashboardAuthSession, usesDefaultPassword } from "@/lib/auth/dashboardSession";
 import { requiresDashboardLogin } from "@/dashboardGuard";
+import { resolveDashboardAuthMode } from "@/shared/utils/dashboardAuthMode.js";
 
 const NO_STORE = { headers: { "Cache-Control": "no-store" } };
 
@@ -14,8 +15,7 @@ export async function GET(request) {
     const cookieStore = await cookies();
     const session = await getDashboardAuthSession(cookieStore.get("auth_token")?.value);
     const requireLogin = requiresDashboardLogin(request, settings);
-    const authMode = settings.authMode || "password";
-    const ssoType = settings.ssoType || "oidc";
+    const { authMode, ssoType } = resolveDashboardAuthMode(settings);
     const oidcName = String(session?.oidcName || "").trim();
     const oidcEmail = String(session?.oidcEmail || "").trim();
     const samlName = String(session?.samlName || "").trim();
