@@ -38,6 +38,8 @@ Depuis le dépôt canonique confirmé ou votre copie existante, à la racine san
 
 Pour une installation **neuve** seulement, générez une fois le secret dans un `kitsune-router.source.env` privé (shell POSIX/Node.js). `next dev` n’exécute pas le générateur du launcher ; sans `JWT_SECRET` aléatoire d’au moins 32 caractères, la connexion échoue. En migration, conservez les valeurs effectives `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` et le `DATA_DIR` absolu. Vérifiez le fichier et remplacez les exemples uniquement sur une installation neuve ; ne le publiez/committez jamais.
 
+Utilisez Bun pour le développement et la production depuis les sources. L’exemple ci-dessous utilise le mode de compatibilité Node.js. [Installation avec Bun](../docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -62,7 +64,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,

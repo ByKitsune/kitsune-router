@@ -38,6 +38,8 @@ kitsune-router
 
 **新規**インストールだけで、チェックアウト外の非公開 `kitsune-router.source.env` に秘密を一度生成します（POSIX shell/Node.js）。`next dev` はランチャーの生成処理を使わず、32 文字以上の強い `JWT_SECRET` がなければログイン失敗します。移行時は有効な既存 `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` と絶対 `DATA_DIR` を保持します。例の値を変更するのは新規だけとし、`kitsune-router.source.env` を公開・コミットしないでください。
 
+ソースからの開発と本番運用には Bun を使用してください。以下は Node.js 互換モードの手順です。 [Bun でのソースインストール](../docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -62,7 +64,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,

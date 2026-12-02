@@ -38,6 +38,8 @@ kitsune-router
 
 以下仅为**全新**安装生成一次私有 `kitsune-router.source.env` 密钥（POSIX shell/Node.js）。`next dev` 不运行启动器密钥生成；缺少至少 32 字符的强 `JWT_SECRET` 会导致登录失败。迁移保留已有有效 `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` 和绝对 `DATA_DIR`。审阅文件，仅全新安装替换公开示例值；不提交或输出 `kitsune-router.source.env`。
 
+从源码开发和生产运行请使用 Bun。以下示例采用 Node.js 兼容方式。 [使用 Bun 从源码安装](../docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -62,7 +64,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,

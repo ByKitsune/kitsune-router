@@ -1,7 +1,10 @@
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
+import { unified } from "unified";
 import rehypeHighlight from "rehype-highlight";
-import rehypeSlug from "rehype-slug";
+import { withBasePath } from "../lib/urls.mjs";
 import { BookOpen, Rocket, Terminal, Monitor, FolderOpen, HelpCircle, MessageCircle, Mouse, Folder, Lock, Zap, Smartphone, Lightbulb, AlertTriangle, CheckCircle, ArrowRight, Layers, Plug, Cloud, Wallet, Gift, GitBranch, BarChart3, Code2, Sparkles, Server, PartyPopper, Siren, Link2, Target, Heart, Check, Home, Package, Wrench, OctagonX, Search, Globe, Container } from "lucide-react";
 
 const PAGE_ICONS = {
@@ -107,42 +110,81 @@ export function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// Extract leading emoji from heading children and replace with lucide icon
+function headingText(node) {
+  if (node.type === "text") return node.value;
+  if (node.type === "element" && node.tagName === "img") return node.properties?.alt || "";
+  return (node.children || []).map(headingText).join("");
+}
+
+function assignHeadingAnchors(tree) {
+  const headings = [];
+  const used = new Set();
+  const nextSuffix = new Map();
+
+  function visit(node) {
+    if (node.type === "element" && /^h[1-6]$/.test(node.tagName)) {
+      const text = headingText(node).replace(EMOJI_REGEX, "").trim();
+      const base = slugify(text) || "section";
+      let suffix = nextSuffix.get(base) || 0;
+      let id = suffix ? base + "-" + suffix : base;
+      while (used.has(id)) id = base + "-" + ++suffix;
+      nextSuffix.set(base, suffix + 1);
+      used.add(id);
+      node.properties.id = id;
+
+      const level = Number(node.tagName[1]);
+      if (level === 2 || level === 3) headings.push({ level, text, id });
+    }
+    for (const child of node.children || []) visit(child);
+  }
+
+  visit(tree);
+  return headings;
+}
+
+function rehypeHeadingAnchors() {
+  return tree => { assignHeadingAnchors(tree); };
+}
+
+const headingsProcessor = unified().use(remarkParse).use(remarkGfm).use(remarkRehype).freeze();
+
+// Extract leading emoji from heading children and replace with lucide icon.
 function renderHeadingWithEmoji(tag, children, props) {
   const Tag = tag;
-  const text = (Array.isArray(children) ? children : [children])
-    .map(c => (typeof c === "string" ? c : ""))
-    .join("");
+  const parts = Array.isArray(children) ? children : [children];
+  const text = typeof parts[0] === "string" ? parts[0] : "";
   const emojiMatch = text.match(EMOJI_REGEX);
-  const textForId = emojiMatch ? text.slice(emojiMatch[0].length).trim() : text;
-  const id = slugify(textForId);
   if (emojiMatch) {
     const { Icon, color } = EMOJI_ICON_MAP[emojiMatch[1]];
     const rest = text.slice(emojiMatch[0].length);
     return (
-      <Tag id={id} {...props}>
+      <Tag {...props}>
         <Icon className={`inline-block mr-2 align-[-0.15em] w-[1em] h-[1em] ${color}`} />
-        {rest}
+        {rest}{parts.slice(1)}
       </Tag>
     );
   }
-  return <Tag id={id} {...props}>{children}</Tag>;
+  return <Tag {...props}>{children}</Tag>;
 }
 
-export function MarkdownRenderer({ content }) {
+export function MarkdownRenderer({ content, basePath = process.env.NEXT_PUBLIC_BASE_PATH }) {
   return (
     <div className="markdown-content">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
+        rehypePlugins={[rehypeHeadingAnchors, rehypeHighlight]}
+        urlTransform={url => {
+          const safeUrl = defaultUrlTransform(url);
+          return safeUrl.startsWith("/") && !safeUrl.startsWith("//")
+            ? withBasePath(safeUrl, basePath)
+            : safeUrl;
+        }}
         components={{
           h1: ({ node, children, ...props }) => {
-            const text = children?.toString() || "";
-            const IconComponent = PAGE_ICONS[text];
-            const id = slugify(text);
+            const IconComponent = PAGE_ICONS[headingText(node)];
 
             return (
-              <h1 id={id} {...props}>
+              <h1 {...props}>
                 {IconComponent && <IconComponent className="inline-block mr-3" />}
                 {children}
               </h1>
@@ -199,21 +241,5 @@ export function MarkdownRenderer({ content }) {
 }
 
 export function extractHeadings(content) {
-  const headingRegex = /^(#{2,3})\s+(.+)$/gm;
-  const headings = [];
-  let match;
-
-  while ((match = headingRegex.exec(content)) !== null) {
-    const level = match[1].length;
-    const text = match[2].replace(EMOJI_REGEX, "").trim();
-    const id = slugify(text);
-    
-    headings.push({
-      level,
-      text,
-      id
-    });
-  }
-
-  return headings;
+  return assignHeadingAnchors(headingsProcessor.runSync(headingsProcessor.parse(content)));
 }

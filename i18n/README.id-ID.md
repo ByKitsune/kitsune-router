@@ -38,6 +38,8 @@ Dari repositori kanonis yang dikonfirmasi atau checkout yang ada, jalankan di ro
 
 Hanya untuk instalasi **baru**, buat secret sekali dalam `kitsune-router.source.env` privat di luar checkout (shell POSIX/Node.js). `next dev` tidak menjalankan generator launcher; tanpa `JWT_SECRET` acak minimal 32 karakter, login gagal. Saat migrasi pertahankan `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` efektif dan `DATA_DIR` absolut. Tinjau file dan ganti nilai contoh hanya untuk instalasi baru; jangan publikasikan atau commit `kitsune-router.source.env`.
 
+Gunakan Bun untuk pengembangan dan produksi dari source. Contoh berikut memakai jalur kompatibilitas Node.js. [Instalasi source dengan Bun](../docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -62,7 +64,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,

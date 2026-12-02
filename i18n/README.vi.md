@@ -38,6 +38,8 @@ Chạy từ kho chính thức đã xác nhận hoặc checkout hiện có, ở g
 
 Chỉ với bản cài **mới**, tạo secret một lần trong `kitsune-router.source.env` riêng (shell POSIX/Node.js). `next dev` không chạy bộ sinh secret của launcher; thiếu `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự thì đăng nhập lỗi. Khi di chuyển giữ giá trị hiệu lực `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` và `DATA_DIR` tuyệt đối. Xem lại file, thay giá trị ví dụ chỉ cho cài mới; không công khai/commit `kitsune-router.source.env`.
 
+Dùng Bun để phát triển và chạy production từ mã nguồn. Ví dụ bên dưới dùng chế độ tương thích Node.js. [Cài từ mã nguồn với Bun](../docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -62,7 +64,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,

@@ -34,6 +34,8 @@ Run at the root of the confirmed repository or an existing checkout, not an `app
 
 For a **fresh** source install only, generate the session secret once in private external `kitsune-router.source.env` (POSIX shell/Node.js). `next dev` does not use the launcher's generator: dashboard login fails without a strong `JWT_SECRET` of at least 32 characters. For upgrades retain the effective existing JWT/API/identity secrets and absolute `DATA_DIR` using the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Review other example values only for fresh setup; never commit or print `kitsune-router.source.env`.
 
+Use Bun for source development and production. The example below uses the Node.js compatibility path. [Bun source setup](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
+
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
@@ -58,7 +60,7 @@ try {
 NODE
 chmod 600 "$kitsune_env"
 npm ci
-npm run check:deps
+node scripts/check-installed-dependencies.mjs
 # Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
 node --env-file="$kitsune_env" -e '
 const result = require("node:child_process").spawnSync(process.execPath,
@@ -69,7 +71,7 @@ process.exitCode = result.status ?? 1;
 '
 ```
 
-For production source builds use `npm run build` followed by `HOSTNAME=127.0.0.1 node --env-file="$kitsune_env" .next/standalone/custom-server.js`; keep `DATA_DIR` absolute because standalone execution changes working directory. No build/test result is implied by these commands.
+For production source builds use `npm run build:node` followed by `HOSTNAME=127.0.0.1 node --env-file="$kitsune_env" .next/standalone/custom-server.js`; keep `DATA_DIR` absolute because standalone execution changes working directory. No build/test result is implied by these commands.
 
 ## State and migration
 
