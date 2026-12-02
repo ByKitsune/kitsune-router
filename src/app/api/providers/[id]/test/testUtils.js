@@ -31,6 +31,8 @@ import {
   GROK_CLI_USER_AGENT,
   GROK_CLI_VERSION,
   GROK_CLI_CLIENT_IDENTIFIER,
+  KITSUNE_API_USER_AGENT,
+  PUBLIC_API_ORIGINS,
 } from "open-sse/config/clientVersions.js";
 
 // OAuth provider test endpoints
@@ -571,8 +573,12 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
         const valid = res.status !== 401 && res.status !== 403;
         return { valid, error: valid ? null : "Invalid API key or Azure configuration" };
       }
-      case "openai": {
-        const res = await fetchWithConnectionProxy("https://api.openai.com/v1/models", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
+      case "openai":
+      case "xai": {
+        const res = await fetchWithConnectionProxy(`${PUBLIC_API_ORIGINS[connection.provider]}/v1/models`, {
+          redirect: "error",
+          headers: { Authorization: `Bearer ${connection.apiKey}`, "User-Agent": KITSUNE_API_USER_AGENT },
+        }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
       case "vercel-ai-gateway": {
@@ -582,14 +588,19 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
       case "anthropic": {
         const res = await fetchWithConnectionProxy("https://api.anthropic.com/v1/messages", {
           method: "POST",
-          headers: { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+          redirect: "error",
+          headers: { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT },
           body: JSON.stringify({ model: getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id, max_tokens: 1, messages: [{ role: "user", content: "test" }] }),
         }, effectiveProxy);
         const valid = res.status !== 401;
         return { valid, error: valid ? null : "Invalid API key" };
       }
       case "gemini": {
-        const res = await fetchWithConnectionProxy(`https://generativelanguage.googleapis.com/v1/models?key=${connection.apiKey}`, {}, effectiveProxy);
+        const { url, authHeader } = PROVIDERS.gemini.modelsFetcher;
+        const res = await fetchWithConnectionProxy(url, {
+          redirect: "error",
+          headers: { [authHeader]: connection.apiKey, "User-Agent": KITSUNE_API_USER_AGENT },
+        }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
       case "openrouter": {
@@ -677,10 +688,6 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
       }
       case "mistral": {
         const res = await fetchWithConnectionProxy("https://api.mistral.ai/v1/models", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
-        return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
-      }
-      case "xai": {
-        const res = await fetchWithConnectionProxy("https://api.x.ai/v1/models", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
       case "nvidia": {

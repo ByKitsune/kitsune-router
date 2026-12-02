@@ -12,6 +12,8 @@ import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
+import { KITSUNE_API_USER_AGENT } from "../../open-sse/config/clientVersions.js";
+import { CLAUDE_FEATURE_BETAS } from "../../open-sse/config/claudeBetaCapabilities.js";
 
 const beta = "mid-conversation-output-config-2026-07-01";
 const model = "claude-opus-5-5";
@@ -50,15 +52,21 @@ describe("native Anthropic API-key body/header capability pairing", () => {
     expect(flags).not.toContain("oauth-2025-04-20");
     expect(flags).not.toContain("bad flag");
     expect(headers.get("x-api-key")).toBe("fixture-key");
-    for (const name of ["authorization", "x-app", "user-agent", "x-claude-code-session-id"]) expect(headers.has(name)).toBe(false);
+    expect(headers.get("user-agent")).toBe(KITSUNE_API_USER_AGENT);
+    for (const name of ["authorization", "x-app", "x-claude-code-session-id"]) expect(headers.has(name)).toBe(false);
     expect(JSON.parse(init.body).messages[1]).toEqual(original.messages[1]);
     expect(source).toEqual(original);
   });
 
-  it("keeps client capability flags off a lookalike non-Anthropic endpoint", () => {
+  it.each([
+    "https://api.anthropic.com.attacker.example/v1/messages",
+    "http://api.anthropic.com/v1/messages",
+    "https://api.anthropic.com:8443/v1/messages",
+    "https://api.anthropic.com/v1/messages/count_tokens",
+  ])("keeps Messages capability flags off %s", baseUrl => {
     const executor = new DefaultExecutor("anthropic");
     const credentials = { apiKey: "fixture-key", rawHeaders: { "anthropic-beta": beta },
-      runtimeTransport: { baseUrl: "https://api.anthropic.com.attacker.example/v1/messages", format: "claude", headers: {} } };
+      runtimeTransport: { baseUrl, format: "claude", headers: {} } };
     const headers = new Headers(executor.buildHeaders(credentials, false, undefined, model, makeBody()));
     expect(headers.get("anthropic-beta") || "").not.toContain(beta);
   });
@@ -74,6 +82,45 @@ describe("native Anthropic API-key body/header capability pairing", () => {
     expect(result.response.status).toBe(400);
     expect(await result.response.json()).toEqual(payload);
     expect(new Headers(proxyAwareFetch.mock.calls[0][1].headers).get("anthropic-beta").split(",")).toContain(beta);
+  });
+});
+
+describe("public Anthropic Fast preview request", () => {
+  const fastBeta = CLAUDE_FEATURE_BETAS.fastMode;
+
+  const request = (model, speed, headers = {}) => handleChatCore({
+    modelInfo: { provider: "anthropic", model },
+    body: { model, speed, max_tokens: 64, messages: [{ role: "user", content: "Reply briefly." }] },
+    credentials: { apiKey: "first-party-fixture" }, sourceFormatOverride: FORMATS.CLAUDE,
+    clientRawRequest: { endpoint: "/v1/messages", headers: { "anthropic-version": "2026-10-21", ...headers } },
+    log: { debug() {}, info() {}, warn() {} },
+  });
+
+  it.each([
+    ["claude-opus-5", "fast", {}, true],
+    ["claude-opus-5", "fast", { "anthropic-beta": fastBeta }, true],
+    ["claude-opus-5", "standard", {}, false],
+    ["claude-opus-5-5", "fast", {}, false],
+    ["claude-fable-5-2", "fast", {}, false],
+    ["claude-mythos-5-2", "fast", {}, false],
+  ])("pairs %s speed %s and headers %j with its documented beta", async (id, speed, received, expected) => {
+    expect((await request(id, speed, received)).success).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = proxyAwareFetch.mock.calls[0];
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    expect(JSON.parse(init.body)).toMatchObject({ model: id, speed });
+    const headers = new Headers(init.headers);
+    expect(headers.get("anthropic-version")).toBe("2026-10-21");
+    expect(headers.get("anthropic-beta").split(",").filter(flag => flag === fastBeta)).toEqual(expected ? [fastBeta] : []);
+  });
+
+  it("returns a preview rejection with a single upstream attempt", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(Response.json({ type: "error", error: { type: "invalid_request_error",
+      message: `Unexpected value(s) \`${fastBeta}\` for the \`anthropic-beta\` header` } }, { status: 400 }));
+    const result = await request("claude-opus-5", "fast");
+    expect(result.response.status).toBe(400);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(new Headers(proxyAwareFetch.mock.calls[0][1].headers).get("anthropic-beta")).toContain(fastBeta);
   });
 });
 

@@ -12,6 +12,17 @@
 // it dynamically; do not invent captured hardware, commits or account flags.
 
 import { platform, arch, release } from "os";
+import { BRAND } from "../../branding/identity.mjs";
+import appPackage from "../../package.json" with { type: "json" };
+
+// The product and version of the code making a direct public API request.
+export const KITSUNE_API_USER_AGENT = `${BRAND.binary}/${appPackage.version}`;
+export const PUBLIC_API_ORIGINS = Object.freeze({
+  openai: "https://api.openai.com",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  xai: "https://api.x.ai",
+});
 
 // ─── Claude Code (claude-cli) ──────────────────────────────────────────
 // npm latest/next and public release 2.1.322; delayed stable remains 2.1.311.

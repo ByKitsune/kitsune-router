@@ -123,4 +123,18 @@ describe("Claude OAuth beta/body capability pairing", () => {
     const officialHeaders = new Headers(executor.buildHeaders({ accessToken: credentials.accessToken, connectionId: credentials.connectionId }, false, undefined, model, body()));
     expect(officialHeaders.get("anthropic-beta").split(",")).toContain(optional);
   });
+
+  it.each([["never-sent-2026-01-01"], [optional, "never-sent-2026-01-01"]])(
+    "keeps the original rejection when any reported beta was absent from the actual request: %j", async (...flags) => {
+      const payload = rejection(...flags);
+      proxyAwareFetch.mockResolvedValueOnce(Response.json(payload, { status: 400 }));
+      const executor = new DefaultExecutor("claude");
+      const credentials = { accessToken: "fixture-oauth", connectionId: `unsent-beta-${flags.length}` };
+      const result = await run(executor, credentials);
+      expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+      expect(await result.response.json()).toEqual(payload);
+      const next = new Headers(executor.buildHeaders(credentials, false, undefined, model, body()));
+      expect(next.get("anthropic-beta").split(",")).toContain(optional);
+    },
+  );
 });
