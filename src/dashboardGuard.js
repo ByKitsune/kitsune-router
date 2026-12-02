@@ -20,19 +20,25 @@ export async function hasValidCliToken(request) {
   return token === await getCliToken();
 }
 
-// Public API paths — no auth required (LLM API has its own key auth inside handler).
-const PUBLIC_API_PATHS = [
+// Public API endpoints outside of the inference and dashboard auth flows.
+const PUBLIC_API_PATHS = new Set([
   "/api/health",
   "/api/init",
   "/api/locale",
+  "/api/version",
+]);
+
+const PUBLIC_DASHBOARD_AUTH_PATHS = new Set([
   "/api/auth/login",
   "/api/auth/logout",
   "/api/auth/status",
-  "/api/auth/oidc",
-  "/api/auth/saml",
-  "/api/version",
+  "/api/auth/oidc/callback",
+  "/api/auth/oidc/start",
+  "/api/auth/saml/acs",
+  "/api/auth/saml/metadata",
+  "/api/auth/saml/start",
   "/api/settings/require-login",
-];
+]);
 
 // Public top-level prefixes (LLM API endpoints with their own API key auth).
 const PUBLIC_PREFIXES = ["/v1", "/v1beta", "/api/v1", "/api/v1beta", "/codex", "/responses"];
@@ -46,27 +52,6 @@ const ALWAYS_PROTECTED = [
   "/api/oauth/cursor/auto-import",
   "/api/oauth/kiro/auto-import",
   "/api/oauth/zed/auto-import",
-];
-
-// Require auth, but allow through if requireLogin is disabled
-const PROTECTED_API_PATHS = [
-  "/api/settings",
-  "/api/keys",
-  "/api/providers",
-  "/api/provider-nodes",
-  "/api/proxy-pools",
-  "/api/combos",
-  "/api/models",
-  "/api/usage",
-  "/api/oauth",
-  "/api/cloud",
-  "/api/media-providers",
-  "/api/pricing",
-  "/api/tags",
-  "/api/cli-tools",
-  "/api/mcp",
-  "/api/translator",
-  "/api/tunnel",
 ];
 
 // Routes that spawn child processes or read host secrets — restrict to localhost.
@@ -128,13 +113,6 @@ function isLoopbackHostname(h) {
   return LOOPBACK_HOSTS.has(name);
 }
 
-function isLoopbackPeer(request) {
-  // Only trust peer IP when custom-server.js has validated it via peer token.
-  // Host header is spoofable and cannot be used for security decisions.
-  if (!hasTrustedPeerHeaders(request)) return false;
-  return isLoopbackHostname(request.headers.get("x-kitsune-router-real-ip"));
-}
-
 export function isLocalRequest(request) {
   // Stamped by custom-server.js when forwarding headers exist: request came through
   // a reverse proxy, so the loopback socket is the proxy hop, not the end-user.
@@ -149,6 +127,31 @@ export function isLocalRequest(request) {
     } catch { return false; }
   }
   return true;
+}
+
+export function isDashboardLocalRequest(request) {
+  // Peer proof is mandatory. A loopback Host additionally prevents browser
+  // requests through a remotely controlled DNS name from skipping login.
+  return Boolean(request?.headers?.get &&
+    isLocalRequest(request) && isLoopbackHostname(request.headers.get("host")));
+}
+
+export function requiresDashboardLogin(request, settings) {
+  return settings?.requireLogin !== false || !isDashboardLocalRequest(request);
+}
+
+export function isDashboardTunnelBlocked(request, settings) {
+  if (!settings || settings.tunnelDashboardAccess === true) return false;
+  const hostOf = value => {
+    try { return new URL(value).hostname.replace(/\.$/, ""); }
+    catch { return ""; }
+  };
+  const tunnels = [settings.tunnelUrl, settings.tailscaleUrl].filter(Boolean).map(hostOf).filter(Boolean);
+  if (!tunnels.length) return false;
+  const incoming = [request.headers.get("host"), ...(request.headers.get("x-forwarded-host") || "").split(",")];
+  return incoming.some(value => {
+    return value && tunnels.includes(hostOf(`http://${value.trim()}`));
+  });
 }
 
 function isPublicLlmApi(pathname) {
@@ -201,16 +204,11 @@ async function loadSettings() {
   }
 }
 
-export async function isAuthenticated(request) {
+export async function isAuthenticated(request, settings) {
   if (await hasValidToken(request)) return true;
-  const settings = await loadSettings();
-  if (settings && settings.requireLogin === false) return true;
-  return false;
-}
-
-function isPublicApi(pathname) {
-  if (isPublicLlmApi(pathname)) return true;
-  return PUBLIC_API_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  if (!isDashboardLocalRequest(request)) return false;
+  const current = settings === undefined ? await loadSettings() : settings;
+  return current?.requireLogin === false;
 }
 
 export const __test__ = {
@@ -224,7 +222,16 @@ export const __test__ = {
 };
 
 export async function proxy(request) {
-  const { pathname } = request.nextUrl;
+  const pathname = request.nextUrl.pathname.replace(/\/+$/, "") || "/";
+  const isDashboardPage = pathname === "/dashboard" || pathname.startsWith("/dashboard/");
+  const isDashboardApi = pathname.startsWith("/api/") &&
+    !PUBLIC_API_PATHS.has(pathname) && !isPublicLlmApi(pathname);
+  const settings = isDashboardPage || isDashboardApi ? await loadSettings() : null;
+
+  if ((isDashboardPage || isDashboardApi) && isDashboardTunnelBlocked(request, settings)) {
+    if (isDashboardPage) return NextResponse.redirect(new URL("/login", request.url));
+    return NextResponse.json({ error: "Dashboard access via tunnel is disabled" }, { status: 403 });
+  }
 
   // Local-only gate for spawn-capable / host-secret routes.
   if (isLocalOnlyRoute(pathname)) {
@@ -261,50 +268,16 @@ export async function proxy(request) {
 
   // Deny-by-default for /api/* — public allow-list bypasses, everything else requires auth.
   if (pathname.startsWith("/api/")) {
-    if (isPublicApi(pathname)) return NextResponse.next();
-    if (await hasValidCliToken(request) || await isAuthenticated(request))
+    if (PUBLIC_API_PATHS.has(pathname) || PUBLIC_DASHBOARD_AUTH_PATHS.has(pathname))
+      return NextResponse.next();
+    if (await hasValidCliToken(request) || await isAuthenticated(request, settings))
       return NextResponse.next();
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // Protect all dashboard routes
-  if (pathname.startsWith("/dashboard")) {
-    let requireLogin = true;
-    let tunnelDashboardAccess = true;
-
-    try {
-      const settings = await loadSettings();
-      if (settings) {
-        requireLogin = settings.requireLogin !== false;
-        tunnelDashboardAccess = settings.tunnelDashboardAccess === true;
-
-        // Block tunnel/tailscale access if disabled (redirect to login)
-        if (!tunnelDashboardAccess) {
-          const host = (request.headers.get("host") || "").split(":")[0].toLowerCase();
-          const tunnelHost = settings.tunnelUrl ? new URL(settings.tunnelUrl).hostname.toLowerCase() : "";
-          const tailscaleHost = settings.tailscaleUrl ? new URL(settings.tailscaleUrl).hostname.toLowerCase() : "";
-          if ((tunnelHost && host === tunnelHost) || (tailscaleHost && host === tailscaleHost)) {
-            return NextResponse.redirect(new URL("/login", request.url));
-          }
-        }
-      }
-    } catch {
-      // On error, keep defaults (require login, block tunnel)
-    }
-
-    // If login not required, allow through
-    if (!requireLogin) return NextResponse.next();
-
-    // Verify JWT token
-    const token = request.cookies.get("auth_token")?.value;
-    if (token) {
-      if (await verifyDashboardAuthToken(token)) {
-        return NextResponse.next();
-      } else {
-        return NextResponse.redirect(new URL("/login", request.url));
-      }
-    }
-
+  if (isDashboardPage) {
+    if (await isAuthenticated(request, settings)) return NextResponse.next();
     return NextResponse.redirect(new URL("/login", request.url));
   }
 

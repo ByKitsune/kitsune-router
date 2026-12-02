@@ -1,27 +1,16 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { getSettings } from "@/lib/localDb";
 import { formatX509Certificate } from "@/lib/auth/saml.js";
-import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
-
-async function canAccessTestRoute() {
-  const settings = await getSettings();
-  if (settings.requireLogin === false) return true;
-
-  const cookieStore = await cookies();
-  const token = cookieStore.get("auth_token")?.value;
-  return await verifyDashboardAuthToken(token);
-}
+import { isAuthenticated } from "@/dashboardGuard";
 
 export async function POST(request) {
   try {
-    if (!(await canAccessTestRoute())) {
+    const settings = await getSettings();
+    if (!(await isAuthenticated(request, settings))) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const body = await request.json().catch(() => ({}));
-    const settings = await getSettings();
-
     const samlEntryPoint = String(body.samlEntryPoint || settings.samlEntryPoint || "").trim();
     const samlIssuer = String(body.samlIssuer || settings.samlIssuer || "urn:kitsunerouter:sp").trim();
     const samlCert = String(

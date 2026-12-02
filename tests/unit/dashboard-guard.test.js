@@ -296,3 +296,57 @@ describe("dashboard guard helpers", () => {
     expect(__test__.extractApiKey(apiRequest)).toBe("header-key");
   });
 });
+
+describe("dashboard management admission", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.KITSUNE_ROUTER_PEER_TOKEN = PEER_TOKEN;
+    mocks.getSettings.mockResolvedValue({ requireLogin: false });
+    mocks.getConsistentMachineId.mockResolvedValue("cli-token");
+    mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+  });
+
+  it("keeps the login exemption on direct loopback management requests", async () => {
+    expect(await proxy(localRequest("/api/keys", { host: "localhost:20128" }))).toBe(mocks.nextResponse);
+    expect(await proxy(localRequest("/dashboard", { host: "[::1]:20128" }))).toBe(mocks.nextResponse);
+  });
+
+  it.each([
+    { host: "localhost:20128", "x-kitsune-router-real-ip": "192.0.2.4" },
+    { host: "localhost:20128", "x-kitsune-router-via-proxy": "1" },
+    { host: "router.example" },
+  ])("requires authentication outside direct loopback for %j", async (headers) => {
+    expect((await proxy(localRequest("/api/keys", headers))).status).toBe(401);
+    expect((await proxy(localRequest("/dashboard", headers))).status).toBe(307);
+  });
+
+  it("allows an authenticated remote management session even when local login is optional", async () => {
+    const remote = request("/api/keys", { host: "router.example" });
+    remote.cookies.get.mockReturnValue({ value: "dashboard-session" });
+    mocks.verifyDashboardAuthToken.mockResolvedValue(true);
+    expect(await proxy(remote)).toBe(mocks.nextResponse);
+  });
+
+  it.each([
+    "/api/keys", "/api/auth/login", "/api/auth/oidc/start", "/api/auth/oidc/callback",
+    "/api/auth/saml/start", "/api/auth/saml/acs", "/api/auth/saml/metadata",
+  ])("blocks %s through a disabled configured tunnel even with a dashboard session", async (pathname) => {
+    mocks.getSettings.mockResolvedValue({
+      requireLogin: false, tunnelDashboardAccess: false, tunnelUrl: "https://tunnel.example",
+    });
+    const tunneled = request(pathname, { host: "localhost:20128", "x-forwarded-host": "tunnel.example" });
+    tunneled.cookies.get.mockReturnValue({ value: "dashboard-session" });
+    mocks.verifyDashboardAuthToken.mockResolvedValue(true);
+    expect((await proxy(tunneled)).status).toBe(403);
+  });
+
+  it("keeps gateway-key access independent of the dashboard tunnel toggle", async () => {
+    mocks.getSettings.mockResolvedValue({ tunnelDashboardAccess: false, tailscaleUrl: "https://tail.example" });
+    mocks.validateApiKey.mockResolvedValue(true);
+    expect(await proxy(request("/v1/models", { host: "tail.example", "x-api-key": "fixture-key" }))).toBe(mocks.nextResponse);
+  });
+
+  it.each(["/api/auth/oidc/test", "/api/auth/saml/test"])("requires management auth at %s", async (pathname) => {
+    expect((await proxy(request(pathname, { host: "router.example" }))).status).toBe(401);
+  });
+});
