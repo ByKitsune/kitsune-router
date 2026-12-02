@@ -825,7 +825,7 @@ export function getPricingForModel(provider, model, options = {}) {
  */
 export function getDefaultPricing(options = {}) {
   const openai = { ...PROVIDER_PRICING.openai };
-  for (const model of Object.keys(openAIProcessingQuotes.OPENAI_GPT_62_ULTRAFAST_LIST_PRICING)) {
+  for (const model of ["gpt-5.6", "gpt-5.6-sol", ...Object.keys(openAIProcessingQuotes.OPENAI_GPT_62_ULTRAFAST_LIST_PRICING)]) {
     openai[model] = getPricingForModel("openai", model, options);
   }
   const gemini = { ...PROVIDER_PRICING.gemini };

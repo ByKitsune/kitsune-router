@@ -329,6 +329,9 @@ export const PROVIDER_STORAGE_ALIASES = {
 };
 
 export const DECLARED_UPSTREAM_MODEL_IDS = {
+  "alitp-intl": {
+    "qwen4-max-preview": "qwen4-max"
+  },
   "antigravity": {
     "claude-opus-5-5": "claude-opus-5-5-high(high)",
     "claude-opus-5-5-high": "claude-opus-5-5-high(high)",

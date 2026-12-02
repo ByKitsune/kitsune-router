@@ -72,10 +72,20 @@ describe("published future price transitions use the recorded quote date", () =>
     expect(calculateCostFromTokens({ prompt_tokens: 1000, completion_tokens: 1000 }, price)).toBeNull();
   });
 
-  it("does not confuse a guaranteed-minimum promotion date with a price expiry", async () => {
+  it("keeps GPT-5.6 Sol promotional and list rates on their evidenced dates", async () => {
     const repo = await import("../../src/lib/db/repos/pricingRepo.js");
-    const price = await repo.getPricingForModel("openai", "gpt-5.6-sol", { timestamp: "2026-11-22T12:00:00Z" });
-    expect(calculateCostFromTokens({ prompt_tokens: 1000, completion_tokens: 1000 }, price)).toBeCloseTo(0.024, 12);
+    const tokens = { prompt_tokens: 1000, completion_tokens: 1000 };
+    const price = timestamp => repo.getPricingForModel("openai", "gpt-5.6-sol", { timestamp });
+    expect(calculateCostFromTokens(tokens, await price("2026-11-21T23:59:59Z"))).toBeCloseTo(0.024, 12);
+    expect(calculateCostFromTokens(tokens, await price("2026-11-22T00:00:00Z"))).toBeNull();
+    expect(calculateCostFromTokens(tokens, await price("2026-12-02T12:25:55.734Z"))).toBeNull();
+    expect(calculateCostFromTokens(tokens, await price("2026-12-02T12:25:55.735Z"))).toBeCloseTo(0.035, 12);
+    const recover = await repo.createHistoricalPricingResolver();
+    expect(recover("openai", "gpt-5.6", "2026-11-21T23:59:59Z")).toMatchObject({ input: 4,
+      provenance: { kind: "published-provider-tariff", effectiveUntil: "2026-11-22T00:00:00Z" } });
+    expect(recover("openai", "gpt-5.6-sol", "2026-11-22T05:00:00Z")).toBeNull();
+    expect(recover("openai", "gpt-5.6-sol", "2026-12-02T12:25:55.735Z")).toMatchObject({ input: 5,
+      provenance: { kind: "published-provider-tariff", effectiveFrom: "2026-12-02T12:25:55.735Z" } });
   });
 
   it("does not roll a nonexistent November date into the next published tariff", async () => {

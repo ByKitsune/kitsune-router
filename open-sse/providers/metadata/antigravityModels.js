@@ -140,27 +140,28 @@ const families = [
   {
     ids: ["gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low"],
     availability: {
-      displayName: "Gemini 3.7 Flash", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.7 Flash", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.7-flash" }, gatewayObservation: rejectedSample,
     },
   },
   {
     ids: ["gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low"],
     availability: {
-      displayName: "Gemini 3.6 Flash", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.6 Flash", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.6-flash" }, gatewayObservation: rejectedSample,
     },
   },
   {
     ids: ["gemini-pro-agent", "gemini-3.1-pro-low"],
     availability: {
-      displayName: "Gemini 3.1 Pro", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.1 Pro", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.1-pro-preview" }, gatewayObservation: rejectedSample,
     },
   },
   ...["sonnet", "opus"].map(family => ({
     ids: [`claude-${family}-5-5-high`, `claude-${family}-5-5-medium`, `claude-${family}-5-5-low`, `claude-${family}-5-5`],
     availability: {
+      asOf: "2026-12-02", sourceEvidence: [currentPlanEvidence, ...sourceEvidence],
       displayName: `Claude ${family === "sonnet" ? "Sonnet" : "Opus"} 5.5 (thinking)`, plans: paidNonTrialPlans,
       enterprise: { ...partnerEnterprise, apiModelId: `claude-${family}-5-5-<level>` }, gatewayObservation: rejectedSample,
     },

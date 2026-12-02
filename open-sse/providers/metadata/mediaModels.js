@@ -2419,6 +2419,21 @@ for (const [id, rates] of [
     note: "Text/image input and image output are different native token meters. Size/quality per-image examples are not fixed token rates. GPT Image 2/2.5 cache discounts apply only to Responses API, not this gateway's images/generations endpoint; do not charge a generic cache quote.",
   }, { route: "POST https://api.openai.com/v1/images/generations", routeLimitations: ["Existing prompt/size/quality JSON generation adapter only. No image editing or native token-usage preservation was added; no generic combined input/output token tariff can represent all modalities."] });
 }
+for (const id of ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]) {
+  mediaFact("openai", id, "image", [openaiPricingSource,
+    `https://developers.openai.com/api/docs/models/${id}`,
+    "https://developers.openai.com/api/docs/guides/image-generation#gpt-image-26"], {
+    asOf: "2026-12-02", currency: "USD", unit: "million_tokens_by_modality", kind: "api",
+    rates: { text_input: 5, cached_text_input: 1.25, image_input: 8, cached_image_input: 2, image_output: 30 },
+    qualifiers: { cachedInputAppliesToGatewayRoute: null, complexityHasSeparateFee: false },
+    note: "The publisher's modality rate card does not supply a generic text-token quote or verify cache accounting on this generation route.",
+  }, {
+    route: "POST https://api.openai.com/v1/images/generations",
+    supportedComplexities: ["low", "medium", "high"], defaultComplexity: "high",
+    svg: { imageCount: 1 }, gif: { minFrames: 2, maxFrames: 16, defaultFrames: 9, frameDurationMs: [20, 2000], defaultFrameDurationMs: 200 },
+    routeLimitations: ["Prompt-to-image JSON generation; native edits, progressive output and Batch use separate routes."],
+  });
+}
 for (const [id, rate] of [["tts-1", 15], ["tts-1-hd", 30]]) mediaFact("openai", id, "tts", [openaiPricingSource], {
   currency: "USD", unit: "million_characters", kind: "api", rates: { rate },
   note: "Billed text characters, not input tokens or output audio duration. Voices are selectors, not separately priced models.",

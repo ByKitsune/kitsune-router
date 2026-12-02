@@ -47,6 +47,7 @@ function reviewed(rows, common) {
 
 const deepseekPricing = "https://api-docs.deepseek.com/quick_start/pricing";
 const deepseekApi = "https://api-docs.deepseek.com/api/create-chat-completion";
+const deepseekToolBilling = "Since November 18, 2026 04:00 UTC, model-triggered server-side Search/Fetch has no per-call fee; returned content counts as input tokens. Standalone Search and Fetch each cost USD0.75 per 1,000 successful requests and are outside this model quote.";
 const deepseekLimits = {
   maxOutputScope: "Native Chat Completions max_tokens explicitly defines 384K as 393216 tokens.",
   fieldSources: { maxOutput: deepseekApi },
@@ -57,7 +58,8 @@ const deepseekFlash = {
   limits: deepseekLimits,
   pricing: { input: 0.15, output: 0.6, cached: 0.003 },
   billing: {
-    note: "Off-peak USD/1M token reference: input 0.15, output 0.60, cache-hit 0.003. Peak input 0.30, output 1.20, cache-hit 0.006. Peak Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese public holidays; Chinese primary specifies Beijing 09:00-12:00 and 14:00-18:00. All weekends and Chinese public holidays are off-peak. Actual estimates require the recorded usage timestamp and a verified holiday-calendar year; this two-argument editor quote is not a universal invoice. No separate cache-creation fee published. Search/Fetch are separately billed; tool pricing is not included.",
+    reviewedAt: "2026-12-02",
+    note: `Off-peak USD/1M token reference: input 0.15, output 0.60, cache-hit 0.003. Peak input 0.30, output 1.20, cache-hit 0.006. Peak Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese public holidays; Chinese primary specifies Beijing 09:00-12:00 and 14:00-18:00. All weekends and Chinese public holidays are off-peak. Actual estimates require the recorded usage timestamp and a verified holiday-calendar year; this two-argument editor quote is not a universal invoice. No separate cache-creation fee published. ${deepseekToolBilling}`,
   },
 };
 const deepseekPro = {
@@ -66,7 +68,8 @@ const deepseekPro = {
   limits: deepseekLimits,
   pricing: { input: 0.66, output: 1.98, cached: 0.022 },
   billing: {
-    note: "Off-peak USD/1M token reference: input 0.66, output 1.98, cache-hit 0.022. Peak input 1.32, output 3.96, cache-hit 0.044. Peak Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese public holidays; Chinese primary specifies Beijing 09:00-12:00 and 14:00-18:00. All weekends and Chinese public holidays are off-peak. Actual estimates require the recorded usage timestamp and a verified holiday-calendar year; this two-argument editor quote is not a universal invoice. No separate cache-creation fee published. Search/Fetch are separately billed; tool pricing is not included.",
+    reviewedAt: "2026-12-02",
+    note: `Off-peak USD/1M token reference: input 0.66, output 1.98, cache-hit 0.022. Peak input 1.32, output 3.96, cache-hit 0.044. Peak Monday-Friday 01:00-04:00 and 06:00-10:00 UTC, excluding Chinese public holidays; Chinese primary specifies Beijing 09:00-12:00 and 14:00-18:00. All weekends and Chinese public holidays are off-peak. Actual estimates require the recorded usage timestamp and a verified holiday-calendar year; this two-argument editor quote is not a universal invoice. No separate cache-creation fee published. ${deepseekToolBilling}`,
   },
 };
 
@@ -80,9 +83,20 @@ const codingRows = {
 };
 const codingNote = "Coding Plan's exact allowlist has six models. Dedicated sk-sp keys and coding endpoints consume request quotas, not PAYG tokens: 6000/5h rolling, 45000/week (Monday 00:00 UTC+8), 90000/subscription month. Interactive supported-tool use only; not application backends or batch API traffic. Context/output values retain literal product-catalog comparisons, not authenticated entitlement verification. No API-dollar token or cache tariff is implied by the monthly subscription price.";
 const tokenPlanSource = "https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview";
+const qwen4Source = "https://www.alibabacloud.com/help/en/model-studio/qwen4-max";
+const tokenPlanQwen4 = {
+  capabilities: caps(null, null, { vision: true, reasoning: true }),
+  limits: { catalogAsOf: "2026-12-02", contextWindowStatus: "The Personal Token Plan supports this ID and visual reasoning. The standard Model Studio API limits are documented separately; exact plan limits remain unverified." },
+  billing: { reviewedAt: "2026-12-02" },
+};
 const tokenPlanNote = "Personal Token Plan, Singapore Global deployment only. Dynamic Credits depend on model, tokens, thinking and tools; not USD token prices. Monthly quota resets on the subscription cycle; unused Credits do not roll over. Limited-time 22:00-08:00 UTC+8 discounts: Qwen3.8 Max/Flash consume 40%; DeepSeek V4 Pro-0813/Flash-0731/V4.1 Flash/Flash-1017 consume 50%. No promotion expiry published. Interactive coding/agent tools only. Independent maximum input/output remains unverified. Compatibility IDs absent from the current list are preserved, not declared retired.";
 const tokenPlanRows = {
   "auto": { capabilities: { reasoning: true } },
+  "qwen4-max": tokenPlanQwen4,
+  "qwen4-max-preview": {
+    ...tokenPlanQwen4,
+    limits: { ...tokenPlanQwen4.limits, catalogModelId: "qwen4-max", lifecycle: { status: "retired", replacement: "qwen4-max", afterRetirement: "Preview requests are served and charged credits as qwen4-max." } },
+  },
   "qwen3.8-max": { capabilities: caps(1000000, null, { vision: true, pdf: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true }) },
   "qwen3.8-flash": { capabilities: caps(1000000, null, { vision: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true }) },
   "qwen3.7-max": { capabilities: caps(1000000, null, { tools: true, reasoning: true, structuredOutput: true }) },
@@ -148,7 +162,12 @@ const minimaxNote = "Ordinary Open Platform API key PAYG quote; M Plan/Subscript
 
 const kimiSource = "https://www.kimi.com/code/docs/en/kimi-code/models.html";
 const kimiNote = "Kimi Code subscription, not Moonshot PAYG. k3 1,048,576 context needs Pro/Allegretto or above; Plus/Moderato is limited to 262,144. k3-256k is fixed 262,144 and image-only. kimi-for-coding is now K2.8 Preview (1,048,576); HighSpeed is K2.7 Code, Pro/Allegretto+, roughly 6x speed and 3x quota consumption. Thinking off on K3/K2.8 routes to non-thinking K2.8 Preview. Switching model/effort can invalidate cache. No independent output ceiling or API-dollar tariff verified.";
-const kimiLegacyNote = "ID retained for compatibility, but the current Kimi Code model table lists only k3, k3-256k, kimi-for-coding and kimi-for-coding-highspeed. This is the Code subscription endpoint, not Moonshot PAYG; a PAYG ID or price does not establish Code support. No retirement inferred.";
+const kimiLegacyNote = "Compatibility ID absent from the current Kimi Code model table. Exact Code support and retirement remain unverified.";
+const kimiK31 = {
+  capabilities: caps(null, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingFormat: "kimi", thinkingCanDisable: false, thinkingEffortSupported: true, thinkingEfforts: ["low", "high", "max"] }),
+  limits: { catalogAsOf: "2026-12-02", planContextWindowMax: 1048576, apiDefaultReasoningEffort: "high", rejectsDisabledThinking: true, fieldSources: { planContextWindowMax: kimiSource } },
+  billing: { reviewedAt: "2026-12-02" },
+};
 const mimoModels = "https://mimo.mi.com/docs/en-US/quick-start/summary/model";
 const mimoPricing = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go";
 const mimoPlan = "https://mimo.mi.com/docs/en-US/price/token-plan";
@@ -172,6 +191,9 @@ const baiduModels = "https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j";
 const baiduBilling = "https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya";
 const baiduNote = "Qianfan native hosted route, CNY per 1000 tokens. No FX conversion or direct-vendor USD fallback. Native max_tokens ranges take precedence over conflicting overview k notation. Independent input/context k/M notation is not silently converted from another host. Native price facts are billing.nativeQuote only; the USD calculator remains explicitly unknown. Search enhancement and other tools are separately billed.";
 const mistralPricing = "https://docs.mistral.ai/inference/pricing";
+const mistralCatalog = "https://docs.mistral.ai/models";
+const mistralMedium = "https://docs.mistral.ai/models/mistral-medium-3-5-26-04.md";
+const mistralCodestral = "https://docs.mistral.ai/models/codestral-25-08.md";
 const mistralNote = "Mistral-hosted standard USD per 1M tokens; not the half-price batch figures found in some catalogs. Only explicitly published cached-input prices are accepted. No guessed 10% cache rate, cache-write multiplier or output ceiling copied from the shared context window. Latest aliases retain the mapping explicitly printed in each model page.";
 const mistralLarge4Model = "https://docs.mistral.ai/models/mistral-large-4-0.md";
 const mistralLarge4 = {
@@ -182,6 +204,15 @@ const mistralLarge4 = {
   sources: [mistralLarge4Model],
   billing: { reviewedAt: "2026-11-17", effectiveFrom: "2026-11-17T22:58:59Z" },
 };
+const openRouterEmbeddings = "https://openrouter.ai/api/v1/embeddings/models";
+function openRouterEmbedding(contextWindow, input, limits = {}) {
+  return {
+    capabilities: caps(contextWindow, null, { reasoning: false, tools: false, structuredOutput: false }),
+    limits: { fieldSources: { contextWindow: openRouterEmbeddings }, ...limits },
+    pricing: { input, output: 0 },
+    billing: { reviewedAt: "2026-12-02" },
+  };
+}
 const poolsideSource = "https://docs.poolside.ai/get-started/supported-models.md";
 const poolsideNote = "Poolside-hosted S/XS access is advertised free for a limited time, with no permanent paid tariff or promotion expiry published. Do not manufacture a permanent zero quote. Self-managed supported-model specs and architecture positions do not prove account-specific hosted entitlement or an independent output ceiling. Existing IDs retained; no authenticated inference performed.";
 const agentSource = "https://docs.perplexity.ai/docs/agent-api/models.md";
@@ -232,6 +263,24 @@ export default {
     billing: { unit: "credits", kind: "subscription", quoteStatus: "subscription-unknown", region: "Singapore-Global", note: tokenPlanNote },
   }),
   "alims-intl": reviewed({
+    "qwen4-max": {
+      capabilities: caps(1000000, 262144, { maxInput: 991808, vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: true, structuredOutput: true }),
+      limits: {
+        catalogAsOf: "2026-12-02",
+        nonThinkingMode: { maxInput: 991808, maxOutput: 131072 },
+        thinkingMode: { maxInput: 983616, maxOutput: 262144 },
+        fieldSources: { contextWindow: qwen4Source, maxInput: qwen4Source, maxOutput: qwen4Source },
+      },
+      pricing: { input: 1.5, output: 4.5 },
+      sources: [qwen4Source],
+      billing: { reviewedAt: "2026-12-02", note: `${studioNote} The console supplies the explicit cache write/read and implicit read rates for Qwen4 Max; those rates remain unknown here.` },
+    },
+    "kimi-k3.1-pro": {
+      capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: false }),
+      limits: { catalogAsOf: "2026-12-02", contextWindowScope: "Exact Singapore Model Studio catalog reference. An independent output ceiling is unverified." },
+      pricing: { input: 2, output: 10, cached: 0.2, cache_creation: 2, cache_creation_1h: 4 },
+      billing: { reviewedAt: "2026-12-02", note: `${studioNote} The exact Singapore table publishes the USD0.20 cache hit. The cache reference specifies creation at 100% of input for 5 minutes and 200% for 1 hour.` },
+    },
     "qwen3.8-max": {
       capabilities: tokenPlanRows["qwen3.8-max"].capabilities,
       pricing: { input: 2, output: 6, cache_creation: 2.5 },
@@ -324,6 +373,16 @@ export default {
     billing: { currency: "CNY", unit: "per_1000000_tokens", kind: "payg-or-subscription", quoteStatus: "unpublished", region: "China", note: `${minimaxNote} China prices are CNY, preserved only in nativeQuote; no catalog FX conversion to dollars. Current text API documentation uses api.minimax.cn; subscription-key entitlement still must be established separately.` },
   }),
   kimi: reviewed({
+    "k3.1-pro": {
+      ...kimiK31,
+      limits: { ...kimiK31.limits, contextWindowStatus: "Available from Plus/Moderato. The documented 1,048,576 plan ceiling needs Pro/Allegretto or above; the account catalog determines the actual ceiling." },
+      billing: { ...kimiK31.billing, note: "Kimi Code subscription quota. The native endpoint supports low, high or max reasoning effort and rejects requests with thinking disabled. An independent output limit and a per-token USD tariff remain unverified." },
+    },
+    "k3.1-pro-highspeed": {
+      ...kimiK31,
+      limits: { ...kimiK31.limits, contextWindowStatus: "Requires Pro/Allegretto or above. Up to 1,048,576 context is published for higher-tier members; the account catalog determines the actual ceiling." },
+      billing: { ...kimiK31.billing, note: "Kimi Code subscription quota. The native endpoint supports low, high or max reasoning effort and rejects requests with thinking disabled. Highspeed is approximately 2–3 times faster and uses about twice the quota of K3.1 Pro. An independent output limit and a per-token USD tariff remain unverified." },
+    },
     "k3": { capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, structuredOutput: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
     "k3-256k": { capabilities: caps(262144, null, { vision: true, tools: true, reasoning: true, structuredOutput: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
     "kimi-for-coding": { capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: true, thinkingEffortSupported: true }) },
@@ -418,6 +477,12 @@ export default {
     billing: { currency: "CNY", unit: "per_1000_tokens", kind: "payg", quoteStatus: "unpublished", region: "Qianfan", note: baiduNote },
   }),
   mistral: reviewed({
+    "mistral-large": {
+      ...mistralLarge4,
+      limits: { catalogModelId: null, contextWindowLiteral: "1M", documentedSnapshot: "mistral-large-4-0", fieldSources: { contextWindow: mistralLarge4Model } },
+      capabilities: { ...mistralLarge4.capabilities, contextWindow: null },
+      billing: { reviewedAt: "2026-12-02" },
+    },
     "mistral-large-4": mistralLarge4,
     "zai-glm-5-3": {
       capabilities: caps(1048576, 131072, { reasoning: true, tools: true, structuredOutput: true }),
@@ -432,12 +497,41 @@ export default {
       sources: ["https://docs.mistral.ai/models/ministral-3-3b-25-12", "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512/raw/main/config.json"],
     },
     "mistral-large-latest": mistralLarge4,
-    "mistral-medium-latest": { capabilities: caps(262144, null, { vision: true, reasoning: true, tools: true, structuredOutput: true }), pricing: { input: 1.5, output: 7.5 }, sources: ["https://docs.mistral.ai/models/mistral-medium-3-5-26-04.md"] },
+    "mistral-medium-latest": {
+      capabilities: caps(262144, null, { vision: true, reasoning: true, tools: true, structuredOutput: true }),
+      pricing: { input: 1.5, output: 7.5 },
+      limits: { catalogAsOf: "2026-12-02", lifecycle: { status: "scheduled-retirement", deprecatedAt: "2026-10-31", retirementDate: "2027-04-30", replacement: "mistral-large-4-0", source: mistralCatalog } },
+      sources: [mistralMedium, mistralCatalog],
+    },
     "mistral-small-latest": { capabilities: caps(262144, null, { vision: true, reasoning: true, tools: true }), pricing: { input: 0.15, output: 0.6 }, sources: ["https://docs.mistral.ai/models/mistral-small-4-0-26-03.md"] },
-    "codestral-latest": { capabilities: caps(null, null, { reasoning: false, tools: true }), pricing: { input: 0.3, output: 0.9 }, limits: { contextWindowStatus: "The exact native catalog publishes256000 for codestral-latest while its declared Codestral2508 base/documentation reference publishes128000. The changing alias ceiling is unresolved; no new authenticated API probe was performed.", contextWindowConflict: { catalog: 256000, documentedBase: 128000, asOf: "2026-10-29" } }, sources: ["https://docs.mistral.ai/models/codestral-25-08.md"] },
+    "codestral-latest": {
+      capabilities: caps(null, null, { reasoning: false, tools: true }),
+      pricing: { input: 0.3, output: 0.9 },
+      limits: {
+        catalogAsOf: "2026-12-02",
+        contextWindowStatus: "models.dev lists 256,000 for codestral-latest. Mistral documents 128K for the Codestral 25.08 model and lists codestral-latest as its alias. The exact effective API context remains unverified.",
+        contextWindowConflict: { catalog: 256000, documentedBase: 128000, asOf: "2026-12-02" },
+        lifecycle: { status: "scheduled-retirement", deprecatedAt: "2026-11-30", retirementDate: "2026-12-31", source: mistralCatalog },
+      },
+      sources: [mistralCodestral, mistralCatalog],
+    },
   }, {
     catalogProvider: "mistral", sources: [mistralPricing, catalogSource],
     billing: { currency: "USD", unit: "per_1000000_tokens", kind: "payg", quoteStatus: "quote-verified", region: "Mistral-hosted", note: mistralNote },
+  }),
+  openrouter: reviewed({
+    "openai/text-embedding-3-large": openRouterEmbedding(8192, 0.13),
+    "openai/text-embedding-3-small": openRouterEmbedding(8192, 0.02),
+    "openai/text-embedding-ada-002": openRouterEmbedding(8192, 0.10),
+    "perplexity/pplx-embed-v1-4b": openRouterEmbedding(32000, 0.03),
+    "perplexity/pplx-embed-v1-0.6b": openRouterEmbedding(32000, 0.004),
+    "qwen/qwen3-embedding-8b": openRouterEmbedding(40960, 0.01, {
+      topProviderContextWindow: 32768,
+      contextWindowScope: "OpenRouter lists a 40,960-token model window and a 32,768-token window for its top provider. The effective ceiling can vary by selected provider.",
+    }),
+  }, {
+    sources: [openRouterEmbeddings],
+    billing: { currency: "USD", unit: "per_1000000_tokens", kind: "payg", quoteStatus: "quote-verified", note: "Published OpenRouter embedding catalog quote. The response is a vector and the published completion-token rate is zero. The catalog publishes no cache rate for these IDs." },
   }),
   poolside: reviewed({
     "poolside/laguna-s-2.1": {
@@ -480,7 +574,8 @@ export default {
     "openai/gpt-5.6-terra": agentGpt(2, 12, 0.2, 4, 18, 0.4),
     "openai/gpt-5.6-luna": agentGpt(0.2, 1.2, 0.02, 0.4, 1.8, 0.04),
     "openai/gpt-5.5": agentGpt(5, 30, 0.5, 10, 45, 1),
-    "openai/gpt-5.4": agentLegacy, "openai/gpt-5.4-mini": agentLegacy,
+    // Keep the Agent route's document boundary when its exact catalog row is absent.
+    "openai/gpt-5.4": { ...agentLegacy, capabilities: { pdf: false } }, "openai/gpt-5.4-mini": agentLegacy,
     "google/gemini-3.6-flash": { pricing: { input: 1.5, output: 7.5, cached: 0.15 } },
     "google/gemini-3.7-flash": { pricing: { input: 0.75, output: 3.75, cached: 0.075 } },
     "google/gemini-3.8-flash": { pricing: { input: 0.75, output: 3.75, cached: 0.075 } },

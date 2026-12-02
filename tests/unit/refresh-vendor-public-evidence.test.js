@@ -21,16 +21,19 @@ describe("vendor billing provenance in the public dashboard catalog", () => {
     expect(response.status).toBe(200);
     const { models } = await response.json();
     const cases = [
-      ["deepseek", "deepseek-flash", "quote-verified"],
+      ["deepseek", "deepseek-flash", "quote-verified", "2026-12-02"],
       ["alicode", "qwen3.7-plus", "subscription-unknown"],
       ["alicode-intl", "qwen3.7-plus", "subscription-unknown"],
       ["alitp-intl", "qwen3.8-max", "subscription-unknown"],
+      ["alitp-intl", "qwen4-max", "subscription-unknown", "2026-12-02"],
       ["alims-intl", "qwen3.8-max", "quote-verified"],
+      ["alims-intl", "qwen4-max", "quote-verified", "2026-12-02"],
       ["glm", "glm-5.3", "subscription-unknown"],
       ["glm-cn", "glm-5.3", "subscription-unknown"],
       ["minimax", "MiniMax-M3", "quote-verified"],
       ["minimax-cn", "MiniMax-M3", "quote-verified"],
       ["kimi", "k3", "subscription-unknown"],
+      ["kimi", "k3.1-pro", "subscription-unknown", "2026-12-02"],
       ["xiaomi-mimo", "mimo-v2.6-pro", "quote-verified"],
       ["xiaomi-tokenplan", "mimo-v2.6-pro", "subscription-unknown"],
       ["cohere", "command-a-plus-05-2026", "quote-verified", "2026-11-17"],

@@ -19,7 +19,7 @@ afterEach(() => { setCatalogSource(null); vi.unstubAllGlobals(); });
 describe("publisher model lifecycle reaches advertisements without removing stored routes", () => {
   it("suppresses past and announced future deprecations on the exact provider", async () => {
     const ids = new Set((await buildModelsList(["llm", "tts", "stt", "embedding", "image"])).map((model) => model.id));
-    for (const id of ["openai/gpt-4-turbo", "openai/gpt-5.3-codex", "openai/tts-1", "openai/gpt-4o-mini-tts", "gemini/gemini-2.5-pro", "gemini/gemini-embedding-2-preview", "xai/grok-imagine-image-quality", "qd/lite", "xiaomi-tokenplan/mimo-v2.5-pro-claude"]) {
+    for (const id of ["openai/gpt-4-turbo", "openai/gpt-5.3-codex", "openai/tts-1", "openai/gpt-4o-mini-tts", "openai/gpt-image-2", "anthropic/claude-opus-4-5", "anthropic/claude-opus-4-5-20251101", "gemini/gemini-2.5-pro", "gemini/gemini-embedding-2-preview", "xai/grok-imagine-image-quality", "qd/lite", "xiaomi-tokenplan/mimo-v2.5-pro-claude"]) {
       expect(ids.has(id), id).toBe(false);
     }
     expect(ids.has("gemini/gemini-2.5-flash-lite")).toBe(true);
@@ -27,6 +27,10 @@ describe("publisher model lifecycle reaches advertisements without removing stor
     expect(ids.has("gc/gemini-2.5-pro")).toBe(true);
     expect(ids.has("xai/grok-imagine-image")).toBe(true);
     expect(isValidModel("openai", "gpt-4-turbo")).toBe(true);
+    expect(isValidModel("anthropic", "claude-opus-4-5")).toBe(true);
+    expect(getReviewedModelMetadata("anthropic", "claude-opus-4-5").limits).toMatchObject({ shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-5" });
+    expect(ids.has("openai/gpt-image-2.6-sunburst")).toBe(true);
+    expect(getModelUpstreamId("openai", "gpt-5.6")).toBe("gpt-5.6");
     expect(getModelUpstreamId("xiaomi-tokenplan", "mimo-v2.5-pro-claude")).toBe("mimo-v2.5-pro");
     expect(getModelUpstreamId("ag", "gemini-3.5-flash-high")).toBe("gemini-3-flash-agent");
   });
@@ -35,6 +39,19 @@ describe("publisher model lifecycle reaches advertisements without removing stor
     fixture.customModels = [{ providerAlias: "openai", id: "gpt-4-turbo", type: "llm", name: "Stored operator route" }];
     expect((await buildModelsList(["llm"])).find((model) => model.id === "openai/gpt-4-turbo")).toBeDefined();
     expect(filterAdvertisedModels("openai", [{ id: "gpt-4-turbo" }, { id: "gpt-4-turbo", isCustom: true }])).toEqual([{ id: "gpt-4-turbo", isCustom: true }]);
+  });
+
+  it("keeps Google models with earliest shutdown dates visible in the active catalog", async () => {
+    const cases = [
+      ["gemini-3.1-flash-lite", "2027-05-07"],
+      ["gemini-2.5-flash-image", "2027-03-15"],
+      ["gemini-embedding-001", "2028-05-14"],
+    ];
+    const ids = new Set((await buildModelsList(["llm", "image", "embedding"])).map(model => model.id));
+    for (const [id, deprecationDate] of cases) {
+      expect(PROVIDER_MODELS.gemini.find(model => model.id === id)).toMatchObject({ deprecationDate });
+      expect(ids.has(`gemini/${id}`)).toBe(true);
+    }
   });
 
   it("does not select deprecated rows as an automatic default", () => {

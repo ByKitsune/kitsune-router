@@ -10,7 +10,10 @@
  * Most Gemini pages publish input allowances; Argon documents a unified window.
  */
 
-import { OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_STANDARD_TOKEN_PRICING } from "../../config/processingSpeedPricing.js";
+import {
+  OPENAI_GPT_56_SOL_PROMOTION, OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE,
+  OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_STANDARD_TOKEN_PRICING,
+} from "../../config/processingSpeedPricing.js";
 import { applyOpenAIModelFacts } from "./openaiModelFacts.js";
 
 const gpt62Efforts = ["low", "medium", "high", "xhigh", "max"];
@@ -1170,42 +1173,31 @@ const openai = {
         "max"
       ]
     },
-    "pricing": {
-      "input": 4.0,
-      "output": 20.0,
-      "cached": 0.4,
-      "cache_write_30m": 5,
-      "cache_write_12h": 10,
-      "tier": {
-        "threshold": 272000,
-        "inclusive": false,
-        "input": 8.0,
-        "output": 30.0,
-        "cached": 0.8,
-        "cache_write_30m": 10,
-        "cache_write_12h": 20
-      }
-    },
+    "pricing": OPENAI_STANDARD_TOKEN_PRICING["gpt-5.6-sol"],
     "sources": [
       "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md",
+      OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE.url,
+      OPENAI_GPT_56_SOL_PROMOTION.source,
       "https://models.dev/api.json"
     ],
+    "provenance": { "pricing": OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE },
     "billing": {
       "currency": "USD",
       "unit": "1M tokens",
       "kind": "api",
       "note": "Published standard API rates; account availability and authenticated route limits were not checked.",
       "qualifiers": [
-        "- GPT-5.6 Sol costs $4 per million input tokens and $20 per million output tokens, a 20% reduction in input pricing and a 33% reduction in output pricing. GPT-5.6 Sol’s promotional pricing is available at least through November 21, 2026.",
-        "- Prompts with >272K input tokens are priced at 2x input and 1.5x output for the full request.",
-        "- Cache writes are billed at 1.25x the uncached input token rate."
+        "Prompts with more than 272,000 input tokens use the long-context rates for the full request.",
+        "The interim announcement guaranteed promotional rates through November 21. The list-rate transition date was not published."
       ],
-      "promotionGuaranteedThrough": "2026-11-21"
+      "promotionGuaranteedThrough": OPENAI_GPT_56_SOL_PROMOTION.guaranteedThrough,
+      "listRatesVerifiedFrom": OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE.capturedAtUtc,
+      "cacheWriteLifetimes": ["30m", "12h"]
     },
     "limits": {
       "catalogProvider": "openai",
       "catalogModelId": "gpt-5.6-sol",
-      "catalogAsOf": "2026-10-17",
+      "catalogAsOf": "2026-12-02",
       "scope": "public-api-specification",
       "authenticatedRouteVerified": false,
       "apiReasoningEfforts": [
@@ -3324,14 +3316,24 @@ anthropic["claude-opus-4-5-20251101"] = {
   description: "Legacy Claude Opus 4.5 pinned snapshot; the dateless 4.5 API ID is a documented alias.",
   capabilities: { ...copy(anthropic["claude-haiku-4-5-20251001"].capabilities), thinkingCanDisable: true },
   pricing: { input: 5, output: 25, cached: 0.5, cache_creation: 6.25, cache_creation_1h: 10 },
-  sources: ["https://platform.claude.com/docs/en/models/opus-4-5/overview.md", primaryPricing.anthropic.url, catalogCrosscheck.url],
+  sources: ["https://platform.claude.com/docs/en/models/opus-4-5/overview.md", "https://platform.claude.com/docs/en/about-claude/model-deprecations#2026-11-23-claude-opus-45-model", primaryPricing.anthropic.url, catalogCrosscheck.url],
   billing: { currency: "USD", unit: "1M tokens", kind: "api", cacheWriteTtl: "5m", cacheWrite1h: 10, note: "Native Standard API price; distinct 5m/1h writes. Not a Claude Code subscription invoice." },
-  limits: { scope: "public-api-specification", authenticatedRouteVerified: false, catalogProvider: "anthropic", catalogModelId: "claude-opus-4-5-20251101", lifecycleStatus: "active-legacy", unverifiedCapabilityFields: ["maxInput"] },
+  limits: { scope: "public-api-specification", authenticatedRouteVerified: false, catalogProvider: "anthropic", catalogModelId: "claude-opus-4-5-20251101", lifecycleStatus: "deprecated", deprecationNoticeDate: "2026-11-23", shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-5", unverifiedCapabilityFields: ["maxInput"] },
 };
 for (const [alias, snapshot] of [["claude-opus-4-5", "claude-opus-4-5-20251101"], ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]]) {
   const entry = copy(anthropic[snapshot]);
   Object.assign(entry.limits, { catalogModelId: alias, idKind: "documented-api-alias", documentedSnapshot: snapshot });
   anthropic[alias] = entry;
+}
+const claudeFastSource = "https://platform.claude.com/docs/en/build-with-claude/fast-mode#pricing";
+for (const [id, fast, availability] of [
+  ["claude-opus-5-5", { input: 8, output: 40, reasoning: 40, cached: 0.4, cache_creation: 10, cache_creation_1h: 16 }, "available"],
+  ["claude-opus-5", { input: 10, output: 50, reasoning: 50, cached: 1, cache_creation: 12.5, cache_creation_1h: 20 }, "research-preview"],
+]) {
+  const entry = anthropic[id];
+  entry.pricing.service_tiers = { fast };
+  entry.sources.push(claudeFastSource);
+  entry.billing.fastMode = { availability, requestField: "speed", deliveryField: "usage.speed", source: claudeFastSource };
 }
 for (const [id, equivalent] of [["claude-mythos-5-1", "claude-fable-5-1"], ["claude-mythos-5", "claude-fable-5"]]) {
   const entry = copy(anthropic[equivalent]);
@@ -3537,6 +3539,9 @@ for (const [id, { knowledgeCutoff }] of Object.entries(gpt62Models)) {
 }
 
 applyOpenAIModelFacts(openai);
+
+openai["gpt-5.6"] = copy(openai["gpt-5.6-sol"]);
+Object.assign(openai["gpt-5.6"].limits, { idKind: "documented-api-alias", documentedSnapshot: "gpt-5.6-sol", catalogModelId: "gpt-5.6" });
 
 const reference = (entry, note) => {
   const result = copy(entry);
@@ -3959,6 +3964,8 @@ for (const [id, api] of Object.entries(anthropic)) {
   // public API model pages do not establish this OAuth route's model entitlement.
   if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5" || id === "claude-fable-5-2") continue;
   const entry = reference(api, "Claude Code compaction/configuration does not change the public API model specification.");
+  delete entry.pricing.service_tiers;
+  delete entry.billing.fastMode;
   entry.sources.push("https://code.claude.com/docs/en/model-config.md");
   if (["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5-1", "claude-fable-5"].includes(id)) {
     entry.limits.cliCompactionApproxTokens = 967000;
@@ -3979,10 +3986,16 @@ claude["claude-opus-5-5-20260922"] = {
   limits: { nativeIdVerified: false, documentedNativeId: "claude-opus-5-5", authenticatedRouteVerified: false },
 };
 const geminiCli = {};
+const geminiCliModelCatalog = "https://raw.githubusercontent.com/google-gemini/gemini-cli/v0.72.0/packages/core/src/config/models.ts";
+const geminiCliCatalogIds = new Set([
+  "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+  "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-3-flash-preview", "gemini-2.5-pro",
+  "gemma-4-31b-it", "gemma-4-26b-a4b-it",
+]);
 for (const [id, api] of Object.entries(gemini)) {
   if (id === "gemini-4-argon" || api.limits.kind === "image") continue;
   geminiCli[id] = reference(api, "Google API model facts do not establish Code Assist / Gemini CLI availability or limits.");
-  geminiCli[id].sources.push("https://raw.githubusercontent.com/google-gemini/gemini-cli/v0.65.0/packages/core/src/config/models.ts");
+  if (geminiCliCatalogIds.has(id)) geminiCli[id].sources.push(geminiCliModelCatalog);
   if (id.startsWith("gemma-4-")) {
     geminiCli[id].pricing = { input: null, output: null, cached: null };
     geminiCli[id].billing = { kind: "plan", currency: "unknown", unit: "subscription", unverifiedPriceFields: ["input", "output", "cached"], note: "Model ID appears in the stable Gemini CLI bundle. Native Gemini API free-tier zero is NOT an established Code Assist plan tariff." };
@@ -3991,7 +4004,7 @@ for (const [id, api] of Object.entries(gemini)) {
 geminiCli["gemini-3-flash"] = {
   capabilities: { vision: false, pdf: false, audioInput: false, videoInput: false, imageOutput: false, audioOutput: false },
   pricing: { input: null, output: null, cached: null },
-  sources: ["https://raw.githubusercontent.com/google-gemini/gemini-cli/v0.65.0/packages/core/src/config/models.ts"],
+  sources: [geminiCliModelCatalog],
   billing: { kind: "plan", currency: "unknown", unit: "subscription", unverifiedPriceFields: ["input", "output", "cached"], note: "Code Assist backend routing identity. Rollout flags map Flash IDs dynamically; do not equate this ID to a paid native API model." },
   limits: { idKind: "code-assist-backend-id", authenticatedRouteVerified: false, unverifiedCapabilityFields: ["contextWindow", "maxInput", "maxOutput"] },
 };

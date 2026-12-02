@@ -149,3 +149,49 @@ describe("native passthrough suffix choices reach the provider payload", () => {
     expect(wire.max_tokens).toBe(4096);
   });
 });
+
+describe("Kimi Code K3.1 Pro thinking admission", () => {
+  async function dispatchKimi(model, format, controls = {}, providerThinking) {
+    const content = format === "claude" ? [{ type: "text", text: "Explain the result." }] : "Explain the result.";
+    const body = { model: `kimi/${model}`, messages: [{ role: "user", content }], max_tokens: 4096, stream: false, ...controls };
+    return handleChatCore({
+      body, modelInfo: { provider: "kimi", model }, sourceFormatOverride: format, providerThinking,
+      credentials: { accessToken: "synthetic-kimi-token" },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    });
+  }
+
+  it.each([
+    ["k3.1-pro", "openai", { reasoning_effort: "off" }, "reasoning_effort"],
+    ["k3.1-pro-highspeed", "claude", { thinking: { type: "disabled" }, output_config: { effort: "high" } }, "thinking.type"],
+    ["k3.1-pro-highspeed", "openai", { reasoning: { effort: "none" } }, "reasoning.effort"],
+    ["k3.1-pro(0)", "openai", {}, "model"],
+  ])("rejects disabled thinking for %s from %s before sending an upstream request", async (model, format, controls, param) => {
+    const result = await dispatchKimi(model, format, controls, { mode: "high" });
+    expect(result.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { type: "invalid_request_error", code: "unsupported_parameter", param } });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["k3.1-pro", {}, undefined, {}],
+    ["k3.1-pro-highspeed", {}, { mode: "off" }, { reasoning_effort: "low" }],
+    ["kimi-for-coding", { thinking: { type: "disabled" } }, undefined, { thinking: { type: "disabled" } }],
+  ])("admits %s with an unset, generated, or supported thinking selection", async (model, controls, providerThinking, fields) => {
+    proxyAwareFetch.mockImplementationOnce(async () => Response.json({
+      id: "chatcmpl_kimi_fixture", object: "chat.completion", model,
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    const result = await dispatchKimi(model, "openai", controls, providerThinking);
+    expect(result.success).toBe(true);
+    await result.response.text();
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = proxyAwareFetch.mock.calls[0];
+    expect(new URL(url).pathname).toBe("/coding/v1/chat/completions");
+    const sent = JSON.parse(init.body);
+    expect(sent).toMatchObject({ model, ...fields });
+    if (!Object.hasOwn(fields, "thinking")) expect(sent).not.toHaveProperty("thinking");
+    if (!Object.hasOwn(fields, "reasoning_effort")) expect(sent).not.toHaveProperty("reasoning_effort");
+  });
+});

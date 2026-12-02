@@ -120,6 +120,18 @@ describe("Kimi Code native account catalog instead of guessed static model limit
     expect(model).not.toHaveProperty("max_completion_tokens");
   });
 
+  it("lets the account catalog override the documented K3.1 Pro plan maximum", async () => {
+    state.fetch.mockImplementation(async () => catalog([
+      nativeModel({ id: "k3.1-pro", limit: { context: 262144 } }),
+      nativeModel({ id: "k3.1-pro-highspeed", limit: {} }),
+    ]));
+    const rows = (await (await publicModels()).json()).data;
+    expect(rows.find(row => row.id === "kimi/k3.1-pro")).toMatchObject({ context_length: 262144 });
+    const highspeed = rows.find(row => row.id === "kimi/k3.1-pro-highspeed");
+    expect(highspeed.capabilities).toMatchObject({ contextWindow: null, maxInput: null, maxOutput: null });
+    expect(highspeed).not.toHaveProperty("context_length");
+  });
+
   it("preserves explicit operator selections without performing catalog I/O", async () => {
     state.connection.providerSpecificData.enabledModels = ["operator-model"];
     const rows = (await (await publicModels()).json()).data;

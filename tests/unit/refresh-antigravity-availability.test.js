@@ -56,10 +56,12 @@ const planCases = [
     plans: { free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable", googleAiProNonTrial: "unavailable", googleAiUltra: "unavailable", enterprise: "available" },
   },
   {
+    asOf: "2026-12-02",
     models: ["gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low", "gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low", "gemini-pro-agent", "gemini-3.1-pro-low"],
     plans: { free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable", googleAiProNonTrial: "unavailable", googleAiUltra: "unavailable", enterprise: "available" },
   },
   {
+    asOf: "2026-12-02",
     models: ["claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low", "claude-sonnet-5-5", "claude-opus-5-5-high", "claude-opus-5-5-medium", "claude-opus-5-5-low", "claude-opus-5-5"],
     plans: { free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable", googleAiProNonTrial: "available", googleAiUltra: "available", enterprise: "available" },
   },

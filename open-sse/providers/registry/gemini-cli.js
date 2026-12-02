@@ -38,7 +38,7 @@ export default {
     { id: "gemini-3.5-flash", name: "Gemini 3.5 Flash" },
     { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite" },
     { id: "gemini-3.1-pro-preview", name: "Gemini 3.1 Pro Preview" },
-    // Literal model IDs in the stable v0.65.0 source; rollout/account gates remain upstream.
+    // Literal model IDs in the stable v0.72.0 source; rollout/account gates remain upstream.
     { id: "gemini-3.1-pro-preview-customtools", name: "Gemini 3.1 Pro Preview Custom Tools" },
     { id: "gemini-3-flash", name: "Gemini 3 Flash (Code Assist Route)" },
     { id: "gemini-3.1-flash-lite", name: "Gemini 3.1 Flash Lite" },

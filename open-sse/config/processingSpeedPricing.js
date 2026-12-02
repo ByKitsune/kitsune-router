@@ -37,6 +37,21 @@ export const OPENAI_GPT_62_TOKEN_PRICING_SOURCE = {
   unit: "1M tokens",
 };
 
+export const OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE = {
+  url: "https://developers.openai.com/api/docs/pricing.md",
+  capturedAtUtc: "2026-12-02T12:25:55.735Z",
+  sha256: "432daad44eba4b9fab3ced8bd72d58c15bbb28080d4e4742dfa0a8644f87e00d",
+};
+
+// The announcement gives a minimum promotional period. The first confirmed
+// list observation is later than that period and does not date the transition.
+export const OPENAI_GPT_56_SOL_PROMOTION = Object.freeze({
+  from: "2026-08-22T00:00:00Z",
+  guaranteedThrough: "2026-11-21",
+  guaranteedUntil: "2026-11-22T00:00:00Z",
+  source: "https://developers.openai.com/api/docs/changelog#aug-21",
+});
+
 // March 1 at midnight in Pacific Standard Time (UTC−08:00).
 export const OPENAI_GPT_62_ULTRAFAST_LIST_RATE_FROM = "2027-03-01T08:00:00Z";
 
@@ -68,7 +83,7 @@ export const OPENAI_STANDARD_TOKEN_PRICING = tokenQuotes({
   "gpt-6.1-terra": { input: 1, output: 5, cached: 0.05, cache_write_30m: 1.25, cache_write_12h: 2.5, tier: { threshold: 272000, inclusive: false, input: 2, output: 7.5, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5 } },
   "gpt-6-luna": { input: 0.1, output: 0.5, cached: 0.01, cache_write_30m: 0.125, cache_write_12h: 0.25, tier: { threshold: 272000, inclusive: false, input: 0.2, output: 0.75, cached: 0.02, cache_write_30m: 0.25, cache_write_12h: 0.5 } },
   "gpt-6-sol": { input: 2, output: 10, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
-  "gpt-5.6-sol": { input: 4, output: 20, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.8, cache_write_30m: 10, cache_write_12h: 20 } },
+  "gpt-5.6-sol": { input: 5, output: 30, cached: 0.5, cache_write_30m: 6.25, cache_write_12h: 12.5, tier: { threshold: 272000, inclusive: false, input: 10, output: 45, cached: 1, cache_write_30m: 12.5, cache_write_12h: 25 } },
   "gpt-5.6-terra": { input: 2, output: 12, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 18, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
   "gpt-5.6-luna": { input: 0.2, output: 1.2, cached: 0.02, cache_write_30m: 0.25, cache_write_12h: 0.5, tier: { threshold: 272000, inclusive: false, input: 0.4, output: 1.8, cached: 0.04, cache_write_30m: 0.5, cache_write_12h: 1 } },
   "gpt-5.5": { input: 5, output: 30, cached: 0.5, tier: { threshold: 272000, inclusive: false, input: 10, output: 45, cached: 1 } },
@@ -156,9 +171,9 @@ export const OPENAI_PROCESSING_SPEED_PRICING = Object.fromEntries(Object.entries
     flex: { input: 1, output: 5, cached: 0.1, cache_write_30m: 1.25, cache_write_12h: 2.5, tier: { threshold: 272000, inclusive: false, input: 2, output: 7.5, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5 } },
   },
   "gpt-5.6-sol": {
-    batch: { input: 2, output: 10, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
-    fast: { input: 8, output: 40, cached: 0.8, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 1.6, cache_write_30m: 20, cache_write_12h: 40 } },
-    flex: { input: 2, output: 10, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
+    batch: { input: 2.5, output: 15, cached: 0.25, cache_write_30m: 3.125, cache_write_12h: 6.25, tier: { threshold: 272000, inclusive: false, input: 5, output: 22.5, cached: 0.5, cache_write_30m: 6.25, cache_write_12h: 12.5 } },
+    fast: { input: 10, output: 60, cached: 1, cache_write_30m: 12.5, cache_write_12h: 25, tier: { threshold: 272000, inclusive: false, input: 20, output: 90, cached: 2, cache_write_30m: 25, cache_write_12h: 50 } },
+    flex: { input: 2.5, output: 15, cached: 0.25, cache_write_30m: 3.125, cache_write_12h: 6.25, tier: { threshold: 272000, inclusive: false, input: 5, output: 22.5, cached: 0.5, cache_write_30m: 6.25, cache_write_12h: 12.5 } },
   },
   "gpt-5.6-terra": {
     batch: { input: 1, output: 6, cached: 0.1, cache_write_30m: 1.25, cache_write_12h: 2.5, tier: { threshold: 272000, inclusive: false, input: 2, output: 9, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5 } },
@@ -259,11 +274,34 @@ export const OPENAI_GPT_62_ULTRAFAST_LIST_PRICING = tokenQuotes({
   "gpt-6.2-sol": { input: 12, output: 60, cached: 0.6, cache_write_30m: 15, cache_write_12h: 30, tier: { threshold: 272000, inclusive: false, input: 24, output: 90, cached: 1.2, cache_write_30m: 30, cache_write_12h: 60 } },
 });
 
+const gpt56SolPromotionPricing = tokenQuotes({
+  standard: { input: 4, output: 20, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.8, cache_write_30m: 10, cache_write_12h: 20 } },
+  batch: { input: 2, output: 10, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
+  fast: { input: 8, output: 40, cached: 0.8, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 1.6, cache_write_30m: 20, cache_write_12h: 40 } },
+  flex: { input: 2, output: 10, cached: 0.2, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.4, cache_write_30m: 5, cache_write_12h: 10 } },
+});
+
 /** Public OpenAI API token rates, including independently published speed tiers. */
 export function getOpenAIPublishedTokenPricing(model, { timestamp } = {}) {
   // https://developers.openai.com/api/docs/models/gpt-5.6-sol
   if (model === "gpt-5.6") model = "gpt-5.6-sol";
   if (!Object.hasOwn(OPENAI_STANDARD_TOKEN_PRICING, model)) return null;
+  if (model === "gpt-5.6-sol" && timestamp !== undefined) {
+    const at = parsePricingTimestamp(timestamp)?.getTime();
+    if (at >= Date.parse(OPENAI_GPT_56_SOL_PROMOTION.from) && at < Date.parse(OPENAI_GPT_56_SOL_PROMOTION.guaranteedUntil)) {
+      const { standard, ...service_tiers } = gpt56SolPromotionPricing;
+      return { ...standard, service_tiers, provenance: {
+        kind: "published-provider-tariff", provider: "openai", model,
+        effectiveFrom: OPENAI_GPT_56_SOL_PROMOTION.from, effectiveUntil: OPENAI_GPT_56_SOL_PROMOTION.guaranteedUntil,
+        sources: [OPENAI_GPT_56_SOL_PROMOTION.source, OPENAI_TOKEN_PRICING_SOURCE.url],
+      } };
+    }
+    if (!(at >= Date.parse(OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE.capturedAtUtc))) return { ...unknownComponents };
+    return { ...OPENAI_STANDARD_TOKEN_PRICING[model], service_tiers: OPENAI_PROCESSING_SPEED_PRICING[model], provenance: {
+      kind: "published-provider-tariff", provider: "openai", model,
+      effectiveFrom: OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE.capturedAtUtc, sources: [OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE.url],
+    } };
+  }
   const standard = OPENAI_STANDARD_TOKEN_PRICING[model];
   if (!Object.hasOwn(OPENAI_PROCESSING_SPEED_PRICING, model)) return standard;
   const serviceTiers = OPENAI_PROCESSING_SPEED_PRICING[model];

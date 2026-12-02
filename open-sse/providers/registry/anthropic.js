@@ -1,3 +1,9 @@
+const opus45Lifecycle = {
+  deprecated: true,
+  deprecationDate: "2027-01-22",
+  deprecationNotice: "Anthropic will retire Claude Opus 4.5 on January 22, 2027. Migrate to Claude Opus 5.5.",
+};
+
 export default {
   id: "anthropic",
   priority: 30,
@@ -46,8 +52,8 @@ export default {
     { id: "claude-opus-4-8", name: "Claude Opus 4.8" },
     { id: "claude-opus-4-7", name: "Claude Opus 4.7" },
     { id: "claude-opus-4-6", name: "Claude Opus 4.6" },
-    { id: "claude-opus-4-5", name: "Claude Opus 4.5 (Alias)" },
-    { id: "claude-opus-4-5-20251101", name: "Claude Opus 4.5 (2025-11-01)" },
+    { id: "claude-opus-4-5", name: "Claude Opus 4.5 (Alias)", ...opus45Lifecycle },
+    { id: "claude-opus-4-5-20251101", name: "Claude Opus 4.5 (2025-11-01)", ...opus45Lifecycle },
     { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
   ],
   serviceKinds: ["llm","imageToText"],

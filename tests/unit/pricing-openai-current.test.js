@@ -11,9 +11,18 @@ describe("OpenAI current pricing", () => {
     expect(MODEL_PRICING["gpt-5.4-nano"]).toMatchObject({ input: 0.2, output: 1.25 });
   });
 
-  it("prices gpt-5.5 at 5/30 and gpt-5.6-sol at promo 4/20", () => {
+  it("uses the verified current GPT-5.6 Sol rates for both documented API IDs", () => {
     expect(getPricingForModel("openai", "gpt-5.5")).toMatchObject({ input: 5, output: 30 });
-    expect(getPricingForModel("openai", "gpt-5.6-sol")).toMatchObject({ input: 4, output: 20 });
+    const sol = getPricingForModel("openai", "gpt-5.6-sol");
+    expect(sol).toMatchObject({ input: 5, output: 30, cached: 0.5, cache_write_30m: 6.25, cache_write_12h: 12.5,
+      tier: { threshold: 272000, inclusive: false, input: 10, output: 45, cached: 1, cache_write_30m: 12.5, cache_write_12h: 25 },
+      service_tiers: {
+        fast: { input: 10, output: 60, cached: 1, cache_write_30m: 12.5, cache_write_12h: 25, tier: { input: 20, output: 90, cached: 2, cache_write_30m: 25, cache_write_12h: 50 } },
+        flex: { input: 2.5, output: 15, cached: 0.25, cache_write_30m: 3.125, cache_write_12h: 6.25, tier: { input: 5, output: 22.5, cached: 0.5, cache_write_30m: 6.25, cache_write_12h: 12.5 } },
+      },
+    });
+    expect(sol.service_tiers.batch).toEqual(sol.service_tiers.flex);
+    expect(getPricingForModel("openai", "gpt-5.6")).toEqual(sol);
     expect(getPricingForModel("openai", "gpt-5.6-luna")).toMatchObject({ input: 0.2, output: 1.2 });
     expect(getPricingForModel("openai", "gpt-5.6-terra")).toMatchObject({ input: 2, output: 12 });
   });
@@ -63,7 +72,7 @@ describe("OpenAI current pricing", () => {
 describe("OpenAI registry lineup", () => {
   const ids = openaiRegistry.models.map((m) => m.id);
   it("lists current flagships incl. GPT-6 family", () => {
-    for (const id of ["gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-transcribe", "gpt-image-2", "o1-pro"]) {
+    for (const id of ["gpt-5.5", "gpt-5.6", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-transcribe", "gpt-image-2", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "o1-pro"]) {
       expect(ids).toContain(id);
     }
   });

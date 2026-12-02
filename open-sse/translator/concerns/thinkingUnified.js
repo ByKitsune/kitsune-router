@@ -169,6 +169,25 @@ function unsupportedThinking(param, message) {
   throw error;
 }
 
+function disabledThinkingParam(body) {
+  if (body.thinking?.type === "disabled") return "thinking.type";
+  if (body.thinking === false) return "thinking";
+  if (body.reasoning === false) return "reasoning";
+  if (body.reasoning?.enabled === false) return "reasoning.enabled";
+  if (body.enable_thinking === false) return "enable_thinking";
+  const efforts = [["reasoning_effort", body.reasoning_effort], ["reasoning.effort", body.reasoning?.effort],
+    ["output_config.effort", body.output_config?.effort], ["thinking", body.thinking], ["reasoning", body.reasoning]];
+  for (const [param, value] of efforts) if (stringIntent(value)?.mode === "none") return param;
+  const budgets = [["reasoning.max_tokens", body.reasoning?.max_tokens], ["budget_tokens", body.budget_tokens]];
+  for (const [param, value] of budgets) if (budgetIntent(value)?.mode === "none") return param;
+  for (const [param, config] of [["thinkingConfig", body.thinkingConfig], ["generationConfig.thinkingConfig", body.generationConfig?.thinkingConfig],
+    ["request.generationConfig.thinkingConfig", body.request?.generationConfig?.thinkingConfig]]) {
+    if (stringIntent(config?.thinkingLevel)?.mode === "none") return `${param}.thinkingLevel`;
+    if (budgetIntent(config?.thinkingBudget)?.mode === "none") return `${param}.thinkingBudget`;
+  }
+  return null;
+}
+
 // Admission runs before translation as well as at native dispatch. Never let a
 // registry preset, precedence rule or ordinal clamp hide rejected client intent.
 export function validateThinkingParams(provider, model, body, targetFormat = null, requestedModel = null, options = {}) {
@@ -177,6 +196,16 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
   const localModel = value => typeof value === "string" && (value.startsWith(`${alias}/`) || value.startsWith(`${nativeProvider}/`))
     ? value.slice(value.indexOf("/") + 1) : value;
   const cleanModel = stripThinkingSuffix(localModel(model));
+  if (nativeProvider === "kimi") {
+    const route = getReviewedModelMetadata(nativeProvider, cleanModel)?.limits;
+    if (!route?.rejectsDisabledThinking || route.catalogModelId !== cleanModel || !body || typeof body !== "object") return;
+    const context = getThinkingContext(body);
+    const requested = localModel(requestedModel || context?.requestedModel || model);
+    const providerDefault = options.providerThinkingInjected ?? context?.providerDefault ?? false;
+    const param = parseSuffix(requested).override?.mode === "none" ? "model" : !providerDefault && disabledThinkingParam(body);
+    if (param) unsupportedThinking(param, "this Kimi Code model requires thinking; supply an enabled effort or omit the control.");
+    return;
+  }
   const publishedOpenAIEfforts = nativeProvider === "openai" && getReviewedModelMetadata("openai", cleanModel)?.limits?.apiReasoningEfforts;
   const strictOpenAI = Array.isArray(publishedOpenAIEfforts);
   const strictZen = nativeProvider === "opencode-zen" && isGpt62Model(cleanModel);

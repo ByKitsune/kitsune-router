@@ -78,6 +78,19 @@ describe("first-party Claude Fable 5.2 pricing", () => {
   });
 });
 
+describe("first-party Claude Opus Fast pricing", () => {
+  it.each([
+    ["claude-opus-5-5", { input: 8, output: 40, cached: 0.4, cache_creation: 10, cache_creation_1h: 16 }, 0.012],
+    ["claude-opus-5", { input: 10, output: 50, cached: 1, cache_creation: 12.5, cache_creation_1h: 20 }, 0.015],
+  ])("prices delivered %s Fast on the native API", (model, rates, expected) => {
+    const native = getPricingForModel("anthropic", model);
+    const usage = { prompt_tokens: 1000, completion_tokens: 100, actualServiceTier: "fast" };
+    expect(native.service_tiers.fast).toMatchObject(rates);
+    expect(calculateCostBreakdown(usage, native).totalCost).toBeCloseTo(expected, 12);
+    expect(calculateCostBreakdown(usage, getPricingForModel("claude", model)).totalCost).toBeNull();
+  });
+});
+
 describe("requested versus delivered processing speed", () => {
   it.each([
     ["fast", "default", 0.00009], ["fast", "priority", 0.00018], ["ultrafast", "ultrafast", 0.00054],
