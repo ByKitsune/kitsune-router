@@ -4,7 +4,7 @@ import { LEGACY_FILES, DB_DIR, DATA_FILE } from "./paths.js";
 import { TABLES, buildCreateTableSql, SCHEMA_VERSION } from "./schema.js";
 import { MIGRATIONS, latestVersion } from "./migrations/index.js";
 import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
-import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
+import { publishBackup, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
 import { stringifyJson } from "./helpers/jsonCol.js";
 import { assertDatabaseIntegrity } from "./integrity.js";
@@ -17,36 +17,6 @@ const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
 
 // Track per-adapter so reusing same adapter skips re-run, but new adapter (after reset) re-runs.
 const _migratedAdapters = new WeakSet();
-
-function secureBackupPermissions(file, directory = false) {
-  if (!file || process.platform === "win32") return;
-  let fd;
-  try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    const stat = fs.fstatSync(fd);
-    if (directory ? !stat.isDirectory() : (!stat.isFile() || stat.nlink > 1)) {
-      throw new Error("Refusing non-regular or hard-linked backup");
-    }
-    const mode = directory ? 0o700 : 0o600;
-    fs.fchmodSync(fd, mode);
-    if ((fs.fstatSync(fd).mode & 0o777) !== mode) throw new Error("Backup permissions are not owner-only");
-  } catch (cause) {
-    const error = new Error("[DB] Cannot secure backup permissions", { cause });
-    error.code = "DB_BACKUP_PERMISSIONS";
-    throw error;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-function assertNewBackup(file) {
-  try {
-    fs.lstatSync(file);
-    throw new Error("Backup already exists; refusing overwrite");
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-}
 
 // Thrown when row-count assertion fails. Outer transaction rolls back,
 // legacy db.json kept intact, marker not written → next boot retries.
@@ -138,19 +108,13 @@ function syncSchemaFromTables(adapter) {
           .replace(/PRIMARY KEY( AUTOINCREMENT)?/i, "")
           .replace(/UNIQUE/i, "")
           .trim();
-        try {
-          adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
-          console.log(`[DB][sync] +column ${tableName}.${colName}`);
-        } catch (e) {
-          console.warn(`[DB][sync] add column ${tableName}.${colName} failed: ${e.message}`);
-        }
+        adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
+        console.log(`[DB][sync] +column ${tableName}.${colName}`);
       }
     }
 
     // Indexes (idempotent)
-    for (const idx of def.indexes || []) {
-      try { adapter.exec(idx); } catch {}
-    }
+    for (const idx of def.indexes || []) adapter.exec(idx);
   }
 }
 
@@ -302,15 +266,10 @@ export async function runMigrationOnce(adapter) {
       if (!stat.isFile() || stat.nlink > 1) throw new Error("Refusing non-regular or hard-linked backup source");
       return true;
     });
-    backupDir = makeBackupDir("migrate-from-json");
-    secureBackupPermissions(backupDir, true);
-    for (const file of sources) {
-      assertNewBackup(path.join(backupDir, path.basename(file)));
-      secureBackupPermissions(backupFile(file, backupDir));
-    }
+    backupDir = publishBackup("migrate-from-json", stage => sources.map(file => backupFile(file, stage)));
   }
 
-  // Prune stale backups every boot so old oversized backups shrink to KEEP.
+  // Apply retention to completed generations only.
   pruneOldBackups();
 
   // Detect a pending schema change via the central SCHEMA_VERSION const.
@@ -319,12 +278,7 @@ export async function runMigrationOnce(adapter) {
   const schemaChanging = !fresh && storedSchemaVer < SCHEMA_VERSION;
   if (schemaChanging) {
     try {
-      const backupDir = makeBackupDir(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`);
-      secureBackupPermissions(backupDir, true);
-      assertNewBackup(path.join(backupDir, "data.sqlite"));
-      // Backup creation stays inside the private DB/backups ancestry. Harden
-      // the completed file before pruning or proceeding with schema changes.
-      secureBackupPermissions(backupDbLite(adapter, backupDir));
+      const backupDir = publishBackup(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`, stage => [backupDbLite(adapter, stage)]);
       pruneOldBackups();
       console.log(`[DB][migrate] pre-schema backup ${storedSchemaVer} → ${SCHEMA_VERSION}: ${backupDir}`);
     } catch (e) {
@@ -336,7 +290,7 @@ export async function runMigrationOnce(adapter) {
   const initialize = () => {
     runVersionedMigrations(adapter);
     syncSchemaFromTables(adapter);
-    adapter.transaction(() => durableUsageMigration.up(adapter));
+    durableUsageMigration.up(adapter);
     setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
     if (importLegacy) {
       importLegacyMain(adapter, legacyMain);
@@ -344,18 +298,16 @@ export async function runMigrationOnce(adapter) {
       importLegacyDisabled(adapter, legacyDisabled);
       importLegacyDetails(adapter, legacyDetails);
       setMetaSync(adapter, "appVersion", getAppVersion());
-      setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
       setMetaSync(adapter, "migratedAt", new Date().toISOString());
     }
     preserveLegacyBrandSettings(adapter, {
       legacyInstallation: importLegacy || (typeof previousAppVersion === "string" && /^0\./.test(previousAppVersion)),
     });
   };
-  // Fresh schema stamps and imported rows commit together. Any SQL/import
-  // failure rolls back the stamps as well; failed adapters are never memoized.
+  // Schema changes and their stamps commit together for both fresh and
+  // established databases. Failed initialization can be retried after repair.
   try {
-    if (fresh) adapter.transaction(initialize);
-    else initialize();
+    adapter.transaction(initialize);
   } catch (error) {
     if (error instanceof MigrationAborted) console.error(`[DB][migrate] aborted: ${error.message} | legacy JSON kept | backup: ${backupDir}`);
     throw error;

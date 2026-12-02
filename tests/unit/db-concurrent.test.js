@@ -132,6 +132,21 @@ describe("DB Concurrency — atomic safety", () => {
     expect(stats.byProvider.anthropic.requests).toBe(50);
   }, 30000);
 
+  it("reads legacy disabled aliases and re-enables the same model from the dashboard key", async () => {
+    const { getCachedModelsResponse } = await import("@/lib/modelsResponseCache.js");
+    const read = () => getCachedModelsResponse(() => db.getDisabledByProvider("codex", ["cx"]), { dataset: "fixture-disabled-routing" });
+
+    expect(await read()).toEqual([]);
+    await db.disableModels("codex", ["gpt-6-sol(max)"]);
+    await db.disableModels("cx", ["gpt-6-luna-review"]);
+    expect(await read()).toEqual(expect.arrayContaining(["gpt-6-sol(max)", "gpt-6-luna-review"]));
+
+    await db.enableModels("cx", ["gpt-6-sol"]);
+    expect(await read()).toEqual(["gpt-6-luna-review"]);
+    await db.enableModels("codex", []);
+    expect(await read()).toEqual([]);
+  });
+
   it("updateSettings parallel → no merge loss", async () => {
     const N = 50;
     await db.updateSettings({ counter: 0 });

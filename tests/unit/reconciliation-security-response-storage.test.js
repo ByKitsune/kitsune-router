@@ -198,6 +198,30 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     }
   });
 
+  it("rolls the schema and version stamps back when an established database cannot add a required index", async () => {
+    const { adapter } = await nativeMigrationFixture();
+    await seedVersionOneSchema(adapter);
+    adapter.exec("DROP INDEX idx_pc_provider_auth_name");
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["backupSchemaVersion", "1"]);
+    adapter.run("INSERT INTO _meta VALUES (?, ?)", ["schemaVersion", "1"]);
+    const { runMigrationOnce } = await import("@/lib/db/migrate.js");
+    const exec = adapter.exec.bind(adapter);
+    const failure = vi.spyOn(adapter, "exec").mockImplementation(sql => {
+      if (sql.includes("CREATE INDEX IF NOT EXISTS idx_pc_provider_auth_name")) throw new Error("synthetic index failure");
+      return exec(sql);
+    });
+    await expect(runMigrationOnce(adapter)).rejects.toThrow("synthetic index failure");
+    expect(adapter.all("SELECT key, value FROM _meta ORDER BY key")).toEqual([
+      { key: "backupSchemaVersion", value: "1" },
+      { key: "schemaVersion", value: "1" },
+    ]);
+    expect(adapter.all("PRAGMA table_info(usageHistory)").map(column => column.name)).not.toContain("eventId");
+    failure.mockRestore();
+
+    await expect(runMigrationOnce(adapter)).resolves.toBeUndefined();
+    expect(adapter.all("PRAGMA index_list(providerConnections)").map(index => index.name)).toContain("idx_pc_provider_auth_name");
+  });
+
   it("does not overwrite an existing SQLite backup with the same timestamp", async () => {
     const { adapter } = await nativeMigrationFixture();
     await seedVersionOneSchema(adapter);

@@ -5,13 +5,17 @@
 //   automated restore path; recovery is manual (copy a backup file back).
 // - Backups intentionally EXCLUDE the `requestDetails` table (observability log,
 //   auto-pruned, non-critical) so a multi-hundred-MB DB backs up as a few MB.
-// - Only the newest KEEP_BACKUPS are kept; older ones are pruned automatically.
+// - Retention applies to completed backup generations.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BACKUPS_DIR, ensureDirs } from "./paths.js";
+import { BACKUPS_DIR, LEGACY_FILES, ensureDirs } from "./paths.js";
 import { timestampSlug, getAppVersion } from "./version.js";
 
 const KEEP_BACKUPS = 3;
+const COMPLETION_FILE = ".complete.json";
+const MAX_COMPLETION_BYTES = 1024;
+const BACKUP_FILES = new Set(["data.sqlite", ...Object.values(LEGACY_FILES).map(file => path.basename(file))]);
 
 // Tables excluded from safety backups (large, non-critical, reproducible).
 const BACKUP_EXCLUDE_TABLES = ["requestDetails"];
@@ -49,6 +53,12 @@ function validateBackupDir(dir) {
   try { privateMode(fd, 0o700, true); } finally { fs.closeSync(fd); }
 }
 
+function syncBackupDir(dir) {
+  if (process.platform === "win32") return;
+  const fd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_DIRECTORY || 0));
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
 function removeCreatedBackup(file, stat) {
   try {
     const current = fs.lstatSync(file);
@@ -71,14 +81,75 @@ function createPrivateBackup(file) {
   }
 }
 
+function backupPath(label) {
+  return path.join(BACKUPS_DIR, backupName(`${label}-${getAppVersion()}-${timestampSlug()}`));
+}
+
 export function makeBackupDir(label) {
   ensureDirs();
-  const ver = getAppVersion();
-  const slug = backupName(`${label}-${ver}-${timestampSlug()}`);
-  const dir = path.join(BACKUPS_DIR, slug);
+  const dir = backupPath(label);
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
   validateBackupDir(dir);
   return dir;
+}
+
+function fileSize(file) {
+  const info = fs.lstatSync(file);
+  if (!info.isFile() || info.nlink > 1 || info.size === 0) throw new Error("Backup member is missing or invalid");
+  return info.size;
+}
+
+function completedBackup(dir) {
+  try {
+    const marker = path.join(dir, COMPLETION_FILE);
+    if (!fs.lstatSync(dir).isDirectory() || fileSize(marker) > MAX_COMPLETION_BYTES) return false;
+    const content = JSON.parse(fs.readFileSync(marker, "utf8"));
+    if (!content || typeof content !== "object" || Array.isArray(content)) return false;
+    const files = Object.entries(content);
+    return files.length > 0 && files.every(([name, size]) =>
+      BACKUP_FILES.has(name) && Number.isSafeInteger(size) && size === fileSize(path.join(dir, name))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function publishBackup(label, writeFiles) {
+  ensureDirs();
+  let destination = backupPath(label);
+  try {
+    fs.lstatSync(destination);
+    if (!completedBackup(destination)) throw new Error("Backup already exists; refusing overwrite");
+    destination += `-${randomUUID()}`;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const stage = fs.mkdtempSync(`${destination}.pending-`);
+  try {
+    validateBackupDir(stage);
+    const files = writeFiles(stage);
+    if (!Array.isArray(files) || files.length === 0) throw new Error("Backup contains no files");
+    const sizes = {};
+    for (const file of files) {
+      const name = path.basename(file);
+      if (file !== path.join(stage, name) || !BACKUP_FILES.has(name)) throw new Error("Invalid backup member");
+      sizes[name] = fileSize(file);
+    }
+    const marker = createPrivateBackup(path.join(stage, COMPLETION_FILE));
+    try {
+      fs.writeFileSync(marker.fd, JSON.stringify(sizes));
+      fs.fsyncSync(marker.fd);
+    } finally {
+      fs.closeSync(marker.fd);
+    }
+    syncBackupDir(stage);
+    fs.renameSync(stage, destination);
+    syncBackupDir(BACKUPS_DIR);
+    return destination;
+  } catch (error) {
+    try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* Preserve the original failure. */ }
+    throw error;
+  }
 }
 
 export function backupFile(srcPath, destDir, destName = null) {
@@ -136,19 +207,21 @@ export function backupDbLite(adapter, destDir, destName = "data.sqlite") {
   try {
     adapter.exec(`ATTACH DATABASE '${escaped}' AS bak`);
     try {
-      const excluded = new Set(BACKUP_EXCLUDE_TABLES);
-      const tables = adapter
-        .all(`SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
-        .filter((t) => !excluded.has(t.name));
-
       adapter.transaction(() => {
-        for (const t of tables) {
+        const tables = adapter.all(`SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`);
+        for (const table of tables) {
+          if (BACKUP_EXCLUDE_TABLES.includes(table.name)) continue;
           // Recreate table structure in backup DB, then copy rows.
-          const createSql = t.sql.replace(/CREATE TABLE\s+/i, "CREATE TABLE bak.");
+          const identifier = '"' + table.name.replaceAll('"', '""') + '"';
+          const createSql = table.sql.replace(/CREATE TABLE\s+/i, "CREATE TABLE bak.");
           adapter.exec(createSql);
-          adapter.exec(`INSERT INTO bak.${t.name} SELECT * FROM main.${t.name}`);
+          adapter.exec(`INSERT INTO bak.${identifier} SELECT * FROM main.${identifier}`);
         }
       });
+      const check = adapter.all("PRAGMA bak.quick_check");
+      if (check.length !== 1 || check[0].quick_check !== "ok") {
+        throw new Error("SQLite backup did not pass its integrity check");
+      }
     } finally {
       adapter.exec("DETACH DATABASE bak");
     }
@@ -161,10 +234,16 @@ export function backupDbLite(adapter, destDir, destName = "data.sqlite") {
 
 export function pruneOldBackups() {
   if (!fs.existsSync(BACKUPS_DIR)) return;
-  const entries = fs.readdirSync(BACKUPS_DIR, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => ({ name: e.name, full: path.join(BACKUPS_DIR, e.name), mtime: fs.statSync(path.join(BACKUPS_DIR, e.name)).mtimeMs }))
-    .sort((a, b) => b.mtime - a.mtime);
+  const entries = [];
+  for (const entry of fs.readdirSync(BACKUPS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.includes(".pending-")) continue;
+    const full = path.join(BACKUPS_DIR, entry.name);
+    // Older installations and interrupted writes can have markerless backups.
+    // Preserve these for manual review and keep them out of automatic rotation.
+    if (!completedBackup(full)) continue;
+    try { entries.push({ full, mtime: fs.lstatSync(full).mtimeMs }); } catch { /* Another worker may prune it. */ }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime || a.full.localeCompare(b.full));
 
   for (const old of entries.slice(KEEP_BACKUPS)) {
     try { fs.rmSync(old.full, { recursive: true, force: true }); } catch {}

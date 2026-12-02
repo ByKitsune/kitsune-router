@@ -241,6 +241,35 @@ describe.skipIf(process.platform === "win32")("private backup writers before any
     expect(() => backups.backupDbLite(adapter, directory)).toThrow();
     expect(fs.readdirSync(directory)).toEqual([]);
   });
+
+  it("retains completed backups despite newer incomplete generations", async () => {
+    const { BACKUPS_DIR } = await import("@/lib/db/paths.js");
+    const { source } = legacyFile();
+    const published = Array.from({ length: 4 }, (_, i) => {
+      const file = backups.publishBackup(`migrate-from-json-${i}`, directory => [
+        backups.backupFile(source, directory, "db.json"),
+      ]);
+      const age = new Date(Date.now() + i * 1000);
+      fs.utimesSync(file, age, age);
+      return file;
+    });
+    const failed = backups.makeBackupDir("migrate-from-json-interrupted");
+    fs.writeFileSync(path.join(failed, "db.json"), '{"partial":');
+    const damaged = backups.publishBackup("migrate-from-json-truncated", directory => [
+      backups.backupFile(source, directory, "db.json"),
+    ]);
+    fs.truncateSync(path.join(damaged, "db.json"), 16);
+    const future = new Date(Date.now() + 10_000);
+    for (const file of [failed, damaged]) fs.utimesSync(file, future, future);
+
+    expect(() => backups.publishBackup("migrate-from-json-abort", () => {
+      throw new Error("synthetic interrupted generation");
+    })).toThrow("synthetic interrupted generation");
+    expect(fs.readdirSync(BACKUPS_DIR).some(name => name.includes(".pending-") || name.includes("json-abort"))).toBe(false);
+    backups.pruneOldBackups();
+    expect(fs.existsSync(published[0])).toBe(false);
+    expect([...published.slice(1), failed, damaged].every(file => fs.existsSync(file))).toBe(true);
+  });
 });
 
 describe.skipIf(process.platform === "win32")("legacy migration restart safety", () => {
