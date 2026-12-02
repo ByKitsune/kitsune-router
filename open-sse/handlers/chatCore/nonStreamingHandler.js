@@ -197,7 +197,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort });
       } else {
         const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
-        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort });
+        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");

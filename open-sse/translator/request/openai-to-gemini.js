@@ -100,8 +100,14 @@ function normalizeGeminiToolCalls(messages) {
       for (const tc of msg.tool_calls) {
         if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
         const { rawId, thoughtSignature: encodedSignature } = splitToolCallId(tc.id, null, { strict: true });
-        const explicitSignature = tc.extra_content?.google?.thought_signature;
-        if (explicitSignature !== undefined) validateThoughtSignature(explicitSignature, "messages.tool_calls.extra_content.google.thought_signature");
+        const googleMetadata = tc.extra_content?.google;
+        const signaturePath = "messages.tool_calls.extra_content.google";
+        const snakeSignature = googleMetadata?.thought_signature;
+        const camelSignature = googleMetadata?.thoughtSignature;
+        if (snakeSignature !== undefined) validateThoughtSignature(snakeSignature, `${signaturePath}.thought_signature`);
+        if (camelSignature !== undefined) validateThoughtSignature(camelSignature, `${signaturePath}.thoughtSignature`);
+        if (snakeSignature !== undefined && camelSignature !== undefined && snakeSignature !== camelSignature) throw thoughtSignatureError(signaturePath);
+        const explicitSignature = snakeSignature ?? camelSignature;
         if (encodedSignature && explicitSignature !== undefined && encodedSignature !== explicitSignature) throw thoughtSignatureError("messages.tool_calls");
         const thoughtSignature = explicitSignature ?? encodedSignature;
         let wireId = rawId;

@@ -29,7 +29,7 @@ const gpt62Models = {
   "gpt-6.2-astra": { knowledgeCutoff: "2026-05-18", cliDefaultContext: 272000, credits: { input: 200, cached: 10, output: 1000 } },
 };
 const gpt62CodexCatalog = {
-  url: "https://raw.githubusercontent.com/openai/codex/7066a55a7b94345757758385a538c72fda571b84/codex-rs/models-manager/models.json",
+  url: "https://raw.githubusercontent.com/openai/codex/fcff6f6317b59220fa4a928b10c8f75cc706960d/codex-rs/models-manager/models.json",
   sha256: "d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068",
 };
 const gpt62CodexModelGuide = "https://learn.chatgpt.com/docs/models";
@@ -1700,6 +1700,37 @@ const anthropic = {
       "maxOutputScope": "Synchronous Messages API",
       "maxInputStatus": "Not independently documented; do not subtract output from context."
     }
+  },
+  "claude-fable-5-2": {
+    description: "Claude model for demanding reasoning and long-horizon agentic work.",
+    capabilities: {
+      contextWindow: 1000000, maxOutput: 128000, vision: true, pdf: true,
+      audioInput: false, videoInput: false, imageOutput: false, audioOutput: false,
+      reasoning: true, tools: true, search: true, structuredOutput: true, temperature: false,
+      thinkingFormat: "claude-adaptive", thinkingCanDisable: false,
+      thinkingEffortSupported: true, thinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+      forcedToolChoice: false,
+    },
+    pricing: {
+      input: 8, output: 40, reasoning: 40, cached: 0.2, cache_creation: 10, cache_creation_1h: 16,
+      service_tiers: { fast: { input: 16, output: 80, reasoning: 80, cached: 0.4, cache_creation: 20, cache_creation_1h: 32 } },
+    },
+    sources: [
+      "https://platform.claude.com/docs/en/models/fable-5-2/overview",
+      "https://platform.claude.com/docs/en/about-claude/pricing",
+      "https://platform.claude.com/docs/en/build-with-claude/effort",
+    ],
+    billing: {
+      currency: "USD", unit: "1M tokens", kind: "api", reviewedAt: "2026-12-02",
+      effectiveFrom: "2026-11-10T00:00:00Z",
+      cacheWriteTtl: "5m", cacheWrite1h: 16,
+      note: "Published Claude API rates. Fast pricing applies to the delivered speed; account availability and invoices were not verified.",
+    },
+    limits: {
+      scope: "public-api-specification", authenticatedRouteVerified: false,
+      maxOutputScope: "Synchronous Messages API", unverifiedCapabilityFields: ["maxInput"],
+      apiDefaultEffort: "high",
+    },
   },
   "claude-fable-5-1": {
     "description": "Claude model for demanding reasoning and long-horizon agentic work",
@@ -3924,9 +3955,9 @@ for (const entry of Object.values(codex)) {
 }
 const claude = {};
 for (const [id, api] of Object.entries(anthropic)) {
-  // Claude Code documents model selection for several backends, including the
-  // native API. That does not prove Haiku 5.5 entitlement on this OAuth route.
-  if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5") continue;
+  // Claude Code model configuration also describes API-key backends. Its
+  // public API model pages do not establish this OAuth route's model entitlement.
+  if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5" || id === "claude-fable-5-2") continue;
   const entry = reference(api, "Claude Code compaction/configuration does not change the public API model specification.");
   entry.sources.push("https://code.claude.com/docs/en/model-config.md");
   if (["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5-1", "claude-fable-5"].includes(id)) {

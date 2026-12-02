@@ -6,6 +6,10 @@ import {
 const docs = "https://aistudio.google.com/docs";
 
 const gemini4 = {
+  "gemini-4-neon": {
+    description: "Gemini 4 reasoning model for complex software engineering, knowledge work, and multimodal workflows.",
+    output: 65536, defaultEffort: "high", efforts: ["low", "medium", "high", "xhigh"],
+  },
   "gemini-4-carbon": {
     description: "Gemini 4 reasoning model for long-horizon coding, science, and agentic work.",
     output: 32768, defaultEffort: "medium", efforts: ["low", "medium", "high"],
@@ -51,7 +55,7 @@ export function applyGeminiDeveloperCatalog(metadata) {
     record.sources = [...new Set(sources)];
     record.pricing = schedule.initial || record.pricing;
     record.billing = {
-      ...billing, kind: "api", currency: "USD", unit: "1M tokens", reviewedAt: "2026-11-17", invoiceVerified: false,
+      ...billing, kind: "api", currency: "USD", unit: "1M tokens", reviewedAt: id === "gemini-4-neon" ? "2026-12-02" : "2026-11-17", invoiceVerified: false,
       ...(schedule.effectiveFrom && { effectiveFrom: schedule.effectiveFrom }),
       ...(schedule.through && { validThrough: schedule.through }),
       ...(schedule.next && { publishedNextRates: { from: schedule.nextOn, ...schedule.next } }),

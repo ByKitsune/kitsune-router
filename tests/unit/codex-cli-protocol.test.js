@@ -35,6 +35,20 @@ describe("Codex CLI protocol and registry alignment", () => {
     );
   });
 
+  it("preserves explicit assistant phases when replaying native Codex history", () => {
+    const executor = new CodexExecutor();
+    const model = "gpt-6.2-sol";
+    const input = ["commentary", "partial_answer", "final_answer", null].map((phase, index) => ({
+      type: "message", role: "assistant", id: `msg_${index}`,
+      content: [{ type: "output_text", text: `prior output ${index}` }],
+      ...(phase ? { phase } : {}),
+    }));
+
+    const wire = executor.transformRequest(model, { model, input }, true, {});
+    expect(wire.input.map(item => item.phase)).toEqual(["commentary", "partial_answer", "final_answer", undefined]);
+    expect(wire.input.every(item => !Object.hasOwn(item, "id"))).toBe(true);
+  });
+
   it.each([
     ["gpt-6.2-sol", 500000, { input: 50, cached: 2.5, output: 250 }],
     ["gpt-6.2-astra", 272000, { input: 200, cached: 10, output: 1000 }],

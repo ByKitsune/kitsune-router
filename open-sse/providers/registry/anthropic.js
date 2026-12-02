@@ -32,9 +32,9 @@ export default {
     },
   },
   models: [
-    // Native API lineup reviewed 2026-10-21; legacy does not mean retired.
-    // API-key path: plain anthropic-version headers, no CLI fingerprint spoofing.
+    // Native API lineup reviewed 2026-12-02.
     { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    { id: "claude-fable-5-2", name: "Claude Fable 5.2" },
     { id: "claude-opus-5", name: "Claude Opus 5" },
     { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
     { id: "claude-sonnet-5", name: "Claude Sonnet 5" },

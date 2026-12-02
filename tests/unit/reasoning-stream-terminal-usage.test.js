@@ -112,6 +112,47 @@ async function run(chunks, targetFormat = F.OPENAI_RESPONSES, sourceFormat = tar
   const wire = await new Response(upstream(chunks).body.pipeThrough(createSSEStream({ mode, targetFormat, sourceFormat, provider: 'offline', model: 'offline', body: {}, onStreamComplete: complete }))).text();
   return { wire, events: parse(wire), complete };
 }
+
+it('keeps an early Chat usage frame from closing the Claude message before its content', async () => {
+  const { events, complete } = await run([
+    { choices: [], usage: actual },
+    { choices: [{ index: 0, delta: { content: 'answer after usage' } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+  ], F.OPENAI, F.CLAUDE);
+  expect(events.map(event => event.type)).toEqual([
+    'message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop',
+  ]);
+  expect(events[2].delta.text).toBe('answer after usage');
+  expect(events[4].usage).toMatchObject({ input_tokens: 12, output_tokens: 16 });
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(complete.mock.calls[0][1]).toMatchObject(actual);
+});
+
+it('treats native Responses EOF without a terminal as a failed stream', async () => {
+  const { events, complete } = await run([
+    { type: 'response.output_text.delta', delta: 'partial answer' },
+  ], F.OPENAI_RESPONSES, F.OPENAI_RESPONSES, 'passthrough');
+  expect(events.some(event => event.type === 'response.completed')).toBe(false);
+  expect(events.at(-1)).toMatchObject({
+    type: 'response.failed', response: { status: 'failed', error: { code: 'stream_disconnected' } },
+  });
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(complete.mock.calls[0][3]).toMatchObject({ failed: true });
+});
+
+it('retains measured Gemini usage when a later event fails the stream', async () => {
+  const { events, complete } = await run([
+    { usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3, thoughtsTokenCount: 6, totalTokenCount: 21 } },
+    { error: { code: 503, message: 'upstream unavailable' } },
+  ], F.GEMINI, F.OPENAI);
+  expect(events.at(-1)).toHaveProperty('error');
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(canonicalizeUsage(complete.mock.calls[0][1])).toMatchObject({
+    prompt_tokens: 12, completion_tokens: 9, total_tokens: 21, reasoning_tokens: 6,
+  });
+  expect(complete.mock.calls[0][3]).toMatchObject({ failed: true });
+});
+
 it('budget terminal native incomplete survives forced JSON with complete terminal output and usage', async () => {
   const result = await convertResponsesStreamToJson(upstream([incomplete]).body);
   expect(result).toMatchObject(incomplete.response);

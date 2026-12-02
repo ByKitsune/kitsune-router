@@ -624,9 +624,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let errorServiceTier = serviceTier;
   let permanentDenial = false;
   let accountingUncertain = false;
-  const responseServiceTier = () => provider === "gemini"
-    ? getGeminiServiceTierSelection(finalBody?.service_tier ?? body?.service_tier, providerResponse.headers)
-    : serviceTier;
+  const responseServiceTier = () => {
+    if (provider === "gemini") return getGeminiServiceTierSelection(finalBody?.service_tier ?? body?.service_tier, providerResponse.headers);
+    if (provider === "anthropic") {
+      const speed = (finalBody ?? translatedBody)?.speed;
+      return { requestedServiceTier: speed === "standard" ? "default" : speed ?? null };
+    }
+    return serviceTier;
+  };
   const readProviderError = () => parseUpstreamError(providerResponse, executor, (responseBody, capture) => {
     accountingUncertain = capture.uncertain;
     incurredUsage = extractUsageFromResponse(responseBody);
@@ -745,7 +750,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
-      ...(provider === "gemini" && { serviceTier: errorServiceTier }),
+      ...(["gemini", "anthropic"].includes(provider) && { serviceTier: errorServiceTier }),
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: incurredUsage || { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),

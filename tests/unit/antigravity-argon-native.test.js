@@ -75,11 +75,14 @@ describe("Argon route-scoped limits and billing", () => {
     expect(withDeclaredCapabilities({ maxOutput: 1000000 }, { maxOutput: 200000 }, "openai-compatible-custom", ARGON).maxOutput).toBe(200000);
   });
 
-  it("does not bill subscription Argon with another route's public API or Flash tariff", () => {
+  it.each([
+    ["2026-11-30T12:00:00Z", 0.205],
+    ["2026-12-02T12:00:00Z", 0.410],
+  ])("does not bill subscription Argon with another route's public API tariff on %s", (timestamp, publicApiCost) => {
     const tokens = { prompt_tokens: 100000, cached_tokens: 50000, completion_tokens: 10000, reasoning_tokens: 6000 };
     for (const model of [ARGON, `${ARGON}-low`, `${ARGON}-medium`, `${ARGON}-high`]) {
-      expect(calculateCostFromTokens(tokens, getPricingForModel("ag", model)), model).toBeNull();
+      expect(calculateCostFromTokens(tokens, getPricingForModel("ag", model, { timestamp })), model).toBeNull();
     }
-    expect(calculateCostFromTokens(tokens, getPricingForModel("gemini", ARGON))).toBeCloseTo(0.205, 12);
+    expect(calculateCostFromTokens(tokens, getPricingForModel("gemini", ARGON, { timestamp }))).toBeCloseTo(publicApiCost, 12);
   });
 });

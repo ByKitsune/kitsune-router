@@ -109,7 +109,7 @@ function mergeToolExtraContent(previous, next) {
   return merged;
 }
 
-function createSSEAggregator(fallbackModel, targetFormat, translationState) {
+function createSSEAggregator(fallbackModel, targetFormat, translationState, provider = null) {
   const state = translationState || createSSEAggregationState(targetFormat, FORMATS.OPENAI, fallbackModel);
   const choices = new Map();
   const chatFinished = new Set();
@@ -171,7 +171,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
       }
       const parsed = !chunk.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...chunk, type: event.event } : chunk;
       incurredUsage = mergeUsage(incurredUsage, extractUsage(parsed));
-      actualServiceTier = getResponseServiceTier(parsed) ?? actualServiceTier;
+      actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
       const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
       if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
       const isChat = Array.isArray(parsed.choices);
@@ -239,8 +239,8 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel, targetFormat = F
   finally { parser.reset(); }
 }
 
-export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort } = {}) {
-  const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState);
+export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort, provider } = {}) {
+  const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState, provider);
   try {
     await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline });
     return aggregate.result();
@@ -382,7 +382,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   try {
     const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
     aggregationState.toolNameMap = toolNameMap;
-    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort }), toolNameMap);
+    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider }), toolNameMap);
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     const usage = parsed.usage || {};
     ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, parsed);

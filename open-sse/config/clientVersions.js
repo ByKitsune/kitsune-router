@@ -4,6 +4,8 @@
 // Verified updates and retained/blocked pins are documented in:
 // docs/audit/37-client-compatibility-completion-2026-11-12.md
 // docs/audit/data/client-refresh-20261112-*.json
+// docs/audit/2026-12-02-provider-contracts.md records current publisher releases
+// separately from the established wire profiles below.
 // Publisher release/tag and integrity-checked artifact evidence must back each
 // changed pin. Keep OAuth, model discovery, validation and execution aligned.
 // Host/runtime metadata describes the executing gateway where upstream derives

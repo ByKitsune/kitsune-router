@@ -112,6 +112,18 @@ describe("opaque signature ownership and native dispatch", () => {
     expect(() => openaiToGeminiRequest("gemini-3-pro", body, false)).toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
   });
 
+  it("accepts legacy camel-case tool metadata only when it matches the original signature", () => {
+    const toolCall = call("one");
+    toolCall.extra_content = { google: { thoughtSignature: FIRST } };
+    const body = history([toolCall]);
+    const before = structuredClone(body);
+    const output = openaiToGeminiRequest("gemini-3-pro", body, false);
+    expect(parts(output).find(p => p.functionCall).thoughtSignature).toBe(FIRST);
+    expect(body).toEqual(before);
+    toolCall.extra_content.google.thought_signature = SECOND;
+    expect(() => openaiToGeminiRequest("gemini-3-pro", body, false)).toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
+  });
+
   it.each([
     ["Gemini API", () => new DefaultExecutor("gemini"), value => native(value)],
     ["Vertex", () => new VertexExecutor(), value => native(value)],

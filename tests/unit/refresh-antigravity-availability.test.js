@@ -47,17 +47,13 @@ beforeEach(() => {
 });
 afterEach(() => getAntigravityQuotaCache().clear());
 
-// Expectations transcribed from the primary 2026-10-21 model table, not from
-// registry/config constants. A missing tier overlay or a generic paid-plan
-// assumption must fail at the public discovery boundary.
+// Expectations are transcribed from the dated first-party model tables. A
+// missing tier overlay must fail at the public discovery boundary.
 const planCases = [
   {
-    models: ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low"],
-    plans: { free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable", googleAiProNonTrial: "available", googleAiUltra: "available", enterprise: "available" },
-  },
-  {
-    models: ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.8-flash"],
-    plans: { free: "available", googleAiPlus: "available", googleAiProTrial: "available", googleAiProNonTrial: "available", googleAiUltra: "available", enterprise: "available" },
+    asOf: "2026-12-02",
+    models: ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.8-flash"],
+    plans: { free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable", googleAiProNonTrial: "unavailable", googleAiUltra: "unavailable", enterprise: "available" },
   },
   {
     models: ["gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low", "gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low", "gemini-pro-agent", "gemini-3.1-pro-low"],
@@ -78,13 +74,13 @@ const planCases = [
 ];
 
 describe("reviewed Antigravity plan and surface facts", () => {
-  it.each(planCases.flatMap(({ models, plans }) => models.map(model => ({ model, plans }))))(
+  it.each(planCases.flatMap(({ models, plans, asOf = "2026-10-21" }) => models.map(model => ({ model, plans, asOf }))))(
     "publishes the documented plan restrictions for $model without deciding account eligibility",
-    async ({ model, plans }) => {
+    async ({ model, plans, asOf }) => {
       const row = (await buildModelsList(["llm"])).find(entry => entry.id === `ag/${model}`);
       expect(row?.metadata?.limits?.availability?.plans).toEqual(plans);
       expect(row.metadata.limits.availability).toMatchObject({
-        asOf: "2026-10-21", enforcement: "metadata-only", accountEligibility: "unknown",
+        asOf, enforcement: "metadata-only", accountEligibility: "unknown",
         missingPlan: "unknown", inferPlanFromQuota: false, role: "core-reasoning", coreChatSelectable: true,
       });
     },
@@ -187,6 +183,7 @@ describe("reviewed Antigravity plan and surface facts", () => {
     expect(row.metadata.limits.availability).not.toHaveProperty("sourceEvidence");
     expect(row.metadata.sources).toContain("https://antigravity.google/docs/models.md");
     expect(getReviewedModelMetadata("ag", "gemini-4-argon").limits.availability.sourceEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ url: "https://antigravity.google/docs/models.md", status: 200, sha256: "68f198910c1ffcaa36964a5503be400c60cc147affdf722a4701132428f3a267", retrievedAt: "2026-12-02T12:19:16Z" }),
       expect.objectContaining({ url: "https://antigravity.google/docs/models.md", status: 200, sha256: "e99908d9be1aeff50e5ad9fa37ce01633e147adad8b56fbbb83632de5f8bcf3a", retrievedAt: "2026-10-21T10:48:03.178598+00:00" }),
       expect.objectContaining({ url: "https://antigravity.google/docs/plans.md", status: 200, sha256: "b3962a073ffe885bfb11639013c6f11c339b247b105ebeff1f72ad2bf6ae8a2c", retrievedAt: "2026-10-21T10:48:03.404421+00:00" }),
       expect.objectContaining({ url: "https://antigravity.google/docs/enterprise.md", status: 200, sha256: "4f1c3bafe8d8e2ed842ab5a02a3aef00fdb7a2672653da649803d7b6e9ac5b41", retrievedAt: "2026-10-21T10:48:03.444071+00:00" }),

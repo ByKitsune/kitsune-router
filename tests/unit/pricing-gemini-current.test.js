@@ -44,6 +44,22 @@ describe("current public Gemini Developer API rates", () => {
     expect(calculateCostFromTokens(allComponents, getPricingForModel("vertex", model, current))).toBeNull();
   });
 
+  it("publishes Neon Developer API limits alongside only the verified route's launch rates", async () => {
+    const model = "gemini-4-neon";
+    const timestamp = "2026-12-02T12:00:00Z";
+    const priced = getPricingForModel("gemini", model, { timestamp });
+    expect(priced).toMatchObject({ input: 3, output: 15, cached: 0.15, reasoning: 15, cache_creation: null });
+    expect(priced.service_tiers).toMatchObject({ batch: { cached: 0.075 }, flex: { output: 7.5 }, priority: { output: 27 } });
+    expect(calculateCostFromTokens(allComponents, getPricingForModel("gemini", model, current))).toBeNull();
+    expect(calculateCostFromTokens(allComponents, getPricingForModel("ag", model, { timestamp }))).toBeNull();
+    const models = await buildModelsList(["llm"]);
+    expect(models.find(entry => entry.id === `gemini/${model}`)).toMatchObject({
+      metadata: { limits: { nonStreamMaxOutput: 65536, apiDefaultThinkingLevel: "high", explicitCachingSupported: false } },
+    });
+    const native = applyThinking("gemini", `${model}(xhigh)`, {}, "gemini");
+    expect(native.generationConfig.thinkingConfig.thinkingLevel).toBe("xhigh");
+  });
+
   it.each(["gemini-3.6-flash", "gemini-3.8-flash"])("keeps %s cache storage in token-hours outside the billing calculator", model => {
     const after = { timestamp: "2027-01-01T08:00:00Z" };
     const price = getPricingForModel("gemini", model, after);
