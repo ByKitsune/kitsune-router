@@ -34,4 +34,4 @@ HTTPS có auth, firewall, body/timeouts hữu hạn, tắt SSE buffering. Proxy 
 
 ## Relay cho nhà cung cấp
 
-Trong bảng điều khiển, mở **Proxy pools → Deploy Relay** và chọn nền tảng. Để trống **Additional HTTPS origins** để dùng danh mục tích hợp. Với điểm cuối tùy chỉnh hoặc theo khu vực, nhập đúng nguồn HTTPS. Chọn **Custom origins only** nếu muốn giới hạn relay trong danh sách của bạn. Để dùng chế độ tự động với relay cũ, hãy triển khai relay mới, kiểm tra rồi gán nó cho kết nối nhà cung cấp. [Cấu hình relay](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)
+Trong bảng điều khiển, mở **Proxy pools → Deploy Relay** và chọn nền tảng. Để trống **Additional HTTPS origins** để dùng danh mục tích hợp. Với các điểm cuối tùy chỉnh hoặc theo khu vực, bạn có thể nhập tối đa 32 nguồn HTTPS cụ thể. Chọn **Custom origins only** nếu muốn giới hạn relay trong danh sách của bạn. Để dùng chế độ tự động với relay cũ, hãy triển khai relay mới, kiểm tra rồi gán nó cho kết nối nhà cung cấp. [Cấu hình relay](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)

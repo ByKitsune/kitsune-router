@@ -36,4 +36,4 @@ services:
 
 ## 提供商中继
 
-在控制台打开 **Proxy pools → Deploy Relay** 并选择托管平台。要使用内置提供商目录，请将 **Additional HTTPS origins** 留空。自定义或区域端点可另外填写完整的 HTTPS 源。若要将中继限制在指定列表内，请选择 **Custom origins only**。旧中继要使用自动模式，请部署并测试新的中继，然后将它分配给提供商连接。 [中继配置](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)
+在控制台打开 **Proxy pools → Deploy Relay** 并选择托管平台。要使用内置提供商目录，请将 **Additional HTTPS origins** 留空。自定义或区域端点可额外填写最多 32 个完整的 HTTPS 源。若要将中继限制在指定列表内，请选择 **Custom origins only**。旧中继要使用自动模式，请部署并测试新的中继，然后将它分配给提供商连接。 [中继配置](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)

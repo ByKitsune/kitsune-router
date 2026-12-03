@@ -36,4 +36,4 @@ services:
 
 ## プロバイダー用リレー
 
-ダッシュボードの **Proxy pools → Deploy Relay** でホスティング先を選びます。組み込みカタログを使う場合は **Additional HTTPS origins** を空欄にします。独自またはリージョン固有のエンドポイントには、その HTTPS オリジンを追加してください。指定したオリジンだけを許可するには **Custom origins only** を選びます。既存のリレーを自動選択に切り替えるには、新しいリレーをデプロイしてテストした後、プロバイダー接続に割り当てます。 [リレーの設定](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)
+ダッシュボードの **Proxy pools → Deploy Relay** でホスティング先を選びます。組み込みカタログを使う場合は **Additional HTTPS origins** を空欄にします。独自またはリージョン固有のエンドポイントには、その HTTPS オリジンを最大 32 件追加できます。指定したオリジンだけを許可するには **Custom origins only** を選びます。既存のリレーを自動選択に切り替えるには、新しいリレーをデプロイしてテストした後、プロバイダー接続に割り当てます。 [リレーの設定](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)
