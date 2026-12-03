@@ -35,6 +35,8 @@ The original Workers template returned 502 for normal upstream requests under th
 
 On Linux, the generated Deno relay and a synthetic provider ran on separate loopback HTTP listeners under Deno 2.9.8 with `--unstable-no-legacy-abort`. Aborting before provider headers arrived triggered the provider request's abort signal. Aborting after reading the first SSE event triggered cancellation of the provider's response stream. Both checks passed without runtime warnings. This measured cancellation propagation on the local runtime. Hosted startup time, external network latency and account-specific model availability require a deployed provider route. [Deno runtime version](https://github.com/denoland/deno/releases/tag/v2.9.8)
 
+In local workerd 2026-12-01 with compatibility date 2026-11-17, a downstream TCP reset released the origin socket both before response headers and after the first SSE event. A TCP FIN alone while the origin remained silent left the socket open throughout a two-second observation in both cases. An idle connection can therefore remain active until the runtime detects a disconnect or the relay deadline expires. [Tested handler](https://github.com/ByKitsune/kitsune-router/blob/8a43e7d619654c2e5e7eb5728b38e86b33dbac37/src/lib/network/managedRelayDeployment.js)
+
 ### Concurrent SSE timing
 
 The synthetic origin flushed one SSE event immediately and a second 75 ms later, then closed the body. On each route, eight warm-up requests preceded four waves of eight concurrent requests. The client timed the first complete SSE event and end-of-stream from the start of each fetch and checked every response body. Direct calls ran first. The relay used the generated handler and its normal authentication. [Benchmark script](../../scripts/benchmark-deno-relay.mjs)
@@ -45,6 +47,8 @@ The synthetic origin flushed one SSE event immediately and a second 75 ms later,
 | Through generated Deno relay | 32/32 | 0 | 4.50 / 8.97 ms | 80.48 / 84.41 ms |
 
 A second run while repository checks were active also completed 32/32 on both routes. Direct p95 was 29.66 ms to the first frame and 150.90 ms to EOF. Relay p95 was 68.64 ms and 155.82 ms respectively. Both runs used HTTP on loopback, one Deno 2.9.8 process, Bun 1.4.5 for code generation and a shared Linux x86-64 container with a four-CPU quota. Its timings include local scheduler variation. WAN, TLS, cloud cold starts, long streams and production load fall outside the measurement.
+
+Four further runs against the committed relay at `8a43e7d61` completed all 128 requests on each route. The relay's per-run p95 ranged from 7.10 to 42.46 ms for the first event and 81.96 to 199.79 ms for EOF. The direct route's per-run p95 ranged from 2.46 to 240.08 ms for the first event and 78.68 to 287.42 ms for EOF.
 
 Run from the repository root with Bun and Deno on `PATH`.
 
