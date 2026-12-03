@@ -80,6 +80,7 @@ const eslintConfig = defineConfig([
     "**/.next-cli-build/**",
     "**/out/**",
     "**/build/**",
+    "cli/app/**",
     "verification/ui-playwright/**",
     "next-env.d.ts",
   ]),
