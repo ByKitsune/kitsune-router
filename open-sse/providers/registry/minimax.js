@@ -67,14 +67,9 @@ export default {
     { id: "speech-01-hd", name: "Speech 01 HD", kind: "tts" },
     { id: "speech-01-turbo", name: "Speech 01 Turbo", kind: "tts" },
   ],
-  serviceKinds: ["llm","image","imageToText","webSearch","tts"],
+  serviceKinds: ["llm","image","imageToText","tts"],
   ttsConfig: { baseUrl: "https://api.minimax.io/v1/t2a_v2", authType: "apikey", authHeader: "bearer", format: "minimax-tts" },
   imageConfig: { baseUrl: "https://api.minimaxi.com/v1/images/generations" },
-  searchViaChat: {
-    defaultModel: "MiniMax-M2.7",
-    endpoint: "https://api.minimaxi.com/v1/text/chatcompletion_v2",
-    pricingUrl: "https://www.minimaxi.com/document/price",
-  },
   features: {
     usage: true,
     usageApikey: true,
