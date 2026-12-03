@@ -183,14 +183,23 @@ and an 8 MiB response limit, and refuse redirects.
 ### Network workspace and managed relays
 
 Under **Dashboard → Proxy pools → Deploy relay**, select Cloudflare, Deno or
-Vercel. Enter the exact HTTPS origins needed by the account, including its
-token refresh endpoint when applicable. For example, an OpenAI API key uses
-`https://api.openai.com`, Anthropic's Messages API uses
-`https://api.anthropic.com`, Gemini's Developer API uses
-`https://generativelanguage.googleapis.com`, and OpenCode Zen and Go share
-`https://opencode.ai`. OAuth products and regional endpoints can use different
-origins from the same vendor. Each deployment gets its own gateway credential
-and accepts up to 32 origins. The generated handler refuses redirects.
+Vercel. Choose the destinations the relay can reach.
+
+| Relay destinations | What to enter |
+| --- | --- |
+| **Provider catalog (automatic)** | Leave **Additional HTTPS origins** empty for services in Kitsune's built-in endpoint catalog. Kitsune selects the origin for each request, including known inference and OAuth refresh hosts. Add up to 32 exact origins for tenant-specific, regional or custom endpoints that the catalog does not cover. |
+| **Custom origins only** | Enter 1–32 exact origins, separated by commas. Include any separate refresh, usage or model-discovery hosts your connection uses. For example, a Codex connection uses `https://chatgpt.com, https://auth.openai.com`. |
+
+Use the upstream's public HTTPS origin, such as `https://api.openai.com` for
+OpenAI's API or `https://api.anthropic.com` for Anthropic's API. Omit paths,
+query strings and custom ports. Each entry covers the paths on that exact
+hostname. Add each required subdomain separately. The relay refuses redirects.
+In automatic mode the gateway authorizes each catalog request for its method,
+origin and path. Updating the gateway's bundled catalog can therefore add
+supported provider hosts to an existing automatic relay.
+Cursor's native HTTP/2 agent and Ollama Local embeddings reject managed relay
+routing. Their connection checks retain the transport requirements of each
+provider.
 
 Use **Test proxy** to check a pool before assigning it to a provider
 connection. For managed relays, a passing check measures the authenticated
@@ -200,6 +209,15 @@ last completed diagnostic and its duration. Running a check preserves the
 operator's enable/disable setting. The bulk action lets the operator disable
 enabled pools with a completed, failed check.
 
+If Kitsune reports a relay destination rejection, check the destination list.
+A relay authentication error means the configured pool and deployed relay
+credentials need to match. Kitsune can identify these configuration failures
+before charging them against provider account health. A provider can also
+deny a request with HTTP 403. On an older relay, a bare 403 alone cannot
+identify who rejected the request. Successful token refresh verifies the
+refresh endpoint only. A Codex HTTP 400 that explicitly says the model is
+unsupported for the ChatGPT account calls for a model available to that account.
+
 The templates stream HTTP uploads and responses, including SSE. Their upload
 ceiling is 32 MiB and the five-minute deadline includes reading the final
 response bytes. Hosting limits can be lower. Vercel Edge accepts requests up
@@ -207,11 +225,13 @@ to 4.5 MB and requires a response to begin within 25 seconds. A provider's
 429 and `Retry-After` are available to Kitsune over the relay.
 [Platform limits and local streaming measurements](audit/2026-12-03-network-workspace.md)
 
-An update to Kitsune changes the templates used by the next deployment. To
-upgrade an existing relay, deploy under a new name, test it, move its account
-assignments, then retire the previous deployment in the cloud console. If a
-deployment times out, inspect its state in the host's dashboard before creating
-another one. Vercel deployment protection stays under the operator's control.
+Relays deployed with Kitsune 1.1.0 keep their original allowlist when the
+gateway is upgraded. To switch to automatic destinations, deploy a new relay
+under a new name, test the pool, assign a provider connection to it and check
+that connection. Move the remaining assignments before retiring the previous
+deployment in the cloud console. Use the same migration steps to change the
+explicit origins embedded in a deployment. If deployment times out, inspect its
+state in the hosting dashboard before creating another one.
 
 The optional Compose Headroom host mapping is `127.0.0.1:8787:8787`; its internal
 Docker URL remains `http://headroom:8787`. Keep the unauthenticated helper on the
