@@ -253,40 +253,44 @@ const arkCodingPlanModels = [
     ["doubao-seed-2.1-lite", 1024000, null, 256000, "1024K", "256K", true, true, true],
     ["doubao-seed-2.1-pro", 1024000, null, 256000, "1024K", "256K", true, false, true],
     ["doubao-seed-evolving", 1024000, null, 256000, "1024K", "256K", true, false, true],
-    ["glm-5.3", 1000000, null, 131072, "1024K", "128K", true, false, true],
+    ["glm-5.3", 1000000, null, 131072, "1024K", "128K", false, false, false],
     ["glm-5.3-flash", 1000000, null, 131072, "1024K", "128K", true, false, true],
     ["glm-5.4", 1000000, null, 131072, "1024K", "128K", true, false, true],
     ["kimi-k2.8-preview", 1048576, null, 131072, "1024K", "128K", true, false, true],
-    ["kimi-k3", 1048576, null, 131072, "1024K", "1024K", true, false, true],
+    ["kimi-k3", 1048576, null, 131072, "1024K", "128K", true, false, true],
     ["kimi-k3.1-pro", 1048576, null, 1048576, "1024K", "1024K", true, false, true],
 ];
 const byteplusSource = "https://docs.byteplus.com/en/docs/ModelArk/1925114";
 
 export default {
-  ollama: {
+  ollama: reviewed({
     "glm-5.4": {
       capabilities: { contextWindow: null, maxInput: null, maxOutput: null, vision: true },
       limits: {
         contextWindowLiteral: "1M", maxOutputLiteral: "128K", unverifiedCapabilityFields: ["contextWindow", "maxInput", "maxOutput"],
         fieldSources: { vision: "https://ollama.com/library/glm-5.4" },
       },
-      pricing: unknownUsd,
-      billing: { kind: "subscription-reference", note: "Account plan limits govern this Ollama Cloud tag; its public card lists rounded token limits." },
-      sources: ["https://ollama.com/library/glm-5.4", "https://ollama.com/api/tags"],
+      billing: { reviewedAt: "2026-12-03" },
     },
-  },
-  morph: {
+  }, {
+    sources: ["https://ollama.com/library/glm-5.4", "https://ollama.com/api/tags"],
+    billing: { kind: "subscription-reference", note: "Account plan limits govern this Ollama Cloud tag; its public card lists rounded token limits." },
+  }),
+  morph: reviewed({
     "morph-ergo": {
       capabilities: { contextWindow: 1048576, maxInput: null, maxOutput: null, vision: false },
       limits: { fieldSources: { contextWindow: "https://www.morphllm.com/api/models/json" }, unverifiedCapabilityFields: ["maxInput", "maxOutput"] },
-      sources: ["https://www.morphllm.com/api/models/json"],
+      billing: { reviewedAt: "2026-12-03" },
     },
     "morph-dsv41flash-1017-fast": {
       capabilities: { contextWindow: 1048576, maxInput: null, maxOutput: null, vision: true },
       limits: { fieldSources: { contextWindow: "https://www.morphllm.com/api/models/json" }, unverifiedCapabilityFields: ["maxInput", "maxOutput"] },
-      sources: ["https://www.morphllm.com/api/models/json"],
+      billing: { reviewedAt: "2026-12-03" },
     },
-  },
+  }, {
+    sources: ["https://www.morphllm.com/api/models/json"],
+    billing: { kind: "metered", currency: "USD", unit: "1M tokens" },
+  }),
   deepseek: reviewed({
     "deepseek-flash": deepseekFlash,
     "deepseek-v4-flash": deepseekFlash,

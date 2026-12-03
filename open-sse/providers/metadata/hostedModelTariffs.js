@@ -195,6 +195,7 @@ export function applyHostedModelTariffs(metadata) {
     for (const [model, pricing] of Object.entries(models)) {
       const previous = records[model] || {};
       const free = pricing.input === 0 && pricing.output === 0;
+      const rates = { reasoning: pricing.output, ...pricing };
       const history = [...(previous.provenance?.tariffHistory || [])];
       if (retainPrevious && previous.pricing) {
         const priorEnd = previous.billing?.effectiveUntil;
@@ -212,6 +213,9 @@ export function applyHostedModelTariffs(metadata) {
           ...previous.billing,
           kind: free ? "free-promotion" : "metered",
           currency: "USD", unit: "1M tokens", effectiveFrom: source.verifiedAtUtc, reviewedAt: source.verifiedAtUtc.slice(0, 10), invoiceVerified: false,
+          ...(previous.billing?.unverifiedPriceFields && {
+            unverifiedPriceFields: PRICING_RATE_FIELDS.filter(field => !Number.isFinite(rates[field])),
+          }),
           ...billing,
           ...(cacheWriteReferences?.[model] !== undefined && {
             cacheWriteReference: { rate: cacheWriteReferences[model], lifetime: null },

@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import metadata from "../../open-sse/providers/metadata/vendorModels.js";
+import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 
@@ -36,4 +37,16 @@ describe("vendor factual metadata shard", () => {
     }
     expect(metadata.baidu["ernie-5.1"].billing).toMatchObject({ currency: "CNY", unit: "per_1000_tokens" });
   });
+
+  it.each([["morph-ergo", 1, 3, 0.03], ["morph-dsv41flash-1017-fast", 0.6, 2.4, 0.014]])(
+    "publishes the dated Morph %s quote without stale unknown-field labels", (model, input, output, cached) => {
+      const record = getReviewedModelMetadata("morph", model);
+      const { effectiveFrom, unverifiedPriceFields, authenticatedRouteVerified } = record.billing;
+      expect(effectiveFrom).toBe("2026-12-03T15:45:39.483Z");
+      expect(authenticatedRouteVerified).toBe(false);
+      expect(getPricingForModel("morph", model, { timestamp: Date.parse(effectiveFrom) - 1 })).toMatchObject({ input: null, cached: null });
+      expect(getPricingForModel("morph", model, { timestamp: effectiveFrom })).toMatchObject({ input, output, cached, reasoning: output, cache_creation: 0 });
+      expect(unverifiedPriceFields).toEqual(["cache_creation_1h", "cache_write_30m", "cache_write_12h"]);
+    }
+  );
 });
