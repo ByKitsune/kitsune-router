@@ -6,7 +6,7 @@ import { toGeminiUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { NONFINAL_CHAT_FINISH_REASONS } from "../../config/errorConfig.js";
-import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/response/openai-to-antigravity.js";
+import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/concerns/googleResponseParts.js";
 
 // Reasoning alone is not a usable answer; genuine partial output must survive.
 export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = null) {

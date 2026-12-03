@@ -12,7 +12,7 @@ import { normalizeTypedContent } from "../../translator/concerns/typedContent.js
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "../../utils/chatDelta.js";
 import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
-import { openAIContentToGeminiParts } from "../../translator/response/openai-to-antigravity.js";
+import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";

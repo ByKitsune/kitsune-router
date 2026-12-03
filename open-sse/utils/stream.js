@@ -8,7 +8,7 @@ import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransfor
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 import { captureResponsesText } from "../translator/concerns/responsesText.js";
 import { normalizeTypedContent } from "../translator/concerns/typedContent.js";
-import { openAIContentToGeminiParts } from "../translator/response/openai-to-antigravity.js";
+import { openAIContentToGeminiParts } from "../translator/concerns/googleResponseParts.js";
 import { CLAUDE_BLOCK, OPENAI_FINISH } from "../translator/schema/index.js";
 import { decloakStreamChunk } from "./claudeCloaking.js";
 import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
