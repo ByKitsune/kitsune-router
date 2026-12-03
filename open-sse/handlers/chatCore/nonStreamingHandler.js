@@ -1,6 +1,6 @@
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 export { isTruncatedEmptyCompletion } from "./jsonCompletionOutcome.js";
-import { FORMATS } from "../../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
 import { toOpenAIUsage } from "../../translator/concerns/usage.js";
@@ -66,14 +66,16 @@ export const __test__ = { convertGeminiParts };
 /**
  * Translate non-streaming response body from provider format → OpenAI format.
  */
-export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null) {
+export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, googleChatParts = null) {
   // The actual body shape is authoritative, including gateways which answer
   // Chat JSON after accepting a provider-native request.
   if (Array.isArray(responseBody?.choices)) {
-    for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
-    return openAICompletionToClient(responseBody, sourceFormat, customToolNames);
+    if (!isGoogleFormat(sourceFormat)) {
+      for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
+    }
+    return openAICompletionToClient(responseBody, sourceFormat, customToolNames, googleChatParts);
   }
-  if ([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX].includes(sourceFormat) &&
+  if (isGoogleFormat(sourceFormat) &&
       (responseBody?.candidates || responseBody?.response?.candidates)) {
     return nativeGeminiResponseToClient(responseBody, sourceFormat);
   }
@@ -189,6 +191,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   trackDone();
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   let responseBody;
+  let googleChatParts = null;
 
   if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
@@ -203,6 +206,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
+        googleChatParts = aggregationState.googleChatParts;
       }
     } catch (error) {
       if (error?.code === "usage_acceptance_failed") return createErrorResult(503, error.message, null, { code: error.code });
@@ -217,7 +221,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
     }
   }
-  if (Array.isArray(responseBody?.choices)) {
+  if (!isGoogleFormat(sourceFormat) && Array.isArray(responseBody?.choices)) {
     for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
   }
 
@@ -258,7 +262,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // A request can spend its output budget on reasoning before producing text.
   // This is not an account outage: repeating the same budget cannot repair it,
   // and cooling down the credential would block unrelated healthy requests.
-  const budgetError = outputBudgetError(responseBody, sourceFormat, body);
+  const budgetError = outputBudgetError(responseBody, sourceFormat, body, googleChatParts);
   if (budgetError) {
     appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
     const totalLatency = Date.now() - requestStartTime;
@@ -302,7 +306,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   let translatedResponse = needsTranslation(targetFormat, sourceFormat) || Array.isArray(responseBody?.choices)
-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames)
+    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, googleChatParts)
     : responseBody;
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
   // Responses-format translation produces a `object:"response"` body with no

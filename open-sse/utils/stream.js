@@ -1,5 +1,5 @@
 import { translateResponse, initState } from "../translator/index.js";
-import { FORMATS } from "../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
@@ -8,6 +8,7 @@ import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransfor
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 import { captureResponsesText } from "../translator/concerns/responsesText.js";
 import { normalizeTypedContent } from "../translator/concerns/typedContent.js";
+import { openAIContentToGeminiParts } from "../translator/response/openai-to-antigravity.js";
 import { CLAUDE_BLOCK, OPENAI_FINISH } from "../translator/schema/index.js";
 import { decloakStreamChunk } from "./claudeCloaking.js";
 import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
@@ -27,13 +28,12 @@ const sharedEncoder = new TextEncoder();
 
 const responsesFormat = format => format === FORMATS.OPENAI_RESPONSES || format === FORMATS.CODEX;
 const failedReasons = new Set(["network_error", "error", "server_error", "timeout"]);
-const googleFormats = new Set([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX]);
 
 function isTerminalPayload(chunk, format, event = null) {
   if (format === FORMATS.OPENAI) return chunk?.choices?.some(choice => Boolean(choice?.finish_reason));
   if (responsesFormat(format)) return isOpenAIResponsesTerminalEvent(event, chunk);
   if (format === FORMATS.CLAUDE) return (event || chunk?.type) === "message_stop";
-  if (googleFormats.has(format)) return (chunk?.candidates || chunk?.response?.candidates)?.some(candidate => Boolean(candidate?.finishReason));
+  if (isGoogleFormat(format)) return (chunk?.candidates || chunk?.response?.candidates)?.some(candidate => Boolean(candidate?.finishReason));
   return format === FORMATS.OLLAMA && chunk?.done === true;
 }
 
@@ -187,6 +187,7 @@ export function createSSEStream(options = {}) {
       (thinking ? thinkingChunks : contentChunks).push(text);
     };
     for (const choice of parsed.choices || []) {
+      if (isGoogleFormat(sourceFormat) && Array.isArray(choice.delta?.content)) continue;
       append(choice.delta?.content);
       append(extractReasoningText(choice.delta), true);
     }
@@ -406,7 +407,7 @@ export function createSSEStream(options = {}) {
         const { parsed, eventName, trailer } = deferredNative;
         deferredNative = null;
         let terminalChunk = !passthrough && !parsed.type && eventName ? { ...parsed, type: eventName } : parsed;
-        if (!passthrough && trailer && googleFormats.has(targetFormat)) {
+        if (!passthrough && trailer && isGoogleFormat(targetFormat)) {
           const usageMetadata = trailer.parsed.response?.usageMetadata || trailer.parsed.usageMetadata;
           terminalChunk = parsed.response ? { ...terminalChunk, response: { ...terminalChunk.response, usageMetadata } } : { ...terminalChunk, usageMetadata };
         }
@@ -527,14 +528,23 @@ export function createSSEStream(options = {}) {
     if (parsed.choices?.some(choice => failedReasons.has(choice?.native_finish_reason || choice?.finish_reason))) { await fail("Upstream stream failed", controller); return; }
     if (firstTokenAt === null && hasSemanticContent(accountingChunk, eventName)) firstTokenAt = lastChunkAt;
     accumulateContent(accountingChunk, eventName);
-    for (const choice of parsed.choices || []) normalizeTypedContent(choice.delta);
     const chatInput = Array.isArray(parsed.choices);
     chatInputSeen ||= chatInput;
     for (const choice of parsed.choices || []) {
       const index = choice.index ?? 0;
       const delta = choice.delta;
+      let typedText = false;
+      if (isGoogleFormat(sourceFormat) && Array.isArray(delta?.content)) {
+        for (const part of openAIContentToGeminiParts(delta)) {
+          if (!part.text) continue;
+          typedText = true;
+          totalContentLength += part.text.length;
+          (part.thought ? thinkingChunks : contentChunks).push(part.text);
+        }
+        if (typedText && firstTokenAt === null) firstTokenAt = lastChunkAt;
+      } else normalizeTypedContent(delta);
       const calls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-      const hasOutput = hasChatDeltaText(delta) ||
+      const hasOutput = typedText || hasChatDeltaText(delta) ||
         typeof delta?.refusal === "string" && delta.refusal.length > 0;
       if (hasOutput || calls.length || delta?.function_call) {
         const evidence = generatedChatChoices.get(index) || { hasOutput: false, legacyFunction: false, tools: new Map() };
@@ -559,10 +569,10 @@ export function createSSEStream(options = {}) {
     if (chatInput || nativeTerminal) inputTerminalSeen = Boolean(nativeTerminal);
     if (chatInput && !nativeTerminal) completionDeadline = null;
     const googleUsage = parsed.response?.usageMetadata || parsed.usageMetadata;
-    if (nativeTerminal && !chatInput && ((responsesFormat(targetFormat) && !parsed.response?.usage) || (googleFormats.has(targetFormat) && !googleUsage))) {
+    if (nativeTerminal && !chatInput && ((responsesFormat(targetFormat) && !parsed.response?.usage) || (isGoogleFormat(targetFormat) && !googleUsage))) {
       deferredNative = { parsed, eventName: event.event }; armCompletion(controller); return;
     }
-    if (deferredNative && googleFormats.has(targetFormat) && googleUsage && !(parsed.candidates || parsed.response?.candidates)?.length) {
+    if (deferredNative && isGoogleFormat(targetFormat) && googleUsage && !(parsed.candidates || parsed.response?.candidates)?.length) {
       deferredNative.trailer = { parsed, eventName: event.event };
       await flushDeferred(controller);
       return;

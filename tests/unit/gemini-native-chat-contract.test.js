@@ -53,6 +53,9 @@ const signatures = ["image-occurrence-A", "image-occurrence-B"].map(value => Buf
 const requestSignature = Buffer.from("synthetic opaque first-call request history").toString("base64");
 const usage = { prompt_tokens: 32, completion_tokens: 7, total_tokens: 39, completion_tokens_details: { reasoning_tokens: 3 } };
 const images = signatures.map((signature, index) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${pngB}` }, index, extra_content: { google: { thought_signature: signature } } }));
+const chatParts = [
+  { type: "text", text: "東" }, { type: "thinking", thinking: [{ type: "text", text: "Inspecting" }] }, { type: "text", text: "京" },
+];
 const nativeParts = [
   { thought: true, text: "Inspecting", thoughtSignature: Buffer.from("synthetic opaque reasoning").toString("base64") }, { text: "東京" },
   ...signatures.map((thoughtSignature) => ({ inlineData: { mimeType: "image/png", data: pngB }, thoughtSignature })),
@@ -69,7 +72,7 @@ beforeAll(async () => {
     const native = url.pathname === "/gemini";
     const streaming = url.searchParams.get("stream") === "true";
     const googleResponse = { candidates: [{ index: 0, content: { role: "model", parts: nativeParts }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 32, candidatesTokenCount: 4, totalTokenCount: 39, thoughtsTokenCount: 3 } };
-    const chatResponse = { id: "chatcmpl-local", object: "chat.completion", model: body.model, choices: [{ index: 0, message: { role: "assistant", content: "東京", reasoning_content: "Inspecting", images, tool_calls: [{ id: "call_next", type: "function", function: { name: "read_page", arguments: '{"page":2}' } }] }, finish_reason: "tool_calls" }], usage };
+    const chatResponse = { id: "chatcmpl-local", object: "chat.completion", model: body.model, choices: [{ index: 0, message: { role: "assistant", content: chatParts, images, tool_calls: [{ id: "call_next", type: "function", function: { name: "read_page", arguments: '{"page":2}' } }] }, finish_reason: "tool_calls" }], usage };
     if (!streaming) {
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(native ? googleResponse : chatResponse));
@@ -77,7 +80,7 @@ beforeAll(async () => {
     }
     response.setHeader("content-type", "text/event-stream");
     const events = native ? [googleResponse] : [
-      { id: "chatcmpl-local", model: body.model, choices: [{ index: 0, delta: { content: "東京", reasoning_content: "Inspecting", images: [images[0]] } }] },
+      { id: "chatcmpl-local", model: body.model, choices: [{ index: 0, delta: { content: chatParts, images: [images[0]] } }] },
       { choices: [{ index: 0, delta: { images: [images[1]], tool_calls: [{ index: 0, id: "call_next", type: "function", function: { name: "read_page", arguments: '{"pa' } }] } }] },
       { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'ge":2}' } }] }, finish_reason: "tool_calls" }] },
       { choices: [], usage },
@@ -139,6 +142,7 @@ describe.each([
     const frames = stream ? text.split(/\r?\n\r?\n/).filter((frame) => frame.trim()).map((frame) => JSON.parse(frame.replace(/^data:\s*/, ""))) : [JSON.parse(text)];
     expect(text).not.toContain("[DONE]");
     const parts = frames.flatMap((frame) => frame.candidates?.flatMap((candidate) => candidate.content?.parts || []) || []);
+    if (provider === "openrouter") expect(parts.slice(0, 3)).toEqual([{ text: "東" }, { thought: true, text: "Inspecting" }, { text: "京" }]);
     expect(parts.filter((part) => part.thought).map((part) => part.text).join("")).toBe("Inspecting");
     expect(parts.filter((part) => !part.thought).map((part) => part.text || "").join("")).toBe("東京");
     expect(parts.filter((part) => part.inlineData).map((part) => [part.inlineData.data, part.thoughtSignature])).toEqual(signatures.map((signature) => [pngB, signature]));

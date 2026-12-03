@@ -1,4 +1,4 @@
-import { FORMATS } from "../../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { fromOpenAIFinish } from "../../translator/concerns/finishReason.js";
@@ -6,10 +6,10 @@ import { toGeminiUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { NONFINAL_CHAT_FINISH_REASONS } from "../../config/errorConfig.js";
-import { openAIImagesToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/response/openai-to-antigravity.js";
+import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../../translator/response/openai-to-antigravity.js";
 
 // Reasoning alone is not a usable answer; genuine partial output must survive.
-export function isTruncatedEmptyCompletion(responseBody) {
+export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = null) {
   if (!responseBody || typeof responseBody !== "object") return false;
 
   let truncated = false;
@@ -21,6 +21,7 @@ export function isTruncatedEmptyCompletion(responseBody) {
     if (choice.finish_reason === "length") truncated = true;
     const msg = choice.message || {};
     if (typeof msg.content === "string" && msg.content.length > 0) usable = true;
+    if (orderedGoogleParts?.some(part => !part.thought)) usable = true;
     if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) usable = true;
     if (typeof msg.refusal === "string" && msg.refusal.length > 0) usable = true;
     if (Array.isArray(msg.images) && msg.images.length > 0) usable = true;
@@ -146,16 +147,11 @@ export function nativeGeminiResponseToClient(responseBody, sourceFormat = FORMAT
     ? { ...response, usageMetadata: responseBody.usageMetadata } : response;
 }
 
-export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GEMINI) {
+export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GEMINI, orderedParts = null) {
   const choice = responseBody?.choices?.[0];
   if (!choice) return responseBody;
   const message = choice.message || {};
-  const parts = [];
-  const reasoning = extractReasoningText(message);
-  if (reasoning) parts.push({ thought: true, text: reasoning });
-  if (typeof message.content === "string" && message.content) parts.push({ text: message.content });
-  if (typeof message.refusal === "string" && message.refusal) parts.push({ text: message.refusal });
-  parts.push(...openAIImagesToGeminiParts(message.images));
+  const parts = orderedParts ? [...orderedParts] : openAIContentToGeminiParts(message);
   for (const toolCall of message.tool_calls || []) parts.push(openAIToolCallToGeminiPart(toolCall));
   if (parts.length === 0) parts.push({ text: "" });
   const response = {
@@ -167,11 +163,11 @@ export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GE
   return nativeGeminiResponseToClient(response, sourceFormat);
 }
 
-export function openAICompletionToClient(responseBody, sourceFormat, customToolNames = null) {
+export function openAICompletionToClient(responseBody, sourceFormat, customToolNames = null, googleChatParts = null) {
   if (sourceFormat === FORMATS.CLAUDE) return openAICompletionToClaudeMessage(responseBody);
   if (sourceFormat === FORMATS.OPENAI_RESPONSES) return openAICompletionToResponses(responseBody, customToolNames);
-  if ([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX].includes(sourceFormat)) {
-    return openAICompletionToGemini(responseBody, sourceFormat);
+  if (isGoogleFormat(sourceFormat)) {
+    return openAICompletionToGemini(responseBody, sourceFormat, googleChatParts);
   }
   return responseBody;
 }
@@ -262,9 +258,11 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
   };
 }
 
-export function outputBudgetError(responseBody, sourceFormat, body = {}) {
-  if (!isTruncatedEmptyCompletion(responseBody)) return null;
-  const gemini = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX].includes(sourceFormat);
+export function outputBudgetError(responseBody, sourceFormat, body = {}, orderedGoogleParts = null) {
+  const gemini = isGoogleFormat(sourceFormat);
+  const message = responseBody?.choices?.[0]?.message;
+  const typedParts = gemini && Array.isArray(message?.content) ? openAIContentToGeminiParts(message) : null;
+  if (!isTruncatedEmptyCompletion(responseBody, gemini ? orderedGoogleParts || typedParts : null)) return null;
   const param = sourceFormat === FORMATS.OPENAI_RESPONSES ? "max_output_tokens"
     : gemini ? "generationConfig.maxOutputTokens"
       : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";

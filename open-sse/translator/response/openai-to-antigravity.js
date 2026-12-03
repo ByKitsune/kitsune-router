@@ -1,6 +1,6 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
-import { GEMINI_ROLE } from "../schema/index.js";
+import { CLAUDE_BLOCK, GEMINI_ROLE, OPENAI_BLOCK, REASONING_DETAIL, RESPONSES_ITEM } from "../schema/index.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
 import { toGeminiUsage } from "../concerns/usage.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
@@ -8,9 +8,9 @@ import { splitToolCallId } from "../concerns/thoughtSignature.js";
 import { normalizeMediaPart } from "../concerns/multimodal.js";
 import { parseDataUri } from "../concerns/image.js";
 
-export function openAIImagesToGeminiParts(images) {
+function openAIImagesToGeminiParts(images) {
   const parts = [];
-  for (const image of images || []) {
+  for (const image of Array.isArray(images) ? images : []) {
     const normalized = normalizeMediaPart(image);
     const url = normalized?.image_url?.url;
     if (!url) continue;
@@ -24,6 +24,51 @@ export function openAIImagesToGeminiParts(images) {
       parts.push({ fileData: { fileUri: url, ...(mimeType ? { mimeType } : {}) }, ...signature });
     }
   }
+  return parts;
+}
+
+const thoughtTypes = new Set([
+  CLAUDE_BLOCK.THINKING, "thought", "reasoning", REASONING_DETAIL.TEXT, REASONING_DETAIL.SUMMARY,
+  RESPONSES_ITEM.REASONING_TEXT, RESPONSES_ITEM.SUMMARY_TEXT,
+]);
+
+function typedThoughtText(part) {
+  if (typeof part.thinking === "string" && part.thinking) return part.thinking;
+  if (Array.isArray(part.thinking)) {
+    const text = [];
+    for (const fragment of part.thinking) {
+      if (typeof fragment === "string") text.push(fragment);
+      else if (fragment?.type === OPENAI_BLOCK.TEXT && typeof fragment.text === "string") text.push(fragment.text);
+    }
+    if (text.length) return text.join("");
+  }
+  const reasoning = extractReasoningText(part);
+  if (reasoning) return reasoning;
+  if (part.type === REASONING_DETAIL.SUMMARY && typeof part.summary === "string" && part.summary) return part.summary;
+  return part.text;
+}
+
+export function openAIContentToGeminiParts(message) {
+  const parts = [];
+  const appendText = (text, thought = false) => {
+    if (typeof text === "string" && text) parts.push(thought ? { thought: true, text } : { text });
+  };
+  appendText(extractReasoningText(message), true);
+  for (const part of Array.isArray(message.content) ? message.content : [message.content]) {
+    if (typeof part === "string") {
+      appendText(part);
+    } else if (thoughtTypes.has(part?.type)) {
+      appendText(typedThoughtText(part), true);
+    } else if (part?.type === RESPONSES_ITEM.REFUSAL) {
+      appendText(typeof part.refusal === "string" && part.refusal ? part.refusal : part.text);
+    } else if (part?.type == null || part.type === OPENAI_BLOCK.TEXT || part.type === RESPONSES_ITEM.OUTPUT_TEXT) {
+      appendText(part?.text);
+    } else if (part.type === OPENAI_BLOCK.IMAGE_URL || part.type === OPENAI_BLOCK.IMAGE || part.type === RESPONSES_ITEM.INPUT_IMAGE) {
+      parts.push(...openAIImagesToGeminiParts([part]));
+    }
+  }
+  appendText(message.refusal);
+  parts.push(...openAIImagesToGeminiParts(message.images));
   return parts;
 }
 
@@ -68,20 +113,7 @@ export function openaiToAntigravityResponse(chunk, state) {
   if (!state._responseId) state._responseId = chunk.id || `resp_${Date.now()}`;
   if (!state._modelVersion) state._modelVersion = chunk.model || "";
 
-  const parts = [];
-
-  // Thinking/reasoning → thought part
-  const reasoning = extractReasoningText(delta);
-  if (reasoning) {
-    parts.push({ thought: true, text: reasoning });
-  }
-
-  // Text content
-  if (delta.content) {
-    parts.push({ text: delta.content });
-  }
-  if (typeof delta.refusal === "string" && delta.refusal) parts.push({ text: delta.refusal });
-  parts.push(...openAIImagesToGeminiParts(delta.images));
+  const parts = openAIContentToGeminiParts(delta);
 
   // Accumulate tool calls silently (no emit until finish)
   if (delta.tool_calls) {
