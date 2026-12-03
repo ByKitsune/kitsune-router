@@ -102,6 +102,36 @@ describe("getUsageStats overlay aggregation", () => {
     }
   });
 
+  it("excludes unmeasured attempts from latency counts and percentiles", async () => {
+    for (const [eventId, latency] of [["low", { ttft: 36 }], ["unmeasured", null], ["high", { ttft: 81 }]]) {
+      await saveRequestUsage({ eventId, provider: "latency-fixture", model: "model", latency });
+    }
+
+    const stats = await getUsageStats("all");
+    expect(stats.totalRequests).toBe(3);
+    expect(stats.latency).toEqual({
+      samples: 2, ttftMinMs: 36, ttftMeanMs: 59, ttftMedianMs: 81, ttftP90Ms: 81, ttftMaxMs: 81,
+    });
+  });
+
+  it("returns usage when the optional latency query fails", async () => {
+    await saveRequestUsage({ eventId: "measured", provider: "latency-fixture", model: "model", latency: { ttft: 80 } });
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const db = await getAdapter();
+    const get = db.get.bind(db);
+    const hook = vi.spyOn(db, "get").mockImplementation((sql, parameters) => {
+      if (sql.includes("MIN(ttftMs)")) throw new Error("fixture latency query failure");
+      return get(sql, parameters);
+    });
+    try {
+      const stats = await getUsageStats("all");
+      expect(stats.totalRequests).toBe(1);
+      expect(stats.latency).toBeUndefined();
+    } finally {
+      hook.mockRestore();
+    }
+  });
+
   it("calculates lastUsed correctly via SQL MAX aggregation", async () => {
     const ts1 = "2026-08-25T10:00:00.000Z";
     const ts2 = "2026-08-25T12:00:00.000Z";

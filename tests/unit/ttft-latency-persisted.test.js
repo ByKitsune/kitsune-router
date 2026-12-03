@@ -54,31 +54,6 @@ describe("latency is persisted, not just printed", () => {
   });
 });
 
-describe("latency aggregates exclude unmeasured rows", () => {
-  const repo = read("src/lib/db/repos/usageRepo.js");
-
-  it("filters NULL out of every percentile", () => {
-    const block = repo.slice(repo.indexOf("Latency aggregates over rows"), repo.indexOf("return stats;", repo.indexOf("Latency aggregates over rows")));
-    expect(block).toMatch(/ttftMs IS NOT NULL/);
-  });
-
-  it("reports the sample count so a thin window is visible", () => {
-    expect(repo).toMatch(/samples:\s*row\.n/);
-  });
-
-  it("emits median and p90, the two numbers P04 named", () => {
-    expect(repo).toMatch(/ttftMedianMs:/);
-    expect(repo).toMatch(/ttftP90Ms:/);
-  });
-
-  it("cannot break the stats call if the query fails", () => {
-    // Latency is additive; the surrounding try/catch must stay.
-    const start = repo.indexOf("Latency aggregates over rows");
-    const block = repo.slice(start, start + 2500);
-    expect(block).toMatch(/catch\s*\{/);
-  });
-});
-
 describe("metrics exposes the latency series", () => {
   const metrics = read("src/app/api/metrics/route.js");
 
