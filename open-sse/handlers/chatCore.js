@@ -13,6 +13,7 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -771,7 +772,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logError(new Error(message));
     streamController.handleComplete();
-    return createErrorResult(statusCode, errMsg, resetsAtMs, diagnostics);
+    const result = createErrorResult(statusCode, errMsg, resetsAtMs, diagnostics);
+    if (provider === "anthropic" && credentials?.apiKey && !proxyOptions.vercelRelayUrl &&
+        sourceFormat === FORMATS.CLAUDE && providerResponseFormat === FORMATS.CLAUDE) {
+      preserveAnthropicRateLimitHeaders(result.response, providerResponse, providerUrl);
+    }
+    return result;
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };

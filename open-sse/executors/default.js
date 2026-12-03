@@ -7,6 +7,7 @@ import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { KIRO_CLI_USER_AGENT, KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
@@ -22,10 +23,6 @@ import { validateGoogleThoughtSignatures } from "../translator/concerns/thoughtS
 // account. Process-local by design: getProviderCredentials() rebuilds
 // providerSpecificData per request, so this cannot live on the credential.
 const rejectedBetaByConnection = new Map();
-
-function isAnthropicMessages(endpoint) {
-  return endpoint?.origin === PUBLIC_API_ORIGINS.anthropic && endpoint.pathname === "/v1/messages";
-}
 
 // Bounded: keys are connection ids / credentials, and a pooled account that is
 // removed or rotated leaves an entry nothing will ever read again. Without a

@@ -9,6 +9,7 @@ afterEach(() => { diagnostics.verify(); });
 // upstream transport are replaced with synthetic in-memory fixtures.
 const io = vi.hoisted(() => ({
   connections: [], combo: null, execute: vi.fn(), enqueue: vi.fn(),
+  nativeFetch: vi.fn(),
   getProviderConnections: vi.fn(), getProviderConnectionById: vi.fn(), updateProviderConnection: vi.fn(),
   getSettings: vi.fn(), unexpectedDb: vi.fn(), unexpectedNetwork: vi.fn(),
 }));
@@ -39,7 +40,9 @@ vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: a
   logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(),
   logProviderResponse: vi.fn(), logConvertedResponse: vi.fn(), logError: vi.fn(),
 }) }));
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.unexpectedNetwork }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
+  proxyAwareFetch: (...args) => (io.nativeFetch.getMockImplementation() ? io.nativeFetch : io.unexpectedNetwork)(...args),
+}));
 vi.mock("../../open-sse/executors/index.js", () => ({ getExecutor: () => ({ execute: io.execute }), hasSpecializedExecutor: () => true }));
 vi.mock("../../open-sse/translator/concerns/image.js", () => ({
   encodeDataUri: (mimeType, base64) => `data:${mimeType};base64,${base64}`,
@@ -50,6 +53,7 @@ const { handleChat } = await import("@/sse/handlers/chat.js");
 const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.js");
 const { POST: chatPost } = await import("../../src/app/api/v1/chat/completions/route.js");
 const { POST: responsesPost } = await import("../../src/app/api/v1/responses/route.js");
+const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
 const firstModel = "gpt-5.5";
 const secondModel = "gpt-5.4";
 
@@ -79,6 +83,7 @@ beforeEach(() => {
   io.connections = [connection("account-a"), connection("account-b")];
   io.combo = null;
   io.execute.mockReset();
+  io.nativeFetch.mockReset();
   io.enqueue.mockReset().mockImplementation(async entry => ({ accepted: true, eventId: entry.eventId }));
   io.unexpectedDb.mockReset().mockImplementation(() => { throw new Error("Unexpected database"); });
   io.unexpectedNetwork.mockReset().mockImplementation(() => { throw new Error("Unexpected network"); });
@@ -100,6 +105,78 @@ afterEach(() => {
     expect(io.unexpectedDb).not.toHaveBeenCalled();
     expect(io.unexpectedNetwork).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
+});
+
+describe("official Anthropic API-key rate-limit headers on Messages", () => {
+  const officialUrl = "https://api.anthropic.com/v1/messages";
+  const model = "claude-sonnet-5-5";
+  const make429 = (headers, url = officialUrl) => {
+    const response = Response.json({ type: "error", error: { type: "rate_limit_error", message: "Rate limit reached" } }, { status: 429, headers });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
+  };
+
+  it("exposes only valid headers from the final real Anthropic executor attempt and leaves aggregate cooldown unchanged", async () => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    io.connections = ["account-a", "account-b"].map(id => ({ ...connection(id, "anthropic"), apiKey: `fixture-${id}` }));
+    const executor = new DefaultExecutor("anthropic");
+    io.execute.mockImplementation(options => executor.execute(options));
+    io.nativeFetch.mockImplementation(async (url, options) => {
+      expect(url).toBe(officialUrl);
+      const key = new Headers(options.headers).get("x-api-key");
+      if (key === "fixture-account-a") return make429({
+        "anthropic-ratelimit-requests-limit": "150", "anthropic-ratelimit-output-tokens-limit": "12000", "retry-after": "90",
+      });
+      expect(key).toBe("fixture-account-b");
+      return make429({
+        "anthropic-ratelimit-requests-limit": "250", "anthropic-ratelimit-requests-remaining": "0", "retry-after": "60",
+        "anthropic-ratelimit-tokens-reset": "2026-12-04T16:00:00.250+01:00",
+        "anthropic-ratelimit-output-tokens-reset": "2026-02-30T12:00:00Z",
+        "anthropic-ratelimit-input-tokens-limit": "9007199254740992",
+        "anthropic-ratelimit-input-tokens-remaining": "20, 100",
+        "anthropic-ratelimit-unified-5h-reset": "1",
+        "anthropic-workspace-id": "private-workspace-fixture", "set-cookie": "private-cookie-fixture",
+      });
+    });
+
+    const result = await messagesPost(request(`anthropic/${model}`));
+    expect(result.status).toBe(429);
+    expect((await result.json()).error.type).toBe("rate_limit_error");
+    expect(result.headers.get("anthropic-ratelimit-requests-limit")).toBe("250");
+    expect(result.headers.get("anthropic-ratelimit-requests-remaining")).toBe("0");
+    expect(result.headers.get("anthropic-ratelimit-tokens-reset")).toBe("2026-12-04T16:00:00.250+01:00");
+    expect(Number(result.headers.get("retry-after"))).toBeGreaterThanOrEqual(59);
+    expect(Number(result.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    for (const header of ["output-tokens-limit", "output-tokens-reset", "input-tokens-limit", "input-tokens-remaining", "unified-5h-reset"]) {
+      expect(result.headers.get(`anthropic-ratelimit-${header}`)).toBeNull();
+    }
+    expect(result.headers.get("anthropic-workspace-id")).toBeNull();
+    expect(result.headers.get("set-cookie")).toBeNull();
+    expect(attempts()).toEqual([["account-a", model], ["account-b", model]]);
+
+    const later = await messagesPost(request(`anthropic/${model}`));
+    expect(later.status).toBe(429);
+    expect(later.headers.get("anthropic-ratelimit-requests-limit")).toBeNull();
+    expect(io.nativeFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["anthropic", "/v1/chat/completions", officialUrl, officialUrl],
+    ["claude", "/v1/messages", officialUrl, officialUrl],
+    ["anthropic", "/v1/messages", "https://api.anthropic.com.example/v1/messages", officialUrl],
+    ["anthropic", "/v1/messages", officialUrl, "https://relay.example/v1/messages"],
+  ])("keeps rate metadata private for %s on %s (%s → %s)", async (provider, endpoint, url, finalUrl) => {
+    diagnostics.expectError(`❌ ${provider} [429]: [429]: Rate limit reached`);
+    io.connections = [connection("account-a", provider)];
+    io.execute.mockImplementation(async () => ({
+      response: make429({ "anthropic-ratelimit-requests-limit": "250" }, finalUrl), responseFormat: "claude", url, headers: {},
+    }));
+    const post = endpoint === "/v1/messages" ? messagesPost : chatPost;
+    const result = await post(request(`${provider}/${model}`, endpoint));
+    expect(result.status).toBe(429);
+    expect(result.headers.get("anthropic-ratelimit-requests-limit")).toBeNull();
+  });
 });
 
 describe("Responses invalid input through actual account and combo selection", () => {
