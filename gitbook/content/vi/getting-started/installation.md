@@ -1,18 +1,16 @@
 # Cài đặt
 
-**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 Launcher npm cần Node.js 22.19.0 trở lên. Dùng Bun khi chạy từ mã nguồn.
-
-**Ghi chép lịch sử của 1.0.2; không xác định trạng thái của 1.0.6:** **Nguồn 1.0.2 đã xác minh; container xuất bản private; npm bị chặn.** Runtime giữ `65c8b97d`. Recovery `40485038668` xuất bản GHCR, readback xác thực digest/provenance/SPDX và smoke image đã xuất bản qua. Gói vẫn **private**, chọn Public chưa xác nhận, grant ẩn danh HTTP 401. Dùng nguồn hoặc [truy cập container private được phép](/vi/deployment/cloud/). npm `@bykitsune/router` vẫn E403/readback công khai HTTP 404, thay token chưa xác nhận. Các lệnh của 1.0.2 yêu cầu xuất bản/readback **npm** thành công và **Node.js >=22.19.0**. [Bằng chứng](/vi/changelog/).
 
 ## Launcher sau khi phát hành
 
 ```bash
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.0 --host 127.0.0.1
 # Hoặc:
 npm install -g @bykitsune/router@1.1.0
-kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
 Kiểm tra bằng `npm ls -g @bykitsune/router`; gỡ bằng `npm uninstall -g @bykitsune/router` mà không xóa dữ liệu. Không chạy lifecycle npm bằng sudo để sửa quyền tùy tiện.

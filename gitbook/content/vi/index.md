@@ -1,6 +1,6 @@
 # Chào mừng đến với Kitsune Router
 
-**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 **Your models. Your routes.** Gateway AI ưu tiên cục bộ, trung lập giữa nhà cung cấp, do [ByKitsune](https://bykitsune.com) duy trì/tài trợ. Bạn chọn mô hình, tài khoản và thứ tự dự phòng; không bắt buộc tài khoản ByKitsune hay mua API hosted. Yêu cầu vẫn gửi tới upstream đã cấu hình, không phải suy luận offline.
 
@@ -14,8 +14,6 @@ Tích hợp này thuộc mã nguồn hiện tại.
 
 [Thay đổi trong 1.1.0](/vi/changelog/)
 
-**Ghi chép lịch sử của 1.0.2; không xác định trạng thái của 1.0.6:** **Container 1.0.2 đã xuất bản private; pull ẩn danh chờ xác nhận; npm bị chặn.** Runtime cố định `65c8b97d` (9.041 qua, 100 skip, không lỗi). Recovery `40485038668` xuất bản GHCR `1.0.2`/`latest`, readback xác thực digest/provenance/SPDX và smoke độc lập image đã xuất bản qua. Gói vẫn **private** ở lần đọc cuối: chủ chọn Public nhưng chưa xác nhận, grant ẩn danh HTTP 401. npm vẫn E403/readback công khai HTTP 404, thay token chưa xác nhận. Dùng nguồn hoặc quyền container private được phép; lệnh npm chỉ sau xuất bản npm được chấp nhận. Không GitHub Release/production. [Bằng chứng](/vi/changelog/).
-
 | Thành phần | Định danh |
 | --- | --- |
 | Kho mã | [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router) |
@@ -23,8 +21,6 @@ Tích hợp này thuộc mã nguồn hiện tại.
 | Lệnh | `kitsune-router` |
 | Khóa provider của công cụ | `kitsunerouter` |
 | Image chuẩn | `ghcr.io/bykitsune/kitsune-router` |
-
-Giữ tag bất biến: `v1.0.1` tại `74583402` qua SSH/CI, nhưng GHCR lỗi trước login/push nên không có image chính thức; npm publish lỗi, chưa rõ nguyên nhân, readback công khai HTTP 404 ngày 2026-10-27 và không GitHub Release. `v1.0.0` tại `390a6567` không có npm/GHCR sau lỗi test di chuyển. 1.0.2 kiểm soát thời gian test và cải thiện chẩn đoán npm, không đổi thứ tự hoặc ownership fail-closed production. Số cũ không xác minh bản mới. [Thay đổi](/vi/changelog/) · [Bản nháp 1.0.2](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md). Giữ lịch sử 0.x.
 
 ## Khả năng và giới hạn
 

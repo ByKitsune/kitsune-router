@@ -1,6 +1,6 @@
 # VPS and Container Deployment
 
-**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 Remote Kitsune Router is an **operator-managed** gateway, not an included hosted endpoint. Localhost always refers to the machine making the request. No ByKitsune account or provider ordering is required.
 
@@ -11,10 +11,6 @@ Use Bun >=1.4.4, locked dependencies and the repository-root build workflow in [
 ## Containers
 
 The Compose example pins `ghcr.io/bykitsune/kitsune-router:1.1.0` for Linux amd64.
-
-**Historical 1.0.2 registry readback:**
-
-**GHCR 1.0.2 is published, but private.** Recovery `40485038668` built immutable runtime `65c8b97d` using separate tooling `802c61bf`; authenticated digest/provenance/SPDX readback and independent published-image smoke passed. `1.0.2` and `latest` share index `sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`. At that readback, authorized private GHCR access was required unless the owner completed Public visibility and anonymous readback succeeded. Public was selected but not confirmed; anonymous grants remain HTTP 401 at last read. **linux/amd64 only**. [Digest pin and evidence](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md).
 
 ```yaml
 services:

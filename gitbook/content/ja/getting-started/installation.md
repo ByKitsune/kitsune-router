@@ -2,17 +2,15 @@
 
 ランチャーの要件は **Node.js >=22.19.0** です。
 
-**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
-
-**1.0.2 の履歴（当時の確認）:** **1.0.2 ソース検証済み、コンテナは private で配布済み、npm ブロック中です。** Runtime は `65c8b97d` のまま。Recovery `40485038668` の認証付き digest/provenance/SPDX 読戻しと配布イメージ smoke に成功しました。最新確認は **private**、Public 選択は未確認、匿名 grant HTTP 401。下記のソース手順または [許可済み private コンテナ](/ja/deployment/cloud/) を利用してください。npm `@bykitsune/router` は E403/公開読戻し HTTP 404、token 交換未確認。以下のコマンドは npm 配布/readback 確認後のみ、**Node.js >=22.19.0** が必要です。[証拠](/ja/changelog/)。
+**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 ## 1.1.0 ランチャー
 
 ```bash
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.0 --host 127.0.0.1
 # または:
 npm install -g @bykitsune/router@1.1.0
-kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
 確認は `npm ls -g @bykitsune/router`、削除は `npm uninstall -g @bykitsune/router`。データ削除は不要です。権限問題のために npm スクリプトを安易に sudo 実行しないでください。

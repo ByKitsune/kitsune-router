@@ -6,11 +6,7 @@ Kitsune Router 是由 [ByKitsune](https://bykitsune.com) 维护/赞助的中立�
 
 ## 1.1.0 发布了吗？
 
-**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
-
-## 1.0.2 发布历史（当时的验证结果）
-
-**容器已发布但私有，npm 仍受阻。** Recovery `40485038668` 发布不可变 runtime `65c8b97d`，认证摘要/来源/SPDX 读回及已发布镜像独立 smoke 通过。所有者选择 Public 但未确认，最近匿名 grant 仍 HTTP 401；请用获授权私有访问或源码，不假设可匿名拉取。npm 仍 E403/公开读回 HTTP 404，token 替换未确认。无 GitHub Release 1.0.2 或生产部署；旧标签保留各自证据，1.0.1 npm 原因仍未知。见 [安装](/zh-CN/getting-started/installation/) 与 [证据](/zh-CN/changelog/)。
+**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 ## 需要账户或指定顺序吗？
 

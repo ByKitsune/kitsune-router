@@ -4,12 +4,11 @@
 
 Bun chạy máy chủ từ mã nguồn và cung cấp SQLite tích hợp. Relay truyền tải lên và trả kết quả theo luồng, đồng thời tôn trọng hạn mức của nhà cung cấp. OpenCode V1 và V2 có thể dùng Kitsune làm gateway. Ứng dụng và tài liệu dùng Next.js 16.5.
 
-[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
-## Mã nguồn chưa phát hành — 2026-11-17
+## Trạng thái mã nguồn ngày 17 tháng 11 năm 2026
 
-Ứng dụng vẫn giữ phiên bản **1.0.8**. Các thay đổi này không thay thế gói đã
-phát hành, tag hoặc kết quả xác minh lịch sử bên dưới.
+Tại ngày 17 tháng 11, mã nguồn mang phiên bản **1.0.8**. Các mục dưới đây mô tả trạng thái tại thời điểm đó.
 
 - Cập nhật phụ thuộc ổn định và khai báo import trực tiếp; giới hạn bộ nhớ câu
   lệnh SQLite, làm mới OAuth và theo dõi đăng nhập; giữ ngữ nghĩa hủy và kiểm tra

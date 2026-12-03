@@ -1,22 +1,16 @@
 # Installation
 
-**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 The npm launcher requires Node.js 22.19.0 or later. Use Bun for the source checkout.
-
-**Historical 1.0.2 distribution readback:**
-
-**1.0.2 source verified; container published privately; npm blocked.** Runtime tag stays `65c8b97d`. Recovery `40485038668` published GHCR with authenticated digest/provenance/SPDX readback and published-image smoke passed. The package remains **private**; Public was selected but not confirmed, anonymous grants HTTP 401. Use source installation or authorized [container access](/en/deployment/cloud/). npm `@bykitsune/router` remains E403-denied with public readback HTTP 404; user-managed token replacement is not confirmed. Those observations did not establish npm availability; the old release required its own publication/readback verification. [Evidence](/en/changelog/).
-
-Both old tags remain immutable. v1.0.1 at `74583402` passed SSH/CI, but its GHCR gate failed before login/push and npm publish failed (cause not yet known; public readback HTTP 404 on 2026-10-27). No canonical GHCR 1.0.1 image was published and no GitHub Release was created. v1.0.0 at `390a6567` did not publish npm/GHCR after its migration-test failure. See [release history](/en/changelog/); source tags are not registry artifacts.
 
 ## Launcher 1.1.0 — after publication and readback
 
 ```bash
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.0 --host 127.0.0.1
 # Or:
 npm install -g @bykitsune/router@1.1.0
-kitsune-router
+kitsune-router --host 127.0.0.1
 ```
 
 Use `npm ls -g @bykitsune/router` to inspect the installed package and `npm uninstall -g @bykitsune/router` to remove the launcher without deleting state. Do not run arbitrary npm lifecycle scripts as root to work around a permissions problem.

@@ -4,12 +4,11 @@
 
 Use Bun for source deployments and native SQLite storage. The gateway streams uploads and responses through the managed relays and preserves provider rate limits. OpenCode V1 and V2 can select Kitsune as their gateway. The application and documentation now use Next.js 16.5.
 
-[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
-## Unreleased source — 2026-11-17
+## Source snapshot on November 17, 2026
 
-The application remains version **1.0.8**. These source changes do not replace
-published archives, tags or their historical verification below.
+The November 17 checkout used version **1.0.8**. The entries below describe that checkout.
 
 - Refresh stable dependencies and explicit direct imports; bound SQLite statements,
   OAuth refreshes and login tracking; preserve cancellation and complete responses.

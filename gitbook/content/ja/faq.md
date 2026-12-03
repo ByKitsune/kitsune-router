@@ -6,11 +6,7 @@
 
 ## 1.1.0 の公開状況は？
 
-**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
-
-## 1.0.2 の公開履歴（当時の確認）
-
-**コンテナは配布済みですが private、npm はブロック中です。** Recovery `40485038668` が不変 runtime `65c8b97d` を配布し、認証付き digest/provenance/SPDX 読戻しと配布イメージ独立 smoke に成功しました。所有者の Public 選択は完了未確認、匿名 grant は最新確認で HTTP 401。許可済み private アクセスかソースを使い、匿名 pull を前提にしないでください。npm は E403/公開読戻し HTTP 404、token 交換未確認。GitHub Release 1.0.2・production 配備はなく、旧タグと 1.0.1 npm 原因不明の証拠を維持します。[インストール](/ja/getting-started/installation/) · [証拠](/ja/changelog/)。
+**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 ## 必須アカウントや順序は？
 

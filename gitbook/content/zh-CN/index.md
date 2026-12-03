@@ -10,9 +10,9 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 ## 发布状态
 
-**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
-**1.0.2 历史记录（当时的验证结果）：** **1.0.2 容器已私有发布，匿名拉取待确认，npm 受阻。** Runtime 固定于 `65c8b97d`（9,041 通过、100 跳过、零失败）。Recovery `40485038668` 发布 GHCR `1.0.2`/`latest`，认证摘要/来源/SPDX 读回及已发布镜像独立 smoke 通过。包最近读回仍为 **private**，所有者选择 Public 但未确认，匿名 grant HTTP 401。npm 仍 E403/公开读回 HTTP 404，token 替换未确认。可用源码或获授权私有容器访问；npm 命令仅 npm 发布验证后适用。无 GitHub Release 或生产部署。见 [分发证据](/zh-CN/changelog/)。
+[1.1.0 更新日志](/zh-CN/changelog/)
 
 | 项目 | 新标识 |
 | --- | --- |
@@ -21,8 +21,6 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 | 命令 | `kitsune-router` |
 | 工具提供商标识 | `kitsunerouter` |
 | 规范镜像 | `ghcr.io/bykitsune/kitsune-router` |
-
-旧标签不移动：`v1.0.1` 在 `74583402`，SSH/CI 通过，但 GHCR 门槛在登录/推送前失败，未发布规范镜像；npm publish 失败，原因尚未知，2026-10-27 公开读回 HTTP 404，未创建 GitHub Release。`v1.0.0` 在 `390a6567`，迁移测试失败后未发布 npm/GHCR。1.0.2 控制测试时间戳并改善 npm 发布诊断，不改变生产排序或所有权 fail-closed 策略；旧数量不验证新版。见 [日志](/zh-CN/changelog/) 和 [1.0.2 草案](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md)，0.x 来源保留。
 
 ## 能力与边界
 

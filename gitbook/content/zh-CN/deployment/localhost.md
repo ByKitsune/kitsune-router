@@ -2,9 +2,7 @@
 
 仪表盘和 API 共用 **20128**，不是 3000。
 
-**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
-
-**1.0.2 历史记录（当时的验证结果）：** 仪表盘和 API 共用 **20128**，不是 3000。Runtime 1.0.2 固定于 `65c8b97d`，容器已 **私有发布**，匿名访问待确认，npm 受阻。可用 [源码安装](/zh-CN/getting-started/installation/)（Node.js >=22.19.0）或 [获授权私有容器](/zh-CN/deployment/cloud/)。下列启动器命令仅 npm 发布/读回成功后适用。
+**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
 ## 1.1.0 本地使用
 

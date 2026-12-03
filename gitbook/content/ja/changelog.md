@@ -4,12 +4,11 @@
 
 ソースからの起動には Bun を使い、データを Bun 内蔵の SQLite に保存します。マネージドリレーはアップロードと応答をストリーミングし、プロバイダーの利用制限を尊重します。OpenCode V1 と V2 から Kitsune をゲートウェイに指定できます。アプリとドキュメントには Next.js 16.5 を使用します。
 
-[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
-## 未リリースのソース — 2026-11-17
+## 2026年11月17日時点のソース
 
-アプリのバージョンは **1.0.8** のままです。以下のソース変更で、公開済みの
-アーカイブ、タグ、過去の検証記録を置き換えることはありません。
+11月17日時点のソースのバージョンは **1.0.8** でした。以下はその時点での変更記録です。
 
 - 安定版依存と直接 import の宣言を更新し、SQLite ステートメント、OAuth 更新、
   ログイン記録を有界化。キャンセルを維持し、応答の完全性を検証します。
