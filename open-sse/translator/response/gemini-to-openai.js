@@ -6,7 +6,7 @@ import { toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { encodeDataUri } from "../concerns/image.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
-import { buildToolCallId } from "../concerns/thoughtSignature.js";
+import { claimGeminiToolCallId, reserveGeminiToolCallIds } from "../concerns/geminiToolIds.js";
 
 // Build chunk meta for current gemini state
 function chunkMeta(state) {
@@ -14,7 +14,7 @@ function chunkMeta(state) {
 }
 
 // Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
-function emitFunctionCall(functionCall, state) {
+function emitFunctionCall(functionCall, state, reservedIds) {
   const rawName = functionCall.name;
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap?.get(rawName) || rawName;
@@ -22,7 +22,7 @@ function emitFunctionCall(functionCall, state) {
   const toolCallIndex = state.functionIndex++;
   const thoughtSignature = functionCall.thoughtSignature || "";
   const toolCall = {
-    id: buildToolCallId(fcName, toolCallIndex, thoughtSignature, functionCall.id),
+    id: claimGeminiToolCallId(fcName, toolCallIndex, thoughtSignature, functionCall.id, state.geminiUsedToolCallIds ??= new Set(), reservedIds),
     index: toolCallIndex,
     type: OPENAI_BLOCK.FUNCTION,
     function: { name: fcName, arguments: JSON.stringify(fcArgs) },
@@ -83,6 +83,7 @@ export function geminiToOpenAIResponse(chunk, state) {
 
   // Process parts
   if (content?.parts) {
+    const reservedIds = reserveGeminiToolCallIds(content.parts);
     for (const part of content.parts) {
       const hasThoughtSig = part.thoughtSignature || part.thought_signature;
       const isThought = part.thought === true;
@@ -116,7 +117,7 @@ export function geminiToOpenAIResponse(chunk, state) {
         }
         
         if (hasFunctionCall) {
-          results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state));
+          results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state, reservedIds));
         }
         continue;
       }
@@ -135,7 +136,7 @@ export function geminiToOpenAIResponse(chunk, state) {
 
       // Function call
       if (part.functionCall) {
-        results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state));
+        results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state, reservedIds));
       }
 
     }

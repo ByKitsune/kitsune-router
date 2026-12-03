@@ -16,7 +16,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, for
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
-import { buildToolCallId } from "../../translator/concerns/thoughtSignature.js";
+import { claimGeminiToolCallId, reserveGeminiToolCallIds } from "../../translator/concerns/geminiToolIds.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeMediaPart } from "../../translator/concerns/multimodal.js";
@@ -29,9 +29,9 @@ function extractGeminiThoughtSignature(part) {
   return part?.thoughtSignature || part?.thought_signature || "";
 }
 
-function buildGeminiToolCall(part, index) {
+function buildGeminiToolCall(part, index, usedIds, reservedIds) {
   const signature = extractGeminiThoughtSignature(part);
-  const id = buildToolCallId(part.functionCall.name, index, signature, part.functionCall.id);
+  const id = claimGeminiToolCallId(part.functionCall.name, index, signature, part.functionCall.id, usedIds, reservedIds);
   return {
     id,
     type: "function",
@@ -43,10 +43,12 @@ function buildGeminiToolCall(part, index) {
 }
 
 function appendGeminiToolCalls(parts, toolCalls) {
+  const usedIds = new Set();
+  const reservedIds = reserveGeminiToolCallIds(parts);
   for (const part of parts || []) {
     // Each opaque signature belongs only to the Part returned by Google. A
     // preceding thought/text/image signature cannot sign a later function call.
-    if (part.functionCall) toolCalls.push(buildGeminiToolCall(part, toolCalls.length));
+    if (part.functionCall) toolCalls.push(buildGeminiToolCall(part, toolCalls.length, usedIds, reservedIds));
   }
 }
 

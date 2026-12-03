@@ -38,6 +38,8 @@ import { handleStreamingResponse } from "../../open-sse/handlers/chatCore/stream
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 import { initState, translateResponse } from "../../open-sse/translator/index.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { splitToolCallId } from "../../open-sse/translator/concerns/thoughtSignature.js";
+import { claimGeminiToolCallId, reserveGeminiToolCallIds } from "../../open-sse/translator/concerns/geminiToolIds.js";
 
 const LONG_A = "mcp__cloudflare_observability_plugin__search_logs_by_filter_and_timestamp_range_query_v1";
 const LONG_B = "mcp__cloudflare_observability_plugin__search_logs_by_filter_and_timestamp_range_query_v2";
@@ -814,6 +816,76 @@ describe("generated media response serializers", () => {
 });
 
 describe("remaining native tool and forced-JSON boundaries", () => {
+  it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES].flatMap(format => [true, false].map(stream => [format, stream])))
+    ("preserves separate tool occurrences for repeated Gemini IDs on %s HTTP with stream=%s", async (client, stream) => {
+      const parts = ["call_shared", "call_shared", " call_shared ", " \t ", "call_unique"].map((id, index) => ({
+        functionCall: { id, name: `lookup_${index}`, args: { index } },
+        ...(index === 0 || index === 1 ? { thoughtSignature: CALLS[0].signature } : {}),
+      }));
+      const native = (bodyParts, terminal = false) => ({
+        responseId: "gemini_distinct_tool_ids", modelVersion: "gemini-2.5-flash",
+        candidates: [{ index: 0, content: { role: "model", parts: bodyParts }, ...(terminal ? { finishReason: "STOP" } : {}) }],
+        ...(terminal ? { usageMetadata: GEMINI_USAGE } : {}),
+      });
+      socket.reply = stream
+        ? { sse: true, body: [native(parts.slice(0, 2)), native(parts.slice(2, 4)), native(parts.slice(4), true)].map(dataFrame).join("") }
+        : { body: native(parts, true) };
+      const request = clientBody(client, parts.map(part => part.functionCall.name));
+      const result = await dispatch("gemini", "gemini-2.5-flash", client, request, stream);
+      expect(result.success).toBe(true);
+      expect(socket.requests[0].path).toContain("/models/gemini-2.5-flash:");
+      const wire = stream ? await result.response.text() : await result.response.json();
+      const values = stream ? frames(wire).map(frame => frame.data) : null;
+      let calls;
+      if (client === F.OPENAI) {
+        calls = stream ? collectChatCalls(wire) : wire.choices[0].message.tool_calls.map(call => ({ id: call.id, ...call.function }));
+      } else if (client === F.CLAUDE) {
+        calls = stream ? values.filter(event => event.type === "content_block_start" && event.content_block.type === "tool_use").map(event => ({
+          ...event.content_block,
+          arguments: values.filter(delta => delta.index === event.index && delta.delta?.type === "input_json_delta").map(delta => delta.delta.partial_json).join(""),
+        })) : wire.content.filter(part => part.type === "tool_use").map(part => ({ ...part, arguments: JSON.stringify(part.input) }));
+      } else {
+        const output = stream ? values.find(event => event.type === "response.completed").response.output : wire.output;
+        expect(new Set(output.map(item => item.id)).size).toBe(parts.length);
+        calls = output.map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+      }
+      const decoded = calls.map(call => splitToolCallId(call.id));
+      expect(calls.map(call => ({ name: call.name, args: JSON.parse(call.arguments) }))).toEqual(parts.map(part => ({ name: part.functionCall.name, args: part.functionCall.args })));
+      expect(decoded[0].rawId).toBe("call_shared");
+      expect(decoded.at(-1).rawId).toBe("call_unique");
+      expect(decoded.map(item => item.thoughtSignature)).toEqual(parts.map(part => part.thoughtSignature || ""));
+      expect(new Set(decoded.map(item => item.rawId.trim())).size).toBe(parts.length);
+      expect(decoded.every(item => item.rawId.trim())).toBe(true);
+
+      if (client === F.OPENAI_RESPONSES && stream) {
+        socket.reply = { body: native([{ text: "done" }], true) };
+        const input = [
+          { role: "user", content: [{ type: "input_text", text: "Run the tool contract." }] },
+          ...calls.map(call => ({ type: "function_call", call_id: call.id, name: call.name, arguments: call.arguments })),
+          ...calls.map((call, index) => ({ type: "function_call_output", call_id: call.id, output: JSON.stringify({ value: index }) })).reverse(),
+        ];
+        const replayed = await dispatch("gemini", "gemini-2.5-flash", client, { ...request, input }, false);
+        expect(replayed.success).toBe(true);
+        await replayed.response.json();
+        const replayedParts = socket.requests.at(-1).body.contents.flatMap(content => content.parts);
+        const replayedCalls = replayedParts.filter(part => part.functionCall);
+        const replayedResults = replayedParts.filter(part => part.functionResponse).map(part => part.functionResponse);
+        expect(replayedCalls.map(part => ({ rawId: part.functionCall.id, thoughtSignature: part.thoughtSignature || "" }))).toEqual(decoded);
+        expect(replayedResults).toEqual(decoded.map(({ rawId }, index) => ({ id: rawId, name: parts[index].functionCall.name, response: { value: index } })));
+      }
+    });
+
+  it("reserves a later explicit Gemini ID while generating a fallback for an earlier missing ID", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(123);
+    try {
+      const explicit = "lookup-123-0";
+      const reserved = reserveGeminiToolCallIds([{ functionCall: { id: explicit } }]);
+      const used = new Set();
+      expect(claimGeminiToolCallId("lookup", 0, "", undefined, used, reserved)).not.toBe(explicit);
+      expect(claimGeminiToolCallId("lookup", 1, "", explicit, used, reserved)).toBe(explicit);
+    } finally { now.mockRestore(); }
+  });
+
   it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES])("preserves parallel Gemini tools through the registered %s stream consumer", async client => {
     const native = {
       responseId: "gemini_tools_contract", modelVersion: "gemini-2.5-flash",
