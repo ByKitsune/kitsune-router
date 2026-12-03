@@ -5,6 +5,7 @@ Kitsune Router 1.1.0 uses Bun for the production gateway and its built-in SQLite
 ## What changed
 
 - The usage writer drains pending events in indexed order. Existing databases receive the new indexes automatically. Usage history and aggregate accounting are committed together.
+- A noninteractive Linux service can start the CLI with `--no-browser` on a host without a graphical display. The launcher prints its URL and skips tray setup. An explicit `--tray` still reports tray availability.
 - The console applies redaction before writing to the terminal or publishing an entry to the dashboard. Reconnecting to the console stream preserves the log sequence.
 - Managed Cloudflare, Deno and Vercel relays retain uploads, cancellations and rate-limit headers. OpenCode V1 and V2 can use Kitsune as a gateway. Credentials, quotas and the model's actual capabilities determine availability.
 - Provider metadata now distinguishes context, input, output and cache limits and rates for each supported product. Historical pricing observations remain available for earlier requests.
@@ -12,13 +13,15 @@ Kitsune Router 1.1.0 uses Bun for the production gateway and its built-in SQLite
 
 ## SQLite capacity
 
-On Bun 1.4.5, the large-queue profile accepted 100,000 concurrently submitted small usage events without a retry. After shutdown and reopen, the database contained 100,000 distinct event IDs and the expected token totals. Admission p95 was 26.85 seconds. Projection completed in 48.45 seconds. These numbers describe the local database workload. The capacity report separately measures authenticated HTTP chat requests.
+On Bun 1.4.5, the large-queue profile accepted 100,000 concurrently submitted small usage events without a retry. After shutdown and reopen, the database contained 100,000 distinct event IDs and the expected token totals. Durable admission p95 was 26.84 seconds. Projection completed in 48.45 seconds. These numbers describe the local database workload. The capacity report separately measures authenticated HTTP chat requests.
 
 The default admission limits are 4,096 events and 16 MiB of serialized records per process. Operators can tune these limits for their workload and memory budget. [Workloads, configuration and measurements](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-12-04-native-sqlite-capacity.md)
 
 ## Upgrade
 
 Keep the same data directory, encryption keys and mounted volume. Stop existing writers and take a full backup before upgrading. The first start validates the database and applies the schema changes. To adopt the updated hosted relay template, create and test a new deployment before moving provider connections.
+
+The CLI and container generate private installation secrets in the data directory. For an existing installation, retain its secrets when setting environment overrides. Source deployments can use the environment example to configure a private environment file. It describes the admission limits in events and bytes, the request log level and the shutdown deadline. [Environment example](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/.env.example)
 
 Install the npm package with `npm install -g @bykitsune/router@1.1.0`. The Docker image for Linux amd64 is `ghcr.io/bykitsune/kitsune-router:1.1.0`. The installation guide covers npm lifecycle approvals and running the launcher with Bun. [Installation](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/INSTALLATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
 
