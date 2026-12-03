@@ -67,6 +67,50 @@ describe.each([F.OPENAI, F.CLAUDE])("Responses text snapshots for %s", format =>
     expect(content).toBe("SameSameSame");
   });
 
+  it("attributes an unkeyed delta to the only announced message at a nonzero index", async () => {
+    const first = { type: "reasoning", id: "rs_first", summary: [] };
+    const last = message("msg_last", [part("Prefix and suffix")]);
+    const { content, complete } = await consume([
+      { type: "response.output_item.added", output_index: 1, item: { ...last, status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", content_index: 0, delta: "Prefix" },
+      { type: "response.output_item.done", output_index: 1, item: last },
+      terminal([first, last]),
+    ], format);
+    expect(content).toBe("Prefix and suffix");
+    expect(complete.mock.calls[0][0].content).toBe(content);
+  });
+
+  it("uses the remaining open message after another message finishes", async () => {
+    const first = message("msg_first", [part("First")]);
+    const next = message("msg_next", [part("Second!")]);
+    const { content, complete } = await consume([
+      { type: "response.output_item.added", output_index: 0, item: { ...first, status: "in_progress", content: [] } },
+      { type: "response.output_item.added", output_index: 1, item: { ...next, status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", item_id: "msg_first", content_index: 0, delta: "First" },
+      { type: "response.output_item.done", item_id: "msg_first", item: { ...first, id: undefined } },
+      { type: "response.output_text.delta", content_index: 0, delta: "Second" },
+      { type: "response.output_item.done", output_index: 1, item: next },
+      terminal([first, next]),
+    ], format);
+    expect(content).toBe("FirstSecond!");
+    expect(complete.mock.calls[0][0].content).toBe(content);
+  });
+
+  it("does not consume a keyed snapshot's prefix when several messages are open", async () => {
+    const first = message("msg_first", [part("One")]);
+    const next = message("msg_next", [part("Two")]);
+    const { content, complete } = await consume([
+      { type: "response.output_item.added", output_index: 0, item: { ...first, status: "in_progress", content: [] } },
+      { type: "response.output_item.added", output_index: 1, item: { ...next, status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", content_index: 0, delta: "?" },
+      { type: "response.output_item.done", output_index: 0, item: first },
+      { type: "response.output_item.done", output_index: 1, item: next },
+      terminal([first, next]),
+    ], format);
+    expect(content).toBe("?OneTwo");
+    expect(complete.mock.calls[0][0].content).toBe(content);
+  });
+
   it("does not replay text from a shorter final snapshot", async () => {
     const { content } = await consume([
       { type: "response.output_text.delta", item_id: "msg_a", output_index: 0, content_index: 0, delta: "Long answer" },
