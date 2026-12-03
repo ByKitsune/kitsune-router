@@ -13,6 +13,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, extname } from "node:path";
+import nextConfig from "../../next.config.mjs";
 
 const ROOT = new URL("../..", import.meta.url).pathname;
 
@@ -75,6 +76,12 @@ const isTestFile = (f) => {
 };
 // Production usage: sources outside tests/ (src, open-sse, cli, scripts, root).
 const prodImported = importedSpecifiers(files.filter((f) => !isTestFile(f)));
+// Next rewrites some bundled imports, including Monaco's embedded sanitizer.
+// Inspect the production browser resolver so a removed alias stops counting.
+const browserConfig = nextConfig.webpack({ resolve: {} }, { isServer: false });
+for (const target of Object.values(browserConfig.resolve.alias)) {
+  if (typeof target === "string") prodImported.add(target);
+}
 
 // Declared without a direct import, on purpose:
 //  - react-is is pinned to the exact React version by the stable dependency
