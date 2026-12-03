@@ -82,9 +82,11 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, signal } = {}
     }
   } finally {
     try {
-      await dispatcher?.close?.();
+      // This dispatcher belongs to one HEAD probe. A graceful close would
+      // wait for a proxy that accepted TCP but never answered CONNECT.
+      await dispatcher?.destroy();
     } catch {
-      // ignore
+      // Preserve the diagnostic response if transport cleanup fails.
     }
   }
 }
