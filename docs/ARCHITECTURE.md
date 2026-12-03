@@ -231,6 +231,26 @@ transactions temporarily use `FULL`. [SQLite synchronous modes](https://sqlite.o
   adapter. Recovery is manual — verify a candidate under
   `${DATA_DIR}/db/backups` with `PRAGMA quick_check`, then restore it.
 
+Declarative schema/backup target 5 indexes `usageOutbox(acceptedAt)` for FIFO
+projection. Ties use SQLite rowids. A partial index covers previously failed
+events. One SQLite snapshot reads the trigger-maintained queue depth and bytes,
+the oldest acceptance time, and the failure count. The projector yields after
+20 items, 256 KiB or approximately eight milliseconds of work, then resumes
+on the next event-loop turn when a ready backlog remains.
+
+Per adapter, up to 256 admissions can obtain pricing and await persistence.
+SQLite serializes their write transactions.
+Additional arrivals wait in FIFO order. The default combined capacity is 4,096
+pending event IDs and 16 MiB of serialized input snapshots per adapter.
+`USAGE_ADMISSION_MAX_EVENTS` and `USAGE_ADMISSION_MAX_BYTES` can raise these
+ceilings up to 100,000 IDs and 128 MiB respectively. The byte count measures
+serialized snapshots. Process memory also includes JavaScript objects,
+promises, active pricing results, open HTTP connections and SQLite caches. Duplicate IDs
+share a pending operation. The gateway acknowledges an admission only after
+durable insertion or confirmation of its existing event ID. The durable
+outbox has its own 100,000-row and 128 MiB capacity limits.
+[Upgrade procedure](MIGRATION.md#sqlite-schema-upgrades)
+
 Declarative schema/backup target 4 adds the `(provider, authType, name)` lookup
 index through additive synchronization. Upgrades from older schema targets or
 migration ledger versions require a complete verified rollback snapshot.

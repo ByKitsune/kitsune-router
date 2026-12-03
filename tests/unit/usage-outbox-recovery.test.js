@@ -223,6 +223,85 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
   });
 
+  it("durably admits concurrent pricing waves and coalesces a waiting duplicate", async () => {
+    vi.useRealTimers();
+    const state = usage.initializeUsagePersistence(adapter);
+    state.stopped = true;
+    const entries = Array.from({ length: 1024 }, (_, i) => request({ eventId: `burst-${i}` }));
+    const receipts = await Promise.all([...entries, entries.at(-1)].map(entry => usage.enqueueRequestUsage(entry)));
+    expect(receipts.every(receipt => receipt.accepted)).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: entries.length, rejected: 0, accepted: entries.length,
+      accepting: 0, activeAdmissions: 0, admissionBytes: 0 });
+    expect(await usage.flushUsageQueue({ deadline: Date.now() + 20000 })).toMatchObject({ drained: true, depth: 0 });
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(entries.length);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe(String(entries.length));
+  });
+
+  it("honors per-process count limits while coalescing an id already at capacity", async () => {
+    vi.stubEnv("USAGE_ADMISSION_MAX_EVENTS", "1");
+    vi.stubEnv("USAGE_ADMISSION_MAX_BYTES", "4096");
+    await db.closeDb();
+    adapter = await (await import("@/lib/db/driver.js")).getAdapter();
+    const state = usage.initializeUsagePersistence(adapter);
+    expect([state.maxAdmissions, state.maxAdmissionBytes]).toEqual([1, 4096]);
+    const { admitUsage } = await import("@/lib/db/helpers/usageOutbox.js");
+    let release;
+    const waiting = admitUsage(state, "one", 1, () => new Promise(resolve => { release = resolve; }));
+    expect(admitUsage(state, "one", 1, vi.fn())).toBe(waiting);
+    expect(() => admitUsage(state, "two", 1, vi.fn())).toThrow(expect.objectContaining({ code: "USAGE_ACCEPT_BUSY" }));
+    release(1);
+    await waiting;
+    await expect(admitUsage(state, "two", 1, async () => 2)).resolves.toBe(2);
+  });
+
+  it("bounds waiting input bytes, preserves duplicate reservations, and settles work at close", async () => {
+    const { admitUsage, acceptOutbox } = await import("@/lib/db/helpers/usageOutbox.js");
+    const handle = adapter;
+    const state = usage.initializeUsagePersistence(handle);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    // Reservations account for serialized snapshots. Synthetic sizes exercise
+    // the configured byte ceiling without large fixture allocations.
+    const jobs = Array.from({ length: 256 }, (_, i) => admitUsage(state, `active-${i}`, 1,
+      async () => { await gate; return acceptOutbox(handle, frozenRequest(`active-${i}`)); }));
+    const waiting = vi.fn();
+    jobs.push(admitUsage(state, "queued", state.maxAdmissionBytes - 256, waiting));
+    expect(admitUsage(state, "queued", 1, waiting)).toBe(jobs.at(-1));
+    expect(() => admitUsage(state, "overflow", 1, waiting)).toThrow(expect.objectContaining({
+      code: "USAGE_ACCEPT_BUSY", eventId: "overflow",
+    }));
+    const settled = Promise.allSettled(jobs);
+    await db.closeDb();
+    adapter = null;
+    release();
+    expect((await settled).every(result => result.status === "rejected" && result.reason.code === "USAGE_DB_CLOSED")).toBe(true);
+    expect(waiting).not.toHaveBeenCalled();
+    expect(state.admissions.size).toBe(0);
+    expect(state.admissionBytes).toBe(0);
+  });
+
+  it("projects ready entries in FIFO order without sorting the backlog under the writer lock", async () => {
+    const { acceptOutbox, projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    const now = Date.now();
+    // Identical acceptance times verify the rowid tie-breaker. A backed-off
+    // attempt and an outstanding lease precede the eligible batch.
+    for (let i = 0; i < 25; i++) acceptOutbox(adapter, frozenRequest(`queued-${i}`));
+    adapter.run("UPDATE usageOutbox SET nextAttemptAt = ?, attempts = 1 WHERE eventId = 'queued-0'", [now + 60000]);
+    adapter.run("UPDATE usageOutbox SET leaseUntil = ? WHERE eventId = 'queued-1'", [now + 60000]);
+    const selection = vi.spyOn(adapter, "all");
+    const projected = projectOutboxBatch(adapter);
+    const [query, params] = selection.mock.calls.find(([sql]) => sql.includes("ORDER BY acceptedAt"));
+    const plan = adapter.all("EXPLAIN QUERY PLAN " + query, params).map(row => row.detail).join(" ");
+    expect(plan).toContain("idx_uo_fifo");
+    expect(plan).not.toContain("TEMP B-TREE");
+    expect(projected).toBeGreaterThan(0);
+    expect(projected).toBeLessThanOrEqual(20);
+    expect(adapter.all("SELECT eventId FROM usageHistory ORDER BY id").map(row => row.eventId))
+      .toEqual(Array.from({ length: projected }, (_, i) => `queued-${i + 2}`));
+    const totals = adapter.get("SELECT COUNT(*) AS depth, SUM(bytes) AS bytes FROM usageOutbox");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ ...totals, failedEvents: 1, oldestAgeMs: 0 });
+  });
+
   it("wakes the projector before the next idle poll when new usage is accepted", async () => {
     await vi.advanceTimersByTimeAsync(0);
     await usage.enqueueRequestUsage(request());

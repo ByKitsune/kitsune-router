@@ -153,25 +153,26 @@ describe("adapter close/open serialization", () => {
 });
 
 describe("safe additive upgrade and indexed account creation", () => {
-  async function previousDatabase(version = "2") {
+  async function previousDatabase(version = "2", target = 3) {
     const { TABLES, buildCreateTableSql } = await import("@/lib/db/schema.js");
     fs.mkdirSync(path.join(directory, "db"));
     const old = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
     for (const [name, definition] of Object.entries(TABLES)) {
       old.exec(buildCreateTableSql(name, definition));
       for (const index of definition.indexes || []) {
-        if (!index.includes("idx_pc_provider_auth_name")) old.exec(index);
+        if (index.includes("idx_uo_fifo") || index.includes("idx_uo_failed")) continue;
+        if (target >= 4 || !index.includes("idx_pc_provider_auth_name")) old.exec(index);
       }
     }
-    old.prepare("INSERT INTO _meta(key,value) VALUES('schemaVersion',?),('backupSchemaVersion','3'),('appVersion','1.0.8'),('totalRequestsLifetime','1')").run(version);
+    old.prepare("INSERT INTO _meta(key,value) VALUES('schemaVersion',?),('backupSchemaVersion',?),('appVersion','1.0.8'),('totalRequestsLifetime','1')").run(version, String(target));
     old.prepare("INSERT INTO apiKeys(id,key,createdAt) VALUES(?,?,?)").run("retained-client", "synthetic-client-key", "2026-01-01T00:00:00.000Z");
     old.prepare("INSERT INTO usageHistory(timestamp,provider,model,tokens,cost) VALUES(?,?,?,?,?)").run("2026-01-01T00:00:00.000Z", "openai", "retained-model", '{"prompt_tokens":12}', null);
     return old;
   }
 
-  it("updates a current schema3 installation without losing queued accounting or repricing retained usage", async () => {
+  it.each([3, 4])("updates a schema %i installation without losing queued accounting or repricing retained usage", async target => {
     vi.useFakeTimers();
-    const old = await previousDatabase();
+    const old = await previousDatabase(target === 4 ? "3" : "2", target);
     const timestamp = "2026-11-17T12:00:00.000Z";
     const event = { eventId: "retained-queued-event", timestamp, dateKey: "2026-11-17", provider: "openai", model: "retained-model", tokens: { prompt_tokens: 9, completion_tokens: 2 }, cost: 0.125,
       inputCost: 0.1, cachedCost: 0, outputCost: 0.025, quote: { timestamp, pricing: { input: 5, output: 25 }, provenance: "synthetic-old-accepted-quote" } };
@@ -182,6 +183,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     const db = await getAdapter();
     expect(db.get("SELECT payload FROM usageOutbox").payload).toBe(serialized);
+    expect(db.all("PRAGMA index_list(usageOutbox)").map(row => row.name)).toEqual(expect.arrayContaining(["idx_uo_fifo", "idx_uo_failed"]));
     expect(db.get("SELECT value FROM _meta WHERE key='backupSchemaVersion'").value).toBe(String(SCHEMA_VERSION));
     const { flushUsageQueue } = await import("@/lib/db/repos/usageRepo.js");
     expect(await flushUsageQueue()).toMatchObject({ drained: true, depth: 0 });
@@ -196,6 +198,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     expect(backups).toHaveLength(1);
     const before = new DatabaseSync(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readOnly: true });
     expect(before.prepare("SELECT payload FROM usageOutbox").get().payload).toBe(serialized);
+    expect(before.prepare("PRAGMA index_list(usageOutbox)").all().map(row => row.name)).not.toContain("idx_uo_fifo");
     expect(before.prepare("SELECT cost FROM usageHistory").get().cost).toBeNull();
     before.close();
     await closeDb();

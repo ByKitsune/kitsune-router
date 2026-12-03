@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { initializeOutbox, acceptOutbox, projectOutboxBatch, scheduleOutbox, usageOutboxMetrics } from "../helpers/usageOutbox.js";
+import { initializeOutbox, acceptOutbox, admitUsage, projectOutboxBatch, scheduleOutbox, usageOutboxMetrics } from "../helpers/usageOutbox.js";
 import { readScopeRevision } from "../helpers/scopedCache.js";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
@@ -607,40 +607,38 @@ export async function enqueueRequestUsage(entry) {
     if (!entry.eventId) Object.defineProperty(entry, "eventId", { value: eventId, configurable: true });
     if (!entry.timestamp) entry.timestamp = submitted.timestamp;
   } catch {}
+  const pending = state.admissions.get(eventId);
+  if (pending) return pending;
   let snapshot = state.snapshots.get(entry);
   if (!snapshot || snapshot.eventId !== eventId) {
     snapshot = { ...submitted, eventId, dateKey: timestamp !== null ? getLocalDateKey(submitted.timestamp) : null, canonicalTokens: canonicalizeUsage(submitted.tokens) };
     // The accounting quote retains the literal accepted timestamp as provenance,
     // while its record/index uses UTC. Keep this bookkeeping off the payload.
     Object.defineProperty(snapshot, acceptedQuoteTimestamp, { value: originalTimestamp });
-    state.snapshots.set(entry, snapshot);
   }
-  let operation = state.admissions.get(eventId);
-  if (!operation) {
-    if (state.accepting.size >= 256) {
-      state.rejected++;
-      throw Object.assign(new Error("Usage acceptance capacity exceeded; retry with the same eventId"), { code: "USAGE_ACCEPT_BUSY", eventId });
+  // Count the complete input snapshot (including canonical tokens or a frozen
+  // retry quote) while it waits. Only the active pricing group can expand it.
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+  const operation = admitUsage(state, eventId, bytes, async () => {
+    const existing = db.get(`SELECT eventId FROM usageHistory WHERE eventId = ?`, [eventId])
+      || db.get(`SELECT eventId FROM usageOutbox WHERE eventId = ?`, [eventId]);
+    if (existing) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
+    if (!Object.hasOwn(snapshot, "quote")) {
+      const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
+      snapshot.cost = cost;
+      snapshot.inputCost = addNullableCost(breakdown.inputCost, breakdown.cacheCreationCost);
+      snapshot.cachedCost = breakdown.cachedCost;
+      snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
+      snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
     }
-    operation = (async () => {
-      const existing = db.get(`SELECT eventId FROM usageHistory WHERE eventId = ?`, [eventId])
-        || db.get(`SELECT eventId FROM usageOutbox WHERE eventId = ?`, [eventId]);
-      if (existing) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
-      if (!Object.hasOwn(snapshot, "quote")) {
-        const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
-        snapshot.cost = cost;
-        snapshot.inputCost = addNullableCost(breakdown.inputCost, breakdown.cacheCreationCost);
-        snapshot.cachedCost = breakdown.cachedCost;
-        snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
-        snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
-      }
-      return acceptOutbox(db, snapshot);
-    })();
-    state.admissions.set(eventId, operation);
-    state.accepting.add(operation);
-    operation.catch(() => { state.errors++; });
-    operation.finally(() => { state.admissions.delete(eventId); state.accepting.delete(operation); }).catch(() => {});
-  }
-  return operation;
+    return acceptOutbox(db, snapshot);
+  });
+  // Preserve a frozen quote if a write fails and this caller retries. Once
+  // the receipt is durable the database owns the identity and quote.
+  state.snapshots.set(entry, snapshot);
+  const receipt = await operation;
+  if (state.snapshots.get(entry) === snapshot) state.snapshots.delete(entry);
+  return receipt;
 }
 
 function backfillUsageEndpoint(db, eventId, endpoint) {
@@ -727,12 +725,14 @@ export async function flushUsageQueue({ deadline = Date.now() + 5000, stop = fal
   if (state.timer) { clearTimeout(state.timer); state.timer = null; }
   try {
     while (Date.now() < deadline) {
-      if (state.accepting.size) await Promise.race([Promise.allSettled([...state.accepting]), new Promise(resolve => setTimeout(resolve, 10))]);
-      try { projectOutboxBatch(db, { force: true }); }
+      let processed = 0;
+      try { processed = projectOutboxBatch(db, { force: true }); }
       catch { state.errors++; }
-      const metrics = usageOutboxMetrics(db);
-      if (!metrics.depth && !metrics.accepting) return { ...metrics, drained: true };
-      await new Promise(resolve => setTimeout(resolve, 5));
+      if (!state.admissions.size && !db.get("SELECT 1 AS pending FROM usageOutbox LIMIT 1")) {
+        const metrics = usageOutboxMetrics(db);
+        if (!metrics.depth) return { ...metrics, drained: true };
+      }
+      await new Promise(resolve => setTimeout(resolve, processed ? 0 : 5));
     }
     return { ...usageOutboxMetrics(db), drained: false };
   } finally {

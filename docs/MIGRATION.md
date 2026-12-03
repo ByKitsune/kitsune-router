@@ -130,6 +130,13 @@ Allow disk space for a full database copy during the upgrade. Automatic rotation
 keeps the three most recent completed generations. Retain your separate full
 data-directory backup for recovery beyond this window.
 
+Schema target 5 adds `idx_uo_fifo` on the acceptance timestamp and
+`idx_uo_failed` on rows with a positive attempt count. Startup installs them
+on the existing usage outbox and recomputes its depth and byte counters from
+stored rows. Queued payloads retain their original tokens, frozen prices,
+retry times and leases. The versioned migration ledger stays at 3. A verified
+pre-upgrade snapshot provides the rollback database for a version 4 install.
+
 The schema and its version stamps commit in one transaction. Startup checks
 the prepared schema again while holding the SQLite write lock. It can accept
 a completed upgrade by a peer running the same release. An unreadable snapshot,

@@ -66,15 +66,15 @@ export async function createBunSqliteAdapter(filePath, { prepareFile } = {}) {
   }
   const releaseShutdown = registerAdapterShutdown(gracefulClose);
 
-  function createTransaction(fn) {
-    return db.transaction(() => {
-      const result = fn();
-      if (result && typeof result.then === "function") {
-        throw new TypeError("Transaction function cannot return a promise");
-      }
-      return result;
-    });
-  }
+  // The modes and nested savepoints are per connection. Bun accepts the
+  // repository callback as an argument to the same prepared wrapper.
+  const executeTransaction = db.transaction(fn => {
+    const result = fn();
+    if (result && typeof result.then === "function") {
+      throw new TypeError("Transaction function cannot return a promise");
+    }
+    return result;
+  });
 
   return {
     driver: "bun:sqlite",
@@ -89,8 +89,8 @@ export async function createBunSqliteAdapter(filePath, { prepareFile } = {}) {
       return prepare(sql, params).all(...params);
     },
     exec(sql) { return db.exec(sql); },
-    transaction(fn) { return createTransaction(fn).immediate(); },
-    readTransaction(fn) { return createTransaction(fn).deferred(); },
+    transaction(fn) { return executeTransaction.immediate(fn); },
+    readTransaction(fn) { return executeTransaction.deferred(fn); },
     checkpoint,
     close() {
       gracefulClose();
