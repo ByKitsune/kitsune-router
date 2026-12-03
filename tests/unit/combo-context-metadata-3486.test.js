@@ -136,6 +136,25 @@ describe("combo entries expose token limits (#3486, #4096)", () => {
     });
   });
 
+  it("publishes the smallest independent input limit only when every selectable member supplies one", async () => {
+    const ids = ["model-a", "model-b", "model-c"];
+    mocks.getProviderConnections.mockResolvedValue([activeConnection("openai", ids)]);
+    mocks.getCustomModels.mockResolvedValue(ids.map((id, index) => ({
+      providerAlias: "openai", id, kind: "llm",
+      caps: { contextWindow: 80_000, maxOutput: 2_000, maxInput: [50_000, 30_000, null][index] },
+    })));
+    mocks.getCombos.mockResolvedValue([
+      { name: "inner", models: ["openai/model-a", "openai/model-b"] },
+      { name: "nested", models: ["inner", "openai/model-a"] },
+      { name: "partial", models: ["inner", "openai/model-c"] },
+    ]);
+    const list = await buildModelsList(["llm"]);
+    expect(list.find(row => row.id === "nested")).toMatchObject({
+      context_length: 80_000, max_input_tokens: 30_000, max_completion_tokens: 2_000,
+    });
+    expect(list.find(row => row.id === "partial")).not.toHaveProperty("max_input_tokens");
+  });
+
   it("does not restore the full private catalog when all configured accounts are disabled", async () => {
     mocks.getProviderConnections.mockResolvedValue([activeConnection("openai", ["gpt-4o-mini"], { isActive: false })]);
     mocks.getCombos.mockResolvedValue([{ name: "disabled-only", models: ["openai/gpt-4o-mini"] }]);

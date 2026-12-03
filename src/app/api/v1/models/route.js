@@ -573,7 +573,11 @@ export async function buildModelsList(kindFilter) {
       if (!modelId || (hasConfiguredConnections && !activeConnectionByProvider.has(providerId) && !AI_PROVIDERS[providerId]?.noAuth)) return null;
       const key = `${providerId}/${modelId}`;
       const listed = catalogModels.get(key);
-      if (listed) return { contextWindow: listed.context_length, maxOutput: listed.max_completion_tokens };
+      if (listed) return {
+        contextWindow: listed.context_length,
+        maxInput: listed.max_input_tokens,
+        maxOutput: listed.max_completion_tokens,
+      };
       return withDeclaredCapabilities(
         getCapabilitiesForModel(providerId, modelId),
         modelMetadata(declaredModels.get(key)),
@@ -584,6 +588,7 @@ export async function buildModelsList(kindFilter) {
   for (const { combo, entry } of llmCombos) {
     const limits = getComboTokenLimits(combo, comboContext);
     if (Number.isFinite(limits.contextWindow)) entry.context_length = limits.contextWindow;
+    if (Number.isFinite(limits.maxInput)) entry.max_input_tokens = limits.maxInput;
     if (Number.isFinite(limits.maxOutput)) entry.max_completion_tokens = limits.maxOutput;
   }
 
