@@ -47,10 +47,6 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: vi.fn(),
 }));
 
-vi.mock("../../open-sse/translator/formats/claude.js", () => ({
-  normalizeClaudePassthrough: vi.fn(),
-}));
-
 vi.mock("../../open-sse/utils/toolDeduper.js", () => ({
   dedupeTools: vi.fn((tools) => ({ tools, stripped: [] })),
 }));
@@ -134,7 +130,7 @@ describe("forceStream provider config", () => {
     executeMock.mockRejectedValue(new Error("boom"));
   });
 
-  it("only openai/codex/commandcode force streaming", async () => {
+  it("enables forced upstream streaming for OpenAI, Codex and CommandCode", async () => {
     const { PROVIDERS } = await import("../../open-sse/config/providers.js");
     for (const id of FORCED) {
       expect(PROVIDERS[id]?.forceStream, `${id} forced`).toBe(true);
