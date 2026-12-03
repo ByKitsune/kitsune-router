@@ -1,15 +1,13 @@
 # Inicio rápido
 
-**1.0.8 publicado en npm, GitHub Release y el GHCR canónico.** El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) reúne las lecturas de verificación y los límites de cada canal. El acceso anónimo a GHCR se comprueba por separado: el grant anónimo observado devolvió HTTP 401, lo que por sí solo no determina la visibilidad del paquete.
+**Kitsune Router 1.1.0**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
-**Antecedente de 1.0.7:** npm, GHCR y GitHub Release se publicaron desde `b7f77d07`; su instalador podía eliminar dependencias entre las operaciones secuenciales `--no-save` de SQLite y bandeja. El código 1.0.8 corrige la retención de esos pins. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva el problema observado y el estado de cada distribución.
-
-**Your models. Your routes.** No requiere cuenta ByKitsune ni orden fijo. El objetivo actual es **1.0.8**, con **Node.js >=22.19.0** para el launcher. Usa el comando siguiente solo tras confirmar npm 1.0.8 en el [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md). Mientras tanto, usa [fuentes](/es/getting-started/installation/); la disponibilidad del [contenedor](/es/deployment/cloud/) se verifica por separado.
+**Your models. Your routes.** El launcher de npm requiere Node.js 22.19.0 o posterior. Para ejecutar desde el código fuente, usa Bun.
 
 **Registro histórico de 1.0.2; no determina el estado de 1.0.6:** **Contenedor 1.0.2 publicado en privado, pull anónimo pendiente, npm bloqueado.** Runtime sigue `65c8b97d`. Usa [fuentes](/es/getting-started/installation/) o [acceso privado autorizado al contenedor](/es/deployment/cloud/). Las instrucciones de 1.0.2 condicionaban el launcher a publicación/readback de **npm**, con Node.js >=22.19.0; la publicación del contenedor no publicaba el launcher npm.
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.0
 ```
 
 ## Configura el gateway

@@ -1,5 +1,11 @@
 # Registro de cambios
 
+## Kitsune Router 1.1.0
+
+Bun ejecuta el servidor desde el código fuente y proporciona SQLite nativo. Los relés transmiten las cargas y respuestas en streaming y respetan los límites del proveedor. OpenCode V1 y V2 pueden usar Kitsune como gateway. La aplicación y la documentación usan Next.js 16.5.
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
 ## Código fuente sin publicar — 2026-11-17
 
 La aplicación conserva la versión **1.0.8**. Estos cambios no sustituyen los

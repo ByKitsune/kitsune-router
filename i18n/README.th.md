@@ -14,6 +14,10 @@ ByKitsune แสดงอย่างโดดเด่นในฐานะผ�
 
 ## สถานะและการติดตั้ง
 
+**Kitsune Router 1.1.0**. ก่อนติดตั้ง ให้ตรวจสอบแท็กรุ่น เวอร์ชันแพ็กเกจ npm และแท็กอิมเมจคอนเทนเนอร์ [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
+### ประวัติรุ่นเดือนพฤศจิกายน 2026
+
 **เวอร์ชัน 1.0.8 เผยแพร่บน npm, GitHub Release และ GHCR อย่างเป็นทางการแล้ว** [บันทึกการเผยแพร่](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) ระบุผลตรวจสอบความสมบูรณ์ provenance และการติดตั้ง/รันแพ็กเกจสาธารณะที่ผ่านแล้ว การเผยแพร่และ runtime ของ GHCR ตรวจสอบแบบมีการยืนยันตัวตน ส่วน grant สำหรับ pull แบบไม่ระบุตัวตนตอบ HTTP 401 ซึ่งไม่ยืนยันการตั้งค่าการมองเห็นแพ็กเกจ
 
 แพตช์นี้เก็บ dependency ของ SQLite/tray ใน runtime ไว้ สำหรับ npm 11.17 ให้ตรวจสอบ lifecycle ของ CLI รุ่นที่แน่นอนตาม[คู่มือติดตั้ง](../docs/INSTALLATION.md#npm-1117-script-review) การอนุมัติครั้งเดียวใช้เฉพาะการติดตั้งรุ่นนั้นแบบ global
@@ -26,26 +30,28 @@ ByKitsune แสดงอย่างโดดเด่นในฐานะผ�
 
 ไม่ย้าย tag: `v1.0.1` ที่ `74583402` ผ่าน SSH/CI แต่ gate GHCR ล้มเหลวก่อน login/push จึงไม่มีอิมเมจหลัก คำสั่ง npm publish ล้มเหลวโดยยังไม่ทราบสาเหตุ อ่าน registry สาธารณะได้ HTTP 404 เมื่อ 2026-10-27 และไม่ได้สร้าง GitHub Release ส่วน `v1.0.0` ที่ `390a6567` ไม่มี npm/GHCR หลัง test ย้ายข้อมูลล้มเหลว [บันทึก 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [ร่าง 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md) นาฬิกาทดสอบและ diagnostic npm ไม่เปลี่ยนลำดับหรือการปฏิเสธ ownership ใน production ผลเก่าไม่ยืนยัน 1.0.2 และคงที่มา 0.x
 
+### การติดตั้ง
+
 ต้องใช้ **Node.js >=22.19.0** คำสั่งนี้ใช้หลังเผยแพร่แล้วเท่านั้น:
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
-# หรือ: npx @bykitsune/router@1.0.8
+# หรือ: npx @bykitsune/router@1.1.0
 ```
 
 รันจากคลังทางการที่ยืนยันแล้วหรือ checkout ที่มีอยู่ ที่รากคลัง ไม่มีโฟลเดอร์ย่อย `app/`:
 
-สำหรับการติดตั้ง **ใหม่** เท่านั้น ให้สร้าง secret ครั้งเดียวใน `kitsune-router.source.env` ส่วนตัว (POSIX shell/Node.js) `next dev` ไม่เรียกตัวสร้าง secret ของ launcher; หากไม่มี `JWT_SECRET` แบบสุ่มอย่างน้อย 32 ตัวอักษรจะล็อกอินไม่ได้ การย้ายข้อมูลต้องคงค่าเดิมของ `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` และ `DATA_DIR` แบบ absolute ตรวจไฟล์และเปลี่ยนค่าตัวอย่างเฉพาะติดตั้งใหม่ อย่าเผยแพร่หรือ commit `kitsune-router.source.env`
+สำหรับการติดตั้ง **ใหม่** เท่านั้น ให้สร้าง secret ครั้งเดียวใน `kitsune-router.source.env` ส่วนตัว (POSIX shell/Bun) `next dev` ไม่เรียกตัวสร้าง secret ของ launcher; หากไม่มี `JWT_SECRET` แบบสุ่มอย่างน้อย 32 ตัวอักษรจะล็อกอินไม่ได้ การย้ายข้อมูลต้องคงค่าเดิมของ `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` และ `DATA_DIR` แบบ absolute ตรวจไฟล์และเปลี่ยนค่าตัวอย่างเฉพาะติดตั้งใหม่ อย่าเผยแพร่หรือ commit `kitsune-router.source.env`
 
-ใช้ Bun สำหรับการพัฒนาและการใช้งานจริงจากซอร์ส ตัวอย่างด้านล่างเป็นขั้นตอนสำหรับความเข้ากันได้กับ Node.js [การติดตั้งจากซอร์สด้วย Bun](../docs/INSTALLATION.md#source-checkout)
+ใช้ Bun สำหรับการพัฒนาและการใช้งานจริงจากซอร์ส [การติดตั้งจากซอร์สด้วย Bun](../docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
 # Keep runtime secrets outside the checkout and standalone build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
-node --input-type=module - "$kitsune_env" "$PWD/.data" <<'NODE'
+bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const values = {
@@ -61,18 +67,11 @@ try {
 } catch (error) {
   if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
 }
-NODE
+BUN
 chmod 600 "$kitsune_env"
-npm ci
-node scripts/check-installed-dependencies.mjs
-# Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
-node --env-file="$kitsune_env" -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun install --frozen-lockfile
+bun run check:deps
+bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
 ตั้ง `INITIAL_PASSWORD` ที่ปลอดภัยก่อนเปิดให้เข้าถึง เปิด `http://localhost:20128/dashboard` เชื่อมต่อผู้ให้บริการที่มีสิทธิ์ และสร้าง/คัดลอก key ของเกตเวย์ Base URL คือ `http://localhost:20128/v1` เลือกโมเดลจากรายการจริง `/api/health` ไม่ได้ยืนยันสิทธิ์ upstream

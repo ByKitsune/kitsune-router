@@ -1,10 +1,8 @@
 # Triển khai localhost
 
-**1.0.8 đã xuất bản trên npm, GitHub Release và GHCR chính thức.** [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả đọc xác minh và giới hạn của từng kênh. Truy cập GHCR ẩn danh được kiểm tra riêng: yêu cầu cấp quyền ẩn danh quan sát được trả HTTP 401; chỉ kết quả này không xác định tính công khai của gói.
+**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
-**Lịch sử 1.0.7:** npm, GHCR và GitHub Release đã xuất bản từ `b7f77d07`; các lần cài SQLite và khay hệ thống tuần tự bằng `--no-save` có thể xóa phụ thuộc của nhau. Mã nguồn 1.0.8 sửa việc giữ các pin này. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) giữ lại vấn đề đã quan sát và trạng thái của từng bản phân phối.
-
-Dashboard/API dùng chung cổng **20128**, không phải 3000. Mục tiêu hiện tại là **1.0.8**. Chỉ dùng launcher sau khi [bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) xác nhận npm 1.0.8, hoặc [cài từ mã nguồn](/vi/getting-started/installation/) với Node.js >=22.19.0. Quyền dùng [container](/vi/deployment/cloud/) phụ thuộc vào kết quả xuất bản và khả năng truy cập đã được xác minh riêng.
+Dashboard và API dùng chung cổng **20128**. Launcher npm cần Node.js 22.19.0 trở lên. Dùng Bun khi chạy từ mã nguồn.
 
 **Ghi chép lịch sử của 1.0.2; không xác định trạng thái của 1.0.6:** Dashboard/API cùng cổng **20128**, không 3000. Runtime 1.0.2 giữ `65c8b97d`; container đã **xuất bản private**, truy cập ẩn danh chờ xác nhận, npm bị chặn. Dùng [mã nguồn](/vi/getting-started/installation/) với Node.js >=22.19.0 hoặc [container private được phép](/vi/deployment/cloud/). Lệnh launcher của 1.0.2 yêu cầu xuất bản/readback npm thành công.
 

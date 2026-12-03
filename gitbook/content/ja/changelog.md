@@ -1,5 +1,11 @@
 # 変更履歴
 
+## Kitsune Router 1.1.0
+
+ソースからの起動には Bun を使い、データを Bun 内蔵の SQLite に保存します。マネージドリレーはアップロードと応答をストリーミングし、プロバイダーの利用制限を尊重します。OpenCode V1 と V2 から Kitsune をゲートウェイに指定できます。アプリとドキュメントには Next.js 16.5 を使用します。
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
 ## 未リリースのソース — 2026-11-17
 
 アプリのバージョンは **1.0.8** のままです。以下のソース変更で、公開済みの

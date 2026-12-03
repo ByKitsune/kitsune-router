@@ -1,5 +1,11 @@
 # 更新日志
 
+## Kitsune Router 1.1.0
+
+从源码运行时使用 Bun 及其内置 SQLite。托管中继以流式方式转发上传和响应，并保留提供商的限流信息。OpenCode V1 和 V2 均可选择 Kitsune 作为网关。应用和文档使用 Next.js 16.5。
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
 ## 未发布源码 — 2026-11-17
 
 应用版本仍为 **1.0.8**。以下源码改动不替换已发布归档、标签或下方历史验证记录。

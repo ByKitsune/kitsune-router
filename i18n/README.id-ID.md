@@ -14,6 +14,10 @@ Integrasi ini tersedia pada source checkout saat ini.
 
 ## Status rilis dan instalasi
 
+**Kitsune Router 1.1.0**. Sebelum memasang, periksa tag rilis, versi paket npm, dan tag image container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
+### Riwayat rilis November 2026
+
 **Versi 1.0.8 telah dipublikasikan melalui npm, GitHub Release, dan GHCR resmi.** [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) memuat verifikasi integritas, provenance, serta instalasi dan runtime paket publik. Publikasi/runtime GHCR diverifikasi dengan autentikasi; grant pull anonim mengembalikan HTTP 401 tanpa membuktikan pengaturan visibilitas paket.
 
 Patch ini mempertahankan dependensi runtime SQLite/tray. Untuk npm 11.17, tinjau lifecycle CLI yang tepat mengikuti [panduan instalasi](../docs/INSTALLATION.md#npm-1117-script-review); persetujuan sekali pakai hanya berlaku pada instalasi global versi tersebut.
@@ -26,26 +30,28 @@ Patch ini mempertahankan dependensi runtime SQLite/tray. Untuk npm 11.17, tinjau
 
 Tag tidak dipindahkan: `v1.0.1` di `74583402` lulus SSH/CI, tetapi gate GHCR gagal sebelum login/push, tanpa image kanonis. Perintah npm publish gagal, penyebab belum diketahui; readback publik HTTP 404 pada 2026-10-27, tanpa GitHub Release. `v1.0.0` di `390a6567` tidak menerbitkan npm/GHCR setelah tes migrasi gagal. [Percobaan 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Kandidat 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). Jam tes dan diagnostik npm tidak mengubah urutan atau penolakan ownership produksi. Jumlah tes lama bukan bukti 1.0.2; asal 0.x dipertahankan.
 
+### Instalasi
+
 Memerlukan **Node.js >=22.19.0**. Hanya setelah dipublikasikan:
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
-# Atau: npx @bykitsune/router@1.0.8
+# Atau: npx @bykitsune/router@1.1.0
 ```
 
 Dari repositori kanonis yang dikonfirmasi atau checkout yang ada, jalankan di root tanpa subdirektori `app/`:
 
-Hanya untuk instalasi **baru**, buat secret sekali dalam `kitsune-router.source.env` privat di luar checkout (shell POSIX/Node.js). `next dev` tidak menjalankan generator launcher; tanpa `JWT_SECRET` acak minimal 32 karakter, login gagal. Saat migrasi pertahankan `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` efektif dan `DATA_DIR` absolut. Tinjau file dan ganti nilai contoh hanya untuk instalasi baru; jangan publikasikan atau commit `kitsune-router.source.env`.
+Hanya untuk instalasi **baru**, buat secret sekali dalam `kitsune-router.source.env` privat di luar checkout (shell POSIX/Bun). `next dev` tidak menjalankan generator launcher; tanpa `JWT_SECRET` acak minimal 32 karakter, login gagal. Saat migrasi pertahankan `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` efektif dan `DATA_DIR` absolut. Tinjau file dan ganti nilai contoh hanya untuk instalasi baru; jangan publikasikan atau commit `kitsune-router.source.env`.
 
-Gunakan Bun untuk pengembangan dan produksi dari source. Contoh berikut memakai jalur kompatibilitas Node.js. [Instalasi source dengan Bun](../docs/INSTALLATION.md#source-checkout)
+Gunakan Bun untuk pengembangan dan produksi dari source. [Instalasi source dengan Bun](../docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
 # Keep runtime secrets outside the checkout and standalone build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
-node --input-type=module - "$kitsune_env" "$PWD/.data" <<'NODE'
+bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const values = {
@@ -61,18 +67,11 @@ try {
 } catch (error) {
   if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
 }
-NODE
+BUN
 chmod 600 "$kitsune_env"
-npm ci
-node scripts/check-installed-dependencies.mjs
-# Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
-node --env-file="$kitsune_env" -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun install --frozen-lockfile
+bun run check:deps
+bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
 Atur `INITIAL_PASSWORD` yang kuat sebelum membuka akses. Buka `http://localhost:20128/dashboard`, hubungkan penyedia yang diizinkan, lalu buat/salin key gateway. Base URL klien: `http://localhost:20128/v1`. Pilih model yang benar-benar terdaftar; `/api/health` bukan bukti akses upstream.

@@ -14,6 +14,10 @@ Cette intégration concerne le code source actuel.
 
 ## Publication et installation
 
+**Kitsune Router 1.1.0**. Avant l’installation, vérifiez le tag de publication, la version du paquet npm et le tag de l’image. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
+### Historique de novembre 2026
+
 **La version 1.0.8 est publiée sur npm, GitHub Release et le GHCR canonique.** Le [relevé de publication](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) consigne l’intégrité, la provenance et les tests réussis d’installation/runtime du paquet public. La publication et le runtime GHCR sont vérifiés avec authentification ; le grant de pull anonyme a répondu HTTP 401 sans établir le paramètre de visibilité.
 
 Ce correctif conserve les dépendances runtime SQLite/tray. Avec npm 11.17, examinez le lifecycle exact du CLI selon le [guide d’installation](../docs/INSTALLATION.md#npm-1117-script-review) ; l’autorisation ponctuelle concerne uniquement l’installation globale de cette version.
@@ -26,26 +30,28 @@ Ce correctif conserve les dépendances runtime SQLite/tray. Avec npm 11.17, exam
 
 Les tags restent immuables : `v1.0.1` à `74583402` a passé SSH/CI, mais le contrôle GHCR a échoué avant login/push, sans image canonique. La commande npm publish a échoué, cause encore inconnue ; lecture publique HTTP 404 le 2026-10-27, aucune GitHub Release créée. `v1.0.0` à `390a6567` n’a publié ni npm ni GHCR après l’échec du test de migration. [Tentative 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Candidate 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). L’horloge de test et les diagnostics npm ne changent ni le tri ni le refus de propriété en production. Les anciens résultats ne vérifient pas 1.0.2 ; provenance 0.x intacte.
 
+### Installation
+
 Prérequis : **Node.js >=22.19.0**. Après publication uniquement :
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
-# Ou : npx @bykitsune/router@1.0.8
+# Ou : npx @bykitsune/router@1.1.0
 ```
 
 Depuis le dépôt canonique confirmé ou votre copie existante, à la racine sans sous-dossier `app/` :
 
-Pour une installation **neuve** seulement, générez une fois le secret dans un `kitsune-router.source.env` privé (shell POSIX/Node.js). `next dev` n’exécute pas le générateur du launcher ; sans `JWT_SECRET` aléatoire d’au moins 32 caractères, la connexion échoue. En migration, conservez les valeurs effectives `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` et le `DATA_DIR` absolu. Vérifiez le fichier et remplacez les exemples uniquement sur une installation neuve ; ne le publiez/committez jamais.
+Pour une installation **neuve** seulement, générez une fois le secret dans un `kitsune-router.source.env` privé (shell POSIX/Bun). `next dev` n’exécute pas le générateur du launcher ; sans `JWT_SECRET` aléatoire d’au moins 32 caractères, la connexion échoue. En migration, conservez les valeurs effectives `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` et le `DATA_DIR` absolu. Vérifiez le fichier et remplacez les exemples uniquement sur une installation neuve ; ne le publiez/committez jamais.
 
-Utilisez Bun pour le développement et la production depuis les sources. L’exemple ci-dessous utilise le mode de compatibilité Node.js. [Installation avec Bun](../docs/INSTALLATION.md#source-checkout)
+Utilisez Bun pour le développement et la production depuis les sources. [Installation avec Bun](../docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
 # Keep runtime secrets outside the checkout and standalone build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
-node --input-type=module - "$kitsune_env" "$PWD/.data" <<'NODE'
+bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const values = {
@@ -61,18 +67,11 @@ try {
 } catch (error) {
   if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
 }
-NODE
+BUN
 chmod 600 "$kitsune_env"
-npm ci
-node scripts/check-installed-dependencies.mjs
-# Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
-node --env-file="$kitsune_env" -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun install --frozen-lockfile
+bun run check:deps
+bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
 Définissez un `INITIAL_PASSWORD` fort avant toute exposition. Ouvrez `http://localhost:20128/dashboard`, connectez un fournisseur autorisé et créez/copiez une clé de passerelle. Base client : `http://localhost:20128/v1`. Choisissez un modèle réellement disponible ; `/api/health` ne prouve pas l’accès au fournisseur.

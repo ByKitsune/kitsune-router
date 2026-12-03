@@ -1,20 +1,15 @@
 # Quick Start
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
-**Your models. Your routes.** No ByKitsune account or required provider ordering. The stable target is **1.0.8**; confirm the npm result in the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) before using the launcher below. Container availability has its own publication/access gate. Use [source installation](/en/getting-started/installation/) or the verified [container instructions](/en/deployment/cloud/). The launcher requires **Node.js >=22.19.0**.
+**Your models. Your routes.** The npm launcher requires Node.js 22.19.0 or later. Use Bun for the source checkout.
 
-**Historical 1.0.2 readback:** Runtime `65c8b97d` had a privately published container, pending anonymous access and blocked npm publication. These observations do not determine 1.0.8 availability; container publication does not publish the npm launcher.
+**Historical 1.0.2 readback:** Runtime `65c8b97d` had a privately published container, pending anonymous access and blocked npm publication. These observations do not determine 1.1.0 availability; container publication does not publish the npm launcher.
 
 ## 1. Start the gateway
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.0
 ```
 
 Set a strong `INITIAL_PASSWORD` in your private environment before exposing access. Open `http://localhost:20128/dashboard`.

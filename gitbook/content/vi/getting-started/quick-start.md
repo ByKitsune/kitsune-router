@@ -1,15 +1,13 @@
 # Bắt đầu nhanh
 
-**1.0.8 đã xuất bản trên npm, GitHub Release và GHCR chính thức.** [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả đọc xác minh và giới hạn của từng kênh. Truy cập GHCR ẩn danh được kiểm tra riêng: yêu cầu cấp quyền ẩn danh quan sát được trả HTTP 401; chỉ kết quả này không xác định tính công khai của gói.
+**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
-**Lịch sử 1.0.7:** npm, GHCR và GitHub Release đã xuất bản từ `b7f77d07`; các lần cài SQLite và khay hệ thống tuần tự bằng `--no-save` có thể xóa phụ thuộc của nhau. Mã nguồn 1.0.8 sửa việc giữ các pin này. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) giữ lại vấn đề đã quan sát và trạng thái của từng bản phân phối.
-
-**Your models. Your routes.** Không bắt buộc tài khoản ByKitsune hay thứ tự provider. Mục tiêu hiện tại là **1.0.8**; launcher cần **Node.js >=22.19.0**. Chỉ dùng lệnh bên dưới sau khi [bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) xác nhận npm 1.0.8 đã xuất bản và đọc lại được. Trong lúc chờ, dùng [mã nguồn](/vi/getting-started/installation/); khả năng dùng [container](/vi/deployment/cloud/) được xác minh riêng.
+**Your models. Your routes.** Launcher npm cần Node.js 22.19.0 trở lên. Dùng Bun khi chạy từ mã nguồn.
 
 **Ghi chép lịch sử của 1.0.2; không xác định trạng thái của 1.0.6:** **Container 1.0.2 đã xuất bản private, pull ẩn danh còn chờ, npm bị chặn.** Runtime giữ `65c8b97d`. Dùng [mã nguồn](/vi/getting-started/installation/) hoặc [truy cập container private được phép](/vi/deployment/cloud/). Các lệnh của 1.0.2 yêu cầu xuất bản/readback **npm** thành công, với Node.js >=22.19.0; xuất bản container không đồng nghĩa với xuất bản launcher npm.
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.0
 ```
 
 ## Thiết lập

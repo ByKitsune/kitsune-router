@@ -4,12 +4,10 @@
 
 ## 启动与迁移
 
-**1.0.8 已发布到 npm、GitHub Release 和规范 GHCR。** 此版本修复了 SQLite/tray 依赖保留问题；产物标识、验证结果和获取方式以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。GHCR 匿名 pull-grant 观测到 HTTP 401，须与认证读取分开判断；仅凭该响应不能断言 visibility 为 private，也不能推断发布工作流缺少写入权限。
+**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
-**1.0.7 发布历史与已知问题：** 从不可变源码 `b7f77d07` 发布到 npm、GHCR 和 GitHub Release 的 1.0.7，已确认存在顺序执行 `--no-save` 安装时 SQLite/tray 相互裁剪的问题。修复内容及各渠道的实际结果以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准；旧标签和历史产物保持不变。
-
-- 包找不到：`@bykitsune/router@1.0.8` 的 npm 发布与 registry 读回已确认。请对照[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)核对精确版本、所用 registry 及网络／代理设置；不要将旧版 E403 当作当前原因，也不要在聊天或日志中分享 token。
-- GHCR 拉取拒绝/找不到：`1.0.8` 已发布。请在[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)及 [Docker 指南](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)核对标签、摘要与所需权限。匿名 pull-grant 的 HTTP 401 不证明 visibility 设置，须与已完成的认证发布验证分别看待。
+- 运行 `npm view @bykitsune/router@1.1.0 dist.integrity`，查询所用 registry 中该包的完整性信息。
+- 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0`，使用当前 registry 访问权限查询镜像摘要和平台。
 - 旧 Node：需 >=22.19.0，迁移须支持 Node/Bun 原生 SQLite 快照，不做不安全原始复制。
 - 端口占用：仪表盘/API 共用 20128，识别拥有者并正常停止，不广泛 `pkill`/`kill -9`。
 - 状态空白：先查绝对路径和 `/app/data` 挂载；显式 `DATA_DIR` 阻止搬迁。
@@ -18,8 +16,7 @@
 
 ### 1.0.2 故障历史（不代表当前版本状态）
 
-- 包找不到：`@bykitsune/router@1.0.8` 的 npm 发布与 registry 读回已确认。请对照[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)核对精确版本、所用 registry 及网络／代理设置；不要将旧版 E403 当作当前原因，也不要在聊天或日志中分享 token。
-- GHCR 拉取拒绝/找不到：`1.0.8` 已发布。请在[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)及 [Docker 指南](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md)核对标签、摘要与所需权限。匿名 pull-grant 的 HTTP 401 不证明 visibility 设置，须与已完成的认证发布验证分别看待。
+1.0.2 的历史发布结果见[更新日志](/zh-CN/changelog/)。
 
 ## 客户端
 

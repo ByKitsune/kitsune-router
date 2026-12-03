@@ -14,6 +14,10 @@ ByKitsune выделен как основной официальный пров
 
 ## Статус и установка
 
+**Kitsune Router 1.1.0**. Перед установкой проверьте тег релиза, версию пакета npm и тег образа контейнера. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+
+### История выпусков за ноябрь 2026 года
+
 **Версия 1.0.8 опубликована в npm, GitHub Release и каноническом GHCR.** [Запись публикации](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) содержит проверку целостности, происхождения и успешной установки/работы публичного пакета. Публикация и runtime GHCR проверены с авторизацией; анонимный pull grant вернул HTTP 401, что не устанавливает настройку видимости пакета.
 
 Этот патч сохраняет runtime-зависимости SQLite/tray. Для npm 11.17 проверьте точный lifecycle CLI по [руководству установки](../docs/INSTALLATION.md#npm-1117-script-review); разовое разрешение относится только к глобальной установке этой версии.
@@ -26,26 +30,28 @@ ByKitsune выделен как основной официальный пров
 
 Теги неизменяемы: `v1.0.1` на `74583402` прошёл SSH/CI, но проверка GHCR упала до login/push, канонический образ не опубликован. npm publish завершился ошибкой с пока неизвестной причиной; публичное чтение дало HTTP 404 2026-10-27, GitHub Release не создан. `v1.0.0` на `390a6567` не публиковал npm/GHCR после сбоя теста миграции. [Попытка 1.0.1](../releases/RELEASE_NOTES_v1.0.1.md) · [Кандидат 1.0.2](../releases/RELEASE_NOTES_v1.0.2.md). Тестовые часы и диагностика npm не меняют производственную сортировку и fail-closed проверку владения. Старые результаты не проверяют 1.0.2; история 0.x сохранена.
 
+### Установка
+
 Требуется **Node.js >=22.19.0**. Только после публикации:
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
-# Или: npx @bykitsune/router@1.0.8
+# Или: npx @bykitsune/router@1.1.0
 ```
 
 Из подтверждённого основного репозитория или имеющегося checkout, в корне без подкаталога `app/`:
 
-Только для **новой** установки один раз создайте секрет в закрытом `kitsune-router.source.env` (POSIX shell/Node.js). `next dev` не запускает генератор launcher; без случайного `JWT_SECRET` не короче 32 символов вход не работает. При миграции сохраните действующие `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` и абсолютный `DATA_DIR`. Проверьте файл; заменяйте примерные значения только в новой установке, не публикуйте и не коммитьте `kitsune-router.source.env`.
+Только для **новой** установки один раз создайте секрет в закрытом `kitsune-router.source.env` (POSIX shell/Bun). `next dev` не запускает генератор launcher; без случайного `JWT_SECRET` не короче 32 символов вход не работает. При миграции сохраните действующие `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` и абсолютный `DATA_DIR`. Проверьте файл; заменяйте примерные значения только в новой установке, не публикуйте и не коммитьте `kitsune-router.source.env`.
 
-Используйте Bun для разработки и запуска из исходного кода в production. Пример ниже использует режим совместимости с Node.js. [Установка из исходного кода с Bun](../docs/INSTALLATION.md#source-checkout)
+Используйте Bun для разработки и запуска из исходного кода в production. [Установка из исходного кода с Bun](../docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
 # Keep runtime secrets outside the checkout and standalone build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
-node --input-type=module - "$kitsune_env" "$PWD/.data" <<'NODE'
+bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const values = {
@@ -61,18 +67,11 @@ try {
 } catch (error) {
   if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
 }
-NODE
+BUN
 chmod 600 "$kitsune_env"
-npm ci
-node scripts/check-installed-dependencies.mjs
-# Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
-node --env-file="$kitsune_env" -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun install --frozen-lockfile
+bun run check:deps
+bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
 До открытия доступа задайте надёжный `INITIAL_PASSWORD`. Откройте `http://localhost:20128/dashboard`, подключите разрешённого провайдера и создайте/скопируйте ключ шлюза. Базовый URL клиента: `http://localhost:20128/v1`. Выбирайте модель из реального списка; `/api/health` не подтверждает доступ к upstream.

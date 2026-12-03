@@ -1,19 +1,14 @@
 # Frequently Asked Questions
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
 
 ## What is Kitsune Router?
 
 A provider-neutral, local-first AI gateway and dashboard, maintained/sponsored by [ByKitsune](https://bykitsune.com). **Your models. Your routes.** It continues ZenRouter/9Router; requests go to your configured upstreams, not automatically to ByKitsune.
 
-## How do I check 1.0.8 availability?
+## How do I check 1.1.0 availability?
 
-The [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records the actual GitHub Release, npm and GHCR outcomes separately. Use a channel only after its publication and readback are confirmed. Source verification does not prove registry availability, anonymous container access or live provider entitlement.
+Run `npm view @bykitsune/router@1.1.0 dist.integrity` to check the package in your configured registry. Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0` to check the image digest and platform using your registry access.
 
 ## What was recorded for 1.0.2 (historical)?
 
