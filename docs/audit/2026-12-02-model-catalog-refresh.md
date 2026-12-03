@@ -12,7 +12,7 @@ eligible for a time-bounded estimate under the existing policy. The November
 usage rows keep their original measured tokens and frozen quote provenance.
 Prices for subscriptions, different reseller products, eligibility gates,
 and modality-specific usage require their own published terms.
-[Pricing observation](../../open-sse/providers/metadata/modelsDevPricingCurrent.js) · [Historical observation](../../open-sse/providers/metadata/modelsDevPricing20261117.js)
+[Pricing observation](../../open-sse/providers/metadata/modelsDevPricing20261202.js) · [Historical observation](../../open-sse/providers/metadata/modelsDevPricing20261117.js)
 
 The capability comparison evaluates the active registry, including rows with
 no exact matching product or model, and keeps standalone output and input

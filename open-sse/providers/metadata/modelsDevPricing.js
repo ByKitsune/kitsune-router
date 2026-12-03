@@ -7,6 +7,7 @@ import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.
 import { parsePricingTimestamp } from "../../config/timeOfUsePricing.js";
 import { MODELS_DEV_REGISTRY_PRICING_REFERENCES } from "./modelsDevPricingRegistry.js";
 import currentObservation from "./modelsDevPricingCurrent.js";
+import december2Observation from "./modelsDevPricing20261202.js";
 import november17Observation from "./modelsDevPricing20261117.js";
 import october30Observation from "./modelsDevPricing20261030.js";
 import october29Observation from "./modelsDevPricing20261029.js";
@@ -202,7 +203,8 @@ const legacyObservation = freezePricingObservation({
 // instants; refreshing the current seed must not replace an in-flight quote.
 export const BUNDLED_MODELS_DEV_PRICING_OBSERVATIONS = Object.freeze([
   legacyObservation, validatePricingObservation(october29Observation), validatePricingObservation(october30Observation),
-  validatePricingObservation(november17Observation), validatePricingObservation(currentObservation),
+  validatePricingObservation(november17Observation), validatePricingObservation(december2Observation),
+  validatePricingObservation(currentObservation),
 ]);
 // Next bundles pricing into instrumentation and API chunks independently. Use
 // one process-wide reader, and read it on every lookup so clearing it also

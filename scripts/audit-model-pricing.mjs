@@ -8,6 +8,7 @@ import { getPricingForModel } from "../open-sse/providers/pricing.js";
 import { getReviewedModelMetadata } from "../open-sse/providers/metadata/reviewed.js";
 import { getModelsDevPricingStatus } from "../open-sse/providers/metadata/modelsDevPricing.js";
 import current from "../open-sse/providers/metadata/modelsDevPricingCurrent.js";
+import { modelKind } from "../open-sse/providers/models/schema.js";
 import { parsePricingTimestamp, getTimeOfUsePricing } from "../open-sse/config/timeOfUsePricing.js";
 import { getDeclaredUpstreamModelId } from "../open-sse/providers/identity.js";
 
@@ -27,6 +28,7 @@ if (!parsePricingTimestamp(timestamp)) throw new Error("Pass an explicit valid t
 const fields = ["input", "output", "cached", "reasoning", "cache_creation", "cache_creation_1h", "cache_write_30m", "cache_write_12h"];
 const rows = [];
 for (const provider of registry) for (const model of provider.models || []) {
+  const serviceKind = modelKind(model, provider);
   const price = getPricingForModel(provider.id, model.id, { timestamp });
   const reviewed = getReviewedModelMetadata(provider.id, model.id);
   const scheduled = getTimeOfUsePricing(provider.id, getDeclaredUpstreamModelId(provider.id, model.id), timestamp);
@@ -39,7 +41,7 @@ for (const provider of registry) for (const model of provider.models || []) {
     : knownFields.length ? "provider-or-reviewed-reference"
       : /subscription|credits|plan|point/.test(kind || "") ? "subscription-or-credit-product"
         : /enterprise|quote|vault/.test(kind || "") ? "quote-required"
-          : reviewed && !["llm", "imageToText"].includes(model.kind || "llm") ? "non-chat-billing-unit"
+          : reviewed && !["llm", "imageToText"].includes(serviceKind) ? "non-chat-billing-unit"
             : reviewed ? "reviewed-unknown-or-conditional" : catalogStatus.status === "expired" ? "catalog-observation-expired"
               : catalogStatus.reference ? "catalog-reference-not-token-eligible" : "no-exact-product-reference";
   const sourceModel = catalogStatus.reference && catalog[catalogStatus.reference.product]?.models?.[catalogStatus.reference.model];
@@ -55,7 +57,7 @@ for (const provider of registry) for (const model of provider.models || []) {
       differences.push({ field, reference: sourceModel.cost[key], effective: price[field], status });
     }
   }
-  rows.push({ provider: provider.id, model: model.id, kind: model.kind || "llm", status, reason,
+  rows.push({ provider: provider.id, model: model.id, kind: serviceKind, status, reason,
     billingKind: kind, billingUnit: reviewed?.billing?.unit || null,
     billingReviewedAt: reviewed?.billing?.reviewedAt || null,
     reviewedSources: reviewed?.sources || [],

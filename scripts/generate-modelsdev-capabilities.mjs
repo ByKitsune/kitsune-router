@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import REGISTRY from "../open-sse/providers/registry/index.js";
 import { getModelsDevProviderId } from "../open-sse/providers/catalogProviders.js";
-import { inferModelKind } from "../open-sse/providers/models/schema.js";
+import { modelKind } from "../open-sse/providers/models/schema.js";
 
 const [snapshotPath, sourcePath, mode] = process.argv.slice(2);
 if (!snapshotPath || !sourcePath || (mode && mode !== "--check")) {
@@ -29,7 +29,7 @@ const seen = new Map();
 for (const provider of REGISTRY) {
   const product = getModelsDevProviderId(provider.id);
   for (const model of provider.models || []) {
-    if (!["llm", "imageToText"].includes(inferModelKind(model) || "llm")) continue;
+    if (!["llm", "imageToText"].includes(modelKind(model, provider))) continue;
     const sourceModel = model.upstreamModelId || model.id;
     const reference = product && catalog[product]?.models?.[sourceModel];
     if (!reference) continue;

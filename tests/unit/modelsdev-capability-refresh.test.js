@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
+import { getModelsDevProviderId } from "../../open-sse/providers/catalogProviders.js";
+import { modelKind } from "../../open-sse/providers/models/schema.js";
 import { getPublicModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import {
   applyExactCatalogCapabilities,
@@ -58,6 +60,22 @@ describe("pinned exact-product capability refresh", () => {
     expect(getModelsDevCapabilityReference("perplexity-agent", "google/gemini-3.8-flash-unverified")).toBeNull();
   });
 
+  it("keeps models.dev tied to the serving product, including region and API path", () => {
+    expect(getModelsDevProviderId("bpm")).toBeNull();
+    expect(getModelsDevCapabilityReference("byteplus", "seed-2-0-pro-260328")).toBeNull();
+    expect(getModelsDevProviderId("hf")).toBeNull();
+    expect(getModelsDevProviderId("ark")).toBe("volcengine-coding-plan");
+  });
+
+  it("classifies media by its declared kind, model ID or sole service before the chat fallback", () => {
+    const speech = { serviceKinds: ["tts"] };
+    expect(modelKind({ id: "eleven_v4", kind: "tts" })).toBe("tts");
+    expect(modelKind({ id: "new-voice" }, speech)).toBe("tts");
+    expect(modelKind({ id: "whisper-1" }, speech)).toBe("stt");
+    expect(modelKind({ id: "gpt-image-fixture", kind: "imageToText" }, speech)).toBe("imageToText");
+    expect(modelKind({ id: "unclassified" }, { serviceKinds: ["llm", "tts"] })).toBe("llm");
+  });
+
   it("preserves primary-source negative facts and explicit route restrictions", () => {
     const record = { sources: ["https://example.com/provider-spec"], capabilities: { vision: false } };
     expect(applyExactCatalogCapabilities({ vision: false, audioInput: true }, ...catalogModel, record))
@@ -82,12 +100,12 @@ describe("pinned exact-product capability refresh", () => {
   it("publishes source scope and date without publishing raw capture identifiers", () => {
     const result = getPublicModelMetadata(...catalogModel, getCapabilitiesForModel(...catalogModel));
     expect(result.capabilityCatalog).toMatchObject({
-      source: "https://models.dev/api.json", asOf: "2026-12-02", product: "perplexity-agent",
+      source: "https://models.dev/api.json", asOf: "2026-12-03", product: "perplexity-agent",
       model: "google/gemini-3.8-flash", authenticatedRouteVerified: false,
     });
     expect(JSON.stringify(result.capabilityCatalog)).not.toMatch(/[a-f0-9]{40,64}/);
     expect(MODELS_DEV_CAPABILITY_SOURCE.retrieval).toBe("validated-https-response");
-    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("7198d3f3ef68ce9ae148c35278e60c250b32651dfa8ca6e1bac8b9221b8cb5bd");
+    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a");
   });
 
   it("stores one valid record per exact provider/model identity", () => {

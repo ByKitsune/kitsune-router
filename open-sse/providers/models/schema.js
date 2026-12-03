@@ -26,8 +26,10 @@ export function normalizeModel(raw) {
 }
 
 // Resolve model kind with default (accepts legacy `type` field)
-export function modelKind(model) {
-  return model?.kind || model?.type || inferModelKind(model) || MODEL_DEFAULTS.kind;
+export function modelKind(model, provider) {
+  const kinds = provider?.serviceKinds;
+  return model?.kind || model?.type || inferModelKind(model)
+    || (kinds?.length === 1 ? kinds[0] : MODEL_DEFAULTS.kind);
 }
 
 // Live OpenAI catalogs often omit kind. Use output metadata before conservative
