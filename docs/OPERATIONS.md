@@ -293,6 +293,14 @@ respect `Retry-After` rather than rotating identities to evade it.
 
 Preserve the effective data directory and installation secrets when upgrading to 1.1.1. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
+### Recover an accepted npm upload
+
+If the release workflow uploaded a package and then timed out waiting for npm, record its run ID and stable tag. GitHub Actions retains the original package under `npm-release-<version>-<commit>`. The normal publication workflow allows about two hours for registry metadata to become visible.
+
+From the default branch, dispatch the [npm release recovery workflow](../.github/workflows/npm-release-recovery.yml) with the stable tag and the original release run ID. Recovery verifies the tagged commit, its CI results and the archived package before publishing the versioned GitHub Release assets. While registry confirmation is pending, the release notes identify GitHub as the available download.
+
+Recovery compares the public npm tarball to the original package before promoting `latest`. A newer release keeps its existing tag. If GitHub reports a conflicting asset or npm serves different bytes, inspect the run and the archived artifact before taking further action.
+
 **Historical 1.0.2 distribution readback:**
 
 **1.0.2 source verified; container published privately; npm blocked.** Runtime tag stays at `65c8b97d783becab3f1e1210d2ab9ce67992e13b` (9,041 passed, 100 skipped, zero failures). Recovery `40485038668` published and promoted GHCR, with independent authenticated digest/provenance/SPDX readback and published-image smoke passed. The package remains private at last read; owner-selected Public visibility is not confirmed and anonymous grants return HTTP 401. Keep both independently smoke-tested npm tarballs distinct from the container; npm acceptance/readback remains blocked. Preserve all immutable tags. See [distribution evidence](CHANGELOG_v1.0.2.md), [installation](INSTALLATION.md) and [Docker](../DOCKER.md) for authorized access and digest pinning.

@@ -7,6 +7,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Allow up to two hours for npm to expose an accepted upload. The release recovery workflow can publish the original GitHub assets while npm propagates and promote the verified package once the public registry serves matching bytes. [Publication recovery](docs/OPERATIONS.md#recover-an-accepted-npm-upload)
+
 ## [1.1.1] — 2026-12-04
 
 - Deploy managed Cloudflare, Deno and Vercel relays that follow the gateway's built-in provider endpoints, including inference and OAuth refresh hosts. Add up to 32 exact HTTPS origins for custom services or select **Custom origins only**. Existing 1.1.0 deployments can move to automatic routing by deploying a new relay and reassigning their connections. [Relay setup and troubleshooting](docs/OPERATIONS.md#network-workspace-and-managed-relays)

@@ -129,15 +129,17 @@ export function canPromote(version, current) {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
   return true;
 }
-// Registry metadata can lag an accepted publish by several minutes. Allow
-// 571 seconds of capped, read-only backoff before requiring reconciliation;
-// this never repeats the publish or latest-tag write.
-async function waitForNpmReadback(read, confirmed, { attempts = 24, wait = sleep } = {}) {
+// Check frequently during normal propagation, then every two minutes for a
+// slow registry. Only reads are retried. The default wait budget is two hours.
+async function waitForNpmReadback(read, confirmed, { attempts = 80, wait = sleep } = {}) {
   assert(Number.isInteger(attempts) && attempts > 0, "Invalid npm readback attempt limit");
   for (let attempt = 0; attempt < attempts; attempt++) {
     const value = read(); // Auth, network and malformed-response errors remain terminal.
     if (confirmed(value)) return value;
-    if (attempt + 1 < attempts) await wait(Math.min(1000 * 2 ** attempt, 30000));
+    if (attempt + 1 < attempts) {
+      const delay = attempt < 23 ? Math.min(1000 * 2 ** attempt, 30000) : 120000;
+      await wait(delay);
+    }
   }
   throw new Error(`npm registry readback was not confirmed after ${attempts} attempts; retain the original CI tarball and retry verification without rebuilding it`);
 }
@@ -164,12 +166,14 @@ export async function promoteNpm(version, run = command, readback = {}) {
     assert(tags && typeof tags === "object" && !Array.isArray(tags), "Invalid npm dist-tags");
     return Object.hasOwn(tags, "latest") ? tags.latest : null;
   };
-  if (!canPromote(version, latest())) return false;
+  const current = latest();
+  if (!canPromote(version, current)) return false;
+  if (version === current) return true;
   run("npm", ["dist-tag", "add", `${PACKAGE}@${version}`, "latest"]);
   const observed = await waitForNpmReadback(latest, current => current === version || !canPromote(version, current), readback);
   return observed === version;
 }
-export function githubLatest(version, repo, run = command) {
+export function githubCurrentVersion(repo, run = command) {
   let current;
   try { current = JSON.parse(run("gh", ["api", `repos/${repo}/releases/latest`])).tag_name; }
   catch (error) {
@@ -178,10 +182,14 @@ export function githubLatest(version, repo, run = command) {
     // Confirm repository access and absence of stable releases; a private-repo 404 is not absence.
     const releases = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${repo}/releases?per_page=100`])).flat();
     assert(!releases.some(r => !r.draft && !r.prerelease), "Cannot resolve GitHub latest");
-    return canPromote(version, null);
+    return null;
   }
   assert(typeof current === "string" && current.startsWith("v"), "Invalid GitHub latest tag");
-  return canPromote(version, current.slice(1));
+  stable(current.slice(1));
+  return current.slice(1);
+}
+export function githubLatest(version, repo, run = command) {
+  return canPromote(version, githubCurrentVersion(repo, run));
 }
 export function dockerLatest(image, repo, run = command) {
   let config;
