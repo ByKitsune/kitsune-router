@@ -107,6 +107,39 @@ afterEach(() => {
   } finally { vi.unstubAllGlobals(); }
 });
 
+describe("caller cache durations on the native Messages route", () => {
+  const model = "claude-sonnet-5-5";
+  const short = { type: "ephemeral", ttl: "5m" };
+  const long = { type: "ephemeral", ttl: "1h" };
+  const implicit = { type: "ephemeral" };
+  const system = cache_control => [{ type: "text", text: "cached system", cache_control }, { type: "text", text: "volatile suffix" }];
+  const tool = cache_control => ({ name: "lookup", input_schema: { type: "object" }, cache_control });
+
+  it.each([
+    ["explicit five minutes", { system: system(short), tools: [tool(short)] }],
+    ["implicit five minutes", { system: system(implicit), tools: [tool(implicit)] }],
+    ["mixed durations", { system: system(short), tools: [tool(long)] }],
+    ["automatic caching", { cache_control: short, system: [{ type: "text", text: "system" }], tools: [{ name: "lookup", input_schema: { type: "object" } }] }],
+    ["message breakpoint", { system: [{ type: "text", text: "system" }], tools: [], messages: [{ role: "user", content: [{ type: "text", text: "stable", cache_control: short }, { type: "text", text: "suffix" }] }] }],
+  ])("sends %s to the official API at the caller's selected breakpoints", async (_name, payload) => {
+    io.connections = [connection("account-a", "anthropic")];
+    const executor = new DefaultExecutor("anthropic");
+    io.execute.mockImplementation(options => executor.execute(options));
+    io.nativeFetch.mockResolvedValue(Response.json({ type: "message", id: "msg_cache", role: "assistant", model,
+      content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 1 } }));
+    const response = await messagesPost(request(`anthropic/${model}`, "/v1/messages", payload));
+    expect(response.status).toBe(200);
+    const [[url, options]] = io.nativeFetch.mock.calls;
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    const sent = JSON.parse(options.body);
+    expect(sent.cache_control).toEqual(payload.cache_control);
+    expect(sent.system.map(block => block.cache_control)).toEqual(payload.system.map(block => block.cache_control));
+    expect((sent.tools || []).map(block => block.cache_control)).toEqual(payload.tools.map(block => block.cache_control));
+    const markedMessages = messages => messages.flatMap(msg => Array.isArray(msg.content) ? msg.content : []).filter(block => block.cache_control);
+    expect(markedMessages(sent.messages)).toEqual(markedMessages(payload.messages || []));
+  });
+});
+
 describe("official Anthropic API-key rate-limit headers on Messages", () => {
   const officialUrl = "https://api.anthropic.com/v1/messages";
   const model = "claude-sonnet-5-5";

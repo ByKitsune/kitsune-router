@@ -1,6 +1,6 @@
 import { FORMATS } from "./formats.js";
 import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
-import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn } from "./formats/claude.js";
+import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn, usesCallerClaudeCache } from "./formats/claude.js";
 import { cloakClaudeTools, decloakStreamChunk } from "../utils/claudeCloaking.js";
 import { compressToolNames, decloakOpenAIChunk } from "../utils/toolCompressor.js";
 import { filterToOpenAIFormat } from "./formats/openai.js";
@@ -121,6 +121,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   ensureInitialized();
   rejectGoKimiDeferredTools(sourceFormat, targetFormat, provider, model, body);
   body = ownRequestBody(body, requestContext);
+  const preserveCallerCache = requestContext?.preserveCallerCache ?? usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
   rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat);
   const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
@@ -271,7 +272,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   if (targetFormat === FORMATS.CLAUDE) {
     ensureToolCallIds(result, { sanitizeIds: true });
     const apiKey = credentials?.apiKey || credentials?.accessToken || null;
-    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, clientSessionId);
+    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, preserveCallerCache);
     assertClaudeAllowlist(result, claudeAllowlist);
     if (Array.isArray(result?.messages)) result.messages = ensureTrailingUserTurn(result.messages, clientLastRole);
   }

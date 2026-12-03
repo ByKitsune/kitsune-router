@@ -1,5 +1,6 @@
 // Claude helper functions for translator
 import { ROLE, CLAUDE_BLOCK } from "../schema/index.js";
+import { FORMATS } from "../formats.js";
 import { adjustMaxTokens } from "./maxTokens.js";
 import { isValidClaudeSignature } from "../../utils/claudeSignature.js";
 import { PROVIDERS } from "../../providers/index.js";
@@ -111,12 +112,27 @@ function countCacheControlBlocks(body) {
   }
   return n;
 }
+
+export function usesCallerClaudeCache(sourceFormat, targetFormat, provider, body) {
+  return sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE &&
+    (provider === "anthropic" || provider === "claude") &&
+    (!!body?.cache_control || countCacheControlBlocks(body) > 0);
+}
+
+function limitCallerCacheMarkers(body) {
+  for (const tool of Array.isArray(body.tools) ? body.tools : []) {
+    if (isDeferredTool(tool)) delete tool.cache_control;
+  }
+  const available = body.cache_control ? 3 : 4;
+  if (countCacheControlBlocks(body) > available) capCacheControlBlocks(body, available);
+}
+
 // Trim every marker past the 4-marker budget. The head anchors (last system
 // block, last cacheable tool) are held; the remaining slots go to the tail-most
 // of the other markers in document order. A plain "keep the last 4 in document
 // order" rule would drop the head anchors first — they lead document order, yet
 // they are exactly what re-anchoring exists to pin.
-function capCacheControlBlocks(body) {
+function capCacheControlBlocks(body, available = 4) {
   const isHead = (b) => {
     const sys = Array.isArray(body?.system) ? body.system : [];
     if (sys.length && sys[sys.length - 1] === b) return true;
@@ -134,7 +150,7 @@ function capCacheControlBlocks(body) {
   }
   const head = marked.filter(isHead);
   const rest = marked.filter(b => !isHead(b));
-  const keep = Math.max(0, 4 - head.length);
+  const keep = Math.max(0, available - head.length);
   for (const b of rest.slice(0, Math.max(0, rest.length - keep))) delete b.cache_control;
 }
 
@@ -463,10 +479,16 @@ function markFinalToolResults(body) {
 // The client's own markers point at pre-normalization offsets, so they are dropped.
 // Must run LAST, after every step that can reshape system/tools/messages
 // (normalize, tool dedupe, token savers) — otherwise the anchor drifts off the tail.
-export function anchorClaudeCache(body) {
+export function anchorClaudeCache(body, preserveCallerCache = false) {
   if (!body || typeof body !== "object") return body;
   if (Array.isArray(body.messages)) {
     for (const msg of body.messages) normalizeMessageContent(msg);
+  }
+  // On native Messages, explicit markers select both a billable duration
+  // and the exact cached prefix. This includes the top-level automatic marker.
+  if (preserveCallerCache) {
+    limitCallerCacheMarkers(body);
+    return body;
   }
   // Invalid markers first, whatever the budget: Anthropic rejects a tool that
   // carries BOTH defer_loading and cache_control (#3567). The re-anchor path
@@ -584,7 +606,7 @@ export function clampClaudeOutputTokens(body, ceiling) {
 // - Filter empty messages
 // - Preserve native signed thinking; never synthesize signatures
 // - Fix tool_use/tool_result ordering
-export function prepareClaudeRequest(body, provider = null, apiKey = null, connectionId = null, rawHeaders = null) {
+export function prepareClaudeRequest(body, provider = null, apiKey = null, connectionId = null, rawHeaders = null, preserveCallerCache = false) {
   if (provider === "claude") validateClaudeThinkingContinuity(body);
   const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, body.model);
   const modelCaps = applyClaudeModelRestrictions(body, body.model, provider);
@@ -604,7 +626,7 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
   const thinkingContext = getThinkingContext(body);
 
   // 1. System: remove all cache_control, add only to last block with ttl 1h
-  if (body.system && Array.isArray(body.system)) {
+  if (!preserveCallerCache && Array.isArray(body.system)) {
     body.system = body.system.map((block, i) => {
       const { cache_control, ...rest } = block;
       if (i === body.system.length - 1) {
@@ -625,7 +647,7 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
       const msg = body.messages[i];
 
       // Remove cache_control from content blocks
-      if (Array.isArray(msg.content)) {
+      if (!preserveCallerCache && Array.isArray(msg.content)) {
         for (const block of msg.content) {
           delete block.cache_control;
         }
@@ -668,7 +690,7 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
         // Add cache_control to last non-thinking block of first (from end) assistant with content
         // thinking/redacted_thinking blocks do not support cache_control
-        if (!lastAssistantProcessed && msg.content.length > 0) {
+        if (!preserveCallerCache && !lastAssistantProcessed && msg.content.length > 0) {
           for (let j = msg.content.length - 1; j >= 0; j--) {
             const block = msg.content[j];
             if (block.type !== CLAUDE_BLOCK.THINKING && block.type !== CLAUDE_BLOCK.REDACTED_THINKING) {
@@ -749,17 +771,17 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
     // - mixed deferred/non-deferred → anchor on last non-deferred
     // - all-deferred → strip all, never emit cache_control on defer_loading:true
     // - both snake_case and camelCase deferred flags via isDeferredTool()
-    const lastCacheable = lastCacheableToolIndex(body.tools);
-    if (lastCacheable === -1 && body.tools.length > 0 && process.env.DEBUG_CACHE === "1") {
-      console.debug("[claude] prepareClaudeRequest: all tools deferred, stripping tool cache_control");
-    }
-    body.tools = body.tools.map((tool, i) => {
-      const { cache_control, ...rest } = tool;
-      if (i === lastCacheable) {
-        return { ...rest, cache_control: { type: "ephemeral", ttl: "1h" } };
+    if (!preserveCallerCache) {
+      const lastCacheable = lastCacheableToolIndex(body.tools);
+      if (lastCacheable === -1 && body.tools.length > 0 && process.env.DEBUG_CACHE === "1") {
+        console.debug("[claude] prepareClaudeRequest: all tools deferred, stripping tool cache_control");
       }
-      return rest;
-    });
+      body.tools = body.tools.map((tool, i) => {
+        const { cache_control, ...rest } = tool;
+        if (i === lastCacheable) return { ...rest, cache_control: { ...CACHE_CONTROL_1H } };
+        return rest;
+      });
+    }
 
     // Remove tools array and tool_choice if empty after filtering
     if (body.tools.length === 0) {
@@ -777,7 +799,8 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
   }
 
   // A tool loop's final tool results: cached now, so the next step reads them.
-  markFinalToolResults(body);
+  if (preserveCallerCache) limitCallerCacheMarkers(body);
+  else markFinalToolResults(body);
   if (thinkingContext) setThinkingContext(body, thinkingContext);
   return body;
 }

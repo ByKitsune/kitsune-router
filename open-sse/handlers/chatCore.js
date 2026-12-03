@@ -2,7 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport } from "../services/pro
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens } from "../translator/formats/claude.js";
+import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens, usesCallerClaudeCache } from "../translator/formats/claude.js";
 import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
@@ -335,6 +335,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let translatedBody;
   let toolNameMap;
   let customToolNames;
+  const preserveCallerCache = usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   if (passthrough) {
     log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
@@ -358,7 +359,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned" });
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache });
     } catch (error) {
       const invalidRequest = requestParameterError(error);
       if (invalidRequest) return invalidRequest;
@@ -500,7 +501,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   // Applies whenever the final wire format is Claude / Anthropic-compatible.
   if (finalFormat === FORMATS.CLAUDE || (passthrough && clientTool === "claude")) {
-    anchorClaudeCache(translatedBody);
+    anchorClaudeCache(translatedBody, preserveCallerCache);
   }
 
   preparationDone();
