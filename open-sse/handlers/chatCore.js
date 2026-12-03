@@ -1,4 +1,5 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
+import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
@@ -96,7 +97,7 @@ function requestParameterError(error) {
 
 // Go asks clients to identify themselves. Keep a specific caller identity
 // unchanged; generic SDK/default agents fall back to the registry's truthful
-// router identity. This carries no session ID or other client headers.
+// router identity. Go can route native calls by their caller-supplied session.
 function goCallerUserAgent(clientRawRequest, userAgent) {
   const headers = clientRawRequest?.headers;
   const key = headers && typeof headers.get !== "function"
@@ -121,6 +122,11 @@ function goTransportWithCaller(provider, targetTransport, targetFormat, clientRa
   const headers = { ...transport.headers };
   if (headerKey) delete headers[headerKey];
   headers["User-Agent"] = caller;
+  const native = readNativeOpenCodeHeaders(clientRawRequest?.headers);
+  if (native && native["user-agent"] === caller) {
+    const session = native["x-opencode-session-id"] || native["x-opencode-session"];
+    if (session) headers["x-opencode-session"] = session;
+  }
   return { ...transport, headers };
 }
 

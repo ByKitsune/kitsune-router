@@ -858,7 +858,8 @@
           "step-5",
           "hy4-flash",
           "beam-contributor",
-          "glm-5.4"
+          "glm-5.4",
+          "minimax-m4"
         ]
       },
       {
@@ -874,7 +875,8 @@
           "anthropicVersion": true
         },
         "modelIds": [
-          "qwen4-max"
+          "qwen4-max",
+          "minimax-m4"
         ]
       },
       {
@@ -897,7 +899,7 @@
   "opencode": {
     "baseUrl": "https://opencode.ai",
     "headers": {
-      "x-opencode-client": "desktop"
+      "User-Agent": "kitsune-router"
     },
     "noAuth": true,
     "format": "openai"

@@ -1,3 +1,4 @@
+import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
@@ -18,23 +19,6 @@ function isResponsesModel(model) {
   const base = baseModelId(model);
   return /muse/i.test(base) || RESPONSES_MODELS.has(base);
 }
-
-// Read identity from each request so concurrent sessions stay independent.
-function nativeRequestHeaders(rawHeaders) {
-  const native = {};
-  const entries = typeof rawHeaders?.entries === "function" ? rawHeaders.entries() : Object.entries(rawHeaders || {});
-  for (const [key, value] of entries) {
-    if (typeof value !== "string" || value.length > 512 || /[^\x20-\x7e]/.test(value) || !value.trim()) continue;
-    const name = key.toLowerCase();
-    if (NATIVE_HEADERS.has(name)) native[name] = value.trim();
-  }
-  return native;
-}
-
-const NATIVE_HEADERS = new Set([
-  "user-agent", "x-opencode-client", "x-opencode-request", "x-opencode-project", "x-opencode-session",
-  "x-opencode-session-id", "x-opencode-parent-session-id", "x-parent-session-id",
-]);
 
 function normalizeOpencodeReasoning(model, body) {
   const current = body.reasoning;
@@ -100,14 +84,14 @@ export class OpenCodeExecutor extends BaseExecutor {
   }
 
   buildHeaders(credentials, stream = true) {
-    const native = nativeRequestHeaders(credentials?.rawHeaders);
-    const ua = native["user-agent"];
+    const native = readNativeOpenCodeHeaders(credentials?.rawHeaders);
     const headers = {
       "Content-Type": "application/json",
       ...this.config.headers,
       "Accept": stream ? "text/event-stream" : "*/*",
     };
-    if (!/^opencode\/[^\s]+(?:\s|$)/i.test(ua || "")) return headers;
+    if (!native) return headers;
+    const ua = native["user-agent"];
     delete native["user-agent"];
     const session = native["x-opencode-session-id"] || native["x-opencode-session"];
     const parent = native["x-opencode-parent-session-id"] || native["x-parent-session-id"];
