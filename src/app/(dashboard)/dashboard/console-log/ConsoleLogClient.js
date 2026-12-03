@@ -15,9 +15,8 @@ const LOG_LEVEL_COLORS = {
 };
 
 function colorLine(line) {
-  const match = line.match(/\[(\w+)\]/g);
-  const levelTag = match ? match[1]?.replace(/\[|\]/g, "") : null;
-  const color = LOG_LEVEL_COLORS[levelTag] || "text-green-400";
+  const level = /^\[(LOG|INFO|WARN|ERROR|DEBUG)\]/.exec(line)?.[1];
+  const color = LOG_LEVEL_COLORS[level] || LOG_LEVEL_COLORS.LOG;
   return <span className={color}>{line}</span>;
 }
 
@@ -25,6 +24,7 @@ export default function ConsoleLogClient() {
   const [logs, setLogs] = useState([]);
   const [connected, setConnected] = useState(false);
   const logRef = useRef(null);
+  const followTail = useRef(true);
 
   const handleClear = async () => {
     try {
@@ -66,7 +66,7 @@ export default function ConsoleLogClient() {
 
   // Auto-scroll to bottom on new logs
   useEffect(() => {
-    if (!logRef.current) return;
+    if (!followTail.current || !logRef.current) return;
     logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [logs]);
 
@@ -79,19 +79,24 @@ export default function ConsoleLogClient() {
       </div>
       <Card padding="none" className="min-w-0 overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-5 py-4">
-          <div className="flex items-center gap-2 text-xs font-medium text-text-muted"><span aria-hidden="true" className="size-2 rounded-full bg-success" />Console output</div>
+          <div className="flex items-center gap-2 text-xs font-medium text-text-muted"><span aria-hidden="true" className={`size-2 rounded-full ${connected ? "bg-success" : "bg-warning"}`} />Console output
+            <span className="text-text-muted">{connected ? "Connected" : "Live updates disconnected. Reconnecting automatically."}</span></div>
           <Button size="sm" variant="outline" icon="delete" onClick={handleClear}>
             Clear
           </Button>
         </div>
         <div
           ref={logRef}
+          onScroll={event => {
+            const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+            followTail.current = scrollHeight - scrollTop - clientHeight <= 4;
+          }}
           className="operations-console max-w-full overflow-auto bg-[#15191e] p-4 font-mono text-xs leading-6 text-slate-200 sm:p-6"
         >
           {logs.length === 0 ? (
             <span className="text-text-muted">No console logs yet.</span>
           ) : (
-            <div className="space-y-0.5">
+            <div className="space-y-0.5" data-i18n-skip>
               {logs.map((line, i) => (
                 <div key={i}>{colorLine(line)}</div>
               ))}

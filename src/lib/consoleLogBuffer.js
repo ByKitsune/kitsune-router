@@ -2,7 +2,7 @@ import { EventEmitter } from "events";
 import { CONSOLE_LOG_CONFIG } from "@/shared/constants/config.js";
 import { hardenEmitter } from "@/lib/schedulerLifecycle.mjs";
 import { CONSOLE_CAPTURE_LIMITS } from "open-sse/config/logging.js";
-import { formatLogArguments } from "open-sse/utils/logSanitizer.js";
+import { formatLogArguments, truncateLogText } from "open-sse/utils/logSanitizer.js";
 
 const consoleLevels = ["log", "info", "warn", "error", "debug"];
 
@@ -37,6 +37,7 @@ if (!state.emitter._safeConsoleDispatch) {
   });
 }
 
+if (!Number.isSafeInteger(state.sequence)) state.sequence = state.logs.length;
 if (!state.pendingLines) state.pendingLines = [];
 if (!state.flushTimer) state.flushTimer = null;
 if (!Number.isFinite(state.bytes)) state.bytes = state.logs.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
@@ -46,7 +47,7 @@ function flushPendingLines() {
   if (!state.pendingLines.length) return;
 
   const lines = state.pendingLines.splice(0, state.pendingLines.length);
-  state.emitter.emit("lines", lines);
+  state.emitter.emit("lines", lines, state.sequence);
 }
 
 function scheduleFlush() {
@@ -56,11 +57,16 @@ function scheduleFlush() {
 }
 
 function appendLine(line) {
+  state.sequence++;
   state.logs.push(line);
   state.bytes += Buffer.byteLength(line);
   const maxLines = CONSOLE_LOG_CONFIG.maxLines;
   while (state.logs.length > maxLines || state.bytes > CONSOLE_CAPTURE_LIMITS.maxBytes) {
     state.bytes -= Buffer.byteLength(state.logs.shift());
+  }
+  if (!state.emitter.listenerCount("lines")) {
+    state.pendingLines.length = 0;
+    return;
   }
   state.pendingLines.push(line);
   if (state.pendingLines.length >= CONSOLE_CAPTURE_LIMITS.batchLines) {
@@ -75,22 +81,28 @@ function appendLine(line) {
 }
 
 export function initConsoleLogCapture() {
-  if (state.patched && state.captureVersion === 1) return;
+  if (state.patched && state.captureVersion === 2) return;
 
   for (const level of consoleLevels) {
     state.originals[level] ||= console[level];
     console[level] = (...args) => {
-      try { appendLine(formatLogArguments(args)); } catch { /* Capture cannot break the caller. */ }
-      state.originals[level](...args);
+      let line = "[Unformattable diagnostic]";
+      try { line = formatLogArguments(args); } catch { /* Never fall back to raw arguments. */ }
+      try { appendLine(truncateLogText(`[${level.toUpperCase()}] ${line}`)); } catch { /* Capture cannot break the caller. */ }
+      state.originals[level](line);
     };
   }
 
   state.patched = true;
-  state.captureVersion = 1;
+  state.captureVersion = 2;
 }
 
 export function getConsoleLogs() {
   return [...state.logs];
+}
+
+export function getConsoleSnapshot() {
+  return { logs: getConsoleLogs(), sequence: state.sequence };
 }
 
 export function clearConsoleLogs() {

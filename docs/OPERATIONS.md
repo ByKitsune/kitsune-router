@@ -242,12 +242,23 @@ working. Native desktop behavior still needs verification on the target OS.
 
 ### Logging bounds and sharing
 
+Use `LOG_LEVEL=INFO` for normal request summaries, `WARN` for warnings and
+errors or `ERROR` for failures only. `DEBUG` includes detailed request and
+stream diagnostics. The request logger writes warnings and failures to stderr.
+The live console in **Dashboard → Console log** labels entries by severity.
+Scroll up to read an earlier entry and scroll back to the bottom to follow new
+lines. The connection indicator shows when live updates are interrupted.
+
+After server instrumentation starts, console output and dashboard history both
+use the bounded formatter. It redacts recognized credentials, URL user info,
+fragments and structured payload fields. Console history retains at most 200
+lines and 512 KiB, with an 8 KiB formatted-line cap. Reconnecting sends the
+current snapshot followed by new lines. Clearing the console also clears pending
+replay. The server drops a slow stream so it can reconnect to current history.
+
 Opt-in request diagnostics use the resolved `DATA_DIR/logs` and store metadata.
-New appended stream/error files stop at 64 KiB and count dropped records;
-queued writes are grouped per file. Console capture retains at most 200 lines
-and 512 KiB, with an 8 KiB formatted-line cap. A slow console-SSE subscriber is
-closed and can reconnect to a bounded snapshot, rather than accumulating an
-unbounded transcript. Clearing the console also clears pending replay.
+New appended stream/error files stop at 64 KiB and count dropped records.
+Queued writes are grouped per file.
 
 Request details reject invalid dates, reversed ranges and unsafe paging; page
 size is bounded to 100. Empty/unknown usage and failed durable acceptance retain

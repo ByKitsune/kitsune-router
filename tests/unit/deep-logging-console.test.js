@@ -69,7 +69,7 @@ describe("console diagnostics cannot break request processing", () => {
     log.clearConsoleLogs();
     await vi.advanceTimersByTimeAsync(150);
     expect(log.getConsoleLogs()).toEqual([]);
-    expect(batches.flat()).not.toContain("before clear");
+    expect(batches.flat()).toEqual([]);
   });
 
   it("isolates subscriber failures from console methods and subsequent subscribers", async () => {
@@ -82,13 +82,32 @@ describe("console diagnostics cannot break request processing", () => {
     expect(healthy.mock.calls[0][0]).toHaveLength(50);
   });
 
+  it("redacts both sinks, bounds structured payloads, and keeps console formatting", async () => {
+    const stderr = console.error;
+    const stdout = console.log;
+    const log = await capture();
+    console.error("Authorization: %s", "Bearer synthetic-split-canary");
+    console.error("Cookie: first=first-canary; second=second-canary");
+    console.error("GET https://user:bad@example.com/v1?key=query-canary&status=403#kitsune-relay-v1=fragment-canary", {
+      requestBody: { messages: ["payload-canary"] }, accessToken: "field-canary", attempt: 2,
+    });
+    console.log("[DB] Driver: %s | file: %s", "bun:sqlite", "state.db");
+    expect(stdout).toHaveBeenCalledWith("[DB] Driver: bun:sqlite | file: state.db");
+    const output = stderr.mock.calls.flat().join(" ") + log.getConsoleLogs().join(" ");
+    expect(output).not.toMatch(/canary|user:bad/);
+    expect(output).toContain("status=403");
+    expect(output).toContain("[ERROR]");
+    expect(output).toContain("attempt");
+    expect(globalThis._consoleLogBufferState.flushTimer).toBeNull();
+  });
+
   it("returns snapshots that cannot mutate retained history", async () => {
     const log = await capture();
     console.log("retained diagnostic");
     const snapshot = log.getConsoleLogs();
     snapshot.length = 0;
     snapshot.push("forged diagnostic");
-    expect(log.getConsoleLogs()).toEqual(["retained diagnostic"]);
+    expect(log.getConsoleLogs()).toEqual(["[LOG] retained diagnostic"]);
   });
 });
 
@@ -104,6 +123,25 @@ describe("console SSE lifecycle and slow consumers", () => {
     const reader = response.body.getReader();
     expect(await reader.read()).toEqual({ done: true, value: undefined });
     reader.releaseLock();
+  });
+
+  it("sends only new lines after a subscriber receives its snapshot mid-batch", async () => {
+    const log = await capture();
+    log.getConsoleEmitter().on("lines", () => {});
+    console.warn("before connection");
+    const route = await import("@/app/api/translator/console-logs/stream/route.js");
+    const response = await route.GET(new Request("http://localhost/api/translator/console-logs/stream"));
+    const reader = response.body.getReader();
+    const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6));
+    try {
+      expect(await frame()).toEqual({ type: "init", logs: ["[WARN] before connection"] });
+      console.warn("after connection");
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await frame()).toEqual({ type: "lines", lines: ["[WARN] after connection"] });
+    } finally {
+      await reader.cancel();
+      reader.releaseLock();
+    }
   });
 
   it("removes its abort handler on ordinary stream cancellation", async () => {

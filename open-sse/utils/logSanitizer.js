@@ -1,18 +1,19 @@
-import { stripVTControlCharacters } from "node:util";
+import { formatWithOptions, stripVTControlCharacters } from "node:util";
 import { LOG_FORMAT_LIMITS } from "../config/logging.js";
 
 const REDACTED = "[REDACTED]";
 const TRUNCATED = "[truncated]";
 const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth)(?:$|[-_])/i;
-const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|api[-_]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
+const PAYLOAD_KEY = /^(?:prompt|messages|contents|(?:request|response|raw)[-_]?body|body)$/i;
+const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|x-kitsune-router-relay-token|x-goog-api-key|api[-_ ]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
 
 export function isSensitiveLogKey(key) {
   return SENSITIVE_KEY.test(key);
 }
 
 export function truncateLogText(text, maxBytes = LOG_FORMAT_LIMITS.maxBytes) {
+  if (text.length <= Math.floor(maxBytes / 3) || Buffer.byteLength(text) <= maxBytes) return text;
   const bytes = Buffer.from(text);
-  if (bytes.length <= maxBytes) return text;
   let end = Math.max(0, maxBytes - Buffer.byteLength(TRUNCATED));
   // Do not split a UTF-8 code point or grow the budget via a replacement char.
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
@@ -26,13 +27,16 @@ function redactText(input) {
       const url = new URL(candidate);
       url.username = "";
       url.password = "";
+      url.hash = "";
       for (const key of [...url.searchParams.keys()]) {
-        if (isSensitiveLogKey(key) || /^(?:code|state)$/i.test(key)) url.searchParams.set(key, REDACTED);
+        if (isSensitiveLogKey(key) || /^(?:code|state|key)$/i.test(key)) url.searchParams.set(key, REDACTED);
       }
       return url.toString();
     } catch { return "[invalid URL]"; }
   });
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`);
+  // Cookie headers can carry multiple independent secrets on one line.
+  text = text.replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, `$1${REDACTED}`);
   text = text.replace(CREDENTIAL_ASSIGNMENT, `$1${REDACTED}`);
   text = text.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, character => {
     if (character === "\n") return "\\n";
@@ -48,8 +52,12 @@ function dataProperty(value, key) {
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
-function projectValue(value, depth, seen) {
-  if (typeof value === "string") return redactText(value);
+function projectValue(value, depth, seen, budget) {
+  if (typeof value === "string") {
+    const size = Math.min(value.length, budget.chars);
+    budget.chars -= size;
+    return redactText(value.slice(0, size)) + (size < value.length ? TRUNCATED : "");
+  }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
   if (typeof value === "undefined") return "undefined";
@@ -69,20 +77,20 @@ function projectValue(value, depth, seen) {
   }
   const array = Array.isArray(value);
   const result = array ? [] : Object.create(null);
-  let count = 0;
+
   // Read descriptors rather than invoking getters or application toJSON hooks.
   for (const key in value) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor?.enumerable) continue;
-    if (count++ >= LOG_FORMAT_LIMITS.maxEntries) {
+    if (budget.entries-- <= 0 || budget.chars <= 0) {
       if (array) result.push(TRUNCATED);
       else result[TRUNCATED] = true;
       break;
     }
     const policyFlag = "value" in descriptor && typeof descriptor.value === "boolean"
       && /^(?:require|has|is|enable|disable)/i.test(key);
-    const projected = isSensitiveLogKey(key) && !policyFlag ? REDACTED
-      : "value" in descriptor ? projectValue(descriptor.value, depth + 1, seen) : "[Accessor]";
+    const projected = (isSensitiveLogKey(key) && !policyFlag) || PAYLOAD_KEY.test(key) ? REDACTED
+      : "value" in descriptor ? projectValue(descriptor.value, depth + 1, seen, budget) : "[Accessor]";
     if (array) result.push(projected);
     else result[redactText(key).slice(0, 100)] = projected;
   }
@@ -91,7 +99,7 @@ function projectValue(value, depth, seen) {
 
 export function formatLogValue(value, maxBytes = LOG_FORMAT_LIMITS.maxBytes) {
   try {
-    const projected = projectValue(value, 0, new WeakSet());
+    const projected = projectValue(value, 0, new WeakSet(), { entries: LOG_FORMAT_LIMITS.maxEntries, chars: LOG_FORMAT_LIMITS.maxInputChars });
     return truncateLogText(typeof projected === "string" ? projected : JSON.stringify(projected), maxBytes);
   } catch {
     return "[Unformattable diagnostic]";
@@ -99,5 +107,13 @@ export function formatLogValue(value, maxBytes = LOG_FORMAT_LIMITS.maxBytes) {
 }
 
 export function formatLogArguments(args) {
-  return truncateLogText(args.slice(0, LOG_FORMAT_LIMITS.maxEntries).map(value => formatLogValue(value)).join(" "));
+  if (!args.length) return "";
+  if (args.length === 1) return formatLogValue(args[0]);
+  // Resolve console substitutions before redacting so a split header and
+  // value cannot become a credential again when the arguments are joined.
+  const budget = { entries: LOG_FORMAT_LIMITS.maxEntries, chars: LOG_FORMAT_LIMITS.maxInputChars };
+  const values = args.slice(1, LOG_FORMAT_LIMITS.maxEntries).map(value => projectValue(value, 0, new WeakSet(), budget));
+  const first = typeof args[0] === "string" ? args[0].slice(0, LOG_FORMAT_LIMITS.maxInputChars) : projectValue(args[0], 0, new WeakSet(), budget);
+  const text = formatWithOptions({ colors: false, customInspect: false, breakLength: Infinity, compact: true }, first, ...values);
+  return truncateLogText(redactText(text));
 }
