@@ -62,12 +62,72 @@ export function managedRelaySource(platform, { allowedOrigins, digest }) {
 const origins = new Set(${JSON.stringify(allowedOrigins)});
 const verifier = ${JSON.stringify(digest)};
 const policy = ${JSON.stringify(MANAGED_RELAY)};
+const platform = ${JSON.stringify(platform)};
+const hopHeaders = [
+  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+  "te", "trailer", "transfer-encoding", "upgrade",
+  policy.authHeader, policy.healthHeader, policy.targetHeader, policy.pathHeader, policy.failureHeader,
+];
+if (platform === "vercel") hopHeaders.push("x-vercel-oidc-token", "x-vercel-protection-bypass", "x-vercel-set-bypass-cookie");
+if (platform === "cloudflare") hopHeaders.push("cf-access-jwt-assertion");
 
-function stop(status, error) {
-  return new Response(JSON.stringify({ error }), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
-  });
+function forwardHeaders(input) {
+  const headers = new Headers(input);
+  for (const name of (input.get("connection") || "").split(",")) {
+    const token = name.trim();
+    if (/^[!#$%&'*+.^_\x60|~A-Za-z0-9-]+$/.test(token)) headers.delete(token);
+  }
+  for (const name of hopHeaders) headers.delete(name);
+  return headers;
+}
+
+function stop(status, error, failure) {
+  const headers = new Headers({ "content-type": "application/json", "cache-control": "no-store" });
+  if (failure) headers.set(policy.failureHeader, failure);
+  return new Response(JSON.stringify({ error }), { status, headers });
+}
+
+// Workers can forward the native body and preserve its wire encoding and
+// known length. Deno and Vercel expose decoded bytes alongside wire headers.
+function decodedBody(requestHeaders, responseHeaders) {
+  const encoding = responseHeaders.get("content-encoding")?.trim().toLowerCase();
+  if (!encoding) return false;
+  if (platform === "deno") {
+    return (encoding === "gzip" || encoding === "br") && !requestHeaders.has("range")
+      && requestHeaders.get("accept-encoding")?.toLowerCase() !== "identity"
+      && responseHeaders.get("content-length") !== "0";
+  }
+  return encoding.split(",").every(value => ["gzip", "x-gzip", "br", "deflate"].includes(value.trim()));
+}
+
+function relayLifetime(client) {
+  const controller = new AbortController();
+  if (platform === "cloudflare") {
+    const deadline = AbortSignal.timeout(policy.timeoutMs);
+    return {
+      signal: AbortSignal.any([client, deadline, controller.signal]),
+      expired: () => deadline.aborted,
+      finish: () => controller.abort(),
+    };
+  }
+  // Vercel Edge does not implement AbortSignal.any. Release the timer and
+  // listener when the response stream completes, errors or is cancelled.
+  const disconnect = () => controller.abort();
+  client.addEventListener("abort", disconnect, { once: true });
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, policy.timeoutMs);
+  return {
+    signal: controller.signal,
+    expired: () => expired,
+    finish() {
+      clearTimeout(timer);
+      client.removeEventListener("abort", disconnect);
+      controller.abort();
+    },
+  };
 }
 
 async function authorized(request) {
@@ -99,42 +159,75 @@ async function relay(request) {
   if (length !== null && (!/^\\d+$/.test(length) || Number(length) > policy.requestMaxBytes)) {
     return stop(413, "Relay request is too large");
   }
-  const headers = new Headers(request.headers);
-  for (const header of [
-    policy.authHeader, policy.healthHeader, policy.targetHeader, policy.pathHeader,
-    "host", "content-length", "connection", "transfer-encoding", "proxy-authorization",
-  ]) headers.delete(header);
-  const deadline = AbortSignal.timeout(policy.timeoutMs);
-  const signal = AbortSignal.any([request.signal, deadline]);
+  const headers = forwardHeaders(request.headers);
+  headers.delete("host");
+  headers.delete("content-length");
+  if (platform === "cloudflare" && headers.has("cookie")) {
+    const cookies = headers.get("cookie").split(";").map(value => value.trim()).filter(value => !value.startsWith("CF_Authorization="));
+    if (cookies.length) headers.set("cookie", cookies.join("; "));
+    else headers.delete("cookie");
+  }
+  if (platform === "vercel" && headers.has("range")) headers.set("accept-encoding", "identity");
+  const client = request.signal;
+  if (client.aborted) return stop(499, "Relay client disconnected");
+  const { signal, expired, finish } = relayLifetime(client);
   let bytes = 0;
   let tooLarge = false;
-  const body = request.body?.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      bytes += chunk.byteLength;
-      if (bytes > policy.requestMaxBytes) {
-        tooLarge = true;
-        controller.error(new Error("Relay request is too large"));
-      } else {
-        controller.enqueue(chunk);
-      }
-    },
-  }), { signal });
-
+  let dispatched = false;
   try {
+    const body = request.body?.pipeThrough(new TransformStream({
+      transform(chunk, stream) {
+        bytes += chunk.byteLength;
+        if (bytes > policy.requestMaxBytes) {
+          tooLarge = true;
+          stream.error(new Error("Relay request is too large"));
+        } else {
+          stream.enqueue(chunk);
+        }
+      },
+    }), { signal });
+    dispatched = true;
     const response = await fetch(target, {
-      method: request.method, headers, body, duplex: "half", redirect: "error", signal,
+      method: request.method, headers, body, duplex: "half", redirect: "manual", signal,
     });
-    const responseHeaders = new Headers(response.headers);
-    responseHeaders.set("cache-control", "no-store");
-    if (request.method === "HEAD" || [204, 205, 304].includes(response.status)) {
+    if (response.type === "opaqueredirect" || [301, 302, 303, 307, 308].includes(response.status)) {
+      finish();
       await response.body?.cancel().catch(() => {});
-      return new Response(null, { status: response.status, headers: responseHeaders });
+      return stop(502, "Relay refused an upstream redirect", "redirect-refused");
     }
-    return new Response(response.body, { status: response.status, headers: responseHeaders });
+    const responseHeaders = forwardHeaders(response.headers);
+    responseHeaders.set("cache-control", "no-store");
+    const init = { status: response.status, statusText: response.statusText, headers: responseHeaders };
+    if (!response.body || request.method === "HEAD" || [204, 205, 304].includes(response.status)) {
+      finish();
+      await response.body?.cancel().catch(() => {});
+      return new Response(null, init);
+    }
+    if (platform === "cloudflare") return new Response(response.body, init);
+    if (decodedBody(headers, response.headers)) {
+      if (response.status === 206 || response.headers.has("content-range")) {
+        finish();
+        await response.body.cancel().catch(() => {});
+        return stop(502, "Relay cannot forward a decoded byte range");
+      }
+      for (const name of ["content-encoding", "content-length", "content-md5", "digest", "content-digest", "repr-digest"]) {
+        responseHeaders.delete(name);
+      }
+      const etag = responseHeaders.get("etag");
+      if (etag?.startsWith('"')) responseHeaders.set("etag", "W/" + etag);
+    }
+    // Keep the deadline through the last byte. pipeTo applies backpressure
+    // and cancels the provider stream when the downstream reader disconnects.
+    const output = new TransformStream();
+    response.body.pipeTo(output.writable, { signal }).then(finish, finish);
+    return new Response(output.readable, init);
   } catch {
+    finish();
     if (tooLarge) return stop(413, "Relay request is too large");
-    if (deadline.aborted) return stop(504, "Relay deadline exceeded");
-    return stop(502, "Relay request failed");
+    const failure = dispatched && !["GET", "HEAD", "OPTIONS"].includes(request.method) ? "delivery-unconfirmed" : undefined;
+    if (expired()) return stop(504, "Relay deadline exceeded", failure);
+    if (client.aborted) return stop(499, "Relay client disconnected", failure);
+    return stop(502, "Relay request failed", failure);
   }
 }
 

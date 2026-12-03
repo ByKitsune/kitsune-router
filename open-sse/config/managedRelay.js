@@ -1,6 +1,7 @@
 export const MANAGED_RELAY = Object.freeze({
   authHeader: "x-kitsune-router-relay-token",
   healthHeader: "x-kitsune-router-relay-health",
+  failureHeader: "x-kitsune-router-relay-error",
   targetHeader: "x-relay-target",
   pathHeader: "x-relay-path",
   descriptorPrefix: "#kitsune-relay-v1=",
