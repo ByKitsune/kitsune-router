@@ -3,9 +3,9 @@ import { LOG_FORMAT_LIMITS } from "../config/logging.js";
 
 const REDACTED = "[REDACTED]";
 const TRUNCATED = "[truncated]";
-const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth)(?:$|[-_])/i;
+const SENSITIVE_KEY = /authorization|authentication|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|relay[-_]?(?:grant|token)|provider[-_]?seed|cookie|password|passwd|credential|signature|(?:^|[-_])(?:token|secret|session|auth)(?:$|[-_])/i;
 const PAYLOAD_KEY = /^(?:prompt|messages|contents|(?:request|response|raw)[-_]?body|body)$/i;
-const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|x-kitsune-router-relay-token|x-goog-api-key|api[-_ ]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
+const CREDENTIAL_ASSIGNMENT = /((?<![a-zA-Z0-9_-])(?:["']?)(?:authorization|proxy-authorization|token|secret|(?:x-kitsune-router-)?relay[-_]?(?:token|grant)|provider[-_]?seed|x-goog-api-key|api[-_ ]?key|x-api-key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|credential|cookie|set-cookie|signature)(?:["']?)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&)\]}]+)/gi;
 
 export function isSensitiveLogKey(key) {
   return SENSITIVE_KEY.test(key);
@@ -34,6 +34,7 @@ function redactText(input) {
       return url.toString();
     } catch { return "[invalid URL]"; }
   });
+  text = text.replace(/(#kitsune-relay-v[12]=)[A-Za-z0-9._~%+/=-]+/gi, `$1${REDACTED}`);
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`);
   // Cookie headers can carry multiple independent secrets on one line.
   text = text.replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, `$1${REDACTED}`);
@@ -77,6 +78,9 @@ function projectValue(value, depth, seen, budget) {
   }
   const array = Array.isArray(value);
   const result = array ? [] : Object.create(null);
+  // Fetch also accepts headers as [name, value] tuples.
+  const tupleName = array && value.length === 2 ? dataProperty(value, "0") : null;
+  const sensitiveTuple = typeof tupleName === "string" && isSensitiveLogKey(tupleName);
 
   // Read descriptors rather than invoking getters or application toJSON hooks.
   for (const key in value) {
@@ -89,7 +93,7 @@ function projectValue(value, depth, seen, budget) {
     }
     const policyFlag = "value" in descriptor && typeof descriptor.value === "boolean"
       && /^(?:require|has|is|enable|disable)/i.test(key);
-    const projected = (isSensitiveLogKey(key) && !policyFlag) || PAYLOAD_KEY.test(key) ? REDACTED
+    const projected = (sensitiveTuple && key === "1") || (isSensitiveLogKey(key) && !policyFlag) || PAYLOAD_KEY.test(key) ? REDACTED
       : "value" in descriptor ? projectValue(descriptor.value, depth + 1, seen, budget) : "[Accessor]";
     if (array) result.push(projected);
     else result[redactText(key).slice(0, 100)] = projected;

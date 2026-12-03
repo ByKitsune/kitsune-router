@@ -25,6 +25,25 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
     expect(data).toEqual(before);
   });
 
+  it("redacts relay credentials in headers, assignments, tuples and both private URL descriptors", async () => {
+    const log = await import("@/sse/utils/logger.js");
+    const data = {
+      providerSeed: "synthetic-relay-seed", relayToken: "synthetic-relay-token",
+      headers: { "X-Kitsune-Router-Relay-Grant": "synthetic-relay-grant" },
+      rawHeaders: [["x-kitsune-router-relay-grant", "synthetic-relay-tuple"]],
+      status: 403,
+    };
+    for (const version of [1, 2]) {
+      log.warn("PROXY", `https://relay.example/#kitsune-relay-v${version}=synthetic-relay-url `
+        + `#kitsune-relay-v${version}=synthetic-relay-descriptor `
+        + 'providerSeed=synthetic-relay-text "relayToken":"synthetic-relay-json" X-Kitsune-Router-Relay-Grant: synthetic-relay-header', data);
+    }
+    for (const [message] of console.warn.mock.calls) {
+      expect(message).not.toContain("synthetic-relay-");
+      expect(message).toContain('"status":403');
+    }
+  });
+
   it.each([0, false, null])("retains explicit diagnostic data %s", async data => {
     const log = await import("@/sse/utils/logger.js");
     log.info("metadata", "counter", data);

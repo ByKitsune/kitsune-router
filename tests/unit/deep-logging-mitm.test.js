@@ -29,7 +29,7 @@ describe("private MITM diagnostics", () => {
 
   it("redacts all credential header forms and retains only metadata with private file modes", async () => {
     const logger = require("../../src/mitm/logger.js");
-    const file = logger.dumpRequest({ method: "POST", url: "/v1/chat?token=synthetic-query-canary", headers: { host: "example.invalid", authorization: "synthetic-auth-canary", password: "synthetic-password-canary", "x-session-id": "synthetic-session-canary", accept: "application/json" } }, Buffer.from("synthetic-private-prompt"));
+    const file = logger.dumpRequest({ method: "POST", url: "/v1/chat?token=synthetic-query-canary", headers: { host: "example.invalid", authorization: "synthetic-auth-canary", password: "synthetic-password-canary", "x-session-id": "synthetic-session-canary", "x-kitsune-router-relay-grant": "synthetic-grant", providerSeed: "synthetic-seed", relayToken: "synthetic-relay-token", accept: "application/json" } }, Buffer.from("synthetic-private-prompt"));
     expect(file).toBeTruthy();
     const text = await readFile(file, "utf8");
     expect(text).not.toContain("synthetic-");

@@ -146,6 +146,9 @@ describe("custom-server peer header sanitizing", () => {
     const sanitized = requestDetails.sanitizeHeaders({
       "x-kitsune-router-peer-token": "secret",
       "x-kitsune-router-cli-token": "secret",
+      "x-kitsune-router-relay-grant": "synthetic-grant",
+      providerSeed: "synthetic-seed",
+      relayToken: "synthetic-relay-token",
       "x-kitsune-router-password": "synthetic-export-password",
       "authorization": "Bearer sk-x",
       "x-kitsune-router-real-ip": "127.0.0.1",
@@ -153,6 +156,9 @@ describe("custom-server peer header sanitizing", () => {
 
     expect(sanitized["x-kitsune-router-peer-token"]).toBeUndefined();
     expect(sanitized["x-kitsune-router-cli-token"]).toBeUndefined();
+    expect(sanitized["x-kitsune-router-relay-grant"]).toBeUndefined();
+    expect(sanitized.providerSeed).toBeUndefined();
+    expect(sanitized.relayToken).toBeUndefined();
     expect(sanitized["x-kitsune-router-password"]).toBeUndefined();
     expect(sanitized["authorization"]).toBeUndefined();
     expect(sanitized["x-kitsune-router-real-ip"]).toBe("127.0.0.1");

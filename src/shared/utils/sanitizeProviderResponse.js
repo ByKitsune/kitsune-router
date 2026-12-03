@@ -4,6 +4,7 @@ const SECRET_FIELDS = new Set([
   "apikey", "apitoken", "accesstoken", "refreshtoken", "idtoken", "copilottoken",
   "sessiontoken", "authtoken", "bearertoken", "servicetoken", "githubtoken", "gitlabtoken",
   "token", "jwt", "pat", "password", "passwd", "pwd", "clientsecret", "secret",
+  "providerseed", "xkitsunerouterrelaygrant",
   "secretkey", "secretaccesskey", "privatekey", "authorization", "proxyauthorization",
   "cookie", "cookies", "cookiejar", "setcookie", "sso", "ssorw", "proto", "constructor", "prototype",
 ]);

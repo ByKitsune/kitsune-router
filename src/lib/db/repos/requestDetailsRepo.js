@@ -97,7 +97,7 @@ function queueFor(db) {
 
 function sanitizeHeaders(headers) {
   if (!headers || typeof headers !== "object") return {};
-  const sensitive = /authorization|api.?key|cookie|token|credential|secret|password|passwd/i;
+  const sensitive = /authorization|api.?key|cookie|token|credential|secret|relay[-_]?grant|provider[-_]?seed|password|passwd/i;
   return Object.fromEntries(Object.entries(headers).filter(([key]) => !sensitive.test(key)));
 }
 

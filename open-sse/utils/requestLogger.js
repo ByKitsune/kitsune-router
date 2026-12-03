@@ -39,7 +39,7 @@ export function maskSensitiveHeaders(headers) {
       const descriptor = Object.getOwnPropertyDescriptor(owner, "entries");
       if (descriptor && "value" in descriptor && typeof descriptor.value === "function") { method = descriptor.value; break; }
     }
-    const entries = method ? method.call(headers) : (function* () {
+    const entries = Array.isArray(headers) ? headers : method ? method.call(headers) : (function* () {
       for (const key in headers) {
         const descriptor = Object.getOwnPropertyDescriptor(headers, key);
         if (descriptor?.enumerable) yield [key, "value" in descriptor ? descriptor.value : "[Accessor]"];
@@ -196,7 +196,7 @@ export async function createRequestLogger(sourceFormat, targetFormat, model) {
   };
   return {
     sessionPath: `${directory}/${session}`,
-    logClientRawRequest(endpoint, body, headers = {}) { json("1_req_client.json", { endpoint: String(endpoint || "").split("?")[0].slice(0, 256), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
+    logClientRawRequest(endpoint, body, headers = {}) { json("1_req_client.json", { endpoint: String(endpoint || "").split(/[?#]/, 1)[0].slice(0, 256), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
     logRawRequest(body, headers = {}) { json("2_req_source.json", { headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
     logOpenAIRequest(body) { json("3_req_openai.json", { body: safePayloadMetadata(body) }); },
     logTargetRequest(url, headers, body) { json("4_req_target.json", { url: safeUrl(url), headers: maskSensitiveHeaders(headers), body: safePayloadMetadata(body) }); },
