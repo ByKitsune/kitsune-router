@@ -30,4 +30,17 @@ describe("hosted model price changes by observation time", () => {
     expect(getPricingForModel("perplexity-agent", "google/gemini-4-argon").reasoning).toBe(20);
     expect(getPricingForModel("morph", "morph-ergo", { timestamp: "2026-12-02T00:00:00Z" })).toMatchObject({ input: null, output: null });
   });
+
+  it.each(["command-a-plus-05-2026", "command-a-vision-07-2025", "command-a-reasoning-08-2025", "command-a-translate-08-2025"])(
+    "distinguishes Cohere evaluation terms and an unquoted production key for %s", model => {
+      const at = "2026-12-03T15:52:34.363Z";
+      expect(getPricingForModel("cohere", model, { timestamp: Date.parse(at) - 1 })).toMatchObject({ input: 0, output: 0 });
+      const price = getPricingForModel("cohere", model, { timestamp: at });
+      expect(price).toMatchObject({ input: null, output: null, cached: null, cache_creation: null, cache_creation_1h: null });
+      expect(getPricingForModel("cohere", model)).toEqual(price);
+      expect(getPublicModelMetadata("cohere", model).billing).toMatchObject({
+        kind: "production-quote-required", evaluation: { free: true, requestsPerMinute: 20, monthlyRequests: 1000 },
+      });
+    }
+  );
 });

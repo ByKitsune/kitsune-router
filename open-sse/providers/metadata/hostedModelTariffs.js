@@ -1,5 +1,8 @@
 // Exact model tariff observations from the provider's own hosted product.
 // These records are independent of subscription quotas and upstream vendor rates.
+import { PRICING_RATE_FIELDS } from "../../config/pricingConfig.js";
+
+const unknownTokenRates = Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
 const captures = [
   {
     provider: "fireworks",
@@ -167,10 +170,27 @@ const captures = [
     note: "Groq publishes separate input, cached-input and output prices per million tokens for this model.",
     models: { "openai/gpt-oss-20b": { input: 0.17, output: 0.36, cached: 0.09 } },
   },
+  {
+    provider: "cohere", retainPrevious: true,
+    source: {
+      url: "https://docs.cohere.com/docs/rate-limits.md", verifiedAtUtc: "2026-12-03T15:52:34.363Z",
+      sha256: "83e5955a25c6cefb2f523bce797ee99d2537766da1edea468d78cb3a39a6411d",
+    },
+    documentation: "https://docs.cohere.com/v2/docs/how-does-cohere-pricing-work.md",
+    note: "Cohere lists free, rate-limited evaluation and directs production users of these four variants to sales. API key and model download fees do not establish production token or cache rates.",
+    billing: {
+      kind: "production-quote-required", quoteStatus: "quote-required", unverifiedPriceFields: PRICING_RATE_FIELDS,
+      evaluation: { free: true, requestsPerMinute: 20, monthlyRequests: 1000 },
+    },
+    models: {
+      "command-a-plus-05-2026": unknownTokenRates, "command-a-reasoning-08-2025": unknownTokenRates,
+      "command-a-vision-07-2025": unknownTokenRates, "command-a-translate-08-2025": unknownTokenRates,
+    },
+  },
 ];
 
 export function applyHostedModelTariffs(metadata) {
-  for (const { provider, source, documentation, note, models, cacheWriteReferences, retainPrevious } of captures) {
+  for (const { provider, source, documentation, note, models, cacheWriteReferences, retainPrevious, billing } of captures) {
     const records = metadata[provider] ||= {};
     for (const [model, pricing] of Object.entries(models)) {
       const previous = records[model] || {};
@@ -192,6 +212,7 @@ export function applyHostedModelTariffs(metadata) {
           ...previous.billing,
           kind: free ? "free-promotion" : "metered",
           currency: "USD", unit: "1M tokens", effectiveFrom: source.verifiedAtUtc, reviewedAt: source.verifiedAtUtc.slice(0, 10), invoiceVerified: false,
+          ...billing,
           ...(cacheWriteReferences?.[model] !== undefined && {
             cacheWriteReference: { rate: cacheWriteReferences[model], lifetime: null },
           }),
