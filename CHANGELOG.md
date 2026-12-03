@@ -9,12 +9,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [1.1.0] — 2026-12-04
 
+### Changed
+
 - Upgrade the dashboard and documentation to Next.js 16.5.0 and Lucide React 1.87.0. Refresh transitive dependencies and CI tooling. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md)
 - Use ordered, indexed reads to drain the durable usage queue on native Bun SQLite. Add the indexes automatically when opening older databases. [Technical changelog](docs/CHANGELOG_v1.1.0.md)
 - Apply console redaction to terminal output and dashboard streams. Respect the configured log level on the request path and prevent duplicate entries when reconnecting.
-
-### Changed
-
+- Document operator environment variables, their defaults and deployment scope. Refresh the installation, Docker and configuration guides. [Environment reference](.env.example)
 - Fix managed relays that returned 502 from Cloudflare for ordinary requests.
   Stream uploads and provider responses across Cloudflare Workers, Deno Deploy
   and Vercel Edge. Carry the request method, headers, body and cancellation
@@ -55,8 +55,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 - Pin Bun 1.4.5 for the source container, installer provisioning and current CI.
   Verify the h2c compatibility path in Bun and keep the Node compatibility check.
-- Refresh locked dependencies for the app, tests and docs, including Next.js
-  16.4.6, React Flow 13.0.3, Undici 8.14.0, better-sqlite3 13.2.0, SQL.js
+- Refresh locked dependencies for the app, tests and docs, including React Flow
+  13.0.3, Undici 8.14.0, better-sqlite3 13.2.0, SQL.js
   1.17.0, ESLint 10.16.0, Vitest 5.1.2 and Vite 8.4.1. Declare directly
   imported tooling and keep the managed CLI SQLite versions aligned.
 - Record the November 1–December 2 review of 9Router and CLIProxyAPI releases,
@@ -102,6 +102,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Fixed
 
+- Skip tray setup for explicit headless Linux CLI startup so a healthy server starts without a tray warning.
 - Use current exact-product metadata after a catalog refresh. Align model lists,
   detailed embedding lookups and dashboard defaults. Publish the minimum known
   input limit for a combo when every selectable member declares one.

@@ -14,3 +14,7 @@ Capacity tests report the admitted requests, overload responses, throughput, mem
 - The OpenCode CLI dashboard registers the main and explorer models for both supported configuration formats. Zen and Go use product-scoped metadata and quota handling. [OpenCode integration](INTEGRATIONS.md#opencode)
 - The bundled catalog incorporates the December 3 models.dev observation and separately records provider-specific limits, prices and retirements. [Model inventory](audit/2026-12-03-model-inventory.md)
 - Root, CLI, tests and GitBook dependencies were checked against their stable registry releases. The dependency review records changed packages, upstream notes and compatibility checks. [Dependency review](audit/2026-12-04-dependency-refresh.md)
+
+## Configuration and console
+
+The environment reference groups settings by where they take effect. Keep the same effective secrets and absolute data directory on upgrade. Terminal and dashboard logs redact credentials, honor the request log level and retain their sequence across reconnects. On headless Linux, an explicit noninteractive `--no-browser` start skips system tray setup. [Environment reference](../.env.example) · [Container configuration](../DOCKER.md)

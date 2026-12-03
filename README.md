@@ -8,42 +8,6 @@
 
 Kitsune Router connects coding tools, agents and SDKs to the providers **you choose** through a local dashboard and compatible APIs. Configure accounts, model combos, fallback, translation and usage tracking without a required ByKitsune account or a prescribed provider order. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
-## Current source development
-
-The [November 17 dependency and runtime audit](docs/audit/2026-11-17-dependency-runtime-audit.md)
-covers the November dependency refresh, SQLite/OAuth resource bounds, video
-cancellation, streamed tool consistency and Codex cache-lifetime support.
-Client release metadata is reviewed separately from SDK/API/signature contracts;
-a version header cannot establish provider entitlement or prevent an account ban.
-
-The [upstream reconciliation](docs/audit/2026-11-17-upstream-reconciliation.md)
-records selective fixes from the diverged 9Router history and actual issue
-reports, including STT multipart, model selection/catalogs and tray readiness.
-The [December 2 review](docs/audit/2026-12-02-upstream-reconciliation.md) covers
-November and December releases from 9Router and CLIProxyAPI. The
-[issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) records the
-full GitHub metadata counts and the relevant issue dispositions.
-November has a [complete issue triage](docs/audit/2026-11-upstream-issue-triage.md)
-and [per-release upstream notes](docs/audit/2026-11-upstream-release-artifacts.md).
-The [production roadmap](docs/audit/2026-12-02-production-roadmap.md) links
-274 reports to Kitsune routes and the checks needed to reconcile them.
-The [December 3 model inventory](docs/audit/2026-12-03-model-inventory.md)
-lists provider routes, context and token limits, cache pricing, billing units
-and model lifecycle information. The [latest tracker review](docs/audit/2026-12-03-upstream-tracker-evening.md)
-links the relevant 9Router and CLIProxyAPI changes to local regression tests.
-
-The source dashboard now uses locally bundled DM Sans, a responsive workspace
-layout, smoother Usage interactions and the official ByKitsune artwork. Mobile
-quick navigation and a searchable language picker refine small-screen access.
-The [agent skills](skills/README.md) cover setup and eight API capabilities with
-model discovery and authenticated request guidance. See the
-[source change history](CHANGELOG.md) and [UI design guide](docs/UI-DESIGN.md).
-
-The [current pricing and capability audit](docs/audit/22-pricing-capability-localization-2026-10.md)
-distinguishes exact catalog facts, route limits, operator overrides and unknown
-charges. A model name shared with another provider is not a compatible tariff,
-and a local usage estimate is not a provider invoice.
-
 ## Version 1.1.0
 
 Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, and includes the December provider catalog and managed relay updates. Read the release notes for upgrade steps and the measured limits of usage recording. [Release notes](releases/RELEASE_NOTES_v1.1.0.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
@@ -51,7 +15,7 @@ Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, a
 ## Quick start
 
 From source, use **Bun >=1.4.4**. The npm launcher supports **Node.js >=22.19.0**.
-The source container and CI pin Bun **1.4.5**.
+The source container and CI pin Bun **1.4.5**. The CLI prefers Bun when it is installed.
 
 ```bash
 # Run the versioned CLI:
@@ -111,7 +75,7 @@ For a production build, run `bun run build` and start it with `bun --env-file="$
 
 Application and documentation fonts are included in their locked dependency trees; their builds do not fetch Google Fonts. Install dependencies before building.
 
-Review `kitsune-router.source.env` before startup: use a writable **absolute** state path and fresh private API/identity secrets rather than published example values on a new install; keep all existing values on upgrades. Never commit `kitsune-router.source.env` or print its secrets in logs/issues.
+Keep the external configuration file private. Use a writable absolute data directory and retain the existing secrets and state path on upgrade. The environment reference describes optional settings for logging, routing, storage and deployment. [Environment reference](.env.example)
 
 The example file sits outside the checkout so production tracing cannot embed
 it. The development parent parses it as data and starts Next without copying
@@ -174,7 +138,9 @@ Preserve `secrets.json`, `machine-id`, `auth/`, and `mitm/` as well as the datab
 - [Tests and verification boundaries](tests/README.md) · [UI design and responsive review](docs/UI-DESIGN.md)
 - [Deep stability audit](docs/audit/2026-11-17-deep-stability-audit.md): old-state database upgrades, native Codex Images, logging and cross-format repairs.
 - [Agent skills and API workflows](skills/README.md) · [Contributor/agent guidance](CLAUDE.md)
-- [Historical audits](docs/audit/README.md) · [Release history](CHANGELOG.md)
+- [Environment settings](.env.example) · [Dependency compatibility](docs/audit/2026-12-04-dependency-refresh.md) · [Native SQLite capacity and queue tuning](docs/audit/2026-12-04-native-sqlite-capacity.md)
+- [Model inventory and pricing](docs/audit/2026-12-03-model-inventory.md) · [Network workspace](docs/audit/2026-12-03-network-workspace.md)
+- [Upstream issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) · [Production roadmap](docs/audit/2026-12-02-production-roadmap.md) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
 
 The [historical 1.0.2 evidence](docs/CHANGELOG_v1.0.2.md) separates its runtime,
 recovery tooling, npm tarballs and published image. Historical 1.0.8 publication and
