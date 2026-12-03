@@ -6,6 +6,7 @@ vi.hoisted(() => {
   globalThis.fetch = (url, options) => new URL(url).hostname === "127.0.0.1"
     ? transport.native(url, options) : Promise.reject(new Error("fixture forbids direct egress"));
 });
+import { MANAGED_RELAY, ManagedRelayConfigurationError, withManagedRelayToken } from "../../open-sse/config/managedRelay.js";
 import * as providers from "../../open-sse/services/tokenRefresh.js";
 import { refreshProviderCredentials } from "../../open-sse/services/oauthCredentialManager.js";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
@@ -51,7 +52,22 @@ const cases = [
   ["GitHub executor", (token, policy, signal) => new GithubExecutor().refreshCredentials({ accessToken: token, refreshToken: token }, null, policy, signal)],
 ];
 
-describe.each(cases)("%s cancellation", (_name, invoke) => {
+describe.each(cases)("%s refresh transport", (_name, invoke) => {
+  it("propagates a confirmed relay rejection without spending another refresh grant", async () => {
+    const relay = "https://managed.fixture.invalid/";
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
+      expect(url).toBe(relay);
+      return new Response(null, { status: 403, headers: {
+        [MANAGED_RELAY.failureHeader]: "destination-not-allowed",
+      } });
+    });
+    try {
+      const policy = { vercelRelayUrl: withManagedRelayToken(relay, "ba".repeat(32)) };
+      await expect(invoke(`blocked-${++sequence}`, policy)).rejects.toBeInstanceOf(ManagedRelayConfigurationError);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally { fetch.mockRestore(); }
+  });
+
   it("closes an abandoned refresh socket and rejects with the caller's ordinary Error", async () => {
     let started;
     let closed;

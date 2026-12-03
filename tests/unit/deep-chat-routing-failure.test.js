@@ -62,7 +62,7 @@ import { POST as chatRoute } from "@/app/api/v1/chat/completions/route.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { resetRateLimiter } from "@/lib/rateLimit/v1Limiter.js";
 import { closeUpstreamPools } from "../../open-sse/utils/proxyFetch.js";
-import { MANAGED_RELAY, withManagedRelayToken } from "../../open-sse/config/managedRelay.js";
+import { MANAGED_RELAY, ManagedRelayConfigurationError, withManagedRelayToken } from "../../open-sse/config/managedRelay.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { GithubExecutor } from "../../open-sse/executors/github.js";
 
@@ -81,11 +81,12 @@ function success() {
 function noAccountFaults() {
   expect(io.updateProviderConnection.mock.calls.filter(([, patch]) => Object.keys(patch).some(key => key.startsWith("modelLock_") || key === "lastError") || patch.testStatus === "unavailable")).toEqual([]);
 }
-async function terminal(response, code = "routing_configuration_error") {
+async function terminal(response, code = "routing_configuration_error", detail) {
   expect(response.status).toBe(502);
   expect(response.headers.get("x-should-retry")).toBe("false");
   const json = await response.json();
   expect(json.error.code).toBe(code);
+  if (detail) expect(json.error.message).toContain(detail);
   expect(JSON.stringify(json)).not.toMatch(/ProxyFetch|routing-fixture|private-refresh|127\.0\.0\.1|openai|fixture-account/);
   noAccountFaults();
   expect(io.enqueue).not.toHaveBeenCalled();
@@ -146,7 +147,9 @@ describe("public Chat routing failures are terminal across executor/account/comb
     [502, "delivery-unconfirmed", "upstream_delivery_unconfirmed"],
     [504, "delivery-unconfirmed", "upstream_delivery_unconfirmed"],
     [502, "redirect-refused", "routing_configuration_error"],
-  ])("honors the managed relay's %i %s after one account, URL and model", async (status, failure, code) => {
+    [401, "relay-authentication", "routing_configuration_error", "Managed relay authentication failed"],
+    [403, "destination-not-allowed", "routing_configuration_error", "Allowed HTTPS Origins"],
+  ])("honors the managed relay's %i %s after one account, URL and model", async (status, failure, code, detail) => {
     const url = "https://managed.fixture.invalid/primary-relay";
     const token = "ab".repeat(32);
     io.policyTarget = true;
@@ -157,7 +160,8 @@ describe("public Chat routing failures are terminal across executor/account/comb
       return io.nativeFetch(`${io.origin}/primary-relay`, init);
     });
     respond = (_req, res) => { res.writeHead(status, { [MANAGED_RELAY.failureHeader]: failure }); res.end(); };
-    await terminal(await chatRoute(request()), code);
+    await terminal(await chatRoute(request()), code, detail);
+    expect(io.refresh).not.toHaveBeenCalled();
     expect(wire).toHaveLength(1);
     expect(io.calls).toHaveLength(1);
   });
@@ -223,6 +227,13 @@ describe("public Chat routing failures are terminal across executor/account/comb
     io.proactive.mockRejectedValue(variant === "prefix" ? routingError() : Object.assign(new Error(privateDetail), { code: "ACCOUNT_REDIRECT_REFUSED" }));
     await terminal(await chatRoute(request()));
     expect(io.proactive).toHaveBeenCalledOnce(); expect(io.calls).toEqual([]); expect(wire).toEqual([]);
+  });
+  it("exposes the confirmed relay policy cause from proactive OAuth refresh", async () => {
+    io.proactive.mockRejectedValue(new ManagedRelayConfigurationError("destination-not-allowed"));
+    await terminal(await chatRoute(request()), "routing_configuration_error", "Allowed HTTPS Origins");
+    expect(io.proactive).toHaveBeenCalledOnce();
+    expect(io.calls).toEqual([]);
+    expect(wire).toEqual([]);
   });
   it("passes the request signal to proactive refresh and stops ordinary-Error cancellation before dispatch", async () => {
     let started;
@@ -318,6 +329,32 @@ async function within(promise) {
   finally { clearTimeout(timer); }
 }
 describe("Chat refresh cleanup and diagnostics", () => {
+  it.each([
+    [true, "", true],
+    [false, "", false],
+    [true, '{"error":{"message":"The requested model is unavailable for this account."}}', false],
+  ])("diagnoses an opaque 403 only on a confirmed managed hop (managed=%s, body=%s)", async (managed, responseBody, needsHint) => {
+    const errorLine = vi.fn();
+    const credentials = coreOptions().credentials;
+    if (managed) {
+      io.policyTarget = true;
+      const relay = "https://managed.fixture.invalid/relay";
+      credentials.providerSpecificData = { vercelRelayUrl: withManagedRelayToken(relay, "ab".repeat(32)) };
+      vi.stubGlobal("fetch", (url, init) => url === relay
+        ? io.nativeFetch(`${io.origin}/primary-relay`, init) : io.unexpectedNetwork(url, init));
+    }
+    respond = (_request, res) => { res.writeHead(403); res.end(responseBody); };
+    const result = await handleChatCore(coreOptions({ credentials, log: { errorLine } }));
+    expect(result.status).toBe(403);
+    expect(io.refresh).toHaveBeenCalledOnce();
+    expect(wire).toHaveLength(2);
+    expect(errorLine).toHaveBeenCalledOnce();
+    const logged = errorLine.mock.calls[0][2];
+    expect(logged.includes("no local rejection marker")).toBe(needsHint);
+    if (needsHint) expect(logged).not.toMatch(/routing-fixture|managed\.fixture|fixture-account|primary-relay|refresh-first/);
+    expect(result.error).not.toContain("local rejection marker");
+    if (responseBody) expect(result.error).toContain("The requested model is unavailable");
+  });
   it("returns a stale-credential result without awaiting a hung response cancellation acknowledgment", async () => {
     let release;
     const cancel = vi.fn(() => new Promise(resolve => { release = resolve; }));

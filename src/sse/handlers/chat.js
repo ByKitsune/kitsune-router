@@ -604,8 +604,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     } catch (error) {
       if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") {
-        log.warn("PROXY", "Account routing configuration failed");
-        return withRateLimitHeaders(createChatRoutingFailure().response, rateLimit);
+        const failure = createChatRoutingFailure(error);
+        log.warn("PROXY", failure.error);
+        return withRateLimitHeaders(failure.response, rateLimit);
       }
       if (error?.code !== "STALE_CONNECTION_WRITE") throw error;
       excludeConnectionIds.add(credentials.connectionId);
@@ -622,8 +623,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       } catch (error) {
         if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
         if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") {
-          log.warn("PROXY", "Account routing configuration failed");
-          return withRateLimitHeaders(createChatRoutingFailure().response, rateLimit);
+          const failure = createChatRoutingFailure(error);
+          log.warn("PROXY", failure.error);
+          return withRateLimitHeaders(failure.response, rateLimit);
         }
         throw error;
       }

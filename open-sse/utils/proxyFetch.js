@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
-import { MANAGED_RELAY, ManagedRelayConfigurationError, unwrapManagedRelay } from "../config/managedRelay.js";
+import { MANAGED_RELAY, ManagedRelayConfigurationError, unmarkedManagedRelayDenials, unwrapManagedRelay } from "../config/managedRelay.js";
 import { UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { getUpstreamDispatcher, trackBypassRequest } from "./transportPool.js";
 
@@ -353,7 +353,12 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relay.url).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
       throwIfCancelled(options.signal);
       sentMutation = !readOnlyMethods.has((init.method ?? "GET").toUpperCase());
-      const response = await fetchWithDispatcher(fetchImpl, relay.url, { ...init, headers, dispatcher, redirect: "error" });
+      let response = await fetchWithDispatcher(fetchImpl, relay.url, { ...init, headers, dispatcher, redirect: "error" });
+      if (response.headers.has(MANAGED_RELAY.grantHeader)) {
+        const responseHeaders = new Headers(response.headers);
+        responseHeaders.delete(MANAGED_RELAY.grantHeader);
+        response = new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
+      }
       if (relay.token) {
         const failure = response.headers.get(MANAGED_RELAY.failureHeader);
         // Only the managed worker sets these markers; it removes upstream
@@ -363,6 +368,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
           void response.body?.cancel().catch(() => {});
           throw new ManagedRelayConfigurationError(failure);
         }
+        if (response.status === 403 && failure === null) unmarkedManagedRelayDenials.add(response);
         if (response.status === 502 || response.status === 504) {
           const uncertain = failure === "delivery-unconfirmed" && sentMutation;
           if (uncertain || failure === "redirect-refused") {
@@ -371,11 +377,6 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
             throw new Error("[ProxyFetch] Relay refused an upstream redirect");
           }
         }
-      }
-      if (response.headers.has(MANAGED_RELAY.grantHeader)) {
-        const responseHeaders = new Headers(response.headers);
-        responseHeaders.delete(MANAGED_RELAY.grantHeader);
-        return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
       }
       return response;
     } catch (error) {

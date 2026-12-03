@@ -1,5 +1,6 @@
 import { PROVIDERS, PROVIDER_OAUTH } from "../../config/providers.js";
 import { OAUTH_ENDPOINTS, GITHUB_COPILOT, buildKimiHeaders } from "../../config/appConstants.js";
+import { ManagedRelayConfigurationError } from "../../config/managedRelay.js";
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { parseTimeMs } from "../oauthCredentialManager.js";
 import { dedupRefresh } from "./dedup.js";
@@ -7,6 +8,13 @@ import { KIRO_CLI_USER_AGENT, TRAE_USER_AGENT } from "../../config/clientVersion
 import { assertValidAwsRegion } from "../../config/awsRegions.js";
 import { OAUTH_REFRESH_ERROR_CODES } from "../../config/oauthErrors.js";
 import { safeRefreshErrorType, safeRefreshExpiry } from "../../utils/oauthDiagnostics.js";
+
+// A local policy rejection never reached the token endpoint. Preserve it so
+// callers can correct the relay without retrying refresh or locking an account.
+function rethrowRefreshPolicyOrAbort(signal, error) {
+  signal.throwIfAborted();
+  if (error instanceof ManagedRelayConfigurationError) throw error;
+}
 
 function safeRefreshErrorCode(text) {
   try {
@@ -36,7 +44,7 @@ export async function refreshXaiToken(refreshToken, log, proxyOptions = null, si
         idToken: tokens.id_token,
       };
     } catch (e) {
-      refreshSignal.throwIfAborted();
+      rethrowRefreshPolicyOrAbort(refreshSignal, e);
       log?.warn?.("TOKEN_REFRESH", "xai refresh failed", { error: safeRefreshErrorType(e) });
       if ((e?.status === 400 || e?.status === 401)
         && (e.oauthErrorCode === "invalid_grant" || e.oauthErrorCode === "invalid_request")) {
@@ -151,7 +159,7 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
       ...(profile.parse ? (profile.parse(tokens) || {}) : {}),
     };
   } catch (error) {
-    refreshSignal.throwIfAborted();
+    rethrowRefreshPolicyOrAbort(refreshSignal, error);
     log?.error?.("TOKEN_REFRESH", `Error refreshing token for ${provider}`, {
       error: safeRefreshErrorType(error),
     });
@@ -210,7 +218,7 @@ export async function refreshClineToken(refreshToken, log, proxyOptions = null, 
         expiresIn,
       };
     } catch (error) {
-      refreshSignal.throwIfAborted();
+      rethrowRefreshPolicyOrAbort(refreshSignal, error);
       log?.error?.("TOKEN_REFRESH", "Error refreshing Cline token", { error: safeRefreshErrorType(error) });
       return null;
     }
@@ -262,7 +270,7 @@ export async function refreshGoogleToken(refreshToken, clientId, clientSecret, l
     log?.info?.("TOKEN_REFRESH", "Successfully refreshed Google token", { hasNewAccessToken: !!tokens.access_token, expiresIn: safeRefreshExpiry(tokens.expires_in) });
     return { accessToken: tokens.access_token, refreshToken: validToken(tokens.refresh_token) ? tokens.refresh_token : refreshToken, expiresIn };
   } catch (error) {
-    refreshSignal.throwIfAborted();
+    rethrowRefreshPolicyOrAbort(refreshSignal, error);
     log?.error?.("TOKEN_REFRESH", "Google token refresh failed", { error: safeRefreshErrorType(error) });
     return null;
   }
@@ -346,7 +354,7 @@ export async function refreshCodexToken(refreshToken, log, proxyOptions = null, 
         expiresIn: tokens.expires_in,
       };
     } catch (error) {
-      refreshSignal.throwIfAborted();
+      rethrowRefreshPolicyOrAbort(refreshSignal, error);
       log?.error?.("TOKEN_REFRESH", "Network error refreshing Codex token", { error: safeRefreshErrorType(error) });
       return null;
     }
@@ -569,7 +577,7 @@ export async function refreshCopilotToken(githubAccessToken, log, proxyOptions =
       expiresAt: data.expires_at
     };
   } catch (error) {
-    refreshSignal.throwIfAborted();
+    rethrowRefreshPolicyOrAbort(refreshSignal, error);
     log?.error?.("TOKEN_REFRESH", "Error refreshing Copilot token", {
       error: safeRefreshErrorType(error)
     });
@@ -758,7 +766,7 @@ export async function refreshTraeToken(refreshToken, credentials, log, proxyOpti
         expiresIn,
       };
     } catch (error) {
-      refreshSignal.throwIfAborted();
+      rethrowRefreshPolicyOrAbort(refreshSignal, error);
       log?.error?.("TOKEN_REFRESH", "Error refreshing Trae token", { error: safeRefreshErrorType(error) });
       return null;
     }

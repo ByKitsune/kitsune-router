@@ -41,13 +41,14 @@ async function dispatch(sourceFormat, { provider = "openai", model = "gpt-6.1-so
     : sourceFormat === "claude"
       ? { max_tokens: 32, system: "Be brief.", messages: [{ role: "user", content: [{ type: "text", text: "hello transport" }] }] }
       : { messages: [{ role: "user", content: "hello transport" }] };
+  const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
   const result = await handleChatCore({
     body: { ...body, model, stream: false, ...extra }, modelInfo: { provider, model },
     credentials, sourceFormatOverride: sourceFormat, connectionId: "target-transport-fixture",
-    log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    log,
   });
   const [url, init] = proxyAwareFetch.mock.calls.at(-1);
-  return { result, url, init, sent: JSON.parse(init.body), credentials };
+  return { result, url, init, sent: JSON.parse(init.body), credentials, log };
 }
 
 beforeEach(() => {
@@ -134,5 +135,22 @@ describe("chatCore target-format transport dispatch", () => {
     expect(sent).toMatchObject({ store: false, previous_response_id: "resp_previous", include: ["reasoning.encrypted_content"] });
     expect(sent.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "hello transport" }] }]);
     expect(result.success).toBe(true);
+  });
+});
+
+describe("chatCore proxy diagnostics", () => {
+  it.each([
+    ["relay", { vercelRelayUrl: "https://relay.example/#private-fixture" }, "relay configured"],
+    ["forward", { connectionProxyEnabled: true, connectionProxyUrl: "http://user:secret@proxy.example:8123" }, "forward proxy configured"],
+    ["malformed", { connectionProxyEnabled: true, connectionProxyUrl: "operator supplied secret" }, "forward proxy configured"],
+  ])("reports the %s route without logging account or proxy configuration", async (_kind, policy, summary) => {
+    const { log } = await dispatch("openai", { credentials: {
+      apiKey: "offline-fixture", connectionName: "operator@example.test", connectionId: "private-account",
+      providerSpecificData: { ...policy, connectionProxyPoolId: "private-pool", connectionNoProxy: "internal.example" },
+    } });
+    const prefix = "OPENAI | gpt-6.1-sol | ";
+    expect(log.info.mock.calls.filter(([tag]) => tag === "PROXY")).toEqual([["PROXY", prefix + summary]]);
+    const exclusions = policy.connectionProxyEnabled ? [["PROXY", prefix + "proxy exclusions configured"]] : [];
+    expect(log.debug.mock.calls.filter(([tag]) => tag === "PROXY")).toEqual(exclusions);
   });
 });

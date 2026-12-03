@@ -29,6 +29,9 @@ export class ManagedRelayConfigurationError extends Error {
   }
 }
 
+// Private transport provenance for diagnostics. No response header or body is changed.
+export const unmarkedManagedRelayDenials = new WeakSet();
+
 const tokenPattern = /^[\da-f]{64}$/;
 const providerTokenPattern = /^p256:[\da-f]{64}$/;
 

@@ -8,6 +8,7 @@ import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowli
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
+import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { isPermanentAuthDenial } from "../services/accountFallback.js";
@@ -53,6 +54,7 @@ import { startRequestPhase } from "../utils/requestTiming.js";
 import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES } from "../config/errorConfig.js";
 
 function routingFailureMessage(error) {
+  if (error instanceof ManagedRelayConfigurationError) return error.publicMessage;
   return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED
     ? "The upstream may have accepted this request. Delivery could not be confirmed."
     : "Account routing configuration failed";
@@ -61,7 +63,7 @@ function routingFailureMessage(error) {
 export function createChatRoutingFailure(error) {
   const uncertain = error?.code === UPSTREAM_DELIVERY_UNCONFIRMED;
   const message = routingFailureMessage(error);
-  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, uncertain ? message : `${message}; contact the administrator`, undefined, {
+  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, uncertain || error instanceof ManagedRelayConfigurationError ? message : `${message}; contact the administrator`, undefined, {
     code: uncertain ? "upstream_delivery_unconfirmed" : "routing_configuration_error",
   });
   result.response.headers.set("x-should-retry", "false");
@@ -556,29 +558,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     ? selectedProxyOptions : getAccountRoutingPolicy(credentials, selectedProxyOptions);
 
   if (proxyOptions.vercelRelayUrl) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | relay configured`);
+    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | relay configured`);
   } else if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionProxyUrl) {
-    let maskedProxyUrl = proxyOptions.connectionProxyUrl;
-    try {
-      const parsed = new URL(proxyOptions.connectionProxyUrl);
-      const host = parsed.hostname || "";
-      const port = parsed.port ? `:${parsed.port}` : "";
-      const protocol = parsed.protocol || "http:";
-      maskedProxyUrl = `${protocol}//${host}${port}`;
-    } catch {
-      // Keep raw if URL parsing fails
-    }
-
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl}`);
+    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | forward proxy configured`);
   }
 
   if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionNoProxy) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
+    log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | proxy exclusions configured`);
   }
 
   // Execute request
@@ -782,8 +768,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     if (log?.errorLine) {
-      const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+      let detail = providerUrl ? `\n    URL: ${providerUrl}` : "";
+      if (statusCode === 403 && message === "HTTP 403" && unmarkedManagedRelayDenials.has(providerResponse)) {
+        detail = "\n    The managed relay returned HTTP 403 with no local rejection marker. Check relay deployment access and provider model access.";
+      }
+      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${detail}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message));
     streamController.handleComplete();
