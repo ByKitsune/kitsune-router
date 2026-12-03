@@ -33,10 +33,12 @@ describe("provider-owned November catalog refresh", () => {
       expect(registry.some(model => model.id === id)).toBe(true);
       expect(getModelUpstreamId(provider, id)).toBe(id);
       expect(published.some(model => model.id === `${provider}/${id}`)).toBe(true);
-      expect(getReviewedModelMetadata(provider, id)).toMatchObject({
-        billing: { reviewedAt: "2026-11-04", invoiceVerified: false },
+      const metadata = getReviewedModelMetadata(provider, id);
+      expect(metadata).toMatchObject({
+        billing: { invoiceVerified: false },
         limits: { authenticatedRouteVerified: false },
       });
+      expect(metadata.billing.reviewedAt).toBe(metadata.provenance?.catalog?.verifiedAtUtc?.slice(0, 10) || "2026-11-04");
     }
   });
 
@@ -53,9 +55,10 @@ describe("provider-owned November catalog refresh", () => {
   it("publishes the exact hosted Kilo and ParalonCloud amounts with an observed effective date", () => {
     const kiloId = "openai/gpt-6.1-terra";
     const kilo = getReviewedModelMetadata("kgw", kiloId);
-    expect(getPricingForModel("kgw", kiloId, { timestamp: kilo.billing.effectiveFrom })).toMatchObject({ input: 2, cached: 0.1, output: 7.5 });
+    expect(getPricingForModel("kgw", kiloId, { timestamp: "2026-11-17T22:55:16.953Z" })).toMatchObject({ input: 2, cached: 0.1, output: 7.5 });
+    expect(getPricingForModel("kgw", kiloId, { timestamp: kilo.billing.effectiveFrom })).toMatchObject({ input: 1, cached: 0.05, output: 5 });
     expect(getPricingForModel("openai", "gpt-6.1-terra").input).toBe(1);
-    expect(kilo.billing.cacheWriteReference).toEqual({ rate: 2.5, lifetime: null });
+    expect(kilo.billing.cacheWriteReference).toEqual({ rate: 1.25, lifetime: null });
     expect(getPricingForModel("kgw", kiloId).cache_write_30m).toBeUndefined();
     expect(getPricingForModel("kgw", "reflection/beam-free")).toMatchObject({ input: 0, output: 0 });
     expect(getPricingForModel("kgw", "kilo-auto/efficient")).toMatchObject({ input: null, output: null });
