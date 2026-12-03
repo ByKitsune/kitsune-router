@@ -73,6 +73,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Fixed
 
+- Remove the extra 2,000 input tokens from fallback usage estimates. Responses
+  still mark these counts as estimates when the provider omits usage.
+- Prevent repeated text and refusals when a Codex Responses stream sends an
+  unkeyed delta followed by a full snapshot of its only open message.
+- Keep parallel Gemini tool calls distinct when the provider reuses a call ID.
+  Each result can be matched to its call even when results arrive out of order.
+- Preserve documented Anthropic API rate-limit counters and reset times on
+  the final native Messages API-key 429 response.
+- Honor Ollama Cloud and Local HTTP 503 retry deadlines. A healthy account can
+  serve the request immediately while the rejected account cools down.
+  [Upstream issues, source commits and regression tests](docs/audit/2026-12-03-upstream-followup.md#kitsune-changes)
 - Preserve `allowed_tools` and valid Chat controls when translating to Claude.
   Reject tool policies and explicit output caps the destination cannot represent.
 - Reject saved-state references on the stateless Codex HTTP route and guide
