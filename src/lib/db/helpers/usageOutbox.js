@@ -1,16 +1,14 @@
-import { randomUUID } from "node:crypto";
-
 const states = globalThis[Symbol.for("kitsunerouter.db.usageOutbox")] ||= new WeakMap();
 const MAX_EVENTS = 100_000;
 const MAX_BYTES = 128 * 1024 * 1024;
 const BATCH_SIZE = 20;
 const BATCH_BYTES = 256 * 1024;
-const LEASE_MS = 30_000;
+const BATCH_WRITE_MS = 8;
 
 export function initializeOutbox(db, project, onProjected = () => {}) {
   if (states.has(db)) return states.get(db);
   const state = {
-    owner: randomUUID(), timer: null, stopped: false, project, onProjected,
+    timer: null, timerDue: 0, stopped: false, project, onProjected,
     accepted: 0, projected: 0, duplicates: 0, retries: 0, rejected: 0, errors: 0,
     accepting: new Set(), admissions: new Map(), identities: new WeakMap(), snapshots: new WeakMap(), closed: false,
   };
@@ -34,7 +32,11 @@ export function outboxState(db) {
 
 export function scheduleOutbox(db, delayMs = 25) {
   const state = outboxState(db);
-  if (state.timer || state.stopped) return;
+  if (state.stopped) return;
+  const due = performance.now() + delayMs;
+  if (state.timer && state.timerDue <= due) return;
+  if (state.timer) clearTimeout(state.timer);
+  state.timerDue = due;
   state.timer = setTimeout(() => {
     state.timer = null;
     try { projectOutboxBatch(db); }
@@ -76,45 +78,57 @@ export function acceptOutbox(db, payload) {
 export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
   const state = outboxState(db);
   const now = Date.now();
-  const ready = db.get(`SELECT eventId FROM usageOutbox WHERE leaseUntil <= ? AND ${force ? "1 = 1" : "nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""} LIMIT 1`,
-    [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : [])]);
-  if (!ready) return 0;
-  let rows;
-  db.transaction(() => {
-    rows = db.all(`SELECT * FROM usageOutbox WHERE leaseUntil <= ? AND ${force ? "1 = 1" : "nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""} ORDER BY acceptedAt LIMIT ?`,
-      [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : []), BATCH_SIZE]);
-    let bytes = 0;
-    rows = rows.filter((row, index) => { bytes += row.bytes; return index === 0 || bytes <= BATCH_BYTES; });
-    for (const row of rows) db.run("UPDATE usageOutbox SET leaseOwner = ?, leaseUntil = ? WHERE eventId = ?", [state.owner, now + LEASE_MS, row.eventId]);
-  });
-  const started = Date.now();
+  // Honor leases left by older routers during a rolling update. Current
+  // projectors select and delete under the same SQLite writer transaction.
+  const eligible = `leaseUntil <= ?${force ? "" : " AND nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""}`;
+  const params = [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : [])];
+  if (!db.get(`SELECT 1 AS ready FROM usageOutbox WHERE ${eligible} LIMIT 1`, params)) return 0;
+
+  const results = [];
   let processed = 0;
+  let retries = 0;
   let projectionError;
-  for (const row of rows) {
-    if (processed > 0 && Date.now() - started >= 8) break;
-    try {
-      let result;
-      db.transaction(() => {
-        const lease = db.get("SELECT leaseOwner FROM usageOutbox WHERE eventId = ?", [row.eventId]);
-        if (lease?.leaseOwner !== state.owner) return;
-        result = state.project(db, JSON.parse(row.payload));
-        db.run("DELETE FROM usageOutbox WHERE eventId = ? AND leaseOwner = ?", [row.eventId, state.owner]);
-      });
-      db.flushDurable?.();
-      if (result) { state.projected++; state.onProjected(result); }
-      processed++;
-    } catch (error) {
-      state.retries++;
-      const attempts = row.attempts + 1;
-      db.run("UPDATE usageOutbox SET attempts = ?, nextAttemptAt = ?, leaseOwner = NULL, leaseUntil = 0, lastError = ? WHERE eventId = ? AND leaseOwner = ?",
-        [attempts, Date.now() + Math.min(60_000, 250 * 2 ** Math.min(attempts, 8)), String(error.code || error.name || "Error").slice(0, 80), row.eventId, state.owner]);
-      db.flushDurable?.();
-      if (eventId) { projectionError = error; break; }
+  db.transaction(() => {
+    const started = performance.now();
+    const rows = db.all(`SELECT eventId, payload, bytes, attempts FROM usageOutbox WHERE ${eligible} ORDER BY acceptedAt, rowid LIMIT ?`,
+      [...params, BATCH_SIZE]);
+    let bytes = 0;
+    for (const row of rows) {
+      if (bytes && (bytes + row.bytes > BATCH_BYTES || performance.now() - started >= BATCH_WRITE_MS)) break;
+      bytes += row.bytes;
+      try {
+        // One bad event rolls back to its savepoint without dropping the
+        // queued event or losing successfully projected siblings.
+        const result = db.transaction(() => {
+          const projected = state.project(db, JSON.parse(row.payload));
+          db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]);
+          return projected;
+        });
+        if (result) results.push(result);
+        processed++;
+      } catch (error) {
+        // SQLite may roll back the entire transaction on an engine failure.
+        // In particular, never continue writing outside the writer lock.
+        if (db.raw?.inTransaction === false || db.raw?.isTransaction === false) throw error;
+        retries++;
+        const attempts = row.attempts + 1;
+        db.run("UPDATE usageOutbox SET attempts = ?, nextAttemptAt = ?, leaseOwner = NULL, leaseUntil = 0, lastError = ? WHERE eventId = ?",
+          [attempts, Date.now() + Math.min(60_000, 250 * 2 ** Math.min(attempts, 8)), String(error.code || error.name || "Error").slice(0, 80), row.eventId]);
+        if (eventId) { projectionError = error; break; }
+      }
     }
+  });
+
+  if (processed || retries) {
+    db.flushDurable?.();
+    state.projected += results.length;
+    state.retries += retries;
+    for (const result of results) {
+      try { state.onProjected(result); } catch { state.errors++; }
+    }
+    scheduleOutbox(db, 25);
   }
-  if (rows.length) db.run("UPDATE usageOutbox SET leaseOwner = NULL, leaseUntil = 0 WHERE leaseOwner = ?", [state.owner]);
   if (projectionError) throw projectionError;
-  if (rows.length) scheduleOutbox(db, 25);
   return processed;
 }
 

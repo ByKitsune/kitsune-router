@@ -9,6 +9,12 @@ const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_stats
 let directory, previous, db, adapter, usage;
 const provider = "outbox-fixture", model = "measured";
 const request = overrides => ({ eventId: "event-one", timestamp: "2026-10-26T12:00:00Z", provider, model, tokens: { prompt_tokens: 1000, completion_tokens: 500, cached_tokens: 100 }, ...overrides });
+const frozenRequest = eventId => ({
+  ...request({ eventId }), dateKey: "2026-10-26",
+  connectionId: null, apiKey: null, endpoint: null, status: "ok",
+  cost: 0.0039, inputCost: 0.0018, cachedCost: 0.0001, outputCost: 0.002,
+  quote: { timestamp: "2026-10-26T12:00:00Z", pricing: { input: 2, output: 4, cached: 1 } },
+});
 
 beforeEach(async () => {
   previous = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -39,11 +45,7 @@ async function crashAfterAccept({ project = false } = {}) {
   const driver = pathToFileURL(join(process.cwd(), "src/lib/db/driver.js")).href;
   const repo = pathToFileURL(join(process.cwd(), "src/lib/db/repos/usageRepo.js")).href;
   const outbox = pathToFileURL(join(process.cwd(), "src/lib/db/helpers/usageOutbox.js")).href;
-  const payload = {
-    ...request({ eventId: project ? "crash-projected" : "crash-accepted" }), dateKey: "2026-10-26",
-    connectionId: null, apiKey: null, endpoint: null, status: "ok", cost: 0.0039, inputCost: 0.0018, cachedCost: 0.0001, outputCost: 0.002,
-    quote: { timestamp: "2026-10-26T12:00:00Z", pricing: { input: 2, output: 4, cached: 1 } },
-  };
+  const payload = frozenRequest(project ? "crash-projected" : "crash-accepted");
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     const { getAdapter } = await import(${JSON.stringify(driver)});
     const { initializeUsagePersistence } = await import(${JSON.stringify(repo)});
@@ -66,6 +68,52 @@ async function crashAfterAccept({ project = false } = {}) {
   child.kill("SIGKILL");
   expect((await exited).signal).toBe("SIGKILL");
   return payload;
+}
+
+function startUsageWriter(worker, eventCount) {
+  const moduleUrl = path => pathToFileURL(join(process.cwd(), "src/lib/db", path)).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    const { getAdapter } = await import(${JSON.stringify(moduleUrl("driver.js"))});
+    const { initializeUsagePersistence } = await import(${JSON.stringify(moduleUrl("repos/usageRepo.js"))});
+    const { acceptOutbox, projectOutboxBatch } = await import(${JSON.stringify(moduleUrl("helpers/usageOutbox.js"))});
+    const db = await getAdapter();
+    const state = initializeUsagePersistence(db);
+    state.stopped = true;
+    clearTimeout(state.timer);
+    const begin = new Promise(resolve => process.stdin.once("data", resolve));
+    process.stdout.write("READY\\n");
+    await begin;
+    process.stdin.pause();
+    try {
+      const entry = ${JSON.stringify(frozenRequest("shared-event"))};
+      acceptOutbox(db, entry);
+      for (let index = 0; index < ${eventCount}; index++) {
+        acceptOutbox(db, { ...entry, eventId: \`worker-${worker}-\${index}\` });
+        if (index % 5 === 0) {
+          projectOutboxBatch(db);
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+      projectOutboxBatch(db);
+    } finally {
+      await db.close();
+    }
+  `], { env: { PATH: process.env.PATH, DATA_DIR: directory }, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  const done = new Promise(resolve => {
+    child.once("error", error => resolve({ error: error.message }));
+    child.once("close", (code, signal) => resolve({ code, signal, stderr }));
+  });
+  const ready = new Promise((resolve, reject) => {
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+      if (stdout.includes("READY\n")) resolve();
+    });
+    done.then(result => reject(new Error(`Writer ${worker} failed to start: ${JSON.stringify(result)}`)));
+  });
+  return { child, done, ready };
 }
 
 describe("durable usage acceptance and exactly-once projection", () => {
@@ -154,6 +202,85 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(adapter.get("SELECT COUNT(*) AS n FROM usageOutbox").n).toBe(0);
     expect((await usage.getUsageStats("all")).totalRequests).toBe(1);
   });
+
+  it("commits successful siblings in a batch while a failing event remains queued", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    for (const eventId of ["first-in-batch", "blocked-in-batch", "last-in-batch"]) {
+      await usage.enqueueRequestUsage(request({ eventId }));
+    }
+    adapter.exec(`CREATE TRIGGER block_one_usage BEFORE INSERT ON usageHistory
+      WHEN NEW.eventId = 'blocked-in-batch' BEGIN SELECT RAISE(ABORT, 'fixture rejected one event'); END`);
+
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(2);
+    expect(adapter.all("SELECT eventId FROM usageHistory ORDER BY id").map(row => row.eventId)).toEqual(["first-in-batch", "last-in-batch"]);
+    expect(adapter.get("SELECT eventId, attempts, leaseOwner FROM usageOutbox")).toEqual({ eventId: "blocked-in-batch", attempts: 1, leaseOwner: null });
+    expect(JSON.parse(adapter.get("SELECT data FROM usageDaily").data).requests).toBe(2);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");
+
+    adapter.exec("DROP TRIGGER block_one_usage");
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(1);
+    expect((await usage.getUsageStats("all")).totalRequests).toBe(3);
+    expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
+  });
+
+  it("wakes the projector before the next idle poll when new usage is accepted", async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    await usage.enqueueRequestUsage(request());
+    expect(await usage.getUsageHistory()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(await usage.getUsageHistory()).toHaveLength(1);
+  });
+
+  it("retries every queued event after SQLite rolls back the whole writer transaction", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    for (const eventId of ["first", "rollback", "last"]) {
+      await usage.enqueueRequestUsage(request({ eventId }));
+    }
+    adapter.exec(`CREATE TRIGGER abort_usage_batch BEFORE INSERT ON usageHistory
+      WHEN NEW.eventId = 'rollback' BEGIN SELECT RAISE(ROLLBACK, 'fixture rolled back the transaction'); END`);
+
+    expect(() => projectOutboxBatch(adapter, { force: true })).toThrow();
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(0);
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageDaily").n).toBe(0);
+    expect(adapter.get("SELECT COUNT(*) AS n, SUM(attempts) AS attempts FROM usageOutbox")).toEqual({ n: 3, attempts: 0 });
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'")).toBeUndefined();
+
+    adapter.exec("DROP TRIGGER abort_usage_batch");
+    await usage.flushUsageQueue();
+    expect((await usage.getUsageStats("all")).totalRequests).toBe(3);
+    expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
+  });
+
+  it("keeps usage history, tokens and lifetime in sync across four concurrent writer processes", async () => {
+    expect(adapter.driver).not.toBe("sql.js");
+    const eventsPerWorker = 35;
+    const workers = Array.from({ length: 4 }, (_, worker) => startUsageWriter(worker, eventsPerWorker));
+    try {
+      await Promise.all(workers.map(writer => writer.ready));
+      for (const writer of workers) writer.child.stdin.end("start");
+      const outcomes = await Promise.all(workers.map(writer => writer.done));
+      for (const outcome of outcomes) expect(outcome, outcome.stderr).toMatchObject({ code: 0, signal: null });
+    } finally {
+      for (const { child } of workers) {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+      await Promise.all(workers.map(writer => writer.done));
+    }
+    await usage.flushUsageQueue();
+
+    const expected = eventsPerWorker * workers.length + 1;
+    expect(adapter.get("SELECT COUNT(*) AS n, COUNT(DISTINCT eventId) AS uniqueEvents FROM usageHistory")).toEqual({
+      n: expected, uniqueEvents: expected,
+    });
+    const totals = JSON.parse(adapter.get("SELECT data FROM usageDaily").data);
+    expect(totals).toMatchObject({
+      requests: expected, promptTokens: expected * 1000, completionTokens: expected * 500, cachedTokens: expected * 100,
+    });
+    expect(totals.cost).toBeCloseTo(expected * 0.0039, 10);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe(String(expected));
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 0, bytes: 0, failedEvents: 0 });
+    expect(adapter.get("PRAGMA integrity_check").integrity_check).toBe("ok");
+  }, 20_000);
 
   it("surfaces failed acceptance and leaves no accepted marker", async () => {
     const entry = request();
