@@ -150,8 +150,8 @@ engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownersh
   keep their shared result and independent cancellation semantics.
 - The later [deep stability audit](docs/audit/2026-11-17-deep-stability-audit.md)
   starts from `c787fb45`; do not reuse that base's test counts as final proof.
-  Declarative schema/backup target 4 and versioned migration ledger 3 are
-  distinct. Migration 3 canonicalizes valid explicit-zone historical index times
+  Schema/backup target 5 adds the usage queue and retry indexes. The
+  separate versioned migration ledger remains at 3. Migration 3 canonicalizes valid explicit-zone historical index times
   in bounded pages, retaining changed literals in `sourceTimestamp`; never
   reprice old costs/quotes or invent times for unknown legacy timestamps. Existing state upgrades additively; failed fresh JSON import must
   retain sources and withhold schema/import stamps. An established schema upgrade
