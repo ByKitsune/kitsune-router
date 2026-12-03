@@ -78,6 +78,17 @@ const RESPONSES_API_ALLOWLIST = new Set([
   "text", "parallel_tool_calls"
 ]);
 
+function validateCodexHttpContinuation(body) {
+  // The Codex HTTP request is stateless and forces store:false. Dropping a
+  // saved-state reference would dispatch a different conversation.
+  const param = ["previous_response_id", "conversation"].find(key => body?.[key] != null);
+  if (param) {
+    throw Object.assign(new Error(`The selected HTTP route does not support ${param}. Resend the full conversation in input without ${param}.`), {
+      code: "unsupported_parameter", param,
+    });
+  }
+}
+
 // Convert role=system → role=developer in body.input (keeps content in cacheable prefix)
 function convertSystemToDeveloperRole(body) {
   if (!Array.isArray(body.input)) return;
@@ -308,6 +319,7 @@ export class CodexExecutor extends BaseExecutor {
 
   async execute(args) {
     args.signal?.throwIfAborted();
+    validateCodexHttpContinuation(args.body);
     // URL selection happens before transformation in BaseExecutor. Never use
     // a shared executor flag or consume the app's marker for a later auth retry.
     args = { ...args, body: cloneRequestBody(args.body),
@@ -621,6 +633,7 @@ export class CodexExecutor extends BaseExecutor {
    * Image fetching is handled separately in prefetchImages() so this stays sync.
    */
   transformRequest(model, body, stream, credentials) {
+    validateCodexHttpContinuation(body);
     // Preserve the caller's native cache policy rather than silently lowering
     // it to the upstream default. Other API surfaces have different lifetime
     // vocabularies, so reject unsupported intent before dispatch.
@@ -727,7 +740,6 @@ export class CodexExecutor extends BaseExecutor {
     delete body.metadata; // Cursor sends this but Codex doesn't support it
     delete body.stream_options; // Cursor sends this but Codex doesn't support it
     delete body.safety_identifier; // Droid CLI sends this but Codex doesn't support it
-    delete body.previous_response_id; // store=false → backend can't resolve previous resp; avoid 404
 
     const serviceTier = prepareServiceTierRequest(this.provider, body.model, body, null, credentials);
 
