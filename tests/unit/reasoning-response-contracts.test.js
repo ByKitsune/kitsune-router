@@ -637,15 +637,16 @@ describe("native SSE JSON continuity fidelity", () => {
 
 describe("Claude initial tool input fallback", () => {
   it.each(["forced JSON", "translated SSE"].flatMap((transport) => [
+    [transport, "no-input tool with no deltas", [], "{}", {}],
     [transport, "snapshot without deltas", [], '{"key":"snapshot"}'],
     [transport, "snapshot with empty delta metadata", [""], '{"key":"snapshot"}'],
     [transport, "matching incremental deltas", ['{"key":', '"snapshot"}'], '{"key":"snapshot"}'],
     [transport, "different arbitrary incremental deltas", ['{"key":"different",', '"literal":"{}{}"}'], '{"key":"different","literal":"{}{}"}'],
-  ]))("%s uses %s exactly once, preserving call identity and name timing", async (transport, _name, deltas, wantedArguments) => {
+  ]))("%s uses %s exactly once, preserving call identity and name timing", async (transport, _name, deltas, wantedArguments, input = { key: "snapshot" }) => {
     const events = [];
     for (const event of claudeEvents) {
       if (event.content_block?.type === "tool_use") {
-        events.push({ ...event, content_block: { ...event.content_block, input: { key: "snapshot" } } });
+        events.push({ ...event, content_block: { ...event.content_block, input } });
       } else if (event.delta?.type === "input_json_delta") {
         for (const partial_json of deltas) events.push({ ...event, delta: { type: "input_json_delta", partial_json } });
       } else events.push(event);
