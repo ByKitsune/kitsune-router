@@ -1,6 +1,6 @@
 {
   "name": "kitsune-router-docs",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "description": "Kitsune Router documentation. Your models. Your routes.",
   "private": true,
   "allowScripts": {
