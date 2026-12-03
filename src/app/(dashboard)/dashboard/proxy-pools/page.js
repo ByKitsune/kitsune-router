@@ -189,7 +189,8 @@ function ProxyPoolsPage() {
       }
 
       await fetchProxyPools();
-      notify.success(data.ok ? "Proxy test passed" : "Proxy test failed");
+      if (data.ok) notify.success("Proxy test passed");
+      else notify.error(data.error || `Proxy test returned HTTP ${data.status}`);
     } catch (error) {
       console.log("Error testing proxy pool:", error);
       notify.error("Failed to test proxy");
@@ -280,7 +281,10 @@ function ProxyPoolsPage() {
     if (targets.length === 0) return;
     setHealthChecking(true);
     setHealthProgress({ current: 0, total: targets.length });
-    let alive = 0; const deadIds = [];
+    let alive = 0;
+    let failed = 0;
+    let unchecked = 0;
+    const disableIds = [];
     let done = 0;
     const CONCURRENCY = 10;
     const queue = [...targets];
@@ -292,9 +296,14 @@ function ProxyPoolsPage() {
         try {
           const res = await fetch(`/api/proxy-pools/${pool.id}/test`, { method: "POST" });
           const data = await res.json();
-          if (res.ok && data.ok) alive += 1; else deadIds.push(pool.id);
+          if (!res.ok) unchecked += 1;
+          else if (data.ok) alive += 1;
+          else {
+            failed += 1;
+            if (pool.isActive) disableIds.push(pool.id);
+          }
         } catch {
-          deadIds.push(pool.id);
+          unchecked += 1;
         } finally {
           done += 1;
           setHealthProgress({ current: done, total: targets.length });
@@ -307,32 +316,39 @@ function ProxyPoolsPage() {
     setHealthChecking(false);
     setHealthProgress({ current: 0, total: 0 });
 
-    if (deadIds.length > 0) {
+    const summary = `Health checks: ${alive} passed, ${failed} failed, ${unchecked} unavailable.`;
+    if (disableIds.length > 0) {
       setConfirmState({
-        title: "Disable Dead Proxies",
-        message: `Alive: ${alive}, Dead: ${deadIds.length}.\n\nDisable ${deadIds.length} dead proxies?`,
+        title: "Disable proxies that failed the check?",
+        message: `${summary} Disable ${disableIds.length} enabled ${disableIds.length === 1 ? "proxy" : "proxies"}?`,
         onConfirm: async () => {
           setConfirmState(null);
           setBulkBusy(true);
           try {
-            for (const id of deadIds) {
+            let disabled = 0;
+            for (const id of disableIds) {
               try {
-                await fetch(`/api/proxy-pools/${id}`, {
+                const res = await fetch(`/api/proxy-pools/${id}`, {
                   method: "PUT",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ isActive: false }),
                 });
-              } catch {}
+                if (res.ok) disabled += 1;
+              } catch { /* Count only confirmed updates. */ }
             }
             await fetchProxyPools();
-            notify.success(`Disabled ${deadIds.length} dead proxies`);
+            const message = `Disabled ${disabled} of ${disableIds.length} proxies`;
+            if (disabled === disableIds.length) notify.success(message);
+            else notify.error(message);
           } finally {
             setBulkBusy(false);
           }
         }
       });
+    } else if (unchecked || failed) {
+      notify.error(summary);
     } else {
-      notify.success(`Health check done. Alive: ${alive}, Dead: ${deadIds.length}`);
+      notify.success(summary);
     }
   };
 
@@ -730,16 +746,13 @@ function ProxyPoolsPage() {
                   <div className="flex items-center gap-2 flex-wrap">
                     <p className="min-w-0 max-w-full truncate text-sm font-medium sm:max-w-[18rem]">{pool.name}</p>
                     <Badge variant={getStatusVariant(pool.testStatus)} size="sm" dot>
-                      {pool.testStatus || "unknown"}
+                      {pool.testStatus === "active" ? "check passed" : pool.testStatus || "unknown"}
                     </Badge>
                     <Badge variant={pool.isActive ? "success" : "default"} size="sm">
                       {pool.isActive ? "active" : "inactive"}
                     </Badge>
-                    {pool.type === "vercel" && (
-                      <Badge variant="default" size="sm">vercel relay</Badge>
-                    )}
-                    {pool.type === "cloudflare" && (
-                      <Badge variant="default" size="sm">cloudflare relay</Badge>
+                    {["vercel", "cloudflare", "deno"].includes(pool.type) && (
+                      <Badge variant="default" size="sm">{pool.type} relay</Badge>
                     )}
                     <Badge variant="default" size="sm">
                       {pool.boundConnectionCount || 0} bound
@@ -751,6 +764,7 @@ function ProxyPoolsPage() {
                   ) : null}
                   <p className="mt-1 break-words text-[11px] leading-5 text-text-muted">
                     Last tested: {formatDateTime(pool.lastTestedAt)}
+                    {Number.isFinite(pool.lastTestElapsedMs) ? ` · ${pool.lastTestElapsedMs} ms` : ""}
                     {pool.lastError ? ` · ${pool.lastError}` : ""}
                   </p>
                   </div>
@@ -975,7 +989,7 @@ function ProxyPoolsPage() {
             value={denoForm.orgDomain}
             onChange={(e) => setDenoForm((prev) => ({ ...prev, orgDomain: e.target.value }))}
             placeholder="your-org.deno.net"
-            hint="Organization's default domain. Your relay URL will be in the format: https://my-relay.your-org.deno.net"
+            hint="Use the organization domain listed in Deno Deploy. Kitsune verifies the production hostname before saving the relay."
           />
           <Input
             label="App Name"

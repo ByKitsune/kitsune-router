@@ -78,13 +78,20 @@ export async function createProxyPool(data) {
   return pool;
 }
 
-export async function updateProxyPool(id, data) {
+export async function updateProxyPool(id, data, probedPool) {
   const db = await getAdapter();
   let result = null;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM proxyPools WHERE id = ?`, [id]);
     if (!row) return;
-    const merged = { ...rowToPool(row), ...data, updatedAt: new Date().toISOString() };
+    const current = rowToPool(row);
+    if (probedPool && current.healthRevision !== probedPool.healthRevision) return;
+    const merged = { ...current, ...data, updatedAt: new Date().toISOString() };
+    const endpointChanged = merged.proxyUrl !== current.proxyUrl || merged.type !== current.type || merged.relayToken !== current.relayToken;
+    if (endpointChanged || probedPool) merged.healthRevision = (current.healthRevision ?? 0) + 1;
+    if (endpointChanged) {
+      Object.assign(merged, { testStatus: "unknown", lastTestedAt: null, lastTestElapsedMs: null, lastError: null });
+    }
     upsert(db, merged);
     result = merged;
   });

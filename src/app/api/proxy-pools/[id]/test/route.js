@@ -6,7 +6,7 @@ import { MANAGED_RELAY, unwrapManagedRelay, withManagedRelayToken } from "open-s
 
 async function testRelay(pool, signal) {
   const controller = new AbortController();
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
     const relay = pool.relayToken
@@ -29,13 +29,14 @@ async function testRelay(pool, signal) {
       ok: relay.token ? res.status === 204 : res.ok,
       status: res.status,
       statusText: res.statusText,
-      elapsedMs: Date.now() - startedAt,
+      elapsedMs: Math.round(performance.now() - startedAt),
     };
   } catch {
     return {
       ok: false,
-      status: 500,
+      status: controller.signal.aborted ? 504 : 502,
       error: controller.signal.aborted ? "Relay test timed out" : "Relay test failed",
+      elapsedMs: Math.round(performance.now() - startedAt),
     };
   } finally {
     clearTimeout(timer);
@@ -54,22 +55,26 @@ export async function POST(request, { params }) {
 
     const result = proxyPool.type === "vercel" || proxyPool.type === "cloudflare" || proxyPool.type === "deno"
       ? await testRelay(proxyPool, request.signal)
-      : await testProxyUrl({ proxyUrl: proxyPool.proxyUrl });
+      : await testProxyUrl({ proxyUrl: proxyPool.proxyUrl, signal: request.signal });
+    if (request.signal.aborted) return new NextResponse(null, { status: 499 });
     const now = new Date().toISOString();
 
-    await updateProxyPool(id, {
+    const saved = await updateProxyPool(id, {
       testStatus: result.ok ? "active" : "error",
       lastTestedAt: now,
       lastError: result.ok ? null : (result.error || `Proxy test failed with status ${result.status}`),
-      isActive: result.ok,
-    });
+      lastTestElapsedMs: result.elapsedMs ?? null,
+    }, proxyPool);
+    if (!saved) {
+      return NextResponse.json({ error: "Proxy or health result changed during the check. Run it again." }, { status: 409 });
+    }
 
     return NextResponse.json({
       ok: result.ok,
       status: result.status,
       statusText: result.statusText || null,
       error: result.error || null,
-      elapsedMs: result.elapsedMs || 0,
+      elapsedMs: result.elapsedMs ?? null,
       testedAt: now,
     });
   } catch (error) {
