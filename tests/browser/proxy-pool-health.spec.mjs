@@ -21,6 +21,7 @@ test("bulk health prompts only for enabled pools with a completed failed check",
   await page.goto("/dashboard/proxy-pools");
   await expect(page.getByText("deno relay", { exact: true })).toHaveCount(4);
   await expect(page.getByText(/27 ms/)).toHaveCount(4);
+  await page.getByRole("checkbox", { name: "Select all", exact: true }).check();
   await page.getByRole("button", { name: /Health Check/ }).click();
   const dialog = page.getByRole("dialog", { name: "Disable proxies that failed the check?" });
   await expect(dialog).toContainText("1 passed, 2 failed, 1 unavailable. Disable 1 enabled proxy?");
