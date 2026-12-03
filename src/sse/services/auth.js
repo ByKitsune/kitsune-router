@@ -696,7 +696,8 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const conn = connections.find(c => c.id === connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
   const openCodeProvider = OPENCODE_QUOTA_PROVIDERS.has(resolveProviderId(provider));
-  const workspaceQuota = openCodeProvider && Number(status) === 429 &&
+  const openCodeThrottle = openCodeProvider && Number(status) === 429;
+  const workspaceQuota = openCodeThrottle &&
     [OPENCODE_QUOTA_CODES.go, OPENCODE_QUOTA_CODES.workspaceBudget].includes(errorText?.code);
 
   if (isCodexEntitlementDenial(provider, status, errorText, model)) {
@@ -736,7 +737,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // Zero-cooldown fallback (model-scoped permanent errors, e.g. unentitled
   // slug or retired id): route to the next model/account without touching
   // connection health state — the credential itself is fine.
-  if (!cooldownMs) return { shouldFallback: true, cooldownMs: 0 };
+  if (!cooldownMs) return { shouldFallback: !openCodeThrottle, cooldownMs: 0 };
 
   const reason = describeProviderError(errorText);
   const lockUpdate = buildModelLockUpdate(githubResetAtMs || workspaceQuota ? null : model, cooldownMs);
@@ -779,9 +780,9 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     console.error(`❌ ${provider} [${status}]: ${reason}`);
   }
 
-  // A workspace refusal can also affect the other keys on this route. The
-  // caller's configured combo may still select an independent model/provider.
-  return { shouldFallback: !workspaceQuota, cooldownMs };
+  // The upstream may scope a throttle to a model, workspace or product. Another
+  // key on the same route is not evidence of an independent allowance.
+  return { shouldFallback: !openCodeThrottle, cooldownMs };
 }
 
 /**

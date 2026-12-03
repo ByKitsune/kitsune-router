@@ -352,7 +352,7 @@ upstream adaptations and their remaining boundaries are recorded in the
 
 Native Antigravity uses its established CLI transport profile for inference, usage, project discovery and probes. The IDE has its own profile for opt-in MITM compatibility. The December 2 Antigravity product matrix lists Argon and Gemini 3.8 Flash for Gemini Enterprise. Authenticated account availability remains independent. [December 2 provider review](audit/2026-12-02-provider-contracts.md)
 
-OpenCode native session and parent-session aliases use one canonical request-local identity. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
+The OpenCode Free executor forwards the native caller’s session and parent-session aliases and only the tools declared in the request. Calls from other clients carry the Kitsune Router user agent. A throttle stops implicit account retries, and a sequential combo can continue on a route outside the reported quota scope. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
 
 
 ## 5) Legacy Cloud Sync

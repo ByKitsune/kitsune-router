@@ -19,7 +19,7 @@ import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { createErrorResult, errorResponse, unavailableResponse } from "open-sse/utils/error.js";
-import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES } from "open-sse/config/errorConfig.js";
+import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy, getCapacityAdapterModels } from "open-sse/services/capacityAdapter.js";
@@ -525,6 +525,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return errorResponse(499, "Client Closed Request");
     }
 
+    // Aliases and nested combos share this request's first upstream refusal.
+    const throttles = requestContext?.openCodeThrottles;
+    const observed = throttles?.get(provider) || throttles?.get(`${provider}/${stripThinkingSuffix(model)}`);
+    if (observed) {
+      const { response } = createErrorResult(429, observed.error, observed.resetsAtMs, observed.diagnostics);
+      return withRateLimitHeaders(response, rateLimit);
+    }
+
     const freeCooldown = provider === "opencode" ? await getOpenCodeFreeCooldown() : null;
     if (freeCooldown) {
       const { response } = createErrorResult(429, OPENCODE_FREE_LIMIT_MESSAGE, freeCooldown.resetsAtMs, { code: OPENCODE_QUOTA_CODES.free });
@@ -745,6 +753,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (isClientAborted) {
       log.warn("CHAT", "Client aborted before upstream completion");
       return withRateLimitHeaders(result.response || errorResponse(499, "Client Closed Request"), rateLimit);
+    }
+    if (requestContext && result.status === 429 && OPENCODE_QUOTA_PROVIDERS.has(provider)) {
+      const scope = result.diagnostics?.code === OPENCODE_QUOTA_CODES.modelBudget ? `${provider}/${stripThinkingSuffix(model)}` : provider;
+      (requestContext.openCodeThrottles ??= new Map()).set(scope, {
+        error: result.error, resetsAtMs: result.resetsAtMs, diagnostics: result.diagnostics,
+      });
     }
     if (provider === "opencode" && result.status === 429 && result.diagnostics?.code === OPENCODE_QUOTA_CODES.free) {
       await recordOpenCodeFreeCooldown(result.resetsAtMs);

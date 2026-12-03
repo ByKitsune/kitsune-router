@@ -1,3 +1,4 @@
+import { BRAND } from "../../../branding/identity.mjs";
 import { getOpenCodeRegistryModel, isFreeOpenCodeModel, OPENCODE_CATALOG_URLS, unlistedOpenCodeChatModels } from "../../config/opencodeCatalog.js";
 import { openCodeZenCatalog } from "../metadata/opencodeCatalogData.js";
 
@@ -20,7 +21,7 @@ const provider = {
   transport: {
     baseUrl: "https://opencode.ai",
     headers: {
-      "x-opencode-client": "desktop",
+      "User-Agent": BRAND.binary,
     },
     noAuth: true,
   },

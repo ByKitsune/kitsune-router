@@ -250,14 +250,6 @@ export const IFLOW_USER_AGENT = "iFlow-Cli";
 export const WINDSURF_IDE_VERSION = "3.12.43";
 export const WINDSURF_EXTENSION_VERSION = "1.48.2";
 
-// ─── OpenCode (free-tier identity) ─────────────────────────────────────
-// 1.19.5 (npm opencode-ai latest and tagged source). The free-tier backend gates on client
-// identity: `User-Agent: opencode` and non-canonical x-opencode-session values
-// fail with 403 FreeTierError, so the version must stay a real release at or
-// above the minimum it enforces.
-export const OPENCODE_VERSION = "1.19.5";
-export const OPENCODE_USER_AGENT = `opencode/${OPENCODE_VERSION}`;
-
 // ─── Qoder CLI ─────────────────────────────────────────────────────────
 // 1.1.87 (@qoder-ai/qodercli npm latest). Its unsigned OpenAPI requests use
 // qoder/<release>; legacy Cosy-Version remains signature-bound separately.

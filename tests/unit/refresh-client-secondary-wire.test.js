@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { arch, platform, release } from "node:os";
+import { BRAND } from "../../branding/identity.mjs";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
 
@@ -171,14 +172,14 @@ describe("secondary release identities at their outbound boundaries", () => {
     expect(request.headers.get("authorization")).toBe("Bearer fixture-llm-token");
   });
 
-  it.each([[{}, "opencode/1.19.5"], [{ "user-agent": "opencode/9.8.7", "x-opencode-client": "caller-cli", "x-opencode-project": "caller-project" }, "opencode/9.8.7"]])("updates OpenCode's fallback while preserving real downstream identity %j", async (rawHeaders, expected) => {
+  it.each([[{}, BRAND.binary], [{ "user-agent": "opencode/9.8.7", "x-opencode-client": "caller-cli", "x-opencode-project": "caller-project" }, "opencode/9.8.7"]])("identifies the router while preserving native OpenCode identity %j", async (rawHeaders, expected) => {
     await new OpenCodeExecutor().execute({ model: "fixture-model", body: { messages: [{ role: "user", content: "fixture" }], max_tokens: 37 }, stream: false, credentials: { rawHeaders, connectionId: "fixture-opencode" } });
     const request = lastRequest();
     expect(request.headers.get("user-agent")).toBe(expected);
-    expect(request.headers.get("x-opencode-session")).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    expect(request.headers.has("x-opencode-session")).toBe(false);
     expect(request.headers.get("x-opencode-session-id")).toBe(request.headers.get("x-opencode-session"));
-    expect(request.headers.get("x-opencode-client")).toBe(rawHeaders["x-opencode-client"] || "desktop");
-    expect(request.headers.get("x-opencode-project")).toBe(rawHeaders["x-opencode-project"] || "global");
+    expect(request.headers.get("x-opencode-client")).toBe(rawHeaders["x-opencode-client"] || null);
+    expect(request.headers.get("x-opencode-project")).toBe(rawHeaders["x-opencode-project"] || null);
     expect(JSON.parse(request.body).max_tokens).toBe(37);
   });
 
