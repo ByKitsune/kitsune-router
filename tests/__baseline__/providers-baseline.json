@@ -315,6 +315,11 @@
     "validateUrl": "https://api.fireworks.ai/inference/v1/models",
     "format": "openai"
   },
+  "ftstoresz": {
+    "baseUrl": "https://ai.ftstoresz.com/v1/chat/completions",
+    "validateUrl": "https://ai.ftstoresz.com/v1/models",
+    "format": "openai"
+  },
   "gemini-cli": {
     "baseUrl": "https://cloudcode-pa.googleapis.com/v1internal",
     "format": "gemini-cli",

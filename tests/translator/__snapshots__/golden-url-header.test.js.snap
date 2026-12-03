@@ -182,6 +182,13 @@ exports[`GOLDEN buildUrl (default executor providers) > fireworks → url (strea
 }
 `;
 
+exports[`GOLDEN buildUrl (default executor providers) > ftstoresz → url (stream + non-stream) 1`] = `
+{
+  "nonStream": "https://ai.ftstoresz.com/v1/chat/completions",
+  "stream": "https://ai.ftstoresz.com/v1/chat/completions",
+}
+`;
+
 exports[`GOLDEN buildUrl (default executor providers) > gemini → url (stream + non-stream) 1`] = `
 {
   "nonStream": "https://generativelanguage.googleapis.com/v1beta/models/test-model:generateContent",
