@@ -1,5 +1,5 @@
-# syntax=docker/dockerfile:1.7
-ARG BUN_IMAGE=oven/bun:1.4.5-alpine
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+ARG BUN_IMAGE=oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
 FROM ${BUN_IMAGE} AS base
 WORKDIR /app
 
