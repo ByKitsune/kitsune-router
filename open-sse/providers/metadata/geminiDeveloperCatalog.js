@@ -1,3 +1,4 @@
+import { VERTEX_CACHE_WRITE_FROM, VERTEX_GEMINI_4, VERTEX_PRICING_SOURCE, getVertexGemini4Pricing } from "../../config/vertexGemini4.js";
 import {
   GEMINI_API_DEPRECATIONS_URL, GEMINI_API_PRICED_MODELS, GEMINI_API_PRICING_URL,
   getGeminiApiBillingRedirect, getGeminiApiCacheStorage, getGeminiApiPriceSchedule,
@@ -70,4 +71,34 @@ export function applyGeminiDeveloperCatalog(metadata) {
       };
     }
   }
+}
+
+export function applyVertexCatalog(metadata) {
+  for (const [id, { nonStreamMaxOutput, tariff }] of Object.entries(VERTEX_GEMINI_4)) {
+    const card = `https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/${id.slice("gemini-".length)}`;
+    metadata.vertex[id] = {
+      sources: [card, VERTEX_PRICING_SOURCE, "https://models.dev/api.json"],
+      capabilities: { contextWindow: 1048576, maxOutput: nonStreamMaxOutput },
+      pricing: getVertexGemini4Pricing(id, { timestamp: tariff.from }),
+      limits: { scope: "vertex-generate-content-rest-api", authenticatedRouteVerified: false,
+        unverifiedCapabilityFields: ["maxInput"], contextWindowStatus: "Input, reasoning and output share one context window.",
+        nonStreamMaxOutput, streamMaxOutput: 65536, longDecodeMaxOutput: 1048576, continuationImplemented: false },
+      billing: { kind: "global-endpoint-reference", currency: "USD", unit: "1M tokens", effectiveFrom: tariff.from, reviewedAt: "2026-12-03",
+        note: "Global Google Cloud token rates. Regional pricing, credits and invoice totals depend on the project and location.",
+        ...(tariff.standard.length === 4 && { cacheWriteEffectiveFrom: VERTEX_CACHE_WRITE_FROM }) },
+    };
+  }
+
+  // Google explicitly prices the Custom Tools endpoint identically to the
+  // Vertex 3.1 Pro Preview model. The wire ID and media limits remain distinct.
+  metadata.vertex["gemini-3.1-pro-preview-customtools"] = {
+    sources: ["https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-pro", VERTEX_PRICING_SOURCE, "https://models.dev/api.json"],
+    capabilities: { contextWindow: 1048576, maxOutput: 65536 },
+    pricing: metadata.vertex["gemini-3.1-pro-preview"].pricing,
+    billing: { kind: "global-endpoint-reference", currency: "USD", unit: "1M tokens", effectiveFrom: "2026-12-03T15:49:24Z",
+      note: "Google Cloud specifies the same Vertex rates as Gemini 3.1 Pro Preview. Provisioned Throughput is unavailable on this endpoint." },
+    limits: { authenticatedRouteVerified: false, unverifiedCapabilityFields: ["maxInput"], scope: "vertex-generate-content-rest-api",
+      maxImageBytes: 30 * 1024 ** 2, maxHttpImageUrls: 10, maxPdfBytes: 50 * 1024 ** 2, maxPdfPages: 1000, maxTextFileBytes: 7 * 1024 ** 2,
+      maxHttpAudioOrVideoUrls: 1 },
+  };
 }

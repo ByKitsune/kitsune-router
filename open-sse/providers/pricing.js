@@ -7,6 +7,8 @@ import * as openAIProcessingQuotes from "../config/processingSpeedPricing.js";
 import { LITERAL_ONLY_PRICING_PROVIDERS, PRICING_RATE_FIELDS } from "../config/pricingConfig.js";
 import { getTimeOfUsePricing, parsePricingTimestamp } from "../config/timeOfUsePricing.js";
 import { GEMINI_API_PRICED_MODELS, getGeminiApiTokenPricing } from "../config/geminiApiPricing.js";
+import { OPENAI_HEALTHCARE_MODELS } from "../config/serviceTierConfig.js";
+import { VERTEX_GEMINI_4, getVertexGemini4Pricing } from "../config/vertexGemini4.js";
 
 // Pricing rates for AI models — all rates in $/1M tokens
 //
@@ -778,6 +780,8 @@ export function getPricingForModel(provider, model, options = {}) {
     seen.add(id);
     const gemini = owner === "gemini" ? getGeminiApiTokenPricing(id, options) : null;
     if (gemini) return gemini;
+    const vertex = owner === "vertex" ? getVertexGemini4Pricing(id, options) : null;
+    if (vertex) return vertex;
     const reviewed = getReviewedModelMetadata(provider, id);
     const billing = reviewed?.billing;
     if (options.timestamp !== undefined && (billing?.effectiveFrom || billing?.effectiveUntil)) {
@@ -829,14 +833,16 @@ export function getPricingForModel(provider, model, options = {}) {
  */
 export function getDefaultPricing(options = {}) {
   const openai = { ...PROVIDER_PRICING.openai };
-  for (const model of ["gpt-5.6", "gpt-5.6-sol", ...Object.keys(openAIProcessingQuotes.OPENAI_GPT_62_ULTRAFAST_LIST_PRICING)]) {
+  for (const model of ["gpt-5.6", "gpt-5.6-sol", ...OPENAI_HEALTHCARE_MODELS, ...Object.keys(openAIProcessingQuotes.OPENAI_GPT_62_ULTRAFAST_LIST_PRICING)]) {
     openai[model] = getPricingForModel("openai", model, options);
   }
   const gemini = { ...PROVIDER_PRICING.gemini };
   for (const model of GEMINI_API_PRICED_MODELS) {
     gemini[model] = getPricingForModel("gemini", model, options);
   }
-  const result = { ...PROVIDER_PRICING, openai, gemini };
+  const vertex = { ...PROVIDER_PRICING.vertex };
+  for (const model of Object.keys(VERTEX_GEMINI_4)) vertex[model] = getVertexGemini4Pricing(model, options);
+  const result = { ...PROVIDER_PRICING, openai, gemini, vertex };
   if (options.timestamp !== undefined) {
     for (const [provider, ids] of Object.entries(HOSTED_TARIFF_MODELS)) {
       result[provider] = { ...result[provider] };

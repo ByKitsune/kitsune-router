@@ -97,6 +97,10 @@ describe("provider-scoped primary-evidence core metadata shard", () => {
               sha256: "93d302a9b7a384877533bc3ab5bb48eebf4b56bd6add0f194095054b2a13f952",
             });
             expect(record.limits).toMatchObject({ catalogProvider: "openai", catalogModelId: model, catalogAsOf: "2026-10-29" });
+          } else if (provider === "openai" && model.endsWith("-healthcare")) {
+            expect(record.provenance.catalogCrosscheck.sha256).toBe("a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a");
+            expect(record.provenance.primaryPricing.sha256).toBe("ce428a9782c1cfb18aa269b49e918199863fb4d398687b49854666b33beac903");
+            expect(record.limits).toMatchObject({ catalogProvider: "openai", catalogModelId: model, catalogAsOf: "2026-12-03" });
           } else {
             expect(["079175d89430bbf5ee2a0e271ced1ad4b4d1cf529fdbd0a5db50bb2e857e90a8", "152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0"])
               .toContain(record.provenance.catalogCrosscheck.sha256);

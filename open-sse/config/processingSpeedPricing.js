@@ -2,6 +2,7 @@
 // Codex subscription credits, reseller estimates, or account entitlement.
 // Every numeric rate is a literal table cell, never a speed multiplier.
 import { parsePricingTimestamp } from "./timeOfUsePricing.js";
+import { OPENAI_HEALTHCARE_MODELS } from "./serviceTierConfig.js";
 
 export const OPENAI_TOKEN_PRICING_SOURCE = {
   url: "https://developers.openai.com/api/docs/pricing.md",
@@ -71,11 +72,22 @@ const tokenQuote = rates => ({
 });
 const tokenQuotes = rows => Object.fromEntries(Object.entries(rows).map(([model, rates]) => [model, tokenQuote(rates)]));
 
+// Launch was announced November 24 without a UTC start time. Bound estimates
+// to complete days covered by the published promotion.
+export const OPENAI_HEALTHCARE_PROMOTION = {
+  effectiveFrom: "2026-11-25T00:00:00Z", effectiveUntil: "2027-01-01T00:00:00Z",
+  source: "https://developers.openai.com/api/docs/pricing#healthcare-model-configurations",
+};
+
 // All literal Standard text-token rows: flagship/legacy, Cyber, Rosalind, and
 // specialized text/embedding/moderation tables. Audio/image modality tariffs,
 // per-character/minute prices, tools, and fine-tuned rates are separate units.
 // Restricted IDs here are factual quotes, not registry recommendations.
 export const OPENAI_STANDARD_TOKEN_PRICING = tokenQuotes({
+  "gpt-6.2-astra-healthcare": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
+  "gpt-6.2-sol-healthcare": { input: 2, output: 10, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10 } },
+  "gpt-6-astra-healthcare": { input: 10, output: 50, cached: 1, tier: { threshold: 272000, inclusive: false, input: 20, output: 75, cached: 2 } },
+  "gpt-6.1-sol-healthcare": { input: 2, output: 10, cached: 0.1, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2 } },
   "gpt-6.2-astra": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
   "gpt-6.2-sol": { input: 2, output: 10, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10 } },
   "gpt-6-astra": { input: 10, output: 50, cached: 1, cache_write_30m: 12.5, cache_write_12h: 25, tier: { threshold: 272000, inclusive: false, input: 20, output: 75, cached: 2, cache_write_30m: 25, cache_write_12h: 50 } },
@@ -133,6 +145,10 @@ export const OPENAI_STANDARD_TOKEN_PRICING = tokenQuotes({
 // Batch rows use the November 17 pricing capture. They describe published
 // tariffs for Batch usage and are separate from online service_tier values.
 export const OPENAI_PROCESSING_SPEED_PRICING = Object.fromEntries(Object.entries({
+  "gpt-6.2-astra-healthcare": { fast: { input: 16, output: 80, cached: 0.8, tier: { threshold: 272000, inclusive: false, input: 32, output: 120, cached: 1.6 } } },
+  "gpt-6.2-sol-healthcare": { fast: { input: 4, output: 20, cached: 0.2, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4 } } },
+  "gpt-6-astra-healthcare": { fast: { input: 20, output: 100, cached: 2, tier: { threshold: 272000, inclusive: false, input: 40, output: 150, cached: 4 } } },
+  "gpt-6.1-sol-healthcare": { fast: { input: 4, output: 20, cached: 0.2, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4 } } },
   "gpt-6.2-astra": {
     batch: { input: 4, output: 20, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20 } },
     fast: { input: 16, output: 80, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40, tier: { threshold: 272000, inclusive: false, input: 32, output: 120, cached: 1.6, cache_write_30m: 40, cache_write_12h: 80 } },
@@ -283,6 +299,10 @@ const gpt56SolPromotionPricing = tokenQuotes({
 
 /** Public OpenAI API token rates, including independently published speed tiers. */
 export function getOpenAIPublishedTokenPricing(model, { timestamp } = {}) {
+  if (OPENAI_HEALTHCARE_MODELS.includes(model)) {
+    const at = parsePricingTimestamp(timestamp === undefined ? Date.now() : timestamp)?.getTime();
+    if (!(at >= Date.parse(OPENAI_HEALTHCARE_PROMOTION.effectiveFrom) && at < Date.parse(OPENAI_HEALTHCARE_PROMOTION.effectiveUntil))) return { ...unknownComponents };
+  }
   // https://developers.openai.com/api/docs/models/gpt-5.6-sol
   if (model === "gpt-5.6") model = "gpt-5.6-sol";
   if (!Object.hasOwn(OPENAI_STANDARD_TOKEN_PRICING, model)) return null;

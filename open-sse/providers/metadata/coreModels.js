@@ -12,9 +12,10 @@
 
 import {
   OPENAI_GPT_56_SOL_PROMOTION, OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE,
-  OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_STANDARD_TOKEN_PRICING,
+  OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_STANDARD_TOKEN_PRICING, OPENAI_HEALTHCARE_PROMOTION,
 } from "../../config/processingSpeedPricing.js";
 import { applyOpenAIModelFacts } from "./openaiModelFacts.js";
+import { OPENAI_HEALTHCARE_MODELS } from "../../config/serviceTierConfig.js";
 
 const gpt62Efforts = ["low", "medium", "high", "xhigh", "max"];
 const gpt62ReasoningModes = ["standard", "pro"];
@@ -3540,6 +3541,25 @@ for (const [id, { knowledgeCutoff }] of Object.entries(gpt62Models)) {
 
 applyOpenAIModelFacts(openai);
 
+for (const id of OPENAI_HEALTHCARE_MODELS) {
+  openai[id] = {
+    description: "OpenAI Responses configuration for clinical questions with a dedicated index when web search is invoked.",
+    sources: ["https://developers.openai.com/api/docs/changelog", OPENAI_HEALTHCARE_PROMOTION.source, "https://models.dev/api.json"],
+    pricing: OPENAI_STANDARD_TOKEN_PRICING[id],
+    billing: { kind: "api", currency: "USD", unit: "1M tokens", reviewedAt: "2026-12-03",
+      effectiveFrom: OPENAI_HEALTHCARE_PROMOTION.effectiveFrom, effectiveUntil: OPENAI_HEALTHCARE_PROMOTION.effectiveUntil,
+      note: "Published global promotional token rates. Regional processing, tool fees, and account access are separate." },
+    provenance: {
+      catalogCrosscheck: { url: "https://models.dev/api.json", snapshotDate: "2026-12-03", sha256: "a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a" },
+      primaryPricing: { url: "https://developers.openai.com/api/docs/pricing.md", capturedAtUtc: "2026-12-03T15:42:10Z", sha256: "ce428a9782c1cfb18aa269b49e918199863fb4d398687b49854666b33beac903" },
+    },
+    limits: { authenticatedRouteVerified: false, scope: "openai-responses-api", routeEntitlement: "Account and organization availability is unverified.",
+      catalogProvider: "openai", catalogModelId: id, catalogAsOf: "2026-12-03",
+      fieldSources: { contextWindow: "https://models.dev/api.json", maxInput: "https://models.dev/api.json", maxOutput: "https://models.dev/api.json" } },
+    capabilities: { contextWindow: 1050000, maxInput: 922000, maxOutput: 128000, search: true },
+  };
+}
+
 openai["gpt-5.6"] = copy(openai["gpt-5.6-sol"]);
 Object.assign(openai["gpt-5.6"].limits, { idKind: "documented-api-alias", documentedSnapshot: "gpt-5.6-sol", catalogModelId: "gpt-5.6" });
 
@@ -3962,7 +3982,7 @@ const claude = {};
 for (const [id, api] of Object.entries(anthropic)) {
   // Claude Code model configuration also describes API-key backends. Its
   // public API model pages do not establish this OAuth route's model entitlement.
-  if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5" || id === "claude-fable-5-2") continue;
+  if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5") continue;
   const entry = reference(api, "Claude Code compaction/configuration does not change the public API model specification.");
   delete entry.pricing.service_tiers;
   delete entry.billing.fastMode;
@@ -3976,6 +3996,13 @@ for (const [id, api] of Object.entries(anthropic)) {
   if (id === "claude-sonnet-5-5") {
     entry.limits.cliDefaultEffort = "medium";
     entry.capabilities.thinkingCanDisable = false;
+  }
+  if (id === "claude-fable-5-2") {
+    entry.pricing = { input: null, output: null, cached: null };
+    entry.billing = { kind: "plan", unit: "subscription", note: "Fable usage can require usage credits depending on the plan and seat. Actual account debits are unknown." };
+    entry.limits.cliDefaultEffort = "medium";
+    entry.limits.cliContextNote = "Available by explicit selection on supported subscriptions from Claude Code 2.1.321. Organization restrictions and usage-credit settings apply.";
+    entry.limits.authenticatedRouteVerified = false;
   }
   claude[id] = entry;
 }

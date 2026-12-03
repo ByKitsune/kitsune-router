@@ -63,6 +63,7 @@ export default {
     { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
     { id: "claude-opus-5-5-20260922", name: "Claude Opus 5.5 (2026-09-22)" },
     { id: "claude-opus-5", name: "Claude Opus 5" },
+    { id: "claude-fable-5-2", name: "Claude Fable 5.2", description: "Availability and usage credits depend on the Claude subscription, seat, and organization settings." },
     { id: "claude-fable-5-1", name: "Claude Fable 5.1" },
     { id: "claude-fable-5", name: "Claude Fable 5" },
     { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },

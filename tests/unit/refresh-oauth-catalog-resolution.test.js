@@ -14,7 +14,7 @@ vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: vi.fn(async () => 
 import { buildModelsList } from "../../src/app/api/v1/models/route.js";
 import { getModelUpstreamId, getModelsByProviderId, getDefaultModel, isValidModel } from "../../open-sse/config/providerModels.js";
 import { getModelInfoCore } from "../../open-sse/services/model.js";
-import { getProviderConnections } from "@/lib/localDb";
+import { getCustomModels, getProviderConnections } from "@/lib/localDb";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -93,6 +93,21 @@ describe("refreshed OAuth and IDE fallback catalog resolution", () => {
     }
   });
 
+  it("publishes the reviewed OpenAI, Vertex and Claude account rows on their own products", async () => {
+    getProviderConnections.mockResolvedValue(["openai", "vertex", "claude", "codex"].map(provider => ({ id: `fixture-${provider}`, provider, isActive: true })));
+    const models = await buildModelsList(["llm"]);
+    const find = id => models.find(model => model.id === id);
+    expect(find("openai/gpt-6.2-sol-healthcare")).toMatchObject({ context_length: 1050000, max_completion_tokens: 128000 });
+    expect(find("cx/gpt-6.2-sol-healthcare")).toBeUndefined();
+    expect(find("vx/gemini-4-carbon")).toMatchObject({ context_length: 1048576, max_completion_tokens: 32768 });
+    expect(find("vx/gemini-3.1-pro-preview-customtools")).toMatchObject({ context_length: 1048576, max_completion_tokens: 65536 });
+    for (const retired of ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"]) {
+      expect(find(`vx/${retired}`)).toBeUndefined();
+      expect(getModelsByProviderId("vertex").find(row => row.id === retired)).toMatchObject({ deprecated: true, deprecationDate: "2026-10-20" });
+    }
+    expect(find("cc/claude-fable-5-2")).toBeDefined();
+  });
+
   it("keeps CodeBuddy region-specific limits and an opt-in context default", async () => {
     getProviderConnections.mockResolvedValue([
       { id: "fixture-cn", provider: "codebuddy-cn", isActive: true },
@@ -137,5 +152,18 @@ describe("refreshed OAuth and IDE fallback catalog resolution", () => {
     }
     expect(getDefaultModel("cu")).toBe("default");
     expect(getDefaultModel("commandcode")).toBe("deepseek/deepseek-v4-pro");
+  });
+
+  it("omits the retired MiMo free channel from discovery and retains an explicit operator declaration", async () => {
+    const publicId = "mmf/mimo-auto";
+    const { GET: getInfo } = await import("../../src/app/api/v1/models/info/route.js");
+    const request = new Request(`http://localhost/v1/models/info?id=${publicId}`);
+    expect((await buildModelsList(["llm"])).some(row => row.id === publicId)).toBe(false);
+    expect((await getInfo(request)).status).toBe(404);
+    const custom = [{ providerAlias: "mmf", id: "mimo-auto", kind: "llm", caps: { maxInput: 12000 } }];
+    getCustomModels.mockResolvedValueOnce(custom);
+    expect((await buildModelsList(["llm"])).find(row => row.id === publicId)).toMatchObject({ max_input_tokens: 12000 });
+    getCustomModels.mockResolvedValueOnce(custom);
+    expect((await getInfo(request)).status).toBe(200);
   });
 });

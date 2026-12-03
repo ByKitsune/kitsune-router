@@ -45,6 +45,13 @@ export default {
     // Tool calling for the GPT-6.2 API models requires Responses.
     { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
     { id: "gpt-6.2-astra", name: "GPT-6.2 Astra", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
+    // The publisher exposes these literal configurations via the Responses API.
+    ...[
+      ["gpt-6.2-astra-healthcare", "GPT-6.2 Astra Healthcare"],
+      ["gpt-6.2-sol-healthcare", "GPT-6.2 Sol Healthcare"],
+      ["gpt-6-astra-healthcare", "GPT-6 Astra Healthcare"],
+      ["gpt-6.1-sol-healthcare", "GPT-6.1 Sol Healthcare"],
+    ].map(([id, name]) => ({ id, name, targetFormat: "openai-responses", supportedFormats: ["openai-responses"] })),
     // Chat Completions is supported upstream, but tool calling requires Responses.
     // Route all client formats through Responses until routing can depend on the request body.
     { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },

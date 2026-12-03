@@ -11,10 +11,12 @@ import opencodeRefreshModels from "./opencodeRefreshModels.js";
 import loginCatalogRefreshModels from "./loginCatalogRefreshModels.js";
 import { applyOpenCodeCatalog } from "./opencodeCatalog.js";
 import { applyHostedModelTariffs } from "./hostedModelTariffs.js";
-import { applyGeminiDeveloperCatalog } from "./geminiDeveloperCatalog.js";
+import { applyGeminiDeveloperCatalog, applyVertexCatalog } from "./geminiDeveloperCatalog.js";
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
 import { applyExactCatalogCapabilities, getCapabilityVerification, getModelsDevCapabilityReference, getPublicCapabilityCatalogReference, hasPrimaryCapabilityAuthority } from "./modelsDevCapabilityResolution.js";
 import { getOpenAIPublishedTokenPricing } from "../../config/processingSpeedPricing.js";
+import { OPENAI_HEALTHCARE_MODELS } from "../../config/serviceTierConfig.js";
+import { getVertexGemini4Pricing } from "../../config/vertexGemini4.js";
 import { getGeminiApiCacheStorage, getGeminiApiPriceSchedule, getGeminiApiTokenPricing } from "../../config/geminiApiPricing.js";
 
 export const REVIEWED_MODEL_METADATA = {};
@@ -31,6 +33,7 @@ for (const shard of [vendorModels, coreModels, gatewayModels, mediaModels, antig
 applyOpenCodeCatalog(REVIEWED_MODEL_METADATA);
 applyHostedModelTariffs(REVIEWED_MODEL_METADATA);
 applyGeminiDeveloperCatalog(REVIEWED_MODEL_METADATA);
+applyVertexCatalog(REVIEWED_MODEL_METADATA);
 
 // A later tariff review may add pricing URLs to `sources` without revisiting
 // the capability facts. Refresh records explicitly tagged as catalog imports
@@ -117,6 +120,13 @@ export function getPublicModelMetadata(provider, model, capabilities, declaredCa
   const capabilityCatalog = getPublicCapabilityCatalogReference(provider, model);
   if (!record && !capabilityCatalog && !capabilities && !pricingCatalog) return null;
   const result = publicMetadataValue(record || {});
+  if (canonicalizeProviderId(provider) === "openai" && OPENAI_HEALTHCARE_MODELS.includes(model)) {
+    result.pricing = publicMetadataValue(getOpenAIPublishedTokenPricing(model));
+  }
+  if (canonicalizeProviderId(provider) === "vertex") {
+    const quote = getVertexGemini4Pricing(model);
+    if (quote) result.pricing = publicMetadataValue(quote);
+  }
   if (pricingCatalog) result.pricingCatalog = publicMetadataValue(pricingCatalog);
   if (canonicalizeProviderId(provider) === "gemini" && getGeminiApiPriceSchedule(model)) {
     const timestamp = Date.now();
