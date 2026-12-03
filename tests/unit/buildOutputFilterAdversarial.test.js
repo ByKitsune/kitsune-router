@@ -392,7 +392,9 @@ describe("PR #1175 - pathological", () => {
 
   it("null/undefined safety via safeApply", () => {
     // buildOutput would throw on null.split() — safeApply must catch
-    diagnostics.expectWarn("[rtk] warning: filter 'build-output' panicked — passing through raw output: Cannot read properties of null (reading 'split')");
+    diagnostics.expectWarn(expect.stringMatching(
+      /^\[rtk\] warning: filter 'build-output' panicked — passing through raw output: (Cannot read properties of null \(reading 'split'\)|null is not an object \(evaluating 'input\.split'\))$/
+    ));
     const out = safeApply(buildOutput, null);
     expect(out).toBe(null);
   });

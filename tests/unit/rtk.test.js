@@ -246,6 +246,35 @@ describe("RTK filters", () => {
     expect(out.length).toBeLessThan(input.length);
   });
 
+  it.each([96, 196, 996])("preserves the numbered file view starting at line %i in tool results", (start) => {
+    const text = Array.from({ length: 45 }, (_, index) =>
+      String(start + index).padStart(6) + "|    // preserve src/file " + index
+    ).join("\n");
+    const body = { messages: [{ role: "tool", content: text }] };
+    expect(autoDetectFilter(text)).toBe(readNumbered);
+    expect(gitStatus(text)).toBe(text);
+    expect(compressMessages(body, true).hits).toEqual([]);
+    expect(body.messages[0].content).toBe(text);
+  });
+
+  it("does not invent clean status for unrecognized input or an untracked-only long status", () => {
+    const text = "   INFO sample 1\n   INFO sample 2\n   INFO sample 3";
+    expect(autoDetectFilter(text)).not.toBe(gitStatus);
+    for (const input of [text, "On branch main\nUntracked files:\n\twork.txt", "!! ignored.txt"]) {
+      expect(gitStatus(input)).toBe(input);
+    }
+    expect(gitStatus("On branch main\n\nnothing to commit, working tree clean")).toBe("* main\nclean — nothing to commit");
+  });
+
+  it("keeps type changes in porcelain status summaries", () => {
+    const input = " T worktree.txt\nT  staged.txt\n?? new.txt";
+    expect(autoDetectFilter(input)).toBe(gitStatus);
+    const out = gitStatus(input);
+    expect(out).toContain("+ Staged: 1 files\n   staged.txt");
+    expect(out).toContain("~ Modified: 1 files\n   worktree.txt");
+    expect(out).toContain("? Untracked: 1 files\n   new.txt");
+  });
+
   it("grep groups matches by file and caps per-file lines (Rust format)", () => {
     const input = makeGrepOutput();
     const out = grep(input);

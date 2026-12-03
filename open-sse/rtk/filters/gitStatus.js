@@ -10,6 +10,10 @@
 //   clean — nothing to commit
 import { STATUS_MAX_FILES, STATUS_MAX_UNTRACKED } from "../constants.js";
 
+// Git leaves one column blank for index-only or worktree-only changes.
+// Two blanks do not identify a changed path.
+export const PORCELAIN_ROW = /^(?! {2})(?:[ MTADRCU][ MTADRCU]|\?\?|!!) \S/;
+
 export function gitStatus(input) {
   const lines = input.split("\n");
   if (lines.length === 0 || (lines.length === 1 && !lines[0].trim())) {
@@ -36,7 +40,7 @@ export function gitStatus(input) {
     if (raw.startsWith("##")) { branch = raw.replace(/^##\s*/, ""); continue; }
 
     // Porcelain status (2 chars + space + path)
-    if (raw.length >= 3 && /^[ MADRCU?!][ MADRCU?!] /.test(raw)) {
+    if (PORCELAIN_ROW.test(raw)) {
       const x = raw[0];
       const y = raw[1];
       const file = raw.slice(3);
@@ -47,14 +51,14 @@ export function gitStatus(input) {
         continue;
       }
 
-      if ("MADRC".includes(x)) {
+      if ("MTADRC".includes(x)) {
         staged++;
         stagedFiles.push(file);
       } else if (x === "U") {
         conflicts++;
       }
 
-      if (y === "M" || y === "D") {
+      if ("MTD".includes(y)) {
         modified++;
         modifiedFiles.push(file);
       }
@@ -108,6 +112,7 @@ export function gitStatus(input) {
   }
 
   if (staged === 0 && modified === 0 && untracked === 0 && conflicts === 0) {
+    if (!/^nothing to commit, working (?:tree|directory) clean\r?$/m.test(input)) return input;
     out += "clean — nothing to commit\n";
   }
 
