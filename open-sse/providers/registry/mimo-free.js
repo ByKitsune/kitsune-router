@@ -20,7 +20,7 @@ export default {
     noAuth: true,
   },
   models: [
-    { id: "mimo-auto", name: "MiMo Auto" },
+    { id: "mimo-auto", name: "MiMo Auto", deprecated: true, deprecationNotice: "Xiaomi ended the MiMo free API service." },
   ],
   modelsFetcher: { url: "https://models.dev/api.json", type: "mimo-free" },
   passthroughModels: true,
