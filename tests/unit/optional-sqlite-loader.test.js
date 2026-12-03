@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const loader = join(root, "src/lib/db/helpers/optionalNativeSqlite.js");
+const nodeCommand = process.versions.bun ? (process.platform === "win32" ? "node.exe" : "node") : process.execPath;
 const bunCommand = process.versions.bun ? process.execPath : process.platform === "win32" ? "bun.exe" : "bun";
 const bunAvailable = spawnSync(bunCommand, ["--version"], { timeout: 3000 }).status === 0;
 const directories = [];
@@ -27,7 +28,7 @@ function fixture() {
 
 function evaluate(source, directory, environment = {}, { bun = false, addons = true } = {}) {
   const runtimeArgs = bun ? ["--no-env-file", ...(addons ? [] : ["--no-addons"])] : ["--input-type=module"];
-  const result = spawnSync(bun ? bunCommand : process.execPath, [...runtimeArgs, "--eval", source], {
+  const result = spawnSync(bun ? bunCommand : nodeCommand, [...runtimeArgs, "--eval", source], {
     cwd: directory,
     encoding: "utf8",
     timeout: 15000,

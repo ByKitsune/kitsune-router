@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BACKUPS_DIR, LEGACY_FILES, ensureDirs } from "./paths.js";
+import { BACKUPS_DIR, LEGACY_FILES, ensureBackupDirs } from "./paths.js";
 import { timestampSlug, getAppVersion } from "./version.js";
 
 const KEEP_BACKUPS = 3;
@@ -77,7 +77,7 @@ function backupPath(label) {
 }
 
 export function makeBackupDir(label) {
-  ensureDirs();
+  ensureBackupDirs();
   const dir = backupPath(label);
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
   validateBackupDir(dir);
@@ -106,7 +106,9 @@ function completedBackup(dir) {
 }
 
 export function publishBackup(label, writeFiles) {
-  ensureDirs();
+  // The native adapter already owns an SQLite handle. Opening and closing a
+  // second raw descriptor for its inode releases process-wide POSIX locks.
+  ensureBackupDirs();
   let destination = backupPath(label);
   try {
     fs.lstatSync(destination);
@@ -134,7 +136,15 @@ export function publishBackup(label, writeFiles) {
       fs.closeSync(marker.fd);
     }
     syncBackupDir(stage);
-    fs.renameSync(stage, destination);
+    try {
+      fs.renameSync(stage, destination);
+    } catch (error) {
+      // Another worker can publish this timestamp while our private stage is
+      // being written. Keep both verified generations without taking a new copy.
+      if (!["EEXIST", "ENOTEMPTY"].includes(error.code) || !completedBackup(destination)) throw error;
+      destination += `-${randomUUID()}`;
+      fs.renameSync(stage, destination);
+    }
     syncBackupDir(BACKUPS_DIR);
     return destination;
   } catch (error) {

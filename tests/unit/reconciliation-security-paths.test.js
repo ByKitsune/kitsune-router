@@ -163,13 +163,30 @@ describe.skipIf(process.platform === "win32")("private database filesystem bound
   it("fails closed without replacing state when database permissions cannot be applied", async () => {
     const { ensureDirs, DB_DIR, DATA_FILE } = await import("@/lib/db/paths.js");
     fs.mkdirSync(DB_DIR, { recursive: true });
-    fs.writeFileSync(DATA_FILE, "synthetic state retained");
+    writeModeFixture(DATA_FILE, "synthetic state retained", 0o644);
     vi.spyOn(fs, "fchmodSync").mockImplementation(() => {
       throw Object.assign(new Error("synthetic file permission failure"), { code: "EPERM" });
     });
 
     expect(() => ensureDirs()).toThrow("synthetic file permission failure");
     expect(fs.readFileSync(DATA_FILE, "utf8")).toBe("synthetic state retained");
+  });
+
+  it("validates a private file created by a racing worker without reopening its inode", async () => {
+    const { ensureBackupDirs, ensurePrivateDbFile, DATA_FILE } = await import("@/lib/db/paths.js");
+    ensureBackupDirs();
+    const open = fs.openSync;
+    const calls = vi.spyOn(fs, "openSync").mockImplementation((filename, flags, mode) => {
+      if (filename !== DATA_FILE) return open(filename, flags, mode);
+      expect(flags & fs.constants.O_EXCL).toBe(fs.constants.O_EXCL);
+      const peer = open(filename, flags, mode);
+      fs.closeSync(peer);
+      fs.chmodSync(filename, 0o600);
+      throw Object.assign(new Error("synthetic concurrent creation"), { code: "EEXIST" });
+    });
+    expect(() => ensurePrivateDbFile()).not.toThrow();
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(fs.lstatSync(DATA_FILE).mode & 0o777).toBe(0o600);
   });
 
   it("does not initialize an alternative database when configured DATA_DIR creation is denied", async () => {

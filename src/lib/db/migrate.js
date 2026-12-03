@@ -63,6 +63,30 @@ function isFreshDb(adapter, hasMeta) {
     !adapter.get("SELECT 1 AS found FROM main.sqlite_schema WHERE type='table' AND name <> '_meta' AND name NOT GLOB 'sqlite_*' LIMIT 1");
 }
 
+function readSchemaState(adapter) {
+  const hasMeta = !!adapter.get("SELECT 1 AS found FROM main.sqlite_schema WHERE type='table' AND name='_meta'");
+  const appVersion = hasMeta ? getMetaSync(adapter, "appVersion", null) : null;
+  const schemaVersion = hasMeta ? (Number.parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0) : 0;
+  const migrationVersion = hasMeta ? (Number.parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0) : 0;
+  if (schemaVersion > SCHEMA_VERSION || migrationVersion > latestVersion()) {
+    throw Object.assign(new Error("[DB] This database schema requires a newer Kitsune Router release. To roll back, use the verified pre-upgrade backup."), { code: "DB_SCHEMA_TOO_NEW" });
+  }
+  return { hasMeta, appVersion, schemaVersion, migrationVersion };
+}
+
+function shouldRecordAppVersion(running, previous) {
+  if (!previous) return true;
+  const release = /^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$/;
+  const runningParts = release.exec(running);
+  const previousParts = release.exec(previous);
+  if (!runningParts || !previousParts) return false;
+  for (let index = 1; index <= 3; index++) {
+    const difference = Number(runningParts[index]) - Number(previousParts[index]);
+    if (difference) return difference > 0;
+  }
+  return !runningParts[4] && !!previousParts[4];
+}
+
 // ─── Versioned migrations runner (skip-version safe) ─────────────────────
 function runVersionedMigrations(adapter) {
   // Bootstrap _meta first so we can read schemaVersion
@@ -225,15 +249,11 @@ export async function runMigrationOnce(adapter) {
   assertDatabaseIntegrity(adapter, DATA_FILE);
 
   const sourceVersion = adapter.get("PRAGMA main.data_version").data_version;
-  const hasMeta = !!adapter.get("SELECT 1 AS found FROM main.sqlite_schema WHERE type='table' AND name='_meta'");
-  const fresh = isFreshDb(adapter, hasMeta);
-  const previousAppVersion = hasMeta ? getMetaSync(adapter, "appVersion", null) : null;
-  const storedSchemaVer = hasMeta ? (Number.parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0) : 0;
-  const storedMigrationVer = hasMeta ? (Number.parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0) : 0;
-  if (storedSchemaVer > SCHEMA_VERSION || storedMigrationVer > latestVersion()) {
-    throw Object.assign(new Error("[DB] This database schema requires a newer Kitsune Router release. To roll back, use the verified pre-upgrade backup."), { code: "DB_SCHEMA_TOO_NEW" });
-  }
+  const prepared = readSchemaState(adapter);
+  const fresh = isFreshDb(adapter, prepared.hasMeta);
+  const { schemaVersion: storedSchemaVer, migrationVersion: storedMigrationVer } = prepared;
   const schemaChanging = !fresh && (storedSchemaVer < SCHEMA_VERSION || storedMigrationVer < latestVersion());
+  const appVersion = getAppVersion();
   let backupDir;
   let legacy;
   const t0 = Date.now();
@@ -262,7 +282,16 @@ export async function runMigrationOnce(adapter) {
   }
 
   const initialize = () => {
-    if ((fresh || schemaChanging) && adapter.get("PRAGMA main.data_version").data_version !== sourceVersion) {
+    // Recheck support while holding the write lock. A different version may
+    // have upgraded the very same file since the preflight reads or snapshot.
+    const locked = readSchemaState(adapter);
+    const schemaChanged = locked.schemaVersion !== storedSchemaVer || locked.migrationVersion !== storedMigrationVer;
+    const preparingMigration = fresh || schemaChanging;
+    if (schemaChanged || (preparingMigration && adapter.get("PRAGMA main.data_version").data_version !== sourceVersion)) {
+      const peerCompleted = preparingMigration && locked.appVersion === appVersion &&
+        locked.schemaVersion === SCHEMA_VERSION && locked.migrationVersion === latestVersion() &&
+        (!legacy || getMetaSync(adapter, "migratedAt", null));
+      if (peerCompleted) return null;
       throw Object.assign(new Error("[DB] The database changed during migration preparation. Retry startup after other writers stop."), { code: "DB_MIGRATION_SOURCE_CHANGED" });
     }
     const appliedMigrations = runVersionedMigrations(adapter);
@@ -277,11 +306,9 @@ export async function runMigrationOnce(adapter) {
       setMetaSync(adapter, "migratedAt", new Date().toISOString());
     }
     preserveLegacyBrandSettings(adapter, {
-      legacyInstallation: !!legacy || (typeof previousAppVersion === "string" && /^0\./.test(previousAppVersion)),
+      legacyInstallation: !!legacy || /^0\./.test(locked.appVersion ?? ""),
     });
-    // App version tracks the running binary without triggering a schema backup.
-    const appVersion = getAppVersion();
-    if (getMetaSync(adapter, "appVersion", null) !== appVersion) setMetaSync(adapter, "appVersion", appVersion);
+    if (shouldRecordAppVersion(appVersion, locked.appVersion)) setMetaSync(adapter, "appVersion", appVersion);
     return appliedMigrations;
   };
   // Schema changes and their stamps commit together for both fresh and
@@ -301,6 +328,10 @@ export async function runMigrationOnce(adapter) {
     if (strengthenCommit) adapter.exec(`PRAGMA main.synchronous = ${synchronous}`);
   }
 
+  if (appliedMigrations === null) {
+    _migratedAdapters.add(adapter);
+    return;
+  }
   for (const migration of appliedMigrations) console.log(`[DB][migrate] applied #${migration.version} ${migration.name}`);
   if (legacy) {
     try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString(), { flag: "wx", mode: 0o600 }); } catch {}

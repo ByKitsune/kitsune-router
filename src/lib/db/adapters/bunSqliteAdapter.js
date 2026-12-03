@@ -1,21 +1,46 @@
 // Bun runtime adapter backed by the built-in SQLite driver.
 // Loaded only when process.versions.bun is present.
+import { setTimeout as delay } from "node:timers/promises";
 import { PRAGMA_SQL } from "../schema.js";
 import { registerAdapterShutdown } from "../helpers/adapterLifecycle.js";
 import { createStatementCache } from "../helpers/statementCache.js";
+import { openManagedNativeDatabase } from "../helpers/engineOwnership.js";
 
 const CHECKPOINT_INTERVAL_MS = 60 * 1000;
+const WAL_STARTUP_RETRY_MS = 1000;
 
-export async function createBunSqliteAdapter(filePath) {
+async function configureDatabase(database, filePath) {
+  const deadline = performance.now() + WAL_STARTUP_RETRY_MS;
+  let backoff = 10;
+  for (;;) {
+    try {
+      database.exec(PRAGMA_SQL);
+      if (filePath !== ":memory:" && database.query("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+        throw Object.assign(new Error("SQLite database did not enter WAL mode"), { code: "SQLITE_WAL_REQUIRED" });
+      }
+      return;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (error.code !== "SQLITE_BUSY" || remaining <= 0) throw error;
+      // Simultaneous Bun opens can race the first WAL transition. Retry only
+      // the idempotent startup settings while retaining this handle's owner.
+      await delay(Math.min(backoff, remaining));
+      if (performance.now() >= deadline) throw error;
+      backoff = Math.min(backoff * 2, 100);
+    }
+  }
+}
+
+export async function createBunSqliteAdapter(filePath, { prepareFile } = {}) {
   // Dynamic import — only resolves under Bun runtime
   const { Database } = await import("bun:sqlite");
-  const db = new Database(filePath, { create: true });
-  try {
-    db.exec(PRAGMA_SQL);
-  } catch (error) {
-    try { db.close(); } catch {}
-    throw error;
-  }
+  const { db, close: closeDatabase } = openManagedNativeDatabase(filePath, {
+    prepareFile,
+    open: () => new Database(filePath, { create: true }),
+    closeDatabase: database => database.close(true),
+  });
+  try { await configureDatabase(db, filePath); }
+  catch (error) { closeDatabase(); throw error; }
 
   const stmtCache = createStatementCache(db);
   function prepare(sql, params) {
@@ -37,9 +62,19 @@ export async function createBunSqliteAdapter(filePath) {
   function gracefulClose() {
     clearInterval(checkpointTimer);
     try { stmtCache.clear(); } catch {}
-    try { db.close(); } catch {}
+    closeDatabase();
   }
   const releaseShutdown = registerAdapterShutdown(gracefulClose);
+
+  function createTransaction(fn) {
+    return db.transaction(() => {
+      const result = fn();
+      if (result && typeof result.then === "function") {
+        throw new TypeError("Transaction function cannot return a promise");
+      }
+      return result;
+    });
+  }
 
   return {
     driver: "bun:sqlite",
@@ -54,19 +89,12 @@ export async function createBunSqliteAdapter(filePath) {
       return prepare(sql, params).all(...params);
     },
     exec(sql) { return db.exec(sql); },
-    transaction(fn) {
-      return db.transaction(() => {
-        const result = fn();
-        if (result && typeof result.then === "function") {
-          throw new TypeError("Transaction function cannot return a promise");
-        }
-        return result;
-      }).immediate();
-    },
+    transaction(fn) { return createTransaction(fn).immediate(); },
+    readTransaction(fn) { return createTransaction(fn).deferred(); },
     checkpoint,
     close() {
-      releaseShutdown();
       gracefulClose();
+      releaseShutdown();
     },
     raw: db,
   };

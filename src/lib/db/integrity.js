@@ -1,6 +1,7 @@
 import { BACKUPS_DIR, DATA_FILE } from "./paths.js";
 
-const CORRUPTION_CODES = new Set(["SQLITE_CORRUPT", "SQLITE_NOTADB"]);
+const CORRUPTION_CODES = /^SQLITE_(?:CORRUPT(?:_[A-Z0-9_]+)?|NOTADB)$/;
+const CORRUPTION_PRIMARY_CODES = new Set([11, 26]); // SQLITE_CORRUPT, SQLITE_NOTADB
 const CORRUPTION_PATTERNS = [
   /database disk image is malformed/i,
   /database corruption/i,
@@ -31,7 +32,10 @@ export function asDatabaseCorruptionError(error, filePath = DATA_FILE) {
 
   const code = String(error?.code || "").toUpperCase();
   const message = String(error?.message || error || "unknown SQLite error");
-  const isCorruption = CORRUPTION_CODES.has(code)
+  // node:sqlite reports the generic JS error code and supplies SQLite's
+  // possibly extended result in errcode. Its low byte is the primary code.
+  const primaryCode = code === "ERR_SQLITE_ERROR" && Number.isInteger(error.errcode) ? error.errcode & 0xff : null;
+  const isCorruption = CORRUPTION_CODES.test(code) || CORRUPTION_PRIMARY_CODES.has(primaryCode)
     || CORRUPTION_PATTERNS.some((pattern) => pattern.test(message));
 
   if (!isCorruption) return null;
@@ -43,15 +47,15 @@ export function assertDatabaseIntegrity(adapter, filePath = DATA_FILE) {
   try {
     rows = adapter.all("PRAGMA quick_check");
   } catch (error) {
-    throw asDatabaseCorruptionError(error, filePath)
-      || new DatabaseCorruptionError(filePath, String(error?.message || error), { cause: error });
+    // A check that could not execute still stops startup. Preserve any
+    // operational result so contention or I/O failure does not signal repair.
+    throw asDatabaseCorruptionError(error, filePath) || error;
   }
 
-  const results = Array.isArray(rows)
-    ? rows.flatMap((row) => Object.values(row || {}).map((value) => String(value).trim()))
-    : [];
+  const results = Array.isArray(rows) && rows.every(row => typeof row?.quick_check === "string" && row.quick_check.trim())
+    ? rows.map(row => row.quick_check.trim()) : [];
   if (results.length === 1 && results[0].toLowerCase() === "ok") return;
 
-  const detail = results.length > 0 ? results.join("; ") : "PRAGMA quick_check returned no result";
+  const detail = results.length > 0 ? results.join("; ") : "PRAGMA quick_check returned no valid result";
   throw new DatabaseCorruptionError(filePath, detail);
 }

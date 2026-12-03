@@ -2,19 +2,16 @@ import { loadBetterSqlite } from "../helpers/optionalNativeSqlite.js";
 import { PRAGMA_SQL } from "../schema.js";
 import { registerAdapterShutdown } from "../helpers/adapterLifecycle.js";
 import { createStatementCache } from "../helpers/statementCache.js";
+import { openManagedNativeDatabase } from "../helpers/engineOwnership.js";
 
-// Periodic checkpoint to keep WAL file small (avoid huge -wal/-shm growth)
+// Periodically copy available WAL pages without waiting on readers.
 const CHECKPOINT_INTERVAL_MS = 60 * 1000;
 
-export function createBetterSqliteAdapter(filePath) {
+export function createBetterSqliteAdapter(filePath, { prepareFile } = {}) {
   const Database = loadBetterSqlite();
-  const db = new Database(filePath);
-  try {
-    db.exec(PRAGMA_SQL);
-  } catch (error) {
-    try { db.close(); } catch {}
-    throw error;
-  }
+  const { db, close: closeDatabase } = openManagedNativeDatabase(filePath, {
+    prepareFile, open: () => new Database(filePath), initialize: database => database.exec(PRAGMA_SQL),
+  });
   // Schema is created/synced by migrate.js after adapter init
 
   const stmtCache = createStatementCache(db);
@@ -23,19 +20,19 @@ export function createBetterSqliteAdapter(filePath) {
     return stmtCache.prepare(sql);
   }
 
-  // Truncate WAL periodically so file stays small for backup/copy
-  const checkpointTimer = setInterval(() => {
-    try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch {}
-  }, CHECKPOINT_INTERVAL_MS);
+  function checkpoint() {
+    try { db.pragma("wal_checkpoint(PASSIVE)"); } catch {}
+  }
+  const checkpointTimer = setInterval(checkpoint, CHECKPOINT_INTERVAL_MS);
   if (typeof checkpointTimer.unref === "function") checkpointTimer.unref();
 
   function gracefulClose() {
-    try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch {}
+    clearInterval(checkpointTimer);
     try { stmtCache.clear(); } catch {}
-    try { db.close(); } catch {}
+    closeDatabase();
   }
 
-  const releaseShutdown = registerAdapterShutdown(() => { clearInterval(checkpointTimer); gracefulClose(); });
+  const releaseShutdown = registerAdapterShutdown(gracefulClose);
 
   return {
     driver: "better-sqlite3",
@@ -44,11 +41,11 @@ export function createBetterSqliteAdapter(filePath) {
     all(sql, params = []) { return prepare(sql).all(...params); },
     exec(sql) { return db.exec(sql); },
     transaction(fn) { return db.transaction(fn).immediate(); },
-    checkpoint() { try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch {} },
+    readTransaction(fn) { return db.transaction(fn).deferred(); },
+    checkpoint,
     close() {
-      releaseShutdown();
-      clearInterval(checkpointTimer);
       gracefulClose();
+      releaseShutdown();
     },
     raw: db,
   };
