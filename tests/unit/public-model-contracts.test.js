@@ -15,7 +15,7 @@ vi.mock("open-sse/services/codexModels.js", async importOriginal => ({
   ...await importOriginal(), resolveCodexModels: vi.fn(),
 }));
 
-import { buildModelsList } from "@/app/api/v1/models/route.js";
+import { buildModelsList, buildStaticModelsList } from "@/app/api/v1/models/route.js";
 import { GET as getModel } from "@/app/api/v1/models/[...model]/route.js";
 import { GET as getInfo } from "@/app/api/v1/models/info/route.js";
 import { GET as getDashboardModels } from "@/app/api/models/route.js";
@@ -76,6 +76,19 @@ describe("public route availability is separate from saved resolution", () => {
     const { models } = await (await getDashboardModels()).json();
     const visible = models.filter(row => ["cx", "codex"].includes(row.provider) && ids.includes(row.model));
     expect(visible.map(row => row.model)).toEqual([ids[0]]);
+  });
+
+  it("builds the inventory fallback without reading operator state or fetching an account catalog", async () => {
+    connect("codex", { enabledModels: ["sensitive-tenant-id"] });
+    db.getCustomModels.mockResolvedValue([{ providerAlias: "openai", id: "private/tenant-model" }]);
+    const tts = await buildStaticModelsList(["tts"]);
+    expect(tts.some(row => row.id === "edge-tts/en-US-AriaNeural")).toBe(true);
+    expect(tts.some(row => row.id === "google-tts/en")).toBe(true);
+    const chat = await buildStaticModelsList(["llm"]);
+    expect(chat.some(row => row.id.includes("tenant"))).toBe(false);
+    for (const read of [db.getProviderConnections, db.getProviderNodes, db.getCustomModels, db.getModelAliases, db.getCombos, db.getDisabledModels, resolveCodexModels]) {
+      expect(read).not.toHaveBeenCalled();
+    }
   });
 
   it("returns embedding info for the canonical and short provider IDs in public discovery", async () => {
