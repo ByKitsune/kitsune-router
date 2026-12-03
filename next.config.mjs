@@ -6,6 +6,9 @@ import dataDirectory from "./cli/hooks/dataDirectory.js";
 dataDirectory.migrateLegacyEnvironment(process.env);
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
+// Monaco ships an embedded DOMPurify module. Route its exact ESM import to the
+// independently updatable sanitizer used by this application.
+const monacoSanitizerImport = "./dompurify/dompurify.js";
 // CLI bundling needs workspace root so tracing includes hoisted node_modules (slim ~50MB).
 // Docker / default uses projectRoot so server.js lands at /app/server.js (not nested).
 const tracingRoot = process.env.NEXT_TRACING_ROOT_MODE === "workspace"
@@ -29,7 +32,8 @@ const nextConfig = {
   // closure for the raw MITM child, not just Next's bundled certificate code.
   serverExternalPackages: ["better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@peculiar/x509", "reflect-metadata"],
   turbopack: {
-    root: tracingRoot
+    root: tracingRoot,
+    resolveAlias: { [monacoSanitizerImport]: "dompurify" },
   },
   outputFileTracingRoot: tracingRoot,
   outputFileTracingIncludes: {
@@ -63,6 +67,7 @@ const nextConfig = {
     optimizePackageImports: ["@xyflow/react", "@dnd-kit/core", "@dnd-kit/sortable", "material-symbols"],
   },
   webpack: (config, { isServer }) => {
+    config.resolve.alias = { ...config.resolve.alias, [`${monacoSanitizerImport}$`]: "dompurify" };
     // Ignore fs/path modules in browser bundle
     if (!isServer) {
       config.resolve.fallback = {
