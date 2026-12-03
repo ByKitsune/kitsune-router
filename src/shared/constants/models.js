@@ -16,7 +16,7 @@ export {
 } from "open-sse/config/providerModels.js";
 
 import { AI_PROVIDERS, isOpenAICompatibleProvider } from "./providers.js";
-import { PROVIDER_MODELS as MODELS } from "open-sse/config/providerModels.js";
+import { PROVIDER_MODELS as MODELS, isAdvertisedModel } from "open-sse/config/providerModels.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
 
 // Providers that accept any model (passthrough)
@@ -37,7 +37,7 @@ export function isValidModel(aliasOrId, modelId) {
 
 // Legacy AI_MODELS for backward compatibility
 export const AI_MODELS = Object.entries(MODELS).flatMap(([alias, models]) =>
-  models.filter((m) => m.deprecated !== true && getModelKind(m, "llm") === "llm")
+  models.filter((m) => getModelKind(m, "llm") === "llm" && isAdvertisedModel(alias, m))
     .map(m => ({ provider: alias, model: m.id, name: m.name }))
 );
 

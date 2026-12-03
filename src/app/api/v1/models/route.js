@@ -4,6 +4,7 @@ import {
   getProviderAlias,
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
+  isCustomEmbeddingProvider,
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getProviderNodes } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
@@ -160,6 +161,8 @@ function inferKindFromUnknownModelId(modelId) {
 // Provider matches kindFilter when its serviceKinds intersect the requested kinds.
 // LLM is the default kind for providers missing serviceKinds.
 function providerMatchesKinds(providerId, kindFilter) {
+  if (isCustomEmbeddingProvider(providerId)) return kindFilter.includes("embedding");
+  if (isOpenAICompatibleProvider(providerId) && kindFilter.includes("embedding")) return true;
   const provider = AI_PROVIDERS[providerId];
   const kinds = Array.isArray(provider?.serviceKinds) && provider.serviceKinds.length > 0
     ? provider.serviceKinds
@@ -256,7 +259,7 @@ export async function buildModelsList(kindFilter) {
   }
 
   let providerNodes = [];
-  if (connections.some((conn) => isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider))) {
+  if (connections.some((conn) => isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider) || isCustomEmbeddingProvider(conn.provider))) {
     try {
       providerNodes = await getProviderNodes();
     } catch {
@@ -311,7 +314,7 @@ export async function buildModelsList(kindFilter) {
 
     const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
     const outputAlias = (
-      conn?.providerSpecificData?.prefix
+      nodesByProvider.get(providerId)?.prefix || conn?.providerSpecificData?.prefix
       || (!hasConfiguredConnections ? staticAlias : getProviderAlias(providerId))
       || staticAlias
     ).trim();
@@ -448,7 +451,7 @@ export async function buildModelsList(kindFilter) {
         ...(liveRows.get(modelId)?.keys() || []),
         ...(customRows.get(modelId)?.keys() || []),
       ]);
-      if (!kinds.size) kinds.add(inferKindFromUnknownModelId(modelId));
+      if (!kinds.size) kinds.add(isCustomEmbeddingProvider(providerId) ? "embedding" : inferKindFromUnknownModelId(modelId));
       const kind = [...kinds].find((k) => kindFilter.includes(k)
         || (k === "imageToText" && kindFilter.includes(LLM_KIND))
         || (k === LLM_KIND && kindFilter.includes("imageToText")));

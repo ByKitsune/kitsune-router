@@ -1,10 +1,11 @@
-import { PROVIDER_ID_TO_ALIAS, PROVIDER_MODELS } from "open-sse/config/providerModels.js";
+import { getModelsByProviderId, PROVIDER_MODELS } from "open-sse/config/providerModels.js";
 import { AI_PROVIDERS, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getModelKind } from "@/shared/constants/models";
+import { getModelInfo } from "@/sse/services/model.js";
 import { getCustomModels } from "@/lib/localDb";
 import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
-import { getReviewedModelMetadata, getPublicModelMetadata } from "open-sse/providers/metadata/reviewed.js";
-import { canonicalizeProviderId } from "open-sse/providers/identity.js";
+import { applyReviewedCapabilities, getReviewedModelMetadata, getPublicModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { canonicalizeProviderId, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 const KIND_ENDPOINT = {
@@ -22,7 +23,7 @@ const KIND_ENDPOINT = {
 
 const TTS_VOICES_API = new Set(["elevenlabs", "edge-tts", "deepgram", "inworld", "local-device"]);
 
-function buildInfo({ alias, providerId, model, kind, providerInfo }) {
+function buildInfo({ alias, providerId, model, kind, providerInfo, declaredCapabilities }) {
   const out = {
     id: `${alias}/${model.id}`,
     name: model.name || model.id,
@@ -33,8 +34,11 @@ function buildInfo({ alias, providerId, model, kind, providerInfo }) {
   if (model.params) out.params = model.params;
   if (model.capabilities) out.capabilities = model.capabilities;
   const isChat = kind === "llm" || kind === "imageToText";
-  const capabilities = isChat ? withDeclaredCapabilities(
-    getCapabilitiesForModel(providerId, model.id), {
+  const usesTokenLimits = isChat || kind === "embedding";
+  const capabilities = usesTokenLimits ? withDeclaredCapabilities(
+    isChat ? getCapabilitiesForModel(providerId, model.id) : applyReviewedCapabilities({
+      contextWindow: null, maxInput: null, maxOutput: null, tools: false, search: false, reasoning: false,
+    }, providerId, model.id), {
       ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
       ...(model.maxInput ? { maxInput: model.maxInput } : {}),
       ...(model.maxOutput ? { maxOutput: model.maxOutput } : {}),
@@ -42,7 +46,7 @@ function buildInfo({ alias, providerId, model, kind, providerInfo }) {
     }, providerId, model.id,
   ) : undefined;
   if (capabilities) out.capabilities = capabilities;
-  const metadata = getPublicModelMetadata(providerId, model.id, capabilities);
+  const metadata = getPublicModelMetadata(providerId, model.id, capabilities, declaredCapabilities);
   if (metadata) out.metadata = metadata;
   if (model.options) out.options = model.options;
   if (model.dimensions) out.dimensions = model.dimensions;
@@ -72,17 +76,21 @@ async function lookup(fullId, requestedKind) {
   const slash = fullId.indexOf("/");
   const alias = fullId.slice(0, slash);
   const modelId = fullId.slice(slash + 1);
-  const providerId = ALIAS_TO_ID[alias] || alias;
+  let providerId = ALIAS_TO_ID[alias] || alias;
+  if (!Object.hasOwn(PROVIDER_IDENTITIES, alias)) {
+    // Resolve operator-defined prefixes the same way as the inference route.
+    try { providerId = (await getModelInfo(fullId)).provider || providerId; } catch { /* retain literal declarations */ }
+  }
   const providerInfo = AI_PROVIDERS[providerId];
 
-  const list = PROVIDER_MODELS[alias] || PROVIDER_MODELS[PROVIDER_ID_TO_ALIAS[providerId]] || PROVIDER_MODELS[providerId] || [];
+  const list = PROVIDER_MODELS[alias] || getModelsByProviderId(providerId);
   const m = requestedKind
     ? list.find((x) => x.id === modelId && getModelKind(x, "llm") === requestedKind)
     : list.find((x) => x.id === modelId);
   let custom;
   try {
     custom = (await getCustomModels()).find(row => row.id === modelId
-      && canonicalizeProviderId(row.providerAlias) === canonicalizeProviderId(providerId)
+      && (row.providerAlias === alias || canonicalizeProviderId(row.providerAlias) === canonicalizeProviderId(providerId))
       && getModelKind(row, "llm") === (requestedKind || (m ? getModelKind(m, "llm") : getModelKind(row, "llm"))));
   } catch {
     // A missing declaration cannot override a known rejected built-in route.
@@ -91,7 +99,7 @@ async function lookup(fullId, requestedKind) {
     const kind = requestedKind || getModelKind(m || custom, "llm");
     const customForKind = custom && getModelKind(custom, "llm") === kind ? custom : null;
     if ((m?.deprecated || getReviewedModelMetadata(providerId, modelId)?.limits?.routeAvailable === false) && !customForKind) return null;
-    return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo });
+    return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo, declaredCapabilities: customForKind?.caps });
   }
 
   // Web search/fetch — virtual model id "search" / "fetch"
