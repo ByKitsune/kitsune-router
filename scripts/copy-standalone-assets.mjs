@@ -19,7 +19,7 @@ export const STANDALONE_RUNTIME_FILES = Object.freeze([
 ]);
 
 const RUNTIME_STATE_NAMES = new Set([
-  ".build-home", ".git", ".npmrc", ".kitsune-router", ".zenrouter", ".9router",
+  ".build-home", ".git", ".npmrc", ".aws", ".ssh", ".kitsune-router", ".zenrouter", ".9router",
   ".verification", "verification",
   ".sqljs-owner", "data.sqlite.sqljs-owner", "data.sqlite.native-owners",
   "secrets.json", "secrets.env", "machine-id", "db.json",

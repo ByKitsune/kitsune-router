@@ -17,7 +17,8 @@ exec node --input-type=module - "$1"`;
 export const RUNTIME_PROBE = String.raw`
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
+import { readFileSync, readlinkSync, writeFileSync, unlinkSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 const base = 'http://127.0.0.1:20128';
 const data = process.env.DATA_DIR || '/app/data';
@@ -40,14 +41,32 @@ assert.ok(health, 'Database-backed health did not become ready');
 assert.equal(health.version, process.env.SMOKE_EXPECT_VERSION);
 assert.equal(health.checks.accounts, 0, 'The fixture must have no provider accounts');
 assert.equal(JSON.parse(readFileSync('/app/package.json', 'utf8')).version, process.env.SMOKE_EXPECT_VERSION);
-const [major, minor] = process.versions.node.split('.').map(Number);
-assert.ok(major > 22 || (major === 22 && minor >= 19), 'Unsupported image Node runtime');
+const nativeBun = process.env.SMOKE_REQUIRE_NATIVE_BUN === '1';
+if (nativeBun) {
+  assert.ok(process.versions.bun, 'Bun probe runtime required');
+  assert.equal(basename(readlinkSync('/proc/1/exe')), 'bun', 'Expected Bun as the actual server executable');
+} else if (!process.versions.bun) {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  assert.ok(major > 22 || (major === 22 && minor >= 19), 'Unsupported image Node runtime');
+}
+async function verifyStoredKey(id, expected) {
+  if (!nativeBun) return;
+  const { Database } = await import('bun:sqlite');
+  const db = new Database(data + '/db/data.sqlite', { readonly: true });
+  try {
+    const stored = db.query('SELECT key FROM apiKeys WHERE id = ?').get(id);
+    assert.ok(stored?.key === expected, 'Native SQLite reader could not verify the committed key');
+  } finally {
+    db.close();
+  }
+}
 assert.equal(/^Uid:\s+(\d+)/m.exec(readFileSync('/proc/1/status', 'utf8'))?.[1], '1000', 'Default entrypoint must run the app as the unprivileged user');
 assert.equal(process.getuid(), 1000);
 assert.equal(statSync(data + '/secrets.json').mode & 0o777, 0o600);
 assert.equal(statSync(data + '/db/data.sqlite').mode & 0o777, 0o600);
 if (process.argv[2] === 'restart') {
   const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  await verifyStoredKey(state.id, state.key);
   assert.equal(hash(secrets()), state.secretHash, 'Secret-file bytes changed across restart');
   assert.equal((await request('/api/settings', { headers: { Cookie: state.cookie } })).status, 200);
   const listing = await request('/api/keys', { headers: { Cookie: state.cookie } });
@@ -80,6 +99,7 @@ if (process.argv[2] === 'restart') {
   assert.equal(issued.status, 201);
   const key = await issued.json();
   assert.ok(typeof key.key === 'string' && typeof key.id === 'string');
+  await verifyStoredKey(key.id, key.key);
   const state = { cookie, key: key.key, id: key.id, secretHash: hash(secrets()) };
   writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 });
   const models = await request('/v1/models', { headers: { Authorization: 'Bearer ' + key.key } });
@@ -110,6 +130,9 @@ function jsonOutput(result) {
 // image without claiming that local bytes are a published registry artifact.
 export function runContainerChecks({ reference, version, outputDir, cases = [] }) {
   mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+  // Published 1.0.x images used Node. 1.1.0 is the first Bun image release.
+  const [major, minor] = version.split(".").map(Number);
+  const requireNativeBun = major > 1 || (major === 1 && minor >= 1);
   const ca = process.env.CODEX_PROXY_CERT;
   if (ca) assert(path.isAbsolute(ca) && !/[,\r\n]/.test(ca) && existsSync(ca) && statSync(ca).isFile(), "Invalid configured CA path");
   for (const [label, dataDir] of [["default-data", "/app/data"], ["custom-data", "/var/lib/kitsune-router"]]) {
@@ -125,11 +148,22 @@ export function runContainerChecks({ reference, version, outputDir, cases = [] }
     const runJs = (phase, options) => dockerCommand([
       "exec", "--user", "1000:1000", "-i", name, "sh", "-ec", RUN_CONTAINER_JS, "kitsune-runtime-probe", phase,
     ], options);
+    let nativeStarts = 0;
     const probe = phase => {
       const value = jsonOutput(runJs(phase, { input: RUNTIME_PROBE, timeout: 45000 }));
       const { privateRedactions, ...publicResult } = value;
       assert(Array.isArray(privateRedactions) && privateRedactions.length >= 6 && privateRedactions.every(secret => typeof secret === "string" && secret.length > 0), "Invalid private redaction payload");
       redactions.push(...privateRedactions);
+      if (requireNativeBun) {
+        // Each app process reports the adapter it opened. Require a fresh line
+        // after restart, even if the first boot opened multiple DB connections.
+        const logged = dockerCommand(["logs", name]);
+        const drivers = [...(logged.stdout + logged.stderr).matchAll(/^\[DB\] Driver: ([^\s|]+) \|/gm)].map(match => match[1]);
+        assert(drivers.length > nativeStarts && drivers.every(driver => driver === "bun:sqlite"),
+          "Expected bun:sqlite on both server starts");
+        nativeStarts = drivers.length;
+        publicResult.databaseDriver = "bun:sqlite";
+      }
       return publicResult;
     };
     try {
@@ -142,7 +176,7 @@ export function runContainerChecks({ reference, version, outputDir, cases = [] }
         "--mount", `type=volume,src=${volume},dst=${dataDir}`, ...trust, ...customDirectory,
         "-e", "INITIAL_PASSWORD", "-e", "HOME=/app/data-home", "-e", "NEXT_TELEMETRY_DISABLED=1", "-e", "DISABLE_BACKGROUND_TOKEN_REFRESH=1",
         "-e", "MODEL_CATALOG_SYNC=off", "-e", "KITSUNE_ROUTER_DISABLE_MITM=1", "-e", "KITSUNE_ROUTER_MIGRATION=skip",
-        "-e", `SMOKE_EXPECT_VERSION=${version}`, reference], { env: { ...process.env, INITIAL_PASSWORD: password } });
+        "-e", `SMOKE_REQUIRE_NATIVE_BUN=${requireNativeBun ? "1" : "0"}`, "-e", `SMOKE_EXPECT_VERSION=${version}`, reference], { env: { ...process.env, INITIAL_PASSWORD: password } });
       item.initial = probe("initial");
       dockerCommand(["restart", "--time", "15", name], { timeout: 45000 });
       item.restart = probe("restart");

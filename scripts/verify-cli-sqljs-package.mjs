@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { assertNoRuntimeState } from "./copy-standalone-assets.mjs";
 
 // Exercise the actual npm tarball, not the pre-pack build directory. No real
 // application state, inherited credentials, or background network jobs are used.
@@ -73,11 +74,25 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
     archive.extractall(sys.argv[2], filter='data')
 `;
   execFileSync("python3", ["-c", extract, archive, fixture], { timeout: 120000, stdio: "pipe" });
-  const app = path.join(fixture, "package/app");
+  const packageDir = path.join(fixture, "package");
+  const app = path.join(packageDir, "app");
+  const manifest = directory => JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8"));
+  const sourceCli = manifest("cli");
+  const sourceApp = manifest(".");
+  assertNoRuntimeState(packageDir);
+  const allowlist = new Set([...sourceCli.files, "package.json"]);
+  assert(readdirSync(packageDir).every(name => allowlist.has(name)), "Unexpected files in packed CLI");
+  const packagedCli = manifest(packageDir);
+  const packagedApp = manifest(app);
+  assert.equal(packagedCli.name, sourceCli.name, "CLI package name differs from source");
+  assert.equal(packagedApp.name, sourceApp.name, "Bundled application name differs from source");
+  assert.equal(packagedCli.version, sourceApp.version, "CLI package version differs from release");
+  assert.equal(packagedApp.version, sourceApp.version, "Bundled application version differs from release");
+  assert.equal(manifest(path.join(app, "node_modules/next")).version, manifest("node_modules/next").version,
+    "Bundled Next.js version differs from the release dependency");
   const packagedSql = path.join(app, "node_modules/sql.js");
   const installedSql = path.resolve("node_modules/sql.js");
-  const version = directory => JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")).version;
-  assert.equal(version(packagedSql), version(installedSql), "Packaged SQL.js version differs from the build dependency");
+  assert.equal(manifest(packagedSql).version, manifest(installedSql).version, "Packaged SQL.js version differs from the build dependency");
   for (const file of ["dist/sql-wasm.js", "dist/sql-wasm.wasm"]) {
     assert(existsSync(path.join(packagedSql, file)), `Packaged SQL.js is missing ${file}`);
     assert.equal(hash(path.join(packagedSql, file)), hash(path.join(installedSql, file)), `Packaged SQL.js ${file} differs from the build dependency`);
@@ -125,6 +140,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
         const response = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1500) });
         if (response.ok) {
           const health = await response.json();
+          assert.equal(health.version, sourceApp.version, "Running packed application version differs from release");
           assert.equal(health.ok, true);
           assert.equal(health.checks.database, true);
           assert.equal(health.checks.accounts, expectedAccounts);

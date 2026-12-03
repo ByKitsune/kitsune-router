@@ -15,7 +15,7 @@ describe("rebrand packaging does not trace installation state", () => {
     ]));
   });
 
-  it.each([".verification", "verification", "secrets.json", "secrets.env", "machine-id", ".env", ".env.production", ".npmrc", "state.sqlite", "state.sqlite-wal", "rootCA.key"])("rejects %s at the final package boundary", (name) => {
+  it.each([".verification", "verification", "secrets.json", "secrets.env", "machine-id", ".env", ".env.production", ".npmrc", ".aws", ".ssh", "state.sqlite", "state.sqlite-wal", "rootCA.key"])("rejects %s at the final package boundary", (name) => {
     expect(excludeRuntimeState(`/synthetic/package/${name}`)).toBe(false);
   });
 

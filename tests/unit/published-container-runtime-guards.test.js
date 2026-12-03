@@ -26,7 +26,11 @@ function driver(_executable, command, options) {
     return response(JSON.stringify({ version: "1.0.6", database: "ready", providerAccounts: 0, privateRedactions }));
   }
   if (args[0] === "inspect") return response(String(fixture.settings.exitCode ?? 0));
-  if (args[0] === "logs") return response(fixture.settings.stdout || "Ready\n", fixture.settings.stderr || "", fixture.settings.logStatus ?? 0);
+  if (args[0] === "logs") {
+    const restarted = fixture.operations.lastIndexOf("restart") > fixture.operations.lastIndexOf("run");
+    const stdout = fixture.settings.bootLogs?.[Number(restarted)] ?? fixture.settings.stdout ?? "Ready\n";
+    return response(stdout, fixture.settings.stderr || "", fixture.settings.logStatus ?? 0);
+  }
   return response("owned-synthetic-resource\n");
 }
 function run() { return runContainerChecks({ reference: "synthetic-image", version: "1.0.6", outputDir, cases }); }
@@ -108,6 +112,22 @@ describe("published container verification guards", () => {
     expect(run).toThrow(/Published image emitted/);
     expect(cases[0][counter]).toBe(1);
     assertPrivateAbsent();
+  });
+
+  it.each([
+    [["bun:sqlite"], ["bun:sqlite", "bun:sqlite"], true],
+    [["bun:sqlite"], ["bun:sqlite", "sql.js"], false],
+    [["better-sqlite3"], ["better-sqlite3", "better-sqlite3"], false],
+    [["bun:sqlite", "bun:sqlite"], ["bun:sqlite", "bun:sqlite"], false],
+  ])("requires native database evidence from both boots for Bun releases", (first, second, passed) => {
+    fixture.settings.bootLogs = [first, second].map(entries => entries.map(driver => `[DB] Driver: ${driver} | file: db\n`).join(""));
+    const check = () => runContainerChecks({ reference: "synthetic-image", version: "1.1.0", outputDir, cases });
+    if (passed) {
+      expect(check()).toHaveLength(2);
+      expect(cases[0].initial.databaseDriver).toBe("bun:sqlite");
+      expect(cases[0].restart.databaseDriver).toBe("bun:sqlite");
+    } else expect(check).toThrow(/Expected bun:sqlite/);
+    expect(fixture.docker.mock.calls.find(([, args]) => args[1] === "run")[1]).toContain("SMOKE_REQUIRE_NATIVE_BUN=1");
   });
 
   it("uses a hard subprocess kill deadline without exposing private proof fields", () => {
