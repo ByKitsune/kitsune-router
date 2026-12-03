@@ -120,7 +120,9 @@ signing/API/identity secrets rather than following fresh-install generation step
 ## SQLite schema upgrades
 
 An existing SQLite installation upgrades in place even when `DATA_DIR` opts out
-of directory relocation. Before a schema change, startup creates a private
+of directory relocation. Stop all gateway processes and other writers during the
+upgrade. When the stored schema target or migration ledger is older than the
+running release, startup creates a private
 `db/backups/schema-*-to-*/data.sqlite` snapshot and verifies it with SQLite
 `PRAGMA integrity_check`. The snapshot includes committed WAL changes, settings,
 credentials, usage, queued accounting, request details, indexes and triggers.
@@ -128,17 +130,49 @@ Allow disk space for a full database copy during the upgrade. Automatic rotation
 keeps the three most recent completed generations. Retain your separate full
 data-directory backup for recovery beyond this window.
 
-The schema and its version stamps commit in one transaction. If the snapshot
-cannot be verified or another writer changes the database during preparation,
-startup stops before changing the schema. Resolve the reported storage or writer
-issue and restart. Existing SQLite data takes precedence over old JSON files.
-A first JSON import uses the verified snapshot copies of the original files and
-keeps those originals in place.
+The schema and its version stamps commit in one transaction. Startup checks
+the prepared schema again while holding the SQLite write lock. It can accept
+a completed upgrade by a peer running the same release. An unreadable snapshot,
+an unsupported newer schema or an unexpected change during preparation stops
+startup. Resolve the reported storage or writer issue and restart. Existing
+SQLite data takes precedence over old JSON files. A first JSON import uses the
+verified snapshot copies of the original files and keeps those originals in
+place.
 
-The single-process SQL.js fallback stops at `SQLJS_WAL_RECOVERY_REQUIRED`
-when the database has a nonempty native WAL. Keep the database and sidecars
-together. Open the database with a supported native SQLite runtime and shut
-that process down cleanly before retrying with SQL.js.
+## SQLite engine ownership and recovery
+
+Stop all users of the database before changing engines or rolling back. For
+ordinary same-host access by several native processes, use a local volume with
+working SQLite file locks and shared memory. Check each loaded engine for the
+WAL-reset fix before enabling shared writes. [Shared deployment requirements](INSTALLATION.md#shared-sqlite-state-on-one-host)
+
+Participating native adapters reserve a unique empty `handle-*` directory under
+`db/data.sqlite.native-owners/` for each open handle. Clean close removes that
+handle's reservation. Other native handles can coexist under SQLite locking.
+The single-process SQL.js fallback requires
+`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and creates
+`db/data.sqlite.sqljs-owner`. SQL.js refuses any native reservation, including
+one left by a crash. Participating native adapters refuse an existing SQL.js
+owner. Old releases and external SQLite tools require separate operator
+coordination.
+
+Automatic data-directory relocation refuses a nonempty native ownership
+directory. An empty ownership directory stays at the source.
+
+If a marker remains, stop all processes and containers using the volume and
+confirm that no owner is running. Remove only confirmed stale, empty
+`handle-*` entries or a confirmed stale, empty `data.sqlite.sqljs-owner`
+directory. Leave the native owner parent directory in place. Keep the state
+directory and backups private. Use owner-only access controls on Windows as
+well.
+
+SQL.js stops with `SQLJS_WAL_RECOVERY_REQUIRED` when a native WAL is nonempty.
+Preserve the database and its sidecars together. Let a compatible native SQLite
+engine recover the committed WAL and run `PRAGMA wal_checkpoint(TRUNCATE)` while
+it has exclusive access. Confirm the checkpoint completed, then close the
+connection cleanly and verify the WAL is absent or empty before opening SQL.js.
+Bun on macOS uses Apple's system SQLite, which can retain sidecar files after
+close. [Bun WAL sidecar cleanup](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
 
 ## Rollback
 

@@ -119,7 +119,10 @@ isolated build directory. For example,
 it does not change the runtime file's existing `DATA_DIR`. Do not point automated
 builds/tests at an operator database or copy runtime credentials into the build.
 
-On Bun, the gateway opens the existing database with built-in `bun:sqlite`. Node uses `better-sqlite3` where available and can use its built-in SQLite as a fallback. Use the same absolute `DATA_DIR` when switching runtimes. The first schema upgrade of a legacy database verifies a complete rollback snapshot before changing it. [Migration and recovery](MIGRATION.md)
+The gateway prefers built-in `bun:sqlite` on Bun and the optional
+`better-sqlite3` addon on Node. Bun can fall back to the addon and Node can
+fall back to `node:sqlite`. Use the same absolute `DATA_DIR` when switching
+runtimes after stopping the old processes. [Migration and recovery](MIGRATION.md)
 
 Node.js >=22.19.0 remains available for source compatibility. Install with `npm ci`, use `npm run build:node`, and start with `npm run start:node` after loading your existing configuration. For a CLI installed with npm, `KITSUNE_ROUTER_RUNTIME=node kitsune-router` keeps its server on Node.js when Bun is present.
 
@@ -172,10 +175,10 @@ curl http://localhost:20128/v1/models \
 Current Unreleased source adapts existing SQLite state automatically through
 additive synchronization to declarative schema/backup target 4; it adds the indexed provider/auth/name lookup.
 Keep the same absolute `DATA_DIR`, credentials, installation secrets and mounted
-volume when updating. Before changing established SQLite state, startup verifies
-a complete rollback snapshot that includes committed WAL changes. Startup
-stops before applying the upgrade if snapshot creation or verification fails.
-Keep a verified full-state backup before upgrading.
+volume when updating. Stop existing processes before upgrading and keep a verified
+full-state backup. An upgrade of an established SQLite schema requires a verified
+rollback snapshot that includes committed WAL changes. Startup stops before
+applying the upgrade if snapshot creation or verification fails.
 Fresh legacy JSON imports stop on invalid/unreadable input before publishing
 schema stamps or the import marker, preserving the source for repair and retry.
 Established SQLite state does not re-import obsolete retained JSON on every boot.
@@ -196,3 +199,35 @@ For ZenRouter/9Router, stop the source and its helpers and back up the entire di
 Production migration permission policy is unchanged: unreadable native/same-UID ownership still fails closed. On restricted Linux, stop/back up the old state and select it with explicit `DATA_DIR` to keep it in place without relocation, or obtain privileged review. Do not ignore permission errors. Bounded Linux evidence is not general non-root support; native Windows/macOS migration remains unverified. See the [1.0.7 source notes](../releases/RELEASE_NOTES_v1.0.7.md) and [publication follow-up](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) for current source checks and artifact availability.
 
 For containers use [DOCKER.md](../DOCKER.md), keep the same volume mounted at the effective absolute `DATA_DIR` (`/app/data` by default or a supported custom path), and verify the canonical image/version before pulling. Remote access requires authenticated HTTPS and a reviewed proxy/firewall policy. See [integrations](INTEGRATIONS.md) and [operations](OPERATIONS.md).
+
+### Shared SQLite state on one host
+
+Native SQLite processes can share the same absolute `DATA_DIR` on one host with
+a local filesystem that supports SQLite file locks and WAL shared memory. Mount
+the whole data directory so each process sees the same database and the
+`data.sqlite-wal` and `data.sqlite-shm` sidecars. Use separate state for gateways on
+different hosts and for deployments using network filesystems such as NFS or SMB.
+SQLite allows readers alongside a writer and serializes write transactions
+across connections. A synchronous database call can block its own gateway
+thread while waiting for a lock and may return `SQLITE_BUSY`. [SQLite WAL](https://sqlite.org/wal.html)
+
+For shared WAL, verify the loaded engine in every participant, including backup
+or maintenance tools that write or checkpoint the database. Use SQLite 3.51.3
+or later, or a build with the vendor's WAL-reset fix such as 3.50.7 or 3.44.6.
+Node 22.19.0 satisfies the launcher runtime requirement, and its built-in
+`node:sqlite` uses SQLite 3.50.4. Node 22.22.3 bundles SQLite 3.51.3.
+Bun on macOS uses the system SQLite. Check the `[DB] Driver` startup message
+and query `SELECT sqlite_version()` through the engine actually in use.
+[SQLite WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug) ·
+[Node 22.19.0 SQLite source](https://github.com/nodejs/node/blob/v22.19.0/deps/sqlite/sqlite3.h) ·
+[Node 22.22.3 SQLite source](https://github.com/nodejs/node/blob/v22.22.3/deps/sqlite/sqlite3.h) ·
+[Bun SQLite](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
+
+The CLI launcher can stop an existing Kitsune process when starting up. For
+deliberately managed same-host replicas, start each production server directly
+under a supervisor with its own listener and coordinate upgrades and auxiliary
+processes. Use the same time zone for all replicas so local-day usage buckets
+align. Each gateway tracks its own active requests and in-flight account
+coordination. An open usage dashboard detects committed usage from other
+gateways. The SQL.js fallback requires
+exclusive use of the database by one process. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)

@@ -124,12 +124,26 @@ Two authoritative docs already exist — read them before working in these areas
 - After changing provider identities, aliases or declared upstream model IDs, run `node scripts/generate-provider-identity.mjs` and verify with `node scripts/generate-provider-identity.mjs --check`. This generates `open-sse/providers/identity.js`, not the registry index.
 
 ### Persistence
-State is **no longer `db.json`**. It's a SQLite layer under `src/lib/db/` with a runtime-specific adapter fallback chain (`driver.js`): The optional N-API `better-sqlite3` driver is preferred on Bun and Node. Built-in fallback is `bun:sqlite` on Bun and `node:sqlite` on Node (≥22.5). Pure-JS `sql.js` requires explicit `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive single-process ownership of `DATA_DIR`; mixed writers fail closed. A stale `.sqljs-owner` directory requires operator review after confirming no owner remains. `better-sqlite3` stays optional so installation can succeed without build tools.
+State uses SQLite under `src/lib/db/`. The driver order on Bun is
+`bun:sqlite`, optional `better-sqlite3`, then opt-in SQL.js. On Node the
+order is optional `better-sqlite3`, `node:sqlite`, then opt-in SQL.js.
+SQL.js requires `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and sole database
+access. Native handle reservations and the SQL.js owner marker coordinate
+participating adapters. Stop old processes and external tools before switching
+engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownership-and-recovery)
 - `src/lib/localDb.js` is a **backward-compat shim** re-exporting `src/lib/db/index.js`. New code should import from `@/lib/db/index.js`; per-entity logic lives in `src/lib/db/repos/*`. Schema/migrations in `src/lib/db/migrations/`.
 - DB file location resolves via `src/lib/db/paths.js` (`DATA_DIR`, else `~/.kitsune-router/`).
 - Usage/request logs use the same SQLite repository layer and absolute `DATA_DIR`; `usage.json` is a legacy import source, not the active usage database.
 - Full database import bypasses ordinary repository mutations. The process-local `src/lib/db/helpers/importGeneration.js` still advances only after commit; persisted scope revisions additionally fence native SQLite workers and dependent caches. Rollbacks retain warmed references. Preserve refresh of MITM aliases and connection/project/quota state, and do not claim success if post-commit alias synchronization failed.
-- Usage acceptance (`enqueueRequestUsage`) freezes tokens, recorded time, resolved pricing and delivered-tier costs into a bounded durable outbox. Projection commits history, daily totals, lifetime count and outbox removal together using a unique event ID. `saveRequestUsage` additionally waits for history visibility. Retain one ID per incurred routed attempt, reuse it on terminal retries and surface failed acceptance; request/detail/file logs are best-effort telemetry, not a billing ledger.
+- Usage acceptance (`enqueueRequestUsage`) freezes tokens, recorded time, resolved pricing and delivered-tier costs into a bounded outbox. Projection commits history, daily totals, lifetime count and outbox removal together using a unique event ID. `saveRequestUsage` additionally waits for history visibility. Retain one ID per incurred routed attempt, reuse it on terminal retries and surface failed acceptance. Native WAL with `synchronous=NORMAL` can lose recent commits after system failure or power loss. Request/detail/file logs are best-effort telemetry.
+- Native WAL supports shared connections on a same-host local filesystem with
+  working SQLite locks. Write transactions serialize. A synchronous call can block
+  on the busy timeout, even with passive checkpoints. Check the loaded SQLite
+  engine for the WAL-reset fix on every participant. Route selection mutexes and
+  pending requests are process-local. Active usage streams poll for committed
+  sibling writes. The CLI launcher can stop another
+  instance, so supervise deliberate replicas as separate production servers.
+  [Shared deployment requirements](docs/INSTALLATION.md#shared-sqlite-state-on-one-host)
 - `custom-server.js` owns managed process shutdown: stop scheduling/admission, drain HTTP, flush durable usage, flush best-effort logs, close upstream pools, then checkpoint/close SQLite within one deadline. Direct adapter consumers retain their independent lifecycle by default.
 - Native prepared-statement caches retain at most 256 SQL templates with LRU
   reuse. Transaction callbacks are synchronous: a returned Promise/thenable must
@@ -145,8 +159,8 @@ State is **no longer `db.json`**. It's a SQLite layer under `src/lib/db/` with a
   distinct. Migration 3 canonicalizes valid explicit-zone historical index times
   in bounded pages, retaining changed literals in `sourceTimestamp`; never
   reprice old costs/quotes or invent times for unknown legacy timestamps. Existing state upgrades additively; failed fresh JSON import must
-  retain sources and withhold schema/import stamps. Generic schema-backup failures
-  remain best-effort, while unsafe permissions fail closed.
+  retain sources and withhold schema/import stamps. An established schema upgrade
+  requires a verified rollback snapshot before applying changes.
 - Codex images use native JSON `images/generations` or `images/edits` under the
   Codex backend. Registered legacy text-image aliases map explicitly to
   `gpt-image-2`; do not route them by stripping `-image` into a text Responses

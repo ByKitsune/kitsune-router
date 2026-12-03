@@ -9,9 +9,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Changed
 
-- Use the built-in SQLite driver first on Bun. Avoid installing the optional
-  addon from a healthy Bun runtime and use passive checkpoints while serving
-  requests. Retain Node and single-process SQL.js compatibility.
+- Use built-in SQLite first on Bun. The CLI checks the interpreter selected for
+  the server and skips SQLite dependency provisioning when Bun's built-in
+  driver works. Native adapters use passive checkpoints. Node and opt-in,
+  single-process SQL.js remain supported. [Shared SQLite deployment](docs/INSTALLATION.md#shared-sqlite-state-on-one-host)
+- Project durable usage in bounded batches with per-event savepoints. Commit
+  history, daily and lifetime totals, and outbox removal in the same write
+  transaction. Active dashboard streams refresh when another worker commits.
 - Rebuild bundled catalog and pricing references from the December 2 models.dev
   observation. Retain the November price observation for historical lookups.
   Reconcile current provider model IDs, pricing tiers, capability limits, and
@@ -82,8 +86,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Verify a complete SQLite rollback snapshot before upgrading established
   state. Include committed WAL changes and import the same staged legacy JSON
   generation that was saved for rollback.
+- Allow several Bun processes to initialize the same local SQLite database.
+  Recheck the migration under the write lock, recognize a peer's completed
+  upgrade, and retry transient contention during Bun WAL initialization.
+  Coordinate native ownership and the SQL.js fallback before opening files.
+  [Migration and recovery](docs/MIGRATION.md#sqlite-engine-ownership-and-recovery)
 - Show distinct committed usage attempts in the dashboard, including reported
   zero-token failures and available timing, cache, and endpoint details.
+  Read each usage summary from one SQLite snapshot and count newly reported
+  nested cache tokens in usage totals and quotes. Preserve historical quotes
+  and imported daily totals.
 - Wait for terminal stream evidence before clearing account cooldowns. Preserve
   a newer lock written during the stream and retain measured usage when an
   accepted Chat result has fewer choices than requested.
