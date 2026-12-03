@@ -1956,5 +1956,13 @@
   "Update available": "Update available",
   "Video": "Video",
   "{count} pages": "{count} pages",
-  "{count} page": "{count} page"
+  "{count} page": "{count} page",
+  "Disable proxies that failed the check?": "Disable proxies that failed the check?",
+  "check passed": "check passed",
+  "Proxy test returned HTTP {status}": "Proxy test returned HTTP {status}",
+  "Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.": "Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.",
+  "Disable 1 enabled proxy?": "Disable 1 enabled proxy?",
+  "Disable {count} enabled proxies?": "Disable {count} enabled proxies?",
+  "Disabled {disabled} of {total} proxies": "Disabled {disabled} of {total} proxies",
+  "Use the organization domain listed in Deno Deploy. Kitsune verifies the production hostname before saving the relay.": "Use the organization domain listed in Deno Deploy. Kitsune verifies the production hostname before saving the relay."
 }

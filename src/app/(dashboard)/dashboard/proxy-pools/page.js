@@ -1,5 +1,6 @@
 "use client";
 
+import { translate } from "@/i18n/runtime";
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import "../profile/operations.css";
@@ -190,7 +191,7 @@ function ProxyPoolsPage() {
 
       await fetchProxyPools();
       if (data.ok) notify.success("Proxy test passed");
-      else notify.error(data.error || `Proxy test returned HTTP ${data.status}`);
+      else notify.error(data.error || translate("Proxy test returned HTTP {status}", { status: data.status }));
     } catch (error) {
       console.log("Error testing proxy pool:", error);
       notify.error("Failed to test proxy");
@@ -316,11 +317,11 @@ function ProxyPoolsPage() {
     setHealthChecking(false);
     setHealthProgress({ current: 0, total: 0 });
 
-    const summary = `Health checks: ${alive} passed, ${failed} failed, ${unchecked} unavailable.`;
+    const summary = translate("Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.", { passed: alive, failed, unchecked });
     if (disableIds.length > 0) {
       setConfirmState({
         title: "Disable proxies that failed the check?",
-        message: `${summary} Disable ${disableIds.length} enabled ${disableIds.length === 1 ? "proxy" : "proxies"}?`,
+        message: `${summary} ${disableIds.length === 1 ? translate("Disable 1 enabled proxy?") : translate("Disable {count} enabled proxies?", { count: disableIds.length })}`,
         onConfirm: async () => {
           setConfirmState(null);
           setBulkBusy(true);
@@ -337,7 +338,7 @@ function ProxyPoolsPage() {
               } catch { /* Count only confirmed updates. */ }
             }
             await fetchProxyPools();
-            const message = `Disabled ${disabled} of ${disableIds.length} proxies`;
+            const message = translate("Disabled {disabled} of {total} proxies", { disabled, total: disableIds.length });
             if (disabled === disableIds.length) notify.success(message);
             else notify.error(message);
           } finally {

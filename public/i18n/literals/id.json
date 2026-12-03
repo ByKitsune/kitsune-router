@@ -2500,5 +2500,13 @@
   "Try another page name or keyword.": "Coba nama halaman atau kata kunci lain.",
   "Update available": "Pembaruan tersedia",
   "{count} pages": "{count} halaman",
-  "{count} page": "{count} halaman"
+  "{count} page": "{count} halaman",
+  "Disable proxies that failed the check?": "Nonaktifkan proxy yang gagal diperiksa?",
+  "check passed": "pemeriksaan berhasil",
+  "Proxy test returned HTTP {status}": "Pengujian proxy menghasilkan HTTP {status}",
+  "Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.": "Pemeriksaan koneksi: {passed} berhasil, {failed} gagal, {unchecked} tidak dapat diperiksa.",
+  "Disable 1 enabled proxy?": "Nonaktifkan 1 proxy yang aktif?",
+  "Disable {count} enabled proxies?": "Nonaktifkan {count} proxy yang aktif?",
+  "Disabled {disabled} of {total} proxies": "{disabled} dari {total} proxy berhasil dinonaktifkan",
+  "Use the organization domain listed in Deno Deploy. Kitsune verifies the production hostname before saving the relay.": "Gunakan domain organisasi yang tercantum di Deno Deploy. Kitsune memverifikasi nama host produksi sebelum menyimpan relay."
 }
