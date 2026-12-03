@@ -27,6 +27,7 @@ export default {
   },
   models: [
     { id: "zai-glm-5-3", name: "Z.ai GLM 5.3" },
+    { id: "zai-glm-5-4", name: "Z.ai GLM 5.4" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "mistral-large-4-0", name: "Mistral Large 4 (26.10)"},
     { id: "mistral-large", name: "Mistral Large 4 (Current)" },

@@ -25,6 +25,7 @@ export default {
   // Passthrough covers the rest.
   models: [
     { id: "moonshotai/Kimi-K3-TEE", name: "Kimi K3 (TEE)" },
+    { id: "Amazon-FMR/Ergo-TEE", name: "Ergo TEE", supportedFormats: ["openai"] },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "deepseek-ai/DeepSeek-V4.1-Flash-1017", name: "DeepSeek V4.1 Flash 1017", supportedFormats: ["openai"]},
     {id: "deepseek-ai/DeepSeek-V4-Pro-0813", name: "DeepSeek V4 Pro 0813", supportedFormats: ["openai"]},

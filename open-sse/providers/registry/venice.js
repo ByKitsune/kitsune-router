@@ -27,8 +27,9 @@ export default {
   // modelsFetcher and any other id is accepted via passthroughModels.
   models: [
     { id: "venice-uncensored-1-2", name: "Venice Uncensored 1.2" },
+    { id: "amazon-ergo-1-0", name: "Amazon Ergo 1.0", supportedFormats: ["openai"] },
     { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash (1017)", supportedFormats: ["openai"] },
-    { id: "zai-org-glm-5", name: "GLM-5" },
+    { id: "zai-org-glm-5", name: "GLM-5", deprecated: true, deprecationDate: "2026-12-01", deprecationNotice: "Venice removed GLM-5 on December 1, 2026." },
     { id: "z-ai-glm-5-3", name: "GLM 5.3" },
     { id: "z-ai-glm-5-3-flash", name: "GLM 5.3 Flash" },
     { id: "kimi-k3", name: "Kimi K3" },
@@ -38,7 +39,7 @@ export default {
     { id: "qwen3-vl-235b-a22b", name: "Qwen3 VL 235B A22B" },
     { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
     { id: "llama-3.3-70b", name: "Llama 3.3 70B" },
-    { id: "hermes-3-llama-3.1-405b", name: "Hermes 3 Llama 3.1 405B" },
+    { id: "hermes-3-llama-3.1-405b", name: "Hermes 3 Llama 3.1 405B", deprecated: true, deprecationDate: "2026-11-02", deprecationNotice: "Venice removed Hermes 3 Llama 3.1 405B on November 2, 2026." },
     { id: "mistral-small-3-2-24b-instruct", name: "Mistral Small 3.2 24B" },
     { id: "text-embedding-3-large", name: "Text Embedding 3 Large", kind: "embedding" },
     { id: "text-embedding-bge-m3", name: "BGE-M3 Embedding", kind: "embedding" },

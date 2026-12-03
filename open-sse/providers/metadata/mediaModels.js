@@ -2243,14 +2243,21 @@ for (const [id, maxInput, dimensions, rawPrompt] of [
   ["jina-embeddings-v5-text-small", 32768, 1024, "0.00000005"], ["jina-embeddings-v5-text-nano", 8192, 768, "0.00000002"],
   ["jina-embeddings-v4", 32768, 2048, "0.00000005"], ["jina-embeddings-v3", 8192, 1024, "0.00000005"],
   ["jina-embeddings-v2-base-en", 8192, 768, "0.00000005"], ["jina-embeddings-v2-base-code", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-es", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-de", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-zh", 8192, 768, "0.00000005"],
+  ["jina-code-embeddings-0.5b", 32768, 896, "0.00000005"],
+  ["jina-code-embeddings-1.5b", 32768, 1536, "0.00000005"],
+  ["jina-embeddings-v5-omni-small", 32768, 1024, "0.00000005"],
+  ["jina-embeddings-v5-omni-nano", 8192, 768, "0.00000002"],
 ]) {
-  mediaFact("jina-ai", id, "embedding", ["https://jina.ai/embeddings", "https://docs.jina.ai/api.md", "https://api.jina.ai/v1/models"], {
+  mediaFact("jina-ai", id, "embedding", ["https://jina.ai/embeddings", "https://api.jina.ai/openapi.json", "https://api.jina.ai/v1/models"], {
     currency: null, unit: "unverified", kind: "api", rates: {},
     catalogReference: { modelId: `jina-ai/${id}`, prompt: rawPrompt, currency: null, unit: "unverified" },
     note: "Public model catalog exposes raw prompt prices but no independent currency/unit provenance. Checkout currencies vary (USD/EUR/others), purchased-token plans and grandfathered recharge prices differ. Neither catalog completion/cache zeros nor vector dimensions establish free tokens; no USD conversion is applied.",
   }, {
     maxInput, dimensions, route: "POST https://api.jina.ai/v1/embeddings",
-    routeLimitations: ["Registry nested models are not automatically public model registrations. Gateway passes ordinary input/encoding_format/dimensions only, not task, typed multimodal inputs or late chunking. No new omni/reranker IDs or native input fields are advertised."],
+    routeLimitations: ["The gateway supports plain text input on these dense-vector routes. The native API also defines model-specific options and typed inputs."],
   });
 }
 

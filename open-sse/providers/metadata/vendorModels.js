@@ -207,6 +207,7 @@ const mistralCatalog = "https://docs.mistral.ai/models";
 const mistralMedium = "https://docs.mistral.ai/models/mistral-medium-3-5-26-04.md";
 const mistralCodestral = "https://docs.mistral.ai/models/codestral-25-08.md";
 const mistralNote = "Mistral-hosted standard USD per 1M tokens; not the half-price batch figures found in some catalogs. Only explicitly published cached-input prices are accepted. No guessed 10% cache rate, cache-write multiplier or output ceiling copied from the shared context window. Latest aliases retain the mapping explicitly printed in each model page.";
+const mistralGlm54 = "https://docs.mistral.ai/models/zai-glm-5-4";
 const mistralLarge4Model = "https://docs.mistral.ai/models/mistral-large-4-0.md";
 const mistralLarge4 = {
   capabilities: caps(1048576, null, { vision: true, reasoning: true, tools: true, structuredOutput: true }),
@@ -241,9 +242,51 @@ function agentGpt(input, output, cached, longInput, longOutput, longCached) {
 }
 const arkSource = "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md";
 const arkQuickstart = "https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-get-started.md";
+// The Coding Plan table publishes token ceilings in K. Numeric values below are
+// the literal same-product models.dev references, with publisher units retained.
+const arkCodingPlanModels = [
+    ["deepseek-v4-flash", 1000000, null, 384000, "1024K", "384K", false, false, false],
+    ["deepseek-v4-pro", 1000000, null, 384000, "1024K", "384K", false, false, false],
+    ["deepseek-v4.1-flash", 1000000, null, 384000, "1024K", "384K", true, false, true],
+    ["deepseek-v4.1-flash-economy", 1000000, null, 384000, "1024K", "384K", true, false, true],
+    ["doubao-seed-2.0-mini", 256000, 224000, 131072, "256K", "128K", true, true, true],
+    ["doubao-seed-2.1-lite", 1024000, null, 256000, "1024K", "256K", true, true, true],
+    ["doubao-seed-2.1-pro", 1024000, null, 256000, "1024K", "256K", true, false, true],
+    ["doubao-seed-evolving", 1024000, null, 256000, "1024K", "256K", true, false, true],
+    ["glm-5.3", 1000000, null, 131072, "1024K", "128K", true, false, true],
+    ["glm-5.3-flash", 1000000, null, 131072, "1024K", "128K", true, false, true],
+    ["glm-5.4", 1000000, null, 131072, "1024K", "128K", true, false, true],
+    ["kimi-k2.8-preview", 1048576, null, 131072, "1024K", "128K", true, false, true],
+    ["kimi-k3", 1048576, null, 131072, "1024K", "1024K", true, false, true],
+    ["kimi-k3.1-pro", 1048576, null, 1048576, "1024K", "1024K", true, false, true],
+];
 const byteplusSource = "https://docs.byteplus.com/en/docs/ModelArk/1925114";
 
 export default {
+  ollama: {
+    "glm-5.4": {
+      capabilities: { contextWindow: null, maxInput: null, maxOutput: null, vision: true },
+      limits: {
+        contextWindowLiteral: "1M", maxOutputLiteral: "128K", unverifiedCapabilityFields: ["contextWindow", "maxInput", "maxOutput"],
+        fieldSources: { vision: "https://ollama.com/library/glm-5.4" },
+      },
+      pricing: unknownUsd,
+      billing: { kind: "subscription-reference", note: "Account plan limits govern this Ollama Cloud tag; its public card lists rounded token limits." },
+      sources: ["https://ollama.com/library/glm-5.4", "https://ollama.com/api/tags"],
+    },
+  },
+  morph: {
+    "morph-ergo": {
+      capabilities: { contextWindow: 1048576, maxInput: null, maxOutput: null, vision: false },
+      limits: { fieldSources: { contextWindow: "https://www.morphllm.com/api/models/json" }, unverifiedCapabilityFields: ["maxInput", "maxOutput"] },
+      sources: ["https://www.morphllm.com/api/models/json"],
+    },
+    "morph-dsv41flash-1017-fast": {
+      capabilities: { contextWindow: 1048576, maxInput: null, maxOutput: null, vision: true },
+      limits: { fieldSources: { contextWindow: "https://www.morphllm.com/api/models/json" }, unverifiedCapabilityFields: ["maxInput", "maxOutput"] },
+      sources: ["https://www.morphllm.com/api/models/json"],
+    },
+  },
   deepseek: reviewed({
     "deepseek-flash": deepseekFlash,
     "deepseek-v4-flash": deepseekFlash,
@@ -498,6 +541,16 @@ export default {
     billing: { currency: "CNY", unit: "per_1000_tokens", kind: "payg", quoteStatus: "unpublished", region: "Qianfan", note: baiduNote },
   }),
   mistral: reviewed({
+    "zai-glm-5-4": {
+      capabilities: caps(1000000, 128000, { vision: null, reasoning: true, tools: true, structuredOutput: true }),
+      limits: {
+        catalogAsOf: "2026-12-03", fieldSources: { contextWindow: mistralGlm54, maxOutput: mistralGlm54 },
+        visionStatus: "The publisher describes image input but its hosted model card lists only text in inputs. Effective image support is unverified.",
+      },
+      pricing: { input: 1.4, output: 4.4, cached: 0.14 },
+      billing: { reviewedAt: "2026-12-03", effectiveFrom: "2026-12-03T15:42:02.367Z" },
+      sources: [mistralGlm54],
+    },
     "mistral-large": {
       ...mistralLarge4,
       limits: { catalogModelId: null, contextWindowLiteral: "1M", documentedSnapshot: "mistral-large-4-0", fieldSources: { contextWindow: mistralLarge4Model } },
@@ -629,6 +682,15 @@ export default {
     billing: { currency: "CNY", unit: "per_1000000_tokens", kind: "unverified-route", quoteStatus: "unpublished", region: "Hunyuan-legacy", note: "This is api.hunyuan.cloud.tencent.com, not TokenHub or CodeBuddy. Official migration notice says existing services remain but no new model capabilities/new purchases. Chatbox guide shows Hy3 as a UI label, not proof of exact hy3-preview/Hy4 wire IDs or route prices. Current original-platform pricing table does not quote these registry IDs. Preserve existing aliases without inventing retirement, importing TokenHub prices or FX estimates." },
   }),
   "volcengine-ark": reviewed({
+    ...Object.fromEntries(arkCodingPlanModels.map(([id, contextWindow, maxInput, maxOutput, contextLiteral, outputLiteral, vision, audioInput, videoInput]) => [id, {
+      capabilities: { contextWindow, maxInput, maxOutput, vision, audioInput, videoInput, pdf: false },
+      limits: {
+        catalogAsOf: "2026-12-03", catalogProvider: "volcengine-coding-plan", catalogModelId: id,
+        contextWindowLiteral: contextLiteral, maxOutputLiteral: outputLiteral,
+        fieldSources: { contextWindow: catalogSource, maxInput: catalogSource, maxOutput: catalogSource, vision: arkSource, audioInput: arkSource, videoInput: arkSource, pdf: arkSource },
+      },
+      billing: { reviewedAt: "2026-12-03" },
+    }])),
     "Doubao-Seed-2.0-Code": {}, "Doubao-Seed-2.0-pro": {}, "Doubao-Seed-2.0-lite": {}, "Doubao-Seed-Code": {},
     "DeepSeek-V4-Flash": {}, "DeepSeek-V4-Pro": {}, "GLM-5.1": {}, "MiniMax-M2.7": {}, "Kimi-K2.6": {},
   }, {

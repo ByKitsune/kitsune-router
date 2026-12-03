@@ -24,6 +24,10 @@ export default {
   },
   models: [
     { id: "gpt-oss:120b", name: "GPT OSS 120B" },
+    { id: "glm-5.4", name: "GLM 5.4" },
+    { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
+    { id: "inkling-2-small", name: "Inkling 2 Small" },
+    { id: "hy4", name: "Hy4" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "mimo-v2.6-flash", name: "Mimo V2.6 Flash"},
     {id: "mimo-v2.6-pro", name: "Mimo V2.6 Pro"},
