@@ -20,6 +20,7 @@ import { unsupportedResponseMedia } from "./concerns/responseMedia.js";
 import { compressGeminiToolNames } from "./concerns/geminiToolNames.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import { canonicalizeProviderId } from "../providers/identity.js";
+import { assertClaudeAllowlist, hasClaudeToolAllowlist, narrowClaudeToolAllowlist } from "./concerns/claudeToolAllowlist.js";
 
 // Registry for translators. Lazy-init guards against circular-import order:
 // translator modules call register() (side-effect) before this module's body runs.
@@ -122,6 +123,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   body = ownRequestBody(body, requestContext);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
   rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat);
+  const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
+    ? narrowClaudeToolAllowlist(body, sourceFormat, provider) : null;
   const responsesSource = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX;
   const responsesTarget = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
   if (responsesSource && !responsesTarget) {
@@ -269,6 +272,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     ensureToolCallIds(result, { sanitizeIds: true });
     const apiKey = credentials?.apiKey || credentials?.accessToken || null;
     result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, clientSessionId);
+    assertClaudeAllowlist(result, claudeAllowlist);
     if (Array.isArray(result?.messages)) result.messages = ensureTrailingUserTurn(result.messages, clientLastRole);
   }
 

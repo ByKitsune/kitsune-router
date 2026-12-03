@@ -51,10 +51,9 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   const modelCeiling = getCapabilitiesForModel(null, model).maxOutput || DEFAULT_MAX_TOKENS;
   // Modern OpenAI caps take precedence; neither tools nor thinking may spend
   // beyond an explicit client limit. Defaults retain the shared helper policy.
-  const clientCap = body.max_completion_tokens ?? body.max_tokens;
   const result = {
     model: model,
-    max_tokens: clientCap == null ? adjustMaxTokens(body, modelCeiling) : Math.min(clientCap, modelCeiling),
+    max_tokens: adjustMaxTokens(body, modelCeiling),
     stream: stream
   };
 
@@ -70,7 +69,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null, p
   // deterministic truncation silently received untruncated output whenever the
   // gateway routed to Claude — including when a combo failed over mid-request.
   // Anthropic's Messages API accepts all of these, so they map directly.
-  if (body.top_p !== undefined) {
+  if (body.top_p != null) {
     result.top_p = body.top_p;
   }
   if (body.top_k !== undefined) result.top_k = body.top_k;

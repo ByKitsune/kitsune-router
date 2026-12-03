@@ -3,6 +3,7 @@ import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens } from "../translator/formats/claude.js";
+import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
@@ -303,7 +304,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
   // CLI warmup/title bypasses are text optimizations, not permission to return
   // synthetic success after silently ignoring unsupported attachments.
-  const bypassResponse = hasDocuments ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
+  const preserveToolPolicy = hasClaudeToolAllowlist(sourceFormat, targetFormat, body);
+  const bypassResponse = hasDocuments || preserveToolPolicy ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
   if (bypassResponse) return bypassResponse;
   // Other legacy media downgrade policies remain translation-only.
   if (!passthrough) {
