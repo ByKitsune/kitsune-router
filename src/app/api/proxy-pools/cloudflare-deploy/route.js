@@ -36,13 +36,29 @@ export async function POST(request) {
       headers: { ...init.headers, Authorization: `Bearer ${apiToken}` },
     });
 
+    // A workers.dev account subdomain is required for the pool URL. Verify it
+    // before creating a Worker so an account setup error leaves no deployment.
+    const subdomainRes = await authorizedFetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/subdomain`, { cache: "no-store" });
+    if (!subdomainRes.ok) {
+      await subdomainRes.body?.cancel().catch(() => {});
+      return NextResponse.json({
+        error: "Could not read the account's workers.dev subdomain. Check the account, API token permissions and workers.dev setup in Cloudflare.",
+      }, { status: subdomainRes.status });
+    }
+    const subdomainData = await readJsonResponse(subdomainRes, MAX_CLOUDFLARE_RESPONSE_BYTES);
+    const subdomain = subdomainData?.result?.subdomain;
+    if (typeof subdomain !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)) {
+      return NextResponse.json({ error: "Configure a workers.dev subdomain in Cloudflare before deploying this relay." }, { status: 400 });
+    }
+    const deployUrl = `https://${projectName}.${subdomain}.workers.dev`;
+
     // Serialize with matching multipart primitives before using the configured
     // transport, which may be native fetch, Next's wrapper, or Undici.
     const formData = new MultipartFormData();
     formData.append("index.js", new Blob([managedRelaySource("cloudflare", relay)], { type: "application/javascript+module" }), "index.js");
     formData.append("metadata", new Blob([JSON.stringify({
       main_module: "index.js",
-      compatibility_date: "2024-03-20",
+      compatibility_date: "2026-11-17",
       observability: { enabled: true }
     })], { type: "application/json" }), "metadata.json");
 
@@ -72,25 +88,6 @@ export async function POST(request) {
       return NextResponse.json(
         { error: "Worker uploaded but Cloudflare could not enable its workers.dev subdomain" },
         { status: enableSubdomainRes.status }
-      );
-    }
-
-    // 3. Get the workers.dev subdomain for the account to construct the final URL
-    let deployUrl = "";
-    const subdomainRes = await authorizedFetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/subdomain`);
-
-    if (subdomainRes.ok) {
-      const subdomainData = await readJsonResponse(subdomainRes, MAX_CLOUDFLARE_RESPONSE_BYTES);
-      const subdomain = subdomainData?.result?.subdomain;
-      if (typeof subdomain === "string" && /^[a-z0-9-]+$/.test(subdomain)) {
-        deployUrl = `https://${projectName}.${subdomain}.workers.dev`;
-      }
-    } else await subdomainRes.body?.cancel().catch(() => {});
-
-    if (!deployUrl) {
-       return NextResponse.json(
-        { error: "Worker deployed but failed to retrieve workers.dev subdomain. Make sure you have setup a workers.dev subdomain in Cloudflare Dashboard." },
-        { status: 400 }
       );
     }
 
