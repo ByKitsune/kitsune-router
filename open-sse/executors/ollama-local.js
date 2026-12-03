@@ -1,7 +1,7 @@
-import { DefaultExecutor } from "./default.js";
+import { OllamaExecutor } from "./ollama.js";
 import { resolveOllamaLocalHost } from "../config/providers.js";
 
-export class OllamaLocalExecutor extends DefaultExecutor {
+export class OllamaLocalExecutor extends OllamaExecutor {
   constructor() {
     super("ollama-local");
   }
