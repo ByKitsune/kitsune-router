@@ -230,9 +230,10 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
     const modelsToShow = selectedModels.length > 0 ? selectedModels : ["provider/model-id"];
     const selection = openCodeModelSelection(modelsToShow, activeModel || modelsToShow[0], subagentModel);
 
-    const { providers } = openCodeFields(status?.config);
+    const { providers, modalities } = openCodeFields(status?.config);
     const config = { [providers]: {} };
-    applyOpenCodeSelection(config, selection, getEffectiveBaseUrl() || "<KITSUNE_BASE_URL>/v1", keyToUse);
+    applyOpenCodeSelection(config, selection, getEffectiveBaseUrl() || "<KITSUNE_BASE_URL>/v1", keyToUse,
+      (id) => status?.config?.[providers]?.kitsunerouter?.models?.[id]?.[modalities]);
     return [{
       filename: status?.configPath || "~/.config/opencode/opencode.json",
       content: JSON.stringify(config, null, 2),

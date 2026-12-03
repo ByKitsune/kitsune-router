@@ -35,15 +35,16 @@ export function openCodeModelSelection(models, activeModel, subagentModel) {
   };
 }
 
-export function applyOpenCodeSelection(config, selection, baseURL, apiKey) {
+export function applyOpenCodeSelection(config, selection, baseURL, apiKey, resolveModalities) {
   const fields = openCodeFields(config);
   const providers = config[fields.providers] ??= {};
   const provider = providers.kitsunerouter ??= { ...fields.adapter };
   provider[fields.settings] = { ...provider[fields.settings], baseURL, apiKey };
-  const models = Object.fromEntries(selection.ids.map((id) => [
-    id, { name: id, [fields.modalities]: { input: ["text", "image"], output: ["text"] } },
-  ]));
-  provider.models = { ...models, ...provider.models };
+  const additions = selection.ids.filter((id) => !Object.hasOwn(provider.models || {}, id)).map((id) => {
+    const modalities = resolveModalities?.(id);
+    return [id, { name: id, ...(modalities && { [fields.modalities]: modalities }) }];
+  });
+  provider.models = { ...provider.models, ...Object.fromEntries(additions) };
   if (selection.model) config.model = selection.model;
   else delete config.model;
   const agents = config[fields.agents] ??= {};

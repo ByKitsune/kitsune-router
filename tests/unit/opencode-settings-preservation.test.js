@@ -228,11 +228,27 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect(config.providers.kitsunerouter).toMatchObject({
       package: "@opencode/ai/providers/openai-compatible",
       settings: { baseURL: "http://localhost:20128/v1", apiKey: "fixture-key" },
-      models: { "oc/team/explorer": { capabilities: { input: ["text", "image"], output: ["text"] } } },
+      models: { "oc/team/explorer": { name: "oc/team/explorer" } },
     });
     expect(config.agents.explorer.model).toBe("kitsunerouter/oc/team/explorer");
     const status = await (await GET()).json();
     expect(status).toMatchObject({ hasKitsuneRouter: true, opencode: { activeModel: "added", subagentModel: "oc/team/explorer" } });
+  });
+
+  it.each([
+    ["provider", "modalities"],
+    ["providers", "capabilities"],
+  ])("writes verified route modalities for %s and leaves unknown routes unspecified", async (providers, field) => {
+    const file = await seed(JSON.stringify({ [providers]: { kitsunerouter: { models: {
+      "cx/gpt-6.2-sol": { name: "My route override", [field]: { input: ["text"] } },
+    } } } }));
+    const ids = ["ds/deepseek-v4-pro", "openai/gpt-4o", "cx/gpt-6.2-sol", "custom/gpt-4o", "ds/unknown", "my-combo"];
+    expect((await POST(request("POST", { ...applyBody, models: ids, activeModel: ids[0], subagentModel: ids[1] }))).status).toBe(200);
+    const models = (await readConfig(file))[providers].kitsunerouter.models;
+    expect(models["ds/deepseek-v4-pro"][field]).toEqual({ input: ["text"], output: ["text"] });
+    expect(models["openai/gpt-4o"][field].input).toContain("image");
+    expect(models["cx/gpt-6.2-sol"]).toEqual({ name: "My route override", [field]: { input: ["text"] } });
+    for (const id of ["custom/gpt-4o", "ds/unknown", "my-combo"]) expect(models[id]).toEqual({ name: id });
   });
 
   it("reads and clears explicit V2 model selections while preserving user metadata and agent instructions", async () => {

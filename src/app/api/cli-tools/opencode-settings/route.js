@@ -90,8 +90,9 @@ export async function POST(request) {
       }
     }
 
+    const { getOpenCodeModalities } = await import("@/lib/modelCatalog/openCodeModalities");
     const { configPath } = await updateOpenCodeConfig((config) => {
-      applyOpenCodeSelection(config, selection, normalizedBaseUrl, keyToUse);
+      applyOpenCodeSelection(config, selection, normalizedBaseUrl, keyToUse, getOpenCodeModalities);
     }, { create: true });
 
     return NextResponse.json({
