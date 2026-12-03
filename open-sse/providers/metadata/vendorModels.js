@@ -158,7 +158,15 @@ const minimaxLegacy = {
 };
 const minimaxM3Caps = caps(1000000, null, { vision: true, videoInput: true, reasoning: true, tools: true, thinkingCanDisable: true });
 const minimaxFlashCaps = caps(1000000, null, { vision: true, videoInput: true, reasoning: true, tools: true, thinkingCanDisable: false });
-const minimaxNote = "Ordinary Open Platform API key PAYG quote; M Plan/Subscription Keys use separate credits and must not be treated as this invoice. Current price/API pages list M3 and M3.1 Flash; old M2 IDs are retained without invented retirement or current tariff. Native SDK tables explicitly give 1,000,000 context for M3/M3.1. max_tokens counts thinking too, but no exact output ceiling or cache-creation charge is published. M3.1 Flash always thinks; the current gateway drops output_config, so default depth works but custom effort is not newly claimed.";
+const minimaxNote = "The published pay-as-you-go rates apply to ordinary API keys. Subscription keys draw on plan credits. The current SDK tables list M4, M3.1 Flash and M3, each with a 1,000,000-token context window. Output includes thinking tokens. The standalone input ceiling, output ceiling and cache-write rate are unpublished.";
+const minimaxM4Billing = {
+  reviewedAt: "2026-12-03", effectiveFrom: "2026-12-03T15:46:12.393Z",
+  quoteStatus: "quote-verified", note: minimaxNote,
+};
+const minimaxM4Limits = (sdkPage) => ({
+  scope: "public-api-specification", catalogProvider: null, catalogModelId: null, catalogAsOf: null,
+  fieldSources: { contextWindow: sdkPage },
+});
 
 const kimiSource = "https://www.kimi.com/code/docs/en/kimi-code/models.html";
 const kimiNote = "Kimi Code subscription, not Moonshot PAYG. k3 1,048,576 context needs Pro/Allegretto or above; Plus/Moderato is limited to 262,144. k3-256k is fixed 262,144 and image-only. kimi-for-coding is now K2.8 Preview (1,048,576); HighSpeed is K2.7 Code, Pro/Allegretto+, roughly 6x speed and 3x quota consumption. Thinking off on K3/K2.8 routes to non-thinking K2.8 Preview. Switching model/effort can invalidate cache. No independent output ceiling or API-dollar tariff verified.";
@@ -332,6 +340,11 @@ export default {
   }),
   minimax: reviewed({
     ...minimaxLegacy,
+    "MiniMax-M4": {
+      capabilities: minimaxFlashCaps, pricing: { input: 0.8, output: 3.1, cached: 0.05 },
+      sources: ["https://platform.minimax.io/docs/guides/text-generation.md"],
+      limits: minimaxM4Limits(minimaxApi), billing: minimaxM4Billing,
+    },
     "MiniMax-M3": {
       capabilities: minimaxM3Caps,
       pricing: {
@@ -355,6 +368,10 @@ export default {
   }),
   "minimax-cn": reviewed({
     ...minimaxLegacy,
+    "MiniMax-M4": {
+      capabilities: minimaxFlashCaps, limits: minimaxM4Limits(minimaxCnApi),
+      billing: { ...minimaxM4Billing, nativeQuote: { input: 5, output: 20, cached: 0.3 } },
+    },
     "MiniMax-M3": {
       capabilities: minimaxM3Caps,
       billing: { quoteStatus: "quote-verified", nativeQuote: {
