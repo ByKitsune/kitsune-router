@@ -120,7 +120,7 @@ export async function resolveConnectionProxyConfig(
 
             strictProxy,
 
-            vercelRelayUrl: proxyPool.relayToken ? withManagedRelayToken(proxyUrl, proxyPool.relayToken) : proxyUrl,
+            vercelRelayUrl: proxyPool.relayToken ? withManagedRelayToken(proxyUrl, proxyPool.relayToken, proxyPool) : proxyUrl,
           };
         }
 

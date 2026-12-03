@@ -50,8 +50,12 @@ describe("generated managed relay", () => {
 
     const health = await handler(relayRequest({ [authHeader]: token, [healthHeader]: "1" }));
     expect(health.status).toBe(204);
-    expect((await handler(relayRequest({}))).status).toBe(401);
-    expect((await handler(relayRequest({ [authHeader]: token, [targetHeader]: "https://second-provider.example" }))).status).toBe(403);
+    const unauthorized = await handler(relayRequest({}));
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers.get(failureHeader)).toBe("relay-authentication");
+    const disallowed = await handler(relayRequest({ [authHeader]: token, [targetHeader]: "https://second-provider.example" }));
+    expect(disallowed.status).toBe(403);
+    expect(disallowed.headers.get(failureHeader)).toBe("destination-not-allowed");
     expect((await handler(relayRequest({
       [authHeader]: token,
       "content-length": String(MANAGED_RELAY.requestMaxBytes + 1),

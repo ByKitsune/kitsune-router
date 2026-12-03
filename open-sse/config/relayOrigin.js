@@ -1,8 +1,8 @@
-const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 // URL.hostname has already canonicalized IPv4, including numeric spellings.
 // IPv6 contains brackets and cannot match a DNS label.
-const ipv4 = /^\d+(?:\.\d+){3}$/;
-const localDomain = /(?:^|\.)(?:local|localhost|internal|lan|home|arpa|onion|localtest\.me|nip\.io|sslip\.io|xip\.io)$/;
+export const ipv4 = /^\d+(?:\.\d+){3}$/;
+export const localDomain = /(?:^|\.)(?:local|localhost|internal|lan|home|arpa|onion|localtest\.me|nip\.io|sslip\.io|xip\.io)$/;
 
 export function hasPublicHttpsHost(url) {
   const host = url.hostname;

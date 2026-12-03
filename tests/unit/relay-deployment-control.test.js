@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getManagedRelayBearer } from "../../open-sse/config/managedRelay.js";
 import { POST as deno } from "../../src/app/api/proxy-pools/deno-deploy/route.js";
 import { POST as vercel } from "../../src/app/api/proxy-pools/vercel-deploy/route.js";
 
@@ -110,6 +111,22 @@ describe("Vercel deployment control plane", () => {
         "x-kitsune-router-relay-token": createPool.mock.calls[0][0].relayToken,
       });
     });
+
+  it("probes a new automatic relay with its wire credential and keeps the signing key private", async () => {
+    const fetch = responses(deployment, { ...ready, readySubstate: "PROMOTED" }, binding);
+    probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const result = await vercel(request({ originMode: "providers", allowedOrigins: "" }));
+    expect(result.status).toBe(201);
+    const pool = createPool.mock.calls[0][0];
+    expect(pool).toMatchObject({ originMode: "providers", allowedOrigins: [] });
+    const auth = probe.mock.calls[0][1].headers["x-kitsune-router-relay-token"];
+    expect(auth).toBe(getManagedRelayBearer(pool.relayToken, "providers"));
+    expect(auth).not.toBe(pool.relayToken);
+    expect(fetch.mock.calls[0][1].body).not.toContain(pool.relayToken);
+    const response = await result.json();
+    expect(response.proxyPool).toMatchObject({ managedRelay: true, originMode: "providers" });
+    expect(JSON.stringify(response)).not.toContain(pool.relayToken);
+  });
 
   it("waits for promotion when Deployment Protection blocks the immutable URL", async () => {
     const fetch = responses(deployment, { ...ready, readySubstate: "STAGED" }, { ...ready, readySubstate: "PROMOTED" }, binding);

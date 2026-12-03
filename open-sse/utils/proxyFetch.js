@@ -1,7 +1,7 @@
 import { Readable } from "node:stream";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
-import { MANAGED_RELAY, unwrapManagedRelay } from "../config/managedRelay.js";
+import { MANAGED_RELAY, ManagedRelayConfigurationError, unwrapManagedRelay } from "../config/managedRelay.js";
 import { UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { getUpstreamDispatcher, trackBypassRequest } from "./transportPool.js";
 
@@ -335,27 +335,53 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       headers.set(MANAGED_RELAY.targetHeader, parsed.origin);
       headers.set(MANAGED_RELAY.pathHeader, `${parsed.pathname}${parsed.search}`);
       headers.delete(MANAGED_RELAY.authHeader);
+      headers.delete(MANAGED_RELAY.grantHeader);
       headers.delete(MANAGED_RELAY.healthHeader);
       headers.delete(MANAGED_RELAY.failureHeader);
-      if (relay.token) headers.set(MANAGED_RELAY.authHeader, relay.token);
+      if (relay.token) {
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port
+          || (!relay.providerSeed && relay.allowedOrigins && !relay.allowedOrigins.includes(parsed.origin))) {
+          throw new ManagedRelayConfigurationError("destination-not-allowed");
+        }
+        headers.set(MANAGED_RELAY.authHeader, relay.token);
+        if (relay.providerSeed) {
+          const { createProviderRelayGrant } = await import("./providerRelayGrant.js");
+          const grant = createProviderRelayGrant(relay, parsed.origin, parsed.pathname + parsed.search, init.method ?? "GET");
+          if (grant) headers.set(MANAGED_RELAY.grantHeader, grant);
+        }
+      }
       const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relay.url).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
       throwIfCancelled(options.signal);
       sentMutation = !readOnlyMethods.has((init.method ?? "GET").toUpperCase());
       const response = await fetchWithDispatcher(fetchImpl, relay.url, { ...init, headers, dispatcher, redirect: "error" });
-      if (relay.token && (response.status === 502 || response.status === 504)) {
+      if (relay.token) {
         const failure = response.headers.get(MANAGED_RELAY.failureHeader);
-        const uncertain = failure === "delivery-unconfirmed" && sentMutation;
-        if (uncertain || failure === "redirect-refused") {
+        // Only the managed worker sets these markers; it removes upstream
+        // copies. Older workers and edge platforms can send unmarked 403s.
+        if ((response.status === 401 && failure === "relay-authentication") ||
+            (response.status === 403 && failure === "destination-not-allowed")) {
           void response.body?.cancel().catch(() => {});
-          if (uncertain) throw unconfirmedDelivery();
-          throw new Error("[ProxyFetch] Relay refused an upstream redirect");
+          throw new ManagedRelayConfigurationError(failure);
         }
+        if (response.status === 502 || response.status === 504) {
+          const uncertain = failure === "delivery-unconfirmed" && sentMutation;
+          if (uncertain || failure === "redirect-refused") {
+            void response.body?.cancel().catch(() => {});
+            if (uncertain) throw unconfirmedDelivery();
+            throw new Error("[ProxyFetch] Relay refused an upstream redirect");
+          }
+        }
+      }
+      if (response.headers.has(MANAGED_RELAY.grantHeader)) {
+        const responseHeaders = new Headers(response.headers);
+        responseHeaders.delete(MANAGED_RELAY.grantHeader);
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
       }
       return response;
     } catch (error) {
       if (sentMutation && options.signal?.reason instanceof UpstreamHeadersTimeout) throw unconfirmedDelivery();
       throwIfCancelled(options.signal, error);
-      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED) throw error;
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED || error instanceof ManagedRelayConfigurationError) throw error;
       throw new Error(`[ProxyFetch] Relay required but failed${proxyOptions?.strictProxy === true ? " (strictProxy=true)" : ""}; direct egress is disabled`);
     }
   }

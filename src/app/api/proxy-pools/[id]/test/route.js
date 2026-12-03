@@ -10,7 +10,7 @@ async function testRelay(pool, signal) {
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
     const relay = pool.relayToken
-      ? unwrapManagedRelay(withManagedRelayToken(pool.proxyUrl, pool.relayToken))
+      ? unwrapManagedRelay(withManagedRelayToken(pool.proxyUrl, pool.relayToken, pool))
       : { url: pool.proxyUrl, token: null };
     const res = await undiciFetch(relay.url, {
       method: "GET",

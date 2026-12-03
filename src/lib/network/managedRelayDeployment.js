@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isIP } from "node:net";
 import { MANAGED_RELAY } from "open-sse/config/managedRelay.js";
+import { dnsLabel, ipv4, isRelayOrigin, localDomain } from "open-sse/config/relayOrigin.js";
+import { createProviderRelayIdentity } from "open-sse/utils/providerRelayGrant.js";
 
 export function getRelayProjectName(value) {
   if (value == null || (typeof value === "string" && !value.trim())) {
@@ -13,33 +14,33 @@ export function getRelayProjectName(value) {
 
 function normalizeAllowedOrigins(value) {
   if (typeof value === "string" && value.length > 8192) return null;
-  const entries = typeof value === "string" ? value.split(/[\s,]+/) : value;
+  const entries = typeof value === "string" ? value.trim().split(/[\s,]+/).filter(Boolean) : value;
   if (!Array.isArray(entries) || entries.length > 32) return null;
   const origins = new Set();
   for (const entry of entries) {
     if (typeof entry !== "string" || entry.length > 253) return null;
-    if (!entry.trim()) continue;
-    let url;
-    try { url = new URL(entry.trim()); } catch { return null; }
-    const host = url.hostname;
-    if (url.protocol !== "https:" || url.username || url.password || url.port
-      || url.pathname !== "/" || url.search || url.hash || !host.includes(".")
-      || isIP(host) || host.endsWith(".") || /(?:^|\.)(?:local|localhost|internal|lan|home\.arpa)$/.test(host)) {
-      return null;
-    }
-    origins.add(url.origin);
+    const origin = entry.trim();
+    if (!origin) continue;
+    if (!isRelayOrigin(origin)) return null;
+    origins.add(new URL(origin).origin);
   }
-  return origins.size ? [...origins] : null;
+  return [...origins];
 }
 
-export function prepareManagedRelay(value) {
-  const allowedOrigins = normalizeAllowedOrigins(value);
-  if (!allowedOrigins) {
+export function prepareManagedRelay(value, originMode = "manual") {
+  if (originMode !== "providers" && originMode !== "manual") {
+    return { error: "Unknown relay origin mode." };
+  }
+  const allowedOrigins = normalizeAllowedOrigins(value === undefined ? [] : value);
+  if (!allowedOrigins || (originMode === "manual" && allowedOrigins.length === 0)) {
     return { error: "Provide up to 32 exact HTTPS provider origins, without paths, IP addresses, or custom ports." };
+  }
+  if (originMode === "providers") {
+    return { ...createProviderRelayIdentity(), originMode, allowedOrigins };
   }
   const token = randomBytes(32).toString("hex");
   const digest = createHash("sha256").update(token).digest("hex");
-  return { token, digest, allowedOrigins };
+  return { token, digest, originMode, allowedOrigins };
 }
 
 export function publicProxyPool(pool) {
@@ -56,17 +57,19 @@ const wrappers = {
 // One portable Web API implementation is embedded in each cloud application.
 // The remote deployment receives the verifier, while the gateway retains the
 // random credential. Keep this source self-contained for all three platforms.
-export function managedRelaySource(platform, { allowedOrigins, digest }) {
+export function managedRelaySource(platform, { allowedOrigins, digest, publicKey = null }) {
   if (!Object.hasOwn(wrappers, platform)) throw new TypeError("Unsupported relay platform");
   return `
 const origins = new Set(${JSON.stringify(allowedOrigins)});
 const verifier = ${JSON.stringify(digest)};
+const publicKey = ${JSON.stringify(publicKey)};
+let verificationKey;
 const policy = ${JSON.stringify(MANAGED_RELAY)};
 const platform = ${JSON.stringify(platform)};
 const hopHeaders = [
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
   "te", "trailer", "transfer-encoding", "upgrade",
-  policy.authHeader, policy.healthHeader, policy.targetHeader, policy.pathHeader, policy.failureHeader,
+  policy.authHeader, policy.healthHeader, policy.targetHeader, policy.pathHeader, policy.failureHeader, policy.grantHeader,
 ];
 if (platform === "vercel") hopHeaders.push("x-vercel-oidc-token", "x-vercel-protection-bypass", "x-vercel-set-bypass-cookie");
 if (platform === "cloudflare") hopHeaders.push("cf-access-jwt-assertion");
@@ -140,15 +143,37 @@ async function authorized(request) {
   return difference === 0;
 }
 
+async function permitsOrigin(request, origin, path) {
+  if (origins.has(origin)) return true;
+  if (!publicKey || !origin || origin.length > 261) return false;
+  const grant = request.headers.get(policy.grantHeader);
+  if (!grant || grant.length > 142) return false;
+  const match = /^([1-9][0-9]{0,11})\\.([0-9a-f]{128})$/.exec(grant);
+  if (!match) return false;
+  const expires = Number(match[1]);
+  const now = Math.floor(Date.now() / 1000);
+  if (expires < now - 5 || expires > now + policy.grantLifetimeSeconds + 5) return false;
+  try {
+    const url = new URL(origin);
+    const host = url.hostname;
+    if (url.protocol !== "https:" || url.origin !== origin || url.port || !host.includes(".")
+      || ${ipv4}.test(host) || ${localDomain}.test(host) || !host.split(".").every(label => ${dnsLabel}.test(label))) return false;
+    verificationKey ??= crypto.subtle.importKey("jwk", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const content = new TextEncoder().encode(JSON.stringify([expires, request.method.toUpperCase(), origin, path]));
+    const signature = Uint8Array.from(match[2].match(/../g), byte => parseInt(byte, 16));
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, await verificationKey, signature, content);
+  } catch { return false; }
+}
+
 async function relay(request) {
-  if (!await authorized(request)) return stop(401, "Relay authentication required");
+  if (!await authorized(request)) return stop(401, "Relay authentication required", "relay-authentication");
   if (request.method === "GET" && request.headers.get(policy.healthHeader) === "1") {
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
 
   const origin = request.headers.get(policy.targetHeader);
   const path = request.headers.get(policy.pathHeader) || "/";
-  if (!origins.has(origin)) return stop(403, "Relay destination is not allowed");
+  if (!await permitsOrigin(request, origin, path)) return stop(403, "Relay destination is not allowed", "destination-not-allowed");
   let target;
   try { target = new URL(path, origin); } catch { return stop(400, "Invalid relay path"); }
   if (!path.startsWith("/") || target.origin !== origin || target.username || target.password || target.hash) {

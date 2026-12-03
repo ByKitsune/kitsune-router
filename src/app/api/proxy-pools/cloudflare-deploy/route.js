@@ -26,7 +26,7 @@ export async function POST(request) {
     }
     if (!projectName) return NextResponse.json({ error: "Invalid relay project name" }, { status: 400 });
 
-    const relay = prepareManagedRelay(body.allowedOrigins);
+    const relay = prepareManagedRelay(body.allowedOrigins, body.originMode);
     if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
 
     const workerScriptUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/${projectName}`;
@@ -97,6 +97,7 @@ export async function POST(request) {
       proxyUrl: deployUrl,
       relayToken: relay.token,
       allowedOrigins: relay.allowedOrigins,
+      originMode: relay.originMode,
       type: "cloudflare",
       noProxy: "",
       isActive: true,

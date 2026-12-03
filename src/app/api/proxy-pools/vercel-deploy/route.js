@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { fetch as directFetch } from "undici/index.js";
-import { MANAGED_RELAY } from "open-sse/config/managedRelay.js";
+import { MANAGED_RELAY, getManagedRelayBearer } from "open-sse/config/managedRelay.js";
 import { NextResponse } from "next/server";
 import { createProxyPool } from "@/models";
 import { createDeploymentClient, DeploymentError, deploymentFailure, deploymentId } from "@/lib/network/deploymentControl";
@@ -59,7 +59,7 @@ export async function POST(request) {
     }
     if (!projectName) return NextResponse.json({ error: "Invalid relay project name" }, { status: 400 });
 
-    const relay = prepareManagedRelay(body.allowedOrigins);
+    const relay = prepareManagedRelay(body.allowedOrigins, body.originMode);
     if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
 
     const api = createDeploymentClient(VERCEL_API, vercelToken, signal);
@@ -103,7 +103,7 @@ export async function POST(request) {
         for (const host of [alias, ready.url]) {
           if (!host || checkedHosts.has(host)) continue;
           checkedHosts.add(host);
-          if (await relayResponds(host, relay.token, signal)) {
+          if (await relayResponds(host, getManagedRelayBearer(relay.token, relay.originMode), signal)) {
             deployUrl = `https://${host}`;
             break;
           }
@@ -129,6 +129,7 @@ export async function POST(request) {
       proxyUrl: deployUrl,
       relayToken: relay.token,
       allowedOrigins: relay.allowedOrigins,
+      originMode: relay.originMode,
       type: "vercel",
       noProxy: "",
       isActive: true,

@@ -25,7 +25,7 @@ export async function POST(request) {
       return NextResponse.json({ error: "Invalid Deno organization domain" }, { status: 400 });
     }
 
-    const relay = prepareManagedRelay(body.allowedOrigins);
+    const relay = prepareManagedRelay(body.allowedOrigins, body.originMode);
     if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
 
     const api = createDeploymentClient(DENO_V2_API, denoToken, signal);
@@ -97,6 +97,7 @@ export async function POST(request) {
       proxyUrl: deployUrl,
       relayToken: relay.token,
       allowedOrigins: relay.allowedOrigins,
+      originMode: relay.originMode,
       type: "deno",
       noProxy: "",
       isActive: true,

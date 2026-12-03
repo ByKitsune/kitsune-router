@@ -3,6 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { MANAGED_RELAY, getManagedRelayBearer, unwrapManagedRelay } from "../../open-sse/config/managedRelay.js";
+const healthFetch = vi.hoisted(() => vi.fn());
+vi.mock("undici/index.js", async original => ({ ...await original(), fetch: healthFetch }));
 vi.mock("@/lib/network/proxyTest", () => ({ testProxyUrl: vi.fn() }));
 vi.mock("@/models", async () => import("@/lib/db/repos/proxyPoolsRepo.js"));
 import { testProxyUrl } from "@/lib/network/proxyTest";
@@ -86,4 +89,33 @@ it("keeps an overlapping completed probe when an older request finishes late", a
   });
   expect((await check(pool)).status).toBe(409);
   expect(await repo.getProxyPoolById(pool.id)).toMatchObject({ testStatus: "active", lastTestElapsedMs: 4 });
+});
+
+it.each(["providers", "manual"])("restores the %s pool policy for requests and authenticated health checks", async originMode => {
+  const { prepareManagedRelay } = await import("@/lib/network/managedRelayDeployment");
+  const { resolveConnectionProxyConfig } = await import("@/lib/network/connectionProxy");
+  const policy = prepareManagedRelay("https://custom.example", originMode);
+  const saved = await repo.createProxyPool({
+    name: "fixture", type: "cloudflare", proxyUrl: "https://relay.example",
+    originMode, relayToken: policy.token, allowedOrigins: policy.allowedOrigins,
+  });
+  const config = await resolveConnectionProxyConfig({ proxyPoolId: saved.id });
+  const descriptor = unwrapManagedRelay(config.vercelRelayUrl);
+  expect(descriptor.allowedOrigins).toEqual(["https://custom.example"]);
+  if (originMode === "providers") {
+    expect(policy.token).toMatch(/^p256:[a-f0-9]{64}$/);
+    expect(descriptor.providerSeed).toBe(policy.token.slice(5));
+    expect(descriptor.token).not.toBe(descriptor.providerSeed);
+  } else {
+    expect(descriptor.providerSeed).toBeUndefined();
+  }
+  healthFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const res = await check(saved);
+  expect(await res.json()).toMatchObject({ ok: true, status: 204 });
+  const [url, init] = healthFetch.mock.lastCall;
+  expect(url).toBe("https://relay.example/");
+  expect(init.headers).toEqual({
+    [MANAGED_RELAY.healthHeader]: "1",
+    [MANAGED_RELAY.authHeader]: getManagedRelayBearer(policy.token, originMode),
+  });
 });

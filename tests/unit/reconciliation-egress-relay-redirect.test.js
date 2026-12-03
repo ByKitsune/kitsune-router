@@ -126,6 +126,27 @@ describe("relay redirect refusal preserves transport behavior", () => {
     expect(await response.text()).toBe("upstream failure");
   });
 
+  it.each([
+    [true, 403, undefined],
+    [true, 403, "unrecognized-error"],
+    [true, 403, "relay-authentication"],
+    [true, 401, "destination-not-allowed"],
+    [false, 403, "destination-not-allowed"],
+    [false, 401, "relay-authentication"],
+  ])("preserves unverified denials (managed=%s, status=%s, marker=%s)", async (managed, status, marker) => {
+    const relay = "https://relay.fixture.invalid/";
+    const body = JSON.stringify({ error: "Relay destination is not allowed" });
+    globalThis.fetch = vi.fn(async () => new Response(body, {
+      status, headers: marker ? { [MANAGED_RELAY.failureHeader]: marker } : {},
+    }));
+    const response = await proxyAwareFetch(target, { method: "POST" }, {
+      vercelRelayUrl: managed ? withManagedRelayToken(relay, "ab".repeat(32)) : relay,
+    });
+    expect(response.status).toBe(status);
+    expect(await response.text()).toBe(body);
+    expect(globalThis.fetch).toHaveBeenCalledOnce();
+  });
+
   it("inherits the original Request body when RequestInit.body is null", async () => {
     const calls = [];
     const relay = await listen(async (request, response) => {
