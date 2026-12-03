@@ -34,7 +34,7 @@ beforeAll(async () => {
   ({ build, syncModelCatalog, startModelCatalogSync, stopModelCatalogSync } = await import("../../src/lib/modelCatalog/sync.js"));
   ({ getCatalogModalities, invalidateCatalog, CATALOG_VERSION: catalogVersion } = await import("../../open-sse/providers/catalogOverride.js"));
   const { models, providers } = build(upstream, entries);
-  fs.writeFileSync(catalogFile, JSON.stringify({ v: catalogVersion, models, providers }));
+  fs.writeFileSync(catalogFile, JSON.stringify({ v: catalogVersion, syncedAt: Date.UTC(2030, 0, 1), models, providers }));
   capabilities = await import("../../open-sse/providers/capabilities.js");
 });
 

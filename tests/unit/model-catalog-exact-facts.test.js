@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const previousDataDir = process.env.DATA_DIR;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zen-catalog-facts-"));
@@ -15,6 +15,7 @@ beforeAll(async () => {
   capabilities = await import("../../open-sse/providers/capabilities.js");
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   capabilities.setCatalogSource(null);
   delete capabilities.MODEL_CAPABILITIES["catalog-partial-opaque"];
   delete capabilities.MODEL_CAPABILITIES["catalog-explicit-opaque"];
@@ -24,9 +25,9 @@ afterAll(() => {
   else process.env.DATA_DIR = previousDataDir;
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
-async function publish(catalog, entries) {
+async function publish(catalog, entries, syncedAt = Date.UTC(2030, 0, 1)) {
   const built = build(catalog, entries);
-  fs.writeFileSync(reader.CATALOG_FILE, JSON.stringify({ v: reader.CATALOG_VERSION, ...built }));
+  fs.writeFileSync(reader.CATALOG_FILE, JSON.stringify({ v: reader.CATALOG_VERSION, syncedAt, ...built }));
   reader.invalidateCatalog();
   await reader.installCatalogSource();
   return built;
@@ -35,6 +36,64 @@ function row(model, extra = {}) { return { provider, model, current, ...extra };
 function source(model, facts) { return { [provider]: { models: { [model]: facts } } }; }
 
 describe("exact provider catalog facts at the live capability reader", () => {
+  it("uses a newer exact capture for request limits, reviewed discovery and field provenance", async () => {
+    const { applyReviewedCapabilities, getPublicModelMetadata } = await import("../../open-sse/providers/metadata/reviewed.js");
+    const { getModelsDevCapabilityReference } = await import("../../open-sse/providers/metadata/modelsDevCapabilityResolution.js");
+    const product = "cerebras", model = "gpt-oss-120b";
+    const pinned = getModelsDevCapabilityReference(product, model);
+    const observed = Date.parse(pinned.source.retrievedAtUtc) + 86400000;
+    const entry = { provider: product, model, current: capabilities.getCapabilitiesForModel(product, model) };
+    const publishCurrent = (limit, at) => publish({ [product]: { models: { [model]: { limit } } } }, [entry], at);
+    const changed = { context: 222222, input: 200000, output: 22222 };
+    await publishCurrent(changed, observed);
+    const caps = capabilities.getCapabilitiesForModel(product, model);
+    expect(caps).toMatchObject({ contextWindow: 222222, maxInput: 200000, maxOutput: 22222 });
+    expect(applyReviewedCapabilities(caps, product, model)).toMatchObject(caps);
+    expect(getPublicModelMetadata(product, model, caps)).toMatchObject({
+      capabilityVerification: { maxInput: { kind: "catalog-reference" } },
+      capabilityCatalog: { asOf: new Date(observed).toISOString().slice(0, 10) },
+    });
+    const { buildModelsList } = await import("../../src/app/api/v1/models/route.js");
+    const list = await buildModelsList(["llm"]);
+    const listed = list.find(row => row.id === "cerebras/gpt-oss-120b");
+    expect(listed).toMatchObject({ context_length: 222222, max_input_tokens: 200000, max_completion_tokens: 22222 });
+
+    await publishCurrent({ output: 12345 }, observed + 1000);
+    expect(capabilities.getCapabilitiesForModel(product, model)).toMatchObject({ contextWindow: null, maxOutput: 12345 });
+
+    await publishCurrent(changed, Date.parse(pinned.source.retrievedAtUtc) - 1000);
+    expect(capabilities.getCapabilitiesForModel(product, model).contextWindow).toBe(pinned.capabilities.contextWindow);
+  });
+
+  it("publishes literal product and cache rates separately from the effective account quote", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2030, 0, 1));
+    const { getPublicModelMetadata } = await import("../../src/lib/modelCatalog/publicMetadata.js");
+    const { getModelsDevPricingReference } = await import("../../open-sse/providers/metadata/modelsDevPricing.js");
+    const model = "nvidia/nemotron-3.5-lightning";
+    const source = getModelsDevPricingReference("openrouter", model, { timestamp: Date.now() });
+    const metadata = getPublicModelMetadata("openrouter", model);
+    expect(metadata.pricingCatalog).toEqual({
+      source: "https://models.dev/api.json", asOf: source.verifiedAtUtc.slice(0, 10),
+      kind: "exact-product-catalog-reference", product: "openrouter", model, cost: source.cost, currency: "USD", unit: "1M tokens",
+    });
+    expect(metadata.pricingCatalog.cost.cache_read).toBeGreaterThan(0);
+    expect(metadata.pricingCatalog.cost).not.toHaveProperty("cache_write");
+    expect(metadata).not.toHaveProperty("pricing");
+    expect(getPublicModelMetadata("unrelated-private-route", model)?.pricingCatalog).toBeUndefined();
+  });
+
+  it("resolves newly discovered literal model limits without requiring a static registry entry", async () => {
+    const { getPublicModelMetadata } = await import("../../open-sse/providers/metadata/reviewed.js");
+    const id = "vendor/new-live-model";
+    await publish({ openrouter: { models: { [id]: { limit: { context: 90000, input: 80000 } } } } }, []);
+    const caps = capabilities.getCapabilitiesForModel("openrouter", id);
+    expect(caps).toMatchObject({ contextWindow: 90000, maxInput: 80000, maxOutput: null });
+    expect(getPublicModelMetadata("openrouter", id, caps)).toMatchObject({
+      capabilityCatalog: { product: "openrouter", model: id }, capabilityVerification: { maxInput: { kind: "catalog-reference" } },
+    });
+    expect(reader.getCatalogLimits("openrouter", "new-live-model")).toBeNull();
+  });
+
   it("keeps exact input/context/output limits even when they differ by less than ten percent", async () => {
     const model = "opaque-exact-window";
     await publish(source(model, { limit: { context: 1048576, input: 1024000, output: 65536 } }), [

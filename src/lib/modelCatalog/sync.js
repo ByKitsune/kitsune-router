@@ -100,6 +100,10 @@ export function build(catalog, entries) {
     const modelsById = new Map(Object.entries(provider?.models || {}));
     for (const [id, model] of modelsById) {
       const declared = {};
+      for (const [field, key] of [["context", "contextWindow"], ["input", "maxInput"], ["output", "maxOutput"]]) {
+        const value = model?.limit?.[field];
+        if (Number.isSafeInteger(value) && value > 0) declared[key] = value;
+      }
       for (const [direction, mapping] of [["input", MODALITY_BY_INPUT], ["output", MODALITY_BY_OUTPUT]]) {
         const modalities = model?.modalities?.[direction];
         if (!Array.isArray(modalities)) continue;
@@ -108,9 +112,7 @@ export function build(catalog, entries) {
       for (const [field, key] of Object.entries(FEATURE_FIELDS)) {
         if (typeof model?.[field] === "boolean") declared[key] = model[field];
       }
-      if (Object.keys(declared).length) {
-        for (const local of locals) models[`${local}:${id}`] = declared;
-      }
+      for (const local of locals) models[`${local}:${id}`] = declared;
     }
     byProvider[providerId] = modelsById;
   }
@@ -118,7 +120,7 @@ export function build(catalog, entries) {
   // Limits belong to the gateway — each truncates differently — so only the
   // matching provider's own numbers are used, keyed by provider + model.
   const providers = {};
-  for (const { provider, model, upstreamModelId = model, contextLength, current = {} } of entries) {
+  for (const { provider, model, upstreamModelId = model, contextLength } of entries) {
     const upstream = getModelsDevProviderId(provider);
     if (!upstream) continue;
     const entry = byProvider[upstream]?.get(upstreamModelId);
@@ -127,31 +129,23 @@ export function build(catalog, entries) {
       models[`${provider}:${model}`] = models[`${upstream}:${upstreamModelId}`];
     }
 
-    const delta = {};
+    const limits = {};
     for (const [field, key] of [["context", "contextWindow"], ["input", "maxInput"], ["output", "maxOutput"]]) {
       const value = entry.limit?.[field];
-      if (!Number.isSafeInteger(value) || value <= 0 || value === current[key]) continue;
+      if (!Number.isSafeInteger(value) || value <= 0) continue;
       if (key === "contextWindow" && contextLength > 0) continue;
-      delta[key] = value;
+      limits[key] = value;
     }
-    if (Object.keys(delta).length) (providers[provider] || (providers[provider] = {}))[model] = delta;
+    (providers[provider] || (providers[provider] = {}))[model] = limits;
   }
 
   return { models, providers };
 }
 
-// Snapshot every registered model with the capabilities the hand-written tables
-// resolve on their own, so build() can tell which upstream values are a change.
-//
-// The previous catalog MUST be detached first. Leaving it installed makes each
-// delta relative to the last one, so a value that still agrees with upstream
-// looks like "no change" and is dropped — the file erases itself over two runs.
+// Complete source records do not depend on the previous capture. Concurrent
+// readers continue to see their installed catalog until the new file is ready.
 async function collectEntries() {
-  const [{ default: registry }, { getCapabilitiesForModel, setCatalogSource }] = await Promise.all([
-    import("open-sse/providers/registry/index.js"),
-    import("open-sse/providers/capabilities.js"),
-  ]);
-  setCatalogSource(null);
+  const { default: registry } = await import("open-sse/providers/registry/index.js");
 
   const entries = [];
   for (const provider of registry) {
@@ -161,7 +155,6 @@ async function collectEntries() {
         model: model.id,
         upstreamModelId: model.upstreamModelId || model.id,
         contextLength: model.contextLength,
-        current: getCapabilitiesForModel(provider.id, model.id),
       });
     }
   }
@@ -215,10 +208,11 @@ async function runSync(signal) {
       const entries = await collectEntries();
       signal.throwIfAborted();
       const { models, providers } = build(catalog, entries);
-      const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt: Date.now(), models, providers });
+      const syncedAt = Date.now();
+      const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt, models, providers });
 
       const pricing = getPricingStore().publish(catalog, {
-        url: CATALOG_URL, verifiedAtUtc: new Date().toISOString(),
+        url: CATALOG_URL, verifiedAtUtc: new Date(syncedAt).toISOString(),
         sha256: createHash("sha256").update(bytes).digest("hex"),
         retrieval: "validated-https-response",
       });
@@ -229,6 +223,7 @@ async function runSync(signal) {
       state.etag = etag;
       state.fileVersion = CATALOG_VERSION;
       invalidateCatalog();
+      await installCatalogSource();
       const pricingRecovery = await recoverCatalogPricing(signal);
       result = {
         status: "updated",
@@ -250,11 +245,7 @@ async function runSync(signal) {
     state.lastError = error?.message || String(error);
     console.log(`[modelCatalog] sync failed: ${state.lastError}`);
     return null;
-  } finally {
-    // collectEntries() detaches the reader; put it back whatever happened.
-    await installCatalogSource().catch(() => {});
-    state.running = false;
-  }
+  } finally { state.running = false; }
 }
 
 // Restore diagnostics from the saved catalog. Pricing still requires a full

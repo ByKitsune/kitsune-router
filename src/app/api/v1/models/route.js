@@ -24,7 +24,8 @@ import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { canonicalizeProviderId as resolveProviderAlias, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
-import { applyReviewedCapabilities, getReviewedModelMetadata, getPublicModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { getComboTokenLimits } from "./comboLimits.js";
@@ -252,6 +253,20 @@ export async function buildModelsList(kindFilter) {
     console.log("Could not fetch disabled models");
   }
 
+  return listModelsFromState(kindFilter, {
+    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias,
+  });
+}
+
+// The inventory uses the same discovery rules against an explicitly empty
+// configuration. It never loads persisted credentials, aliases or operator data.
+export function buildStaticModelsList(kindFilter) {
+  return listModelsFromState(kindFilter, {
+    connections: [], hasConfiguredConnections: false, combos: [], customModels: [], modelAliases: {}, disabledByAlias: {},
+  });
+}
+
+async function listModelsFromState(kindFilter, { connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias }) {
   const activeConnectionByProvider = new Map();
   for (const conn of connections) {
     const providerId = resolveProviderAlias(conn.provider);

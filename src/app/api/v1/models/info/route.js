@@ -4,7 +4,8 @@ import { getModelKind } from "@/shared/constants/models";
 import { getModelInfo } from "@/sse/services/model.js";
 import { getCustomModels } from "@/lib/localDb";
 import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
-import { applyReviewedCapabilities, getReviewedModelMetadata, getPublicModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { canonicalizeProviderId, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
 import { errorResponse } from "open-sse/utils/error.js";
 

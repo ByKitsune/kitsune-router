@@ -13,7 +13,7 @@ import { applyOpenCodeCatalog } from "./opencodeCatalog.js";
 import { applyHostedModelTariffs } from "./hostedModelTariffs.js";
 import { applyGeminiDeveloperCatalog } from "./geminiDeveloperCatalog.js";
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
-import { applyExactCatalogCapabilities, getCapabilityVerification, getPublicCapabilityCatalogReference } from "./modelsDevCapabilityResolution.js";
+import { applyExactCatalogCapabilities, getCapabilityVerification, getModelsDevCapabilityReference, getPublicCapabilityCatalogReference, hasPrimaryCapabilityAuthority } from "./modelsDevCapabilityResolution.js";
 import { getOpenAIPublishedTokenPricing } from "../../config/processingSpeedPricing.js";
 import { getGeminiApiCacheStorage, getGeminiApiPriceSchedule, getGeminiApiTokenPricing } from "../../config/geminiApiPricing.js";
 
@@ -46,7 +46,7 @@ for (const [provider, models] of Object.entries(REVIEWED_MODEL_METADATA)) {
   }
 }
 
-export function getReviewedModelMetadata(provider, model) {
+function findReviewedRecord(provider, model) {
   if (!provider || typeof model !== "string" || !model) return null;
   const table = REVIEWED_MODEL_METADATA[canonicalizeProviderId(provider)];
   if (!table) return null;
@@ -59,6 +59,21 @@ export function getReviewedModelMetadata(provider, model) {
   const key = spelling(model);
   const matches = Object.keys(table).filter(id => spelling(id) === key);
   return matches.length === 1 ? table[matches[0]] : null;
+}
+
+export function getReviewedModelMetadata(provider, model) {
+  const record = findReviewedRecord(provider, model);
+  if (!record?.capabilities || !globalThis.__kitsuneRouterCatalogSource?.getNewerReference) return record;
+  const reference = getModelsDevCapabilityReference(provider, model);
+  if (!reference?.synced) return record;
+  let updated;
+  for (const [field, value] of Object.entries(record.capabilities)) {
+    if (!Object.hasOwn(reference.capabilities, field) || reference.capabilities[field] === value
+      || hasPrimaryCapabilityAuthority(record, field) || record.limits?.unverifiedCapabilityFields?.includes(field)) continue;
+    updated ??= { ...record.capabilities };
+    updated[field] = reference.capabilities[field];
+  }
+  return updated ? { ...record, capabilities: updated } : record;
 }
 
 // Ordinary discovery is not an audit export. Full records remain available to
@@ -97,11 +112,12 @@ function openAIProcessingTiers(provider, model, record) {
   return tiers;
 }
 
-export function getPublicModelMetadata(provider, model, capabilities, declaredCapabilities) {
+export function getPublicModelMetadata(provider, model, capabilities, declaredCapabilities, pricingCatalog) {
   const record = getReviewedModelMetadata(provider, model);
   const capabilityCatalog = getPublicCapabilityCatalogReference(provider, model);
-  if (!record && !capabilityCatalog && !capabilities) return null;
+  if (!record && !capabilityCatalog && !capabilities && !pricingCatalog) return null;
   const result = publicMetadataValue(record || {});
+  if (pricingCatalog) result.pricingCatalog = publicMetadataValue(pricingCatalog);
   if (canonicalizeProviderId(provider) === "gemini" && getGeminiApiPriceSchedule(model)) {
     const timestamp = Date.now();
     const quote = getGeminiApiTokenPricing(model, { timestamp });

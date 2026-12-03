@@ -1,4 +1,5 @@
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
+import { getModelsDevProviderId } from "../catalogProviders.js";
 import { MODELS_DEV_CAPABILITY_REFERENCES, MODELS_DEV_CAPABILITY_SOURCE } from "./modelsDevCapabilities.js";
 import {
   MODELS_DEV_CAPABILITY_REFERENCES as historicalReferences,
@@ -13,6 +14,7 @@ for (const { rows, source } of [
 ]) {
   const seen = new Set();
   for (const [provider, model, product, sourceModel, capabilities] of rows) {
+    if (getModelsDevProviderId(provider) !== product) continue;
     const identity = key(provider, model);
     if (seen.has(identity)) throw new Error(`Duplicate capability reference: ${provider}/${model}`);
     seen.add(identity);
@@ -20,7 +22,7 @@ for (const { rows, source } of [
   }
 }
 
-export function getModelsDevCapabilityReference(provider, model) {
+function getBundledReference(provider, model) {
   if (!provider || typeof model !== "string") return null;
   const canonical = canonicalizeProviderId(provider);
   const exact = references.get(key(canonical, model));
@@ -29,6 +31,11 @@ export function getModelsDevCapabilityReference(provider, model) {
   // never strip a namespace, free suffix, product qualifier or regional suffix.
   const upstream = getDeclaredUpstreamModelId(canonical, model);
   return upstream !== model ? references.get(key(canonical, upstream)) || null : null;
+}
+
+export function getModelsDevCapabilityReference(provider, model) {
+  const bundled = getBundledReference(provider, model);
+  return (bundled && globalThis.__kitsuneRouterCatalogSource?.getNewerReference?.(bundled)) || bundled;
 }
 
 /** Fill family guesses from an exact product while respecting stronger facts. */
@@ -55,8 +62,13 @@ export function applyExactCatalogCapabilities(base, provider, model, reviewed, p
   return result;
 }
 
-export function getPublicCapabilityCatalogReference(provider, model) {
+function discoveryReference(provider, model) {
   const reference = getModelsDevCapabilityReference(provider, model);
+  return reference || (typeof model === "string" && globalThis.__kitsuneRouterCatalogSource?.getLiveReference?.(canonicalizeProviderId(provider), model));
+}
+
+export function getPublicCapabilityCatalogReference(provider, model) {
+  const reference = discoveryReference(provider, model);
   return reference ? {
     source: reference.source.sourceUrl,
     repository: reference.source.repository,
@@ -73,7 +85,7 @@ export function getPublicCapabilityCatalogReference(provider, model) {
 // tool compatibility must not make an assumed/default flag look independently
 // established in model discovery or the dashboard.
 export function getCapabilityVerification(provider, model, capabilities, reviewed, declared) {
-  const reference = getModelsDevCapabilityReference(provider, model);
+  const reference = discoveryReference(provider, model);
   const result = {};
   for (const field of ["vision", "pdf", "audioInput", "videoInput", "imageOutput", "audioOutput", "tools", "reasoning", "search", "contextWindow", "maxInput", "maxOutput", "structuredOutput", "temperature"]) {
     const value = capabilities?.[field];
