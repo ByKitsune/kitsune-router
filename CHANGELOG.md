@@ -103,6 +103,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 ### Fixed
 
 - Skip tray setup for explicit headless Linux CLI startup so a healthy server starts without a tray warning.
+- Preserve Google’s location error and request ID, and direct operators to check account eligibility and the official client using the same host and model. [Antigravity diagnostics](docs/antigravity-location-error.md)
 - Use current exact-product metadata after a catalog refresh. Align model lists,
   detailed embedding lookups and dashboard defaults. Publish the minimum known
   input limit for a combo when every selectable member declares one.

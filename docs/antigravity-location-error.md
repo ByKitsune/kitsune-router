@@ -1,6 +1,6 @@
 # Antigravity: "User location is not supported for the API use"
 
-Catatan Kitsune Router: diagnosis ini bukan janji akses gratis, izin akun, atau verifikasi live terbaru. Ikuti wilayah dan ketentuan resmi Google; jangan memakai pergantian IP/akun untuk menghindari pembatasan. Lihat [operasi aman](OPERATIONS.md), [status rilis](CHANGELOG_v1.0.2.md) dan [migrasi](MIGRATION.md).
+Ketersediaan Antigravity bergantung pada wilayah dan izin akun menurut ketentuan Google. Gunakan panduan ini untuk memeriksa penyebab penolakan di lingkungan Anda. [Panduan operasi](OPERATIONS.md) · [Riwayat rilis](../CHANGELOG.md) · [Migrasi](MIGRATION.md)
 
 ## Gejala
 
@@ -10,31 +10,17 @@ Request ke model Gemini via provider Antigravity gagal dengan:
 { "error": { "code": 400, "message": "User location is not supported for the API use.", "status": "FAILED_PRECONDITION" } }
 ```
 
-Ciri khas: **semua model Gemini mati, model Claude di akun Antigravity yang sama tetap jalan normal.**
+Pada laporan 9Router #2742, beberapa model Gemini gagal sementara dua model Claude tetap merespons di akun Google AI Pro yang sama. Gejala dapat berbeda menurut akun dan model. [Laporan operator](https://github.com/decolua/9router/issues/2742)
 
-## Akar masalah (bukan bug Kitsune Router)
+## Arti pesan
 
-Error ini dibuat oleh backend **Google Cloud Code Assist** (`daily-cloudcode-pa.googleapis.com`),
-bukan oleh Kitsune Router/9Router — tidak ada baris kode di repo ini yang menghasilkan string tersebut.
-Google mengevaluasi "user location" dari **egress IP server tempat Kitsune Router berjalan**
-(ditambah sinyal akun), bukan dari isi request. Tier gratis Antigravity (`daily-*`)
-memberlakukan **regional allowlist sendiri yang lebih ketat** dari Gemini API biasa.
-
-Bukti:
-
-- Error identik terjadi di klien resmi (Antigravity IDE/CLI) — lihat forum Google AI Developers
-  (topik "User location is not supported", Mei–Jul 2026) dan `antigravity-cli` issue #219/#291/#722.
-- Negara yang jelas supported (Jerman, Slovakia, Vietnam) ikut kena — polanya klasifikasi IP:
-  IP datacenter/VPS, rentang CGNAT yang mis-geolokasi, egress IPv6 ke Google, atau mode TUN VPN aktif.
-- Di 9Router ada isu persis: **#2742** (Azure Malaysia; CLI resmi jalan, via router gagal).
-- Error ini hanya menyerang model Gemini; jalur Claude (API Anthropic) tidak punya gate ini.
+Google melaporkan bahwa permintaan gagal memenuhi syarat lokasi untuk layanan tersebut. Respons 400 ini tidak menyebut sinyal yang memicu keputusan. Pada laporan dari Azure Malaysia, CLI resmi berhasil pada akun yang sama. Catat layanan, model, akun dan jaringan saat membandingkan hasil. [Laporan dan langkah diagnosis](https://github.com/decolua/9router/issues/2742)
 
 ## Cara isolasi (lakukan ini dulu sebelum menyimpulkan)
 
-1. Jalankan Antigravity CLI/IDE **resmi dari mesin yang sama** dengan akun yang sama.
-   - Resmi ikut gagal → murni IP/akun di sisi Google. Lanjut ke Workaround.
-   - Resmi berhasil → kemungkinan bentuk request (laporkan ke maintainer dengan log
-     `Trajectory ID` / `TraceID` dari error).
+1. Jalankan Antigravity CLI/IDE resmi dari mesin yang sama dengan akun, model dan jaringan yang sama.
+2. Jika keduanya gagal, periksa ketersediaan layanan untuk akun dan wilayah tersebut dengan administrator atau dukungan Google.
+3. Jika hanya router yang gagal, laporkan versi router dan klien resmi, model, waktu percobaan, status HTTP dan `Trajectory ID` atau `TraceID` jika tersedia. Hapus kredensial dan isi permintaan dari log yang dibagikan.
 
 ## Pilihan penanganan (hanya sesuai izin dan kebijakan upstream)
 
@@ -43,9 +29,6 @@ Bukti:
    `connectionProxyUrl` di `providerSpecificData` koneksi tersebut. Traffic chat,
    refresh token, dan provisioning `loadCodeAssist` semuanya lewat proxy ini.
 2. **Pilih rute lain yang memang diizinkan** untuk akun/region Anda. Keberhasilan Claude pada satu akun bukan jaminan akses umum atau hak untuk melewati gate Gemini.
-3. Matikan **mode TUN** pada VPN, dan/atau **disable IPv6** egress ke range Google
-   (keduanya ada laporan sukses di forum).
-4. Coba jaringan lain (tethering HP) untuk memastikan diagnosis IP.
 
 ## Yang Kitsune Router lakukan untuk error ini
 

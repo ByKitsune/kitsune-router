@@ -158,15 +158,10 @@ export async function writeStreamError(writer, statusCode, message) {
 }
 
 
-// Google Cloud Code Assist regional allowlist rejection (Antigravity/Gemini
-// free tier): "User location is not supported for the API use."
-// (FAILED_PRECONDITION). Google evaluates this from the SERVER's egress IP
-// region (plus account signals) — not from anything in the request body — so
-// reshaping the payload or retrying can never help. The hint below is worded
-// to avoid ERROR_RULES trigger phrases so this error keeps its fail-fast,
-// no-cooldown, no-fallback classification in accountFallback.js.
+// Google's location precondition does not identify which eligibility check failed.
+// Keep the diagnostic separate from the fallback and cooldown rules.
 const GOOGLE_LOCATION_GATE_RE = /user location is not supported/i;
-const ROUTER_LOCATION_GATE_HINT = "[Kitsune Router hint: Google decided this from your server's egress IP region (the Antigravity free tier enforces its own regional allowlist) — not from your request content, account, or quota. Options: (1) send this connection through a proxy/VPN exiting in a supported region, (2) use Claude models on the same Antigravity account (unaffected), (3) turn off TUN-mode VPN / IPv6 egress to Google and retry. Details: docs/antigravity-location-error.md]";
+const ROUTER_LOCATION_GATE_HINT = "[Kitsune Router hint: Check service availability for your account and region. Compare the official client on the same host and network with the same account and model. For support, keep the timestamp and any request or trace ID. See docs/antigravity-location-error.md.]";
 
 export function withLocationGateHint(message) {
   if (typeof message !== "string" || message.length === 0) return message;
