@@ -838,6 +838,59 @@
           "header": "x-goog-api-key",
           "scheme": "raw"
         }
+      },
+      {
+        "format": "openai",
+        "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        "headers": {
+          "User-Agent": "kitsune-router"
+        },
+        "auth": {
+          "combined": true,
+          "header": "Authorization",
+          "scheme": "bearer"
+        },
+        "modelIds": [
+          "minimax-m3.1-flash",
+          "iceman-contributor-free",
+          "hy4",
+          "longcat-2.5",
+          "step-5",
+          "hy4-flash",
+          "beam-contributor",
+          "glm-5.4"
+        ]
+      },
+      {
+        "format": "claude",
+        "baseUrl": "https://opencode.ai/inference/go/anthropic/v1/messages",
+        "headers": {
+          "User-Agent": "kitsune-router"
+        },
+        "auth": {
+          "combined": true,
+          "header": "x-api-key",
+          "scheme": "raw",
+          "anthropicVersion": true
+        },
+        "modelIds": [
+          "qwen4-max"
+        ]
+      },
+      {
+        "format": "gemini",
+        "baseUrl": "https://opencode.ai/inference/go/google/v1beta/models",
+        "headers": {
+          "User-Agent": "kitsune-router"
+        },
+        "auth": {
+          "combined": true,
+          "header": "x-goog-api-key",
+          "scheme": "raw"
+        },
+        "modelIds": [
+          "gemini-4-argon"
+        ]
       }
     ]
   },
