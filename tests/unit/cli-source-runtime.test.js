@@ -7,7 +7,14 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { resolveServerRuntime, resolveServerInterpreter } = require("../../cli/hooks/serverRuntime.js");
+const runtimeHook = fileURLToPath(new URL("../../cli/hooks/serverRuntime.js", import.meta.url));
+const { resolveServerRuntime, resolveServerInterpreter } = require(runtimeHook);
+const nodeCommand = process.versions.bun ? "node" : process.execPath;
+const bunCommand = process.platform === "win32" ? "bun.exe" : "bun";
+const bunVersion = spawnSync(bunCommand, ["--version"], { encoding: "utf8", timeout: 3000 }).stdout?.trim();
+const [bunMajor, bunMinor, bunPatch] = bunVersion?.split(".").map(Number) ?? [];
+const supportedBun = bunMajor > 1 || (bunMajor === 1 && (bunMinor > 4 || (bunMinor === 4 && bunPatch >= 4)));
+const nodeAvailable = spawnSync(nodeCommand, ["--version"], { timeout: 3000 }).status === 0;
 const fixtures = [];
 
 afterEach(() => {
@@ -41,9 +48,41 @@ function build(directory, dist = ".next", custom = true) {
 describe("source and packaged CLI production runtime resolution", () => {
   it("allows a Node launcher to retain Node explicitly or when Bun is unavailable", () => {
     const usingBun = Boolean(process.versions.bun);
-    const current = { command: process.execPath, bun: usingBun };
+    const current = { command: process.execPath, bun: usingBun, bunSqlite: usingBun };
     expect(resolveServerInterpreter({ ...process.env, KITSUNE_ROUTER_RUNTIME: "node" })).toEqual(current);
     expect(resolveServerInterpreter({ ...process.env, PATH: "" })).toEqual(current);
+  });
+
+  it.skipIf(!supportedBun || !nodeAvailable)("probes the selected Bun executable once and prepares SQLite without installs from Node", () => {
+    const { root } = fixture();
+    const data = path.join(root, "data");
+    const env = { ...process.env, HOME: root, DATA_DIR: data, KITSUNE_ROUTER_MIGRATION: "skip" };
+    delete env.KITSUNE_ROUTER_RUNTIME;
+    const sqliteHook = path.join(path.dirname(runtimeHook), "sqliteRuntime.js");
+    const result = spawnSync(nodeCommand, ["--eval", `
+      const assert = require("node:assert/strict");
+      const childProcess = require("node:child_process");
+      const originalSpawn = childProcess.spawnSync;
+      let probes = 0;
+      childProcess.spawnSync = (command, args, options) => {
+        assert.equal(command, ${JSON.stringify(bunCommand)});
+        assert.deepEqual(args.slice(0, 2), ["--no-env-file", "-e"]);
+        probes++;
+        return originalSpawn(command, args, options);
+      };
+      const { resolveServerInterpreter } = require(${JSON.stringify(runtimeHook)});
+      const { ensureSqliteRuntime } = require(${JSON.stringify(sqliteHook)});
+      const runtime = resolveServerInterpreter();
+      const sqlite = ensureSqliteRuntime({ silent: true, runtime });
+      process.stdout.write(JSON.stringify({ runtime, sqlite, probes }));
+    `], { cwd: root, env, encoding: "utf8", timeout: 5000 });
+    expect(result.status, result.stderr).toBe(0);
+    const { runtime, sqlite, probes } = JSON.parse(result.stdout);
+    expect(runtime).toMatchObject({ bun: true, bunSqlite: true });
+    expect(path.isAbsolute(runtime.command)).toBe(true);
+    expect(sqlite.bunSqlite).toBe(true);
+    expect(probes).toBe(1);
+    expect(fs.existsSync(path.join(data, "runtime"))).toBe(false);
   });
 
   it.each(["--dir", "--branch"])("rejects missing %s values before network or install work", option => {
@@ -143,11 +182,12 @@ describe("source and packaged CLI production runtime resolution", () => {
     fs.copyFileSync(new URL("../../cli/hooks/serverRuntime.js", import.meta.url), path.join(hooks, "serverRuntime.js"));
     fs.writeFileSync(path.join(cli, "package.json"), JSON.stringify({ version: "1.0.0" }));
     const home = path.join(root, "unused-home");
+    const data = path.join(home, "state");
     const result = spawnSync(process.execPath, [path.join(cli, "cli.js"), "--check-install"], {
-      env: { PATH: process.env.PATH, HOME: home, DATA_DIR: path.join(home, "state") }, encoding: "utf8", timeout: 5000,
+      env: { PATH: process.env.PATH, HOME: home, DATA_DIR: data }, encoding: "utf8", timeout: 5000,
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Production standalone build not found");
-    expect(fs.existsSync(home)).toBe(false);
+    expect(fs.existsSync(data)).toBe(false);
   });
 });

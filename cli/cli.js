@@ -130,9 +130,9 @@ if (videoCommand) {
   return;
 }
 
-// Warm up optional runtime SQLite packages in the data directory so the
-// server can resolve them via NODE_PATH. The built-in engine remains available.
-try { ensureSqliteRuntime({ silent: true }); } catch {}
+// Prepare fallbacks for the runtime that will execute the gateway.
+const runtime = resolveServerInterpreter();
+try { ensureSqliteRuntime({ silent: true, runtime }); } catch {}
 
 // Self-heal tray runtime (systray for macOS/Linux only). Windows skipped.
 try { ensureTrayRuntime({ silent: true }); } catch {}
@@ -231,7 +231,6 @@ if (skipUpdate && !trayMode && !process.stdin.isTTY) {
   process.env.TRAY_MODE = "1";
 }
 
-const runtime = resolveServerInterpreter();
 const RUNTIME_FLAGS = [...(runtime.bun ? ["--no-env-file"] : []), "--dns-result-order=ipv4first"];
 
 // Compare semver versions: returns 1 if a > b, -1 if a < b, 0 if equal
