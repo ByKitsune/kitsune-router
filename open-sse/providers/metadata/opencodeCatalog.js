@@ -31,6 +31,7 @@ export function applyOpenCodeCatalog(metadata) {
           ...previous.billing,
           kind: goPlan ? "subscription-reference" : free ? previous.billing?.kind || "free" : "api",
           currency: "USD", unit: previous.billing?.unit || (goPlan ? "per_1000000_tokens" : "1M tokens"),
+          ...(!goPlan && model.priceObservedFrom && { effectiveFrom: model.priceObservedFrom }),
           ...(goPlan && {
             invoiceVerified: keepVerifiedQuote,
             referencePricing: previous.billing?.referencePricing || quote,
@@ -53,7 +54,10 @@ export function applyOpenCodeCatalog(metadata) {
           publisherCatalogCapabilities: model.capabilities,
           ...(model.canonicalId && { canonicalModelId: model.canonicalId }),
         },
-        provenance: { ...previous.provenance, catalog: snapshot.source },
+        provenance: {
+          ...previous.provenance, catalog: snapshot.source,
+          ...(!goPlan && model.tariffHistory && { tariffHistory: model.tariffHistory }),
+        },
       };
     }
   }

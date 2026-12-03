@@ -35,8 +35,9 @@ describe("OpenCode Go model catalog", () => {
       "step-5-preview-free", "muse-spark-1.3-contributor", "muse-spark-1.2-contributor",
       "hy4-preview", "hy3", "space-bunny",
       // First-party Go catalog rows not already covered by a legacy declaration.
-      "minimax-m3.1-flash", "step-5-preview", "beam-free", "iceman-contributor-free",
-      "gemini-4-argon", "hy4", "longcat-2.5-free", "hy4-flash-free", "qwen4-max",
+      "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
+      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4",
+      "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
 });
@@ -63,7 +64,7 @@ describe("OpenCode Go per-model supportedFormats", () => {
 
 describe("OpenCode Go multi-endpoint transports", () => {
   it("declares Chat, Messages, Responses and Gemini transports", () => {
-    const formats = (PROVIDERS["opencode-go"].transports || []).map((t) => t.format);
+    const formats = PROVIDERS["opencode-go"].transports.filter(t => !t.modelIds).map(t => t.format);
     expect(formats).toEqual(["openai", "claude", "openai-responses", "gemini"]);
   });
 

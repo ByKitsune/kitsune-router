@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getProviderModels, getModelTargetFormat } from "../../open-sse/config/providerModels.js";
-import { isFreeOpenCodeModel, normalizeOpenCodeModel } from "../../open-sse/config/opencodeCatalog.js";
+import { isFreeOpenCodeModel, normalizeOpenCodeChatModels, normalizeOpenCodeModel } from "../../open-sse/config/opencodeCatalog.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { openCodeGoCatalog, openCodeZenCatalog } from "../../open-sse/providers/metadata/opencodeCatalogData.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
@@ -9,6 +9,28 @@ import { resolveTransport } from "../../open-sse/services/provider.js";
 import { validateOpenCodeKey } from "../../open-sse/services/opencodeValidation.js";
 
 describe("first-party OpenCode catalogs", () => {
+  it.each([
+    ["deepseek-v4.1-flash", 0.3, 0.12], ["glm-5.3", 1.4, 0.56],
+    ["gemini-4-argon", 2, 4], ["gemini-4-carbon", 2, 4],
+  ])("uses the observed Zen rate for %s at the event timestamp", (id, oldInput, newInput) => {
+    const row = openCodeZenCatalog.models.find(model => model.id === id);
+    const boundary = Date.parse(row.priceObservedFrom);
+    expect(getPricingForModel("opencode-zen", id, { timestamp: boundary - 1 }).input).toBe(oldInput);
+    expect(getPricingForModel("opencode-zen", id, { timestamp: boundary }).input).toBe(newInput);
+    expect(getPricingForModel("opencode-zen", id, { timestamp: "2026-10-01T00:00:00Z" }).input).toBeNull();
+  });
+
+  it("imports chat lanes from a mixed catalog and rejects malformed chat records", () => {
+    const chat = {
+      id: "fixture", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 1 } } },
+      api: { "chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+    };
+    const embedding = { id: "vector", type: "embedding", api: { embeddings: {} } };
+    expect(normalizeOpenCodeChatModels([embedding, chat], "go").map(row => row.id)).toEqual(["fixture"]);
+    for (const rows of [[embedding], [chat, chat], [chat, { type: "unknown" }], [chat, { type: "chat" }]]) {
+      expect(() => normalizeOpenCodeChatModels(rows, "go")).toThrow(/Unrecognized/);
+    }
+  });
   it("registers every captured route under its own billing product", () => {
     const free = new Set(getProviderModels("oc").map(model => model.id));
     const zen = new Set(getProviderModels("opencode-zen").map(model => model.id));

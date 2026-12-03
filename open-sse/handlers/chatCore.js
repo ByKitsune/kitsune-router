@@ -182,12 +182,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // /chat/completions), so without this guard a claude-format request would wrongly
   // route kimi to /messages.
   const modelSupportedFormats = getModelSupportedFormats(alias, model);
-  const runtimeTransport = resolveTransport(provider, sourceFormat);
+  const runtimeTransport = resolveTransport(provider, sourceFormat, model);
   // Per-model guard: when a model declares supportedFormats, only use the
   // sourceFormat-matched transport if that format is declared (opencode-go models
   // differ — kimi/glm only do /chat/completions). Undeclared models keep the
   // upstream default (use the transport), preserving behavior for glm/deepseek/...
-  const useTransport = serviceTier?.requiresResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES)
+  const useTransport = serviceTier?.requiresResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
     : (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat)) ? runtimeTransport : null;
   // A source-format-matched endpoint keeps the request lossless. Prefer it
   // over a model-level targetFormat, which is only the fallback for clients
@@ -198,7 +198,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // A model-level translation target needs its matching endpoint as well.
   // Provider-default targets already use the executor's default transport.
   const targetTransport = goTransportWithCaller(provider,
-    useTransport || (modelTargetFormat ? resolveTransport(provider, targetFormat) : null),
+    useTransport || (modelTargetFormat ? resolveTransport(provider, targetFormat, model) : null),
     targetFormat, clientRawRequest, userAgent);
   if (credentials) {
     if (targetTransport) credentials.runtimeTransport = targetTransport;
