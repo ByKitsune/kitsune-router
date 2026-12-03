@@ -1,11 +1,6 @@
 # CLAUDE.md
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+Source version **1.1.0**. [Technical changelog](docs/CHANGELOG_v1.1.0.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -13,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Kitsune Router (`kitsune-router-app`) — a local AI routing gateway + Next.js dashboard. It exposes compatible endpoints under `/v1/*` and routes traffic across upstream providers with format translation, model-combo fallback, multi-account fallback, OAuth/API-key credential management, token refresh and quota/usage tracking. Legacy cloud-sync fields remain, but the sync implementation was removed.
 
-Two artifact types live in this repository. Current 1.0.8 availability for GitHub Release, npm and GHCR is recorded separately in the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md); source versions and tags alone do not establish publication:
+This repository has two application artifacts.
 - The **dashboard + gateway** (root `package.json`, `kitsune-router-app`) — the Next.js server that does the actual routing.
 - The **CLI launcher** (`cli/`, intended npm package `@bykitsune/router`, binary `kitsune-router`) — a separate package that installs/starts the server and manages the tray. It has its own manifest and build; the release guard requires all four package versions and lockfiles to match the release tag.
 
@@ -21,7 +16,7 @@ The code lives in `src/` (Next.js app + dashboard/compat APIs), `open-sse/` (the
 
 ### Identity and migration contract
 
-- **Current source version: 1.0.8 (2026-11-05).** All four package/lock pairs are synchronized. See `docs/CHANGELOG_v1.0.8.md`, `releases/RELEASE_NOTES_v1.0.8.md` and `docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md` for source scope and publication gates. Source verification is separate from npm/GHCR publication and production deployment; the immutable 1.0.2 artifact history below remains historical.
+- Keep the root, CLI, tests and GitBook manifests and lockfiles on the same release version. Validate them with `node scripts/check-release-version.mjs`.
 - **Kitsune Router — Your models. Your routes.** Maintained/sponsored by [ByKitsune](https://bykitsune.com); provider-neutral and local-first, with no mandatory ByKitsune account or preferred provider order.
 - Target repository: `https://github.com/ByKitsune/kitsune-router`; npm `@bykitsune/router`; executable `kitsune-router`; canonical image `ghcr.io/bykitsune/kitsune-router`. **Client provider keys are `kitsunerouter`**, not the hyphenated executable or a bare JavaScript identifier with a hyphen.
 

@@ -1,0 +1,19 @@
+# Kitsune Router 1.1.0
+
+Kitsune Router 1.1.0 uses Bun for the production gateway and its built-in SQLite driver for local state. It also updates the provider catalog, streaming relays, OpenCode client support and usage accounting.
+
+## What changed
+
+- The usage writer drains pending events in indexed order. Existing databases receive the new indexes automatically. Usage history and aggregate accounting are committed together.
+- The console applies redaction before writing to the terminal or publishing an entry to the dashboard. Reconnecting to the console stream preserves the log sequence.
+- Managed Cloudflare, Deno and Vercel relays retain uploads, cancellations and rate-limit headers. OpenCode V1 and V2 can use Kitsune as a gateway. Credentials, quotas and the model's actual capabilities determine availability.
+- Provider metadata now distinguishes context, input, output and cache limits and rates for each supported product. Historical pricing observations remain available for earlier requests.
+- The dashboard and documentation use Next.js 16.5.0 and Lucide React 1.87.0. CI tests Bun 1.4.5 and Node.js 24.23.0.
+
+## Upgrade
+
+Keep the same data directory, encryption keys and mounted volume. Stop existing writers and take a full backup before upgrading. The first start validates the database and applies the schema changes. To adopt the updated hosted relay template, create and test a new deployment before moving provider connections.
+
+Install the npm package with `npm install -g @bykitsune/router@1.1.0`. The Docker image for Linux amd64 is `ghcr.io/bykitsune/kitsune-router:1.1.0`. The installation guide covers npm lifecycle approvals and running the launcher with Bun. [Installation](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/INSTALLATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+
+[Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/CHANGELOG_v1.1.0.md) · [Complete changelog](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/CHANGELOG.md) · [Model inventory](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-12-03-model-inventory.md)

@@ -7,7 +7,7 @@ an anonymous pull grant returned HTTP 401, without establishing the visibility
 setting. This patch fixes the managed-dependency retention issue recorded for
 1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
 
-For current 1.0.8 publication and access results, use the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md). GitHub Release, npm and GHCR require separate confirmation; this ledger retains the earlier rebranding evidence and does not establish their current availability.
+For historical 1.0.8 publication and access results, use the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md). GitHub Release, npm and GHCR require separate confirmation; this ledger retains the earlier rebranding evidence and does not establish their current availability.
 
 ## Historical 1.0.2 status and immutable source
 

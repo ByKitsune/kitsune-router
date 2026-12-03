@@ -4,15 +4,7 @@
 
 ## Availability
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
-records original-byte integrity/provenance and a successful fresh public-registry
-global install on Node 24.19/npm 11.17 with two ordinary offline CLI starts,
-help/version, retained private state and zero runtime warnings/errors. Use the
-scoped script review below for npm 11.17. The image passes authenticated runtime
-verification; an anonymous pull grant returned HTTP 401, without establishing
-its visibility setting. This patch fixes managed SQLite/tray dependency retention;
-the receipt preserves the published 1.0.7 installer issue and earlier history.
+Version 1.1.0 uses the npm package `@bykitsune/router` and the linux/amd64 image `ghcr.io/bykitsune/kitsune-router`. The package includes a production server. The CLI prefers Bun when installed. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
 
 ### Historical distribution records
 
@@ -20,18 +12,18 @@ the receipt preserves the published 1.0.7 installer issue and earlier history.
 
 `v1.0.1` remains at `745834026a5a9f55dffce40c0ad01bf3106e8237`: its GHCR gate failed before login/push; npm publish failed with cause not yet known and public readback HTTP 404 on 2026-10-27. No canonical GHCR 1.0.1 image was published and no GitHub Release was created. `v1.0.0` remains at `390a65677c06a30084386d2a2adf8b0c48709281`, without npm/GHCR publication after its migration-test failure. Neither tag moves. See [1.0.2 status](../releases/RELEASE_NOTES_v1.0.2.md), not archived attempt commands. Original 0.x artifacts are unchanged.
 
-## Launcher 1.0.8
+## Launcher 1.1.0
 
 Use **Node.js >=22.19.0** and its supported npm. Check `node --version` first.
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.0
 ```
 
 Or install globally:
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
 ```
 
@@ -43,7 +35,7 @@ packages. After reviewing that hook, record a one-time approval for the exact
 registry release with this global installation command:
 
 ```bash
-npm install -g --allow-scripts=@bykitsune/router@1.0.8 @bykitsune/router@1.0.8
+npm install -g --allow-scripts=@bykitsune/router@1.1.0 @bykitsune/router@1.1.0
 ```
 
 The one-time selector belongs to the global installation transaction. The launcher
@@ -52,7 +44,7 @@ remain available for other npm clients. Do not add this one-time selector to NPX
 or source/project installs; it approves only the exact CLI postinstall for the
 global transaction, not unrelated packages or persistent policy.
 
-The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `npx @bykitsune/router@1.0.8 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
+The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `npx @bykitsune/router@1.1.0 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
 
 The package name and binary differ. Update/uninstall the **scoped package**, not a nonexistent bare `kitsune-router` npm package:
 
@@ -137,8 +129,7 @@ bun --no-env-file cli/cli.js --host 127.0.0.1 --no-browser --skip-update
 
 `--check-install` checks for the generated production entry and build ID without
 creating state, generating secrets, starting the gateway or calling an upstream.
-It is a source addition after the published 1.0.8 artifact; do not assume an
-older installed CLI supports it. Normal CLI startup keeps its documented private
+Version 1.1.0 includes this check. Normal CLI startup keeps its documented private
 secret setup. A version response alone does not establish a usable server build.
 
 The installer prefers Bun, uses Node.js where supported if Bun is unavailable, and tries the published CLI before the source build. `--runtime node` selects Node.js for installation. The source path stops on locked dependency or build failure. `--no-build`
@@ -172,8 +163,8 @@ curl http://localhost:20128/v1/models \
 
 ## State and upgrades
 
-Current Unreleased source adapts existing SQLite state automatically through
-additive synchronization to declarative schema/backup target 4; it adds the indexed provider/auth/name lookup.
+Version 1.1.0 adapts existing SQLite state automatically through
+additive synchronization to schema version 5. It retains the provider/auth/name lookup and adds indexes for pending usage events and retries.
 Keep the same absolute `DATA_DIR`, credentials, installation secrets and mounted
 volume when updating. Stop existing processes before upgrading and keep a verified
 full-state backup. An upgrade of an established SQLite schema requires a verified

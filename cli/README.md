@@ -5,16 +5,9 @@ sponsored by [ByKitsune](https://bykitsune.com/).
 
 The npm package target is `@bykitsune/router`; its executable is `kitsune-router`.
 
-**Version 1.0.8** retains managed SQLite
-and tray dependencies in their shared private runtime project and extends bounded
-read-only registry propagation checks. The reviewed runtime dependency graph is
-unchanged. See the [1.0.8 source notes](https://github.com/ByKitsune/kitsune-router/blob/v1.0.8/releases/RELEASE_NOTES_v1.0.8.md)
-and [publication/known-issue receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md).
+Version 1.1.0 prefers Bun for the server and uses its native SQLite driver. Node.js remains available for compatible installations. The launcher keeps existing state in the configured data directory. [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
 
-Confirm channel availability and verification in the publication receipt before
-installing or upgrading. Publication requires exact-source CI and a normally
-installed final-candidate smoke; the dated local working-tree precheck is separate
-from final-artifact evidence.
+### Historical releases
 
 **Published 1.0.7 and known installer issue.** npm, canonical GHCR and GitHub
 Release published immutable `b7f77d07`; original bytes/assets remain unchanged.
@@ -43,13 +36,12 @@ Historical 0.x packages retain their original ZenRouter identities.
 
 ## Install and start
 
-Requires **Node.js >=22.19.0**. Confirm npm availability and integrity for 1.0.8 in
-the publication receipt before using these install or upgrade commands:
+Install with npm on **Node.js >=22.19.0**. Installing Bun also makes it available to launch the server.
 
 ```sh
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.0
 # Or install once:
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.0
 kitsune-router
 ```
 
@@ -58,7 +50,7 @@ state and managed runtime packages. To record a one-time approval for this exact
 registry release, use the global install command:
 
 ```sh
-npm install -g --allow-scripts=@bykitsune/router@1.0.8 @bykitsune/router@1.0.8
+npm install -g --allow-scripts=@bykitsune/router@1.1.0 @bykitsune/router@1.1.0
 ```
 
 This option is specific to npm's global installation workflow. Other npm clients
@@ -126,12 +118,12 @@ Database, runtime secrets, machine identity, auth keys and existing certificates
 stay together. Originals remain available for rollback; busy, damaged or
 ambiguous state fails closed. An explicit `DATA_DIR` remains authoritative.
 
-Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.0.8/docs/MIGRATION.md)
+Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/MIGRATION.md)
 before upgrading. Do not share data directories or secret values in issues.
 
 ## Source and license
 
-- [Repository and source setup](https://github.com/ByKitsune/kitsune-router/tree/v1.0.8)
+- [Repository and source setup](https://github.com/ByKitsune/kitsune-router/tree/v1.1.0)
 - [Release notes](https://github.com/ByKitsune/kitsune-router/releases)
 - [Issues](https://github.com/ByKitsune/kitsune-router/issues)
 

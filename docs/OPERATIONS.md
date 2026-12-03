@@ -1,11 +1,6 @@
 # Operate Kitsune Router
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, and includes the December provider catalog and managed relay updates. [Upgrade and installation](INSTALLATION.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
 
 Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored by [ByKitsune](https://bykitsune.com), not a bundled hosted inference subscription. You control accounts, routing and exposure.
 
@@ -17,10 +12,12 @@ Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored b
 - Keep operator secrets stable. `.env.example` documents current `KITSUNE_ROUTER_*` settings; unprefixed `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and `DATA_DIR` retain their meanings.
 - Migration verifies copied state and keeps the source; existing destinations are never overwritten. Read [MIGRATION.md](MIGRATION.md) before resolving an ambiguous/busy/damaged source or attempting rollback. Existing encryption derivation constants and certificate subjects are intentionally retained.
 
+For measured usage-admission limits, queue drain times and the workload used for each figure, see the [native SQLite capacity report](audit/2026-12-04-native-sqlite-capacity.md).
+
 ### Automatic schema updates
 
-The current Unreleased source upgrades existing SQLite state at startup through
-additive schema synchronization; declarative schema/backup target 4 adds the provider/auth/name lookup index. Keep the same
+Version 1.1.0 upgrades existing SQLite state at startup through
+additive synchronization to schema version 5. Existing version 4 databases gain two indexes for pending usage events and retries. Keep the same
 absolute `DATA_DIR` and installation secrets. No empty replacement database,
 manual model-name rewrite or historical usage repricing is required.
 
@@ -280,7 +277,7 @@ respect `Retry-After` rather than rotating identities to evade it.
 
 ## Upgrades and verification
 
-**Current stable target: 1.0.8.** Confirm each GitHub Release, npm and GHCR outcome in the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) before using a corresponding artifact. Follow the current [installation](INSTALLATION.md) and [Docker](../DOCKER.md) guides; a successful source gate does not establish registry publication or anonymous access.
+Preserve the effective data directory and installation secrets when upgrading to 1.1.0. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
 
 **Historical 1.0.2 distribution readback:**
 

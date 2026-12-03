@@ -7,6 +7,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-04
+
+- Upgrade the dashboard and documentation to Next.js 16.5.0 and Lucide React 1.87.0. Refresh transitive dependencies and CI tooling. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md)
+- Use ordered, indexed reads to drain the durable usage queue on native Bun SQLite. Add the indexes automatically when opening older databases. [Technical changelog](docs/CHANGELOG_v1.1.0.md)
+- Apply console redaction to terminal output and dashboard streams. Respect the configured log level on the request path and prevent duplicate entries when reconnecting.
+
 ### Changed
 
 - Fix managed relays that returned 502 from Cloudflare for ordinary requests.
