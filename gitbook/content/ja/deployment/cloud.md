@@ -8,16 +8,16 @@ Bun >=1.4.4、固定依存、ルート build を [手順](/ja/getting-started/in
 
 ## コンテナー
 
-Compose の例では Linux amd64 向けに `ghcr.io/bykitsune/kitsune-router:1.1.0` を指定します。
+Compose の例では Linux amd64 向けに `ghcr.io/bykitsune/kitsune-router:1.1.1` を指定します。
 
-**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
-### 1.1.0 の構成例
+### 1.1.1 の構成例
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.0
+    image: ghcr.io/bykitsune/kitsune-router:1.1.1
     platform: linux/amd64
     ports:
       - "127.0.0.1:20128:20128"
@@ -33,3 +33,7 @@ services:
 ## 信頼境界
 
 認証 HTTPS、firewall、有限 body/timeout と SSE buffering 無効化を使います。信頼プロキシは実 peer を `X-Forwarded-For` に追加し、入力をそのまま転送しません。Headroom/MITM 制御を公開しません。`https://router.example.com/v1` は自己配置の例です。全状態を停止後に保存し、パス・秘密・証明書を保持します。[移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [運用](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。デプロイ・スキャン成功の主張ではありません。
+
+## プロバイダー用リレー
+
+ダッシュボードの **Proxy pools → Deploy Relay** でホスティング先を選びます。組み込みカタログを使う場合は **Additional HTTPS origins** を空欄にします。独自またはリージョン固有のエンドポイントには、その HTTPS オリジンを追加してください。指定したオリジンだけを許可するには **Custom origins only** を選びます。既存のリレーを自動選択に切り替えるには、新しいリレーをデプロイしてテストした後、プロバイダー接続に割り当てます。 [リレーの設定](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/OPERATIONS.md#network-workspace-and-managed-relays)

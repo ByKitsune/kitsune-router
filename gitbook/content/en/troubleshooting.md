@@ -1,13 +1,13 @@
 # Troubleshooting
 
-**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
 Start with the installed version/source SHA, absolute `DATA_DIR`, sanitized error and exact route. Do not delete state, replace client config or expose secrets to resolve a branding mismatch.
 
 ## Startup and migration
 
-- Run `npm view @bykitsune/router@1.1.0 dist.integrity` to check the package in your configured registry.
-- Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0` to check the image digest and platform using your registry access.
+- Run `npm view @bykitsune/router@1.1.1 dist.integrity` to check the package in your configured registry.
+- Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` to check the image digest and platform using your registry access.
 - **Old Node:** use Node.js >=22.19.0. Migration needs supported native Node/Bun SQLite snapshot APIs; no unsafe raw-copy fallback is provided.
 - **Port in use:** dashboard/API share 20128. Identify the owner and stop it gracefully; avoid broad `pkill` or `kill -9` recipes.
 - **Empty state:** inspect absolute `DATA_DIR` and container `/app/data` mount before adding accounts. Explicit paths disable automatic relocation.

@@ -23,7 +23,7 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 ## 发布状态
 
-**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](DOCKER.md#run-111)
 
 ### 2026 年 11 月发布记录
 
@@ -46,9 +46,9 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 npm 启动器需要 Node.js 22.19.0 或更高版本。从源码运行时使用 Bun。
 
 ```bash
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.1
 # 或：
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -121,7 +121,7 @@ curl http://localhost:20128/v1/models \
 
 提供协议转换、多账户/模型回退、用量统计，以及可选 RTK/Headroom 等压缩功能。支持情况取决于具体传输与模型；无法表示的参数或文档可能明确拒绝。没有固定节省比例、无限免费额度或不中断运行的保证。成本估算不是账单；未知价格不等于免费，订阅积分不等于 API 美元费用。
 
-Compose 示例固定使用 Linux amd64 的 `ghcr.io/bykitsune/kitsune-router:1.1.0`。 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0`，使用当前 registry 访问权限查询镜像摘要和平台。 [Docker](DOCKER.md) · [安装](docs/INSTALLATION.md) · [迁移](docs/MIGRATION.md)
+Compose 示例固定使用 Linux amd64 的 `ghcr.io/bykitsune/kitsune-router:1.1.1`。 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1`，使用当前 registry 访问权限查询镜像摘要和平台。 [Docker](DOCKER.md) · [安装](docs/INSTALLATION.md) · [迁移](docs/MIGRATION.md)
 
 **历史 1.0.2 容器记录：** 已发布容器仅面向 **linux/amd64**：`ghcr.io/bykitsune/kitsune-router:1.0.2`，当前须获授权私有访问；匿名拉取需先确认 Public 设置与无认证读回。认证读回及已发布镜像 smoke 已通过，摘要锁定见 [Docker](DOCKER.md)。Docker Hub 仍未验证。原生 Windows/macOS 迁移仍未验证，远程部署须自行配置认证、HTTPS 和代理策略。云同步已移除，不存在默认托管 Kitsune 服务。详见 [安装](docs/INSTALLATION.md)、[运维](docs/OPERATIONS.md)、[架构](docs/ARCHITECTURE.md) 和 [验证记录](docs/CHANGELOG_v1.0.2.md)。
 

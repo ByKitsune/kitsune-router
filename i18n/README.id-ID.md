@@ -14,7 +14,7 @@ Integrasi ini tersedia pada source checkout saat ini.
 
 ## Status rilis dan instalasi
 
-**Kitsune Router 1.1.0**. Sebelum memasang, periksa tag rilis, versi paket npm, dan tag image container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. Sebelum memasang, periksa tag rilis, versi paket npm, dan tag image container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
 ### Riwayat rilis November 2026
 
@@ -35,9 +35,9 @@ Tag tidak dipindahkan: `v1.0.1` di `74583402` lulus SSH/CI, tetapi gate GHCR gag
 Memerlukan **Node.js >=22.19.0**. Hanya setelah dipublikasikan:
 
 ```bash
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# Atau: npx @bykitsune/router@1.1.0
+# Atau: npx @bykitsune/router@1.1.1
 ```
 
 Dari repositori kanonis yang dikonfirmasi atau checkout yang ada, jalankan di root tanpa subdirektori `app/`:

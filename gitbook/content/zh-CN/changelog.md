@@ -1,5 +1,11 @@
 # 更新日志
 
+## Kitsune Router 1.1.1
+
+新部署到 Cloudflare、Deno 或 Vercel 的中继可以使用 Kitsune 的提供商目录来发送 API 请求和刷新 OAuth 令牌。网关按 HTTP 方法、源和路径为每个目录请求授权。诊断信息会区分中继策略错误和上游响应。
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
 ## Kitsune Router 1.1.0
 
 从源码运行时使用 Bun 及其内置 SQLite。托管中继以流式方式转发上传和响应，并保留提供商的限流信息。OpenCode V1 和 V2 均可选择 Kitsune 作为网关。应用和文档使用 Next.js 16.5。

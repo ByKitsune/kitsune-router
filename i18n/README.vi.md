@@ -14,7 +14,7 @@ Tích hợp này thuộc mã nguồn hiện tại.
 
 ## Phát hành và cài đặt
 
-**Kitsune Router 1.1.0**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. Trước khi cài, hãy kiểm tra thẻ phát hành, phiên bản gói npm và thẻ ảnh container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
 ### Lịch sử phát hành tháng 11 năm 2026
 
@@ -35,9 +35,9 @@ Không di chuyển tag: `v1.0.1` tại `74583402` qua SSH/CI, nhưng gate GHCR l
 Yêu cầu **Node.js >=22.19.0**. Chỉ dùng sau khi phát hành:
 
 ```bash
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# Hoặc: npx @bykitsune/router@1.1.0
+# Hoặc: npx @bykitsune/router@1.1.1
 ```
 
 Chạy từ kho chính thức đã xác nhận hoặc checkout hiện có, ở gốc không có thư mục con `app/`:

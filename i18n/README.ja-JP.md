@@ -14,7 +14,7 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 
 ## リリース状況とインストール
 
-**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
 ### 2026年11月の配布履歴
 
@@ -35,9 +35,9 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 必要環境は **Node.js >=22.19.0**。公開後のみ使用してください。
 
 ```bash
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# または: npx @bykitsune/router@1.1.0
+# または: npx @bykitsune/router@1.1.1
 ```
 
 確認済みの正規リポジトリか既存チェックアウトから、ルートで実行します。`app/` サブディレクトリはありません。

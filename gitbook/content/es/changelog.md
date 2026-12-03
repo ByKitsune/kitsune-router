@@ -1,5 +1,11 @@
 # Registro de cambios
 
+## Kitsune Router 1.1.1
+
+Los nuevos relés de Cloudflare, Deno y Vercel pueden usar el catálogo de Kitsune para las llamadas a la API y la renovación de tokens OAuth. El gateway autoriza cada solicitud del catálogo según su método HTTP, origen y ruta. Los diagnósticos distinguen los errores de la política del relé de las respuestas del proveedor.
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
 ## Kitsune Router 1.1.0
 
 Bun ejecuta el servidor desde el código fuente y proporciona SQLite nativo. Los relés transmiten las cargas y respuestas en streaming y respetan los límites del proveedor. OpenCode V1 y V2 pueden usar Kitsune como gateway. La aplicación y la documentación usan Next.js 16.5.

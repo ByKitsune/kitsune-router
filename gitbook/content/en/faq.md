@@ -1,14 +1,14 @@
 # Frequently Asked Questions
 
-**Kitsune Router 1.1.0**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+**Kitsune Router 1.1.1**. Check the release tag, the exact npm package and the versioned image before installation. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
 ## What is Kitsune Router?
 
 A provider-neutral, local-first AI gateway and dashboard, maintained/sponsored by [ByKitsune](https://bykitsune.com). **Your models. Your routes.** It continues ZenRouter/9Router; requests go to your configured upstreams, not automatically to ByKitsune.
 
-## How do I check 1.1.0 availability?
+## How do I check 1.1.1 availability?
 
-Run `npm view @bykitsune/router@1.1.0 dist.integrity` to check the package in your configured registry. Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0` to check the image digest and platform using your registry access.
+Run `npm view @bykitsune/router@1.1.1 dist.integrity` to check the package in your configured registry. Run `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` to check the image digest and platform using your registry access.
 
 ## Do I need a ByKitsune account or provider order?
 

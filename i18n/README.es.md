@@ -14,7 +14,7 @@ Esta integración corresponde al código fuente actual.
 
 ## Estado e instalación
 
-**Kitsune Router 1.1.0**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
 ### Historial de noviembre de 2026
 
@@ -35,9 +35,9 @@ Los tags no se mueven: `v1.0.1` en `74583402` pasó SSH/CI, pero el control GHCR
 Requiere **Node.js >=22.19.0**. Solo después de publicar:
 
 ```bash
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# Alternativa: npx @bykitsune/router@1.1.0
+# Alternativa: npx @bykitsune/router@1.1.1
 ```
 
 Desde el repositorio canónico confirmado o tu copia existente, en la raíz sin subdirectorio `app/`:

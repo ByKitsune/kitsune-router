@@ -1,5 +1,11 @@
 # 変更履歴
 
+## Kitsune Router 1.1.1
+
+Cloudflare、Deno、Vercel に新しくデプロイするリレーは、API 呼び出しと OAuth トークンの更新に Kitsune のプロバイダーカタログを利用できます。ゲートウェイはカタログ経由の各リクエストを HTTP メソッド、オリジン、パスに基づいて認可します。診断では、リレーのポリシーによるエラーとプロバイダーからの応答を区別できます。
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
 ## Kitsune Router 1.1.0
 
 ソースからの起動には Bun を使い、データを Bun 内蔵の SQLite に保存します。マネージドリレーはアップロードと応答をストリーミングし、プロバイダーの利用制限を尊重します。OpenCode V1 と V2 から Kitsune をゲートウェイに指定できます。アプリとドキュメントには Next.js 16.5 を使用します。

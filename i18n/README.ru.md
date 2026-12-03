@@ -14,7 +14,7 @@ ByKitsune выделен как основной официальный пров
 
 ## Статус и установка
 
-**Kitsune Router 1.1.0**. Перед установкой проверьте тег релиза, версию пакета npm и тег образа контейнера. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
+**Kitsune Router 1.1.1**. Перед установкой проверьте тег релиза, версию пакета npm и тег образа контейнера. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
 ### История выпусков за ноябрь 2026 года
 
@@ -35,9 +35,9 @@ ByKitsune выделен как основной официальный пров
 Требуется **Node.js >=22.19.0**. Только после публикации:
 
 ```bash
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# Или: npx @bykitsune/router@1.1.0
+# Или: npx @bykitsune/router@1.1.1
 ```
 
 Из подтверждённого основного репозитория или имеющегося checkout, в корне без подкаталога `app/`:

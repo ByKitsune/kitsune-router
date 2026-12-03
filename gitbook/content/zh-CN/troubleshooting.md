@@ -4,10 +4,10 @@
 
 ## 启动与迁移
 
-**Kitsune Router 1.1.0**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
-- 运行 `npm view @bykitsune/router@1.1.0 dist.integrity`，查询所用 registry 中该包的完整性信息。
-- 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0`，使用当前 registry 访问权限查询镜像摘要和平台。
+- 运行 `npm view @bykitsune/router@1.1.1 dist.integrity`，查询所用 registry 中该包的完整性信息。
+- 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1`，使用当前 registry 访问权限查询镜像摘要和平台。
 - 旧 Node：需 >=22.19.0，迁移须支持 Node/Bun 原生 SQLite 快照，不做不安全原始复制。
 - 端口占用：仪表盘/API 共用 20128，识别拥有者并正常停止，不广泛 `pkill`/`kill -9`。
 - 状态空白：先查绝对路径和 `/app/data` 挂载；显式 `DATA_DIR` 阻止搬迁。

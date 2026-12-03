@@ -4,10 +4,10 @@
 
 ## 起動と移行
 
-**Kitsune Router 1.1.0**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
-- `npm view @bykitsune/router@1.1.0 dist.integrity` で、利用中のレジストリーにあるパッケージの整合性情報を確認できます。
-- `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0` で、利用中のレジストリー認証を使ってダイジェストと対象プラットフォームを確認できます。
+- `npm view @bykitsune/router@1.1.1 dist.integrity` で、利用中のレジストリーにあるパッケージの整合性情報を確認できます。
+- `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` で、利用中のレジストリー認証を使ってダイジェストと対象プラットフォームを確認できます。
 - 古い Node：>=22.19.0。移行は対応 Node/Bun の native SQLite snapshot が必要で、安全でない raw copy はしません。
 - 使用中ポート：API/画面は 20128。所有者を調べ正常停止し、広範な `pkill`/`kill -9` を避けます。
 - 空の状態：絶対パスと `/app/data` mount を先に確認。明示 `DATA_DIR` は自動移動しません。
