@@ -7,11 +7,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
-- New managed relays on Cloudflare, Deno and Vercel can route to the gateway's
-  built-in provider endpoints automatically. Operators can add custom HTTPS
-  origins or restrict a deployment to an explicit list. Kitsune distinguishes
-  confirmed relay configuration failures from provider denials.
-  [Relay setup and troubleshooting](docs/OPERATIONS.md#network-workspace-and-managed-relays)
+## [1.1.1] — 2026-12-04
+
+- Deploy managed Cloudflare, Deno and Vercel relays that follow the gateway's built-in provider endpoints, including inference and OAuth refresh hosts. Add up to 32 exact HTTPS origins for custom services or select **Custom origins only**. Existing 1.1.0 deployments can move to automatic routing by deploying a new relay and reassigning their connections. [Relay setup and troubleshooting](docs/OPERATIONS.md#network-workspace-and-managed-relays)
+- Report confirmed relay authentication and destination rejections separately from provider responses. An unmarked HTTP 403 can still come from the hosting platform or provider. Keep relay credentials and request signatures out of console logs, request diagnostics and dashboard metadata. [Technical changelog](docs/CHANGELOG_v1.1.1.md) · [Release notes](releases/RELEASE_NOTES_v1.1.1.md)
 
 ## [1.1.0] — 2026-12-04
 

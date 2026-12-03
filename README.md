@@ -8,9 +8,9 @@
 
 Kitsune Router connects coding tools, agents and SDKs to the providers **you choose** through a local dashboard and compatible APIs. Configure accounts, model combos, fallback, translation and usage tracking without a required ByKitsune account or a prescribed provider order. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
-## Version 1.1.0
+## Version 1.1.1
 
-Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, and includes the December provider catalog and managed relay updates. Read the release notes for upgrade steps and the measured limits of usage recording. [Release notes](releases/RELEASE_NOTES_v1.1.0.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provider endpoint catalog. Leave additional origins empty for built-in endpoints or add an exact HTTPS origin for a custom host. To enable automatic routing on an existing installation, deploy a new relay and move its provider connections. [Release notes](releases/RELEASE_NOTES_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ## Quick start
 
@@ -19,10 +19,10 @@ The source container and CI pin Bun **1.4.5**. The CLI prefers Bun when it is in
 
 ```bash
 # Run the versioned CLI:
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.1
 
 # Or install the launcher globally:
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -30,7 +30,7 @@ npm 11.17 requires an explicit review of the exact CLI lifecycle. After reviewin
 its `postinstall`, use this one-time approval for the global installation:
 
 ```bash
-npm install -g --allow-scripts=@bykitsune/router@1.1.0 @bykitsune/router@1.1.0
+npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
 ```
 
 The selector approves only this exact CLI version in this global transaction.
@@ -102,7 +102,7 @@ the authenticated deployment rather than a bundled seed list.
 
 ### Containers
 
-Use the **linux/amd64** image from GHCR. Inspect its version digest before deployment. [Docker guide](DOCKER.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Use the **linux/amd64** image from GHCR. Inspect its version digest before deployment. [Docker guide](DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ```bash
 docker run -d --name kitsune-router \
@@ -112,7 +112,7 @@ docker run -d --name kitsune-router \
   -e DATA_DIR=/app/data \
   -e INITIAL_PASSWORD \
   --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.1.0
+  ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
 
 Set `INITIAL_PASSWORD` securely in the invoking environment first. The example uses default `/app/data`; for a supported custom absolute `DATA_DIR`, keep the same existing volume mounted at that exact effective path. Do not substitute an empty volume just to rename the service. See [Docker](DOCKER.md).

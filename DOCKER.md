@@ -2,9 +2,9 @@
 
 **Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com).
 
-The 1.1.0 image runs Bun and native SQLite on linux/amd64. [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+The 1.1.1 image runs Bun and native SQLite on linux/amd64. [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
-## Run 1.1.0
+## Run 1.1.1
 
 Set `INITIAL_PASSWORD` in the invoking environment. Keep the same volume and effective data directory when upgrading.
 
@@ -16,27 +16,27 @@ docker run -d --name kitsune-router \
   -e DATA_DIR=/app/data \
   -e INITIAL_PASSWORD \
   --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.1.0
+  ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
 
 Using the registry access confirmed for your account, inspect the versioned image:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.0
+docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
 
-Use the digest returned by the inspection command to pin the 1.1.0 image.
+Use the digest returned by the inspection command to pin the 1.1.1 image.
 
 Open the dashboard at `http://localhost:20128/dashboard`. Point clients at
 `http://localhost:20128/v1`. The example publishes to loopback. To provide
 remote access, configure an authenticated HTTPS endpoint.
 
-### Compose 1.1.0
+### Compose 1.1.1
 
 ```yaml
 services:
   kitsune-router:
-    image: ghcr.io/bykitsune/kitsune-router:1.1.0
+    image: ghcr.io/bykitsune/kitsune-router:1.1.1
     platform: linux/amd64
     restart: unless-stopped
     ports:

@@ -3,9 +3,9 @@
 **Your models. Your routes.** A provider-neutral AI gateway maintained and
 sponsored by [ByKitsune](https://bykitsune.com/).
 
-The npm package installs the `kitsune-router` executable. [@bykitsune/router 1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0)
+The npm package installs the `kitsune-router` executable. [@bykitsune/router 1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1)
 
-Version 1.1.0 prefers Bun for the server and uses its native SQLite driver. Node.js remains available for compatible installations. The launcher keeps existing state in the configured data directory. [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Version 1.1.1 prefers Bun for the server and uses its native SQLite driver. Node.js remains available for compatible installations. The launcher keeps existing state in the configured data directory. [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ## Historical releases
 
@@ -40,9 +40,9 @@ Historical 0.x packages retain their original ZenRouter identities.
 Install with npm on **Node.js >=22.19.0**. Installing Bun also makes it available to launch the server.
 
 ```sh
-npx @bykitsune/router@1.1.0
+npx @bykitsune/router@1.1.1
 # Or install once:
-npm install -g @bykitsune/router@1.1.0
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -51,11 +51,11 @@ For npm clients that request lifecycle-script approval, review the package's
 The following global install approves the hook for this exact release.
 
 ```sh
-npm install -g --allow-scripts=@bykitsune/router@1.1.0 @bykitsune/router@1.1.0
+npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
 ```
 
 This option is specific to npm's global installation workflow. Other npm clients
-can use the standard commands above. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/INSTALLATION.md)
+can use the standard commands above. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/INSTALLATION.md)
 
 Open `http://localhost:20128/dashboard`, connect the providers you choose, and
 generate a gateway key. No ByKitsune account or hosted API purchase is required.
@@ -125,12 +125,12 @@ Database, runtime secrets, machine identity, auth keys and existing certificates
 stay together. Originals remain available for rollback; busy, damaged or
 ambiguous state fails closed. An explicit `DATA_DIR` remains authoritative.
 
-Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/MIGRATION.md)
+Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/MIGRATION.md)
 before upgrading. Do not share data directories or secret values in issues.
 
 ## Source and license
 
-- [Repository and source setup](https://github.com/ByKitsune/kitsune-router/tree/v1.1.0)
+- [Repository and source setup](https://github.com/ByKitsune/kitsune-router/tree/v1.1.1)
 - [Release notes](https://github.com/ByKitsune/kitsune-router/releases)
 - [Issues](https://github.com/ByKitsune/kitsune-router/issues)
 

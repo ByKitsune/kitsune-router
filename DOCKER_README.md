@@ -1,12 +1,12 @@
 # Kitsune Router container
 
-Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, and includes the December provider catalog and managed relay updates. [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Version 1.1.1 runs the production gateway on Bun with native SQLite. New managed relays can follow the gateway’s built-in provider endpoint catalog. [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 **Your models. Your routes.** A provider-neutral, local-first AI gateway maintained and sponsored by [ByKitsune](https://bykitsune.com).
 
 ## Run the image
 
-The image targets Linux amd64 and includes Bun. Use the versioned image for installation. Its OCI manifest provides the immutable digest. [Image access and digest inspection](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md#run-110)
+The image targets Linux amd64 and includes Bun. Use the versioned image for installation. Its OCI manifest provides the immutable digest. [Image access and digest inspection](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md#run-111)
 
 Set the initial dashboard password in the invoking environment before starting the gateway.
 
@@ -17,7 +17,7 @@ docker run -d --name kitsune-router \
   -v kitsune-router-data:/app/data \
   -e DATA_DIR=/app/data -e INITIAL_PASSWORD \
   --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.1.0
+  ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
 
 Open `http://localhost:20128/dashboard`, connect your chosen provider, create/copy a gateway API key, and use `http://localhost:20128/v1` in clients. No ByKitsune account, paid hosted service or prescribed provider order is required. Upstream account terms, costs, quotas and availability still apply.
@@ -40,6 +40,6 @@ Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/mast
 
 Use authenticated HTTPS for remote access, keep secrets out of source/logs and choose a strong initial password. Compression has no guaranteed savings; estimates are not invoices; synthetic tests do not establish entitlement or live availability.
 
-The environment reference covers runtime configuration, native SQLite and deployment settings. The publication record contains the archived digests and access checks for previous versions. [Environment reference](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/.env.example) · [Publication history](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
+The environment reference covers runtime configuration, native SQLite and deployment settings. The publication record contains the archived digests and access checks for previous versions. [Environment reference](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/.env.example) · [Publication history](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
 
 MIT licensed; upstream copyright notices remain in [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).

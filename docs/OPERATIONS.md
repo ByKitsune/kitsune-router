@@ -1,6 +1,6 @@
 # Operate Kitsune Router
 
-Version 1.1.0 runs the production gateway on Bun, uses built-in SQLite on Bun, and includes the December provider catalog and managed relay updates. [Upgrade and installation](INSTALLATION.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Version 1.1.1 runs the production gateway on Bun with native SQLite. New managed relays can follow the gateway’s built-in provider endpoint catalog. [Upgrade and installation](INSTALLATION.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored by [ByKitsune](https://bykitsune.com), not a bundled hosted inference subscription. You control accounts, routing and exposure.
 
@@ -16,7 +16,7 @@ For measured usage-admission limits, queue drain times and the workload used for
 
 ### Automatic schema updates
 
-Version 1.1.0 upgrades existing SQLite state at startup through
+Version 1.1.1 upgrades existing SQLite state at startup through
 additive synchronization to schema version 5. Existing version 4 databases gain two indexes for pending usage events and retries. Keep the same
 absolute `DATA_DIR` and installation secrets. No empty replacement database,
 manual model-name rewrite or historical usage repricing is required.
@@ -291,7 +291,7 @@ respect `Retry-After` rather than rotating identities to evade it.
 
 ## Upgrades and verification
 
-Preserve the effective data directory and installation secrets when upgrading to 1.1.0. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.0 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0)
+Preserve the effective data directory and installation secrets when upgrading to 1.1.1. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 **Historical 1.0.2 distribution readback:**
 
