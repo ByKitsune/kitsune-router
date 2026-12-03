@@ -92,7 +92,7 @@ vi.mock("@/sse/utils/logger.js", () => ({
   debug() {}, info() {}, warn() {}, error() {}, errorLine() {}, line() {}, nextTag: () => "", tagForSession: () => "", fmtThink: () => "auto", maskKey: () => "fixture",
 }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: () => { throw new Error("Unexpected network"); } }));
-vi.mock("open-sse/executors/index.js", () => ({ getExecutor: () => ({ execute: io.execute, refreshCredentials: io.refresh }), hasSpecializedExecutor: () => true }));
+vi.mock("open-sse/executors/index.js", () => ({ getExecutor: provider => ({ provider, execute: io.execute, refreshCredentials: io.refresh }), hasSpecializedExecutor: () => true }));
 vi.mock("open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
   logClientRawRequest() {}, logRawRequest() {}, logTargetRequest() {}, logProviderResponse() {}, logConvertedResponse() {}, logError() {},
 }) }));
@@ -130,6 +130,27 @@ beforeEach(() => {
 });
 
 describe("routed credential persistence fences", () => {
+  it("honors a typed Google 403 quota deadline without refreshing or replaying inference", async () => {
+    const model = "gemini-3.1-pro-preview";
+    io.credentials.mockResolvedValue({ ...credential(), provider: "gemini-cli", projectId: "test-project" });
+    io.execute.mockResolvedValueOnce({
+      response: Response.json({ error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Request unavailable", details: [
+        { "@type": "type.googleapis.com/google.rpc.RetryInfo", retry_delay: "37s" },
+      ] } }, { status: 403 }),
+      url: "https://upstream.invalid/generate", headers: {}, transformedBody: null,
+    });
+    const response = await handleChat(new Request("http://127.0.0.1:20128/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        model: `gemini-cli/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
+      }),
+    }));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("37");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).toHaveBeenCalledWith("account", 429, expect.objectContaining({ googleQuota: true }), "gemini-cli", model, expect.any(Number), null);
+  });
+
   it("merges a reactive metadata patch without losing OAuth or strict proxy fields", async () => {
     const selected = credential();
     io.credentials.mockResolvedValue(selected);

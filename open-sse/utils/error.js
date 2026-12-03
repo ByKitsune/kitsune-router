@@ -221,23 +221,29 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     const openCode = parseOpenCodeQuota(response, capture.complete && !capture.truncated ? bodyText : "");
     if (openCode) return { statusCode: response.status, message: message || DEFAULT_ERROR_MESSAGES[response.status], ...diagnostics, ...openCode };
   }
-  const structuredReset = executor?.provider === "antigravity"
-    ? parseGoogleQuotaReset(response, bodyText) : null;
+  let structuredReset = null;
+  if (GOOGLE_QUOTA_RESET_HINTS.providers.has(executor?.provider)
+      && capture.complete && !capture.truncated && capture.body === bodyText && !signal?.aborted) {
+    try { structuredReset = parseGoogleRetryDeadline(response.status, JSON.parse(bodyText)?.error); } catch { /* Non-JSON error. */ }
+  }
+  const structuredHeaderReset = structuredReset ? retryAfterDateMs(response.headers.get("retry-after")) : null;
+  const quotaEvidence = structuredReset?.googleQuota ? { type: "quota_error", googleQuota: true } : null;
 
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
   if (executor && typeof executor.parseError === "function") {
     try {
-      const parsed = executor.parseError(response, bodyText, generic);
+      const parsed = executor.parseError(response, bodyText, generic, structuredReset);
       if (parsed && typeof parsed === "object") {
         // Antigravity's legacy retry parser expands details as message text.
         // A typed reset adds no public diagnostic fields from that private map.
-        const msg = (structuredReset && message) || safeMessageDiagnostic(parsed.message) || message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+        const fallbackMessage = DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+        const msg = structuredReset ? (message || fallbackMessage) : (safeMessageDiagnostic(parsed.message) || message || fallbackMessage);
         // Executor parse wins; fill resetsAtMs from generic patterns when absent — PR #3612
-        const hint = parsed.resetsAtMs == null ? structuredReset : null;
+        const hint = parsed.resetsAtMs == null && structuredHeaderReset == null ? structuredReset : null;
         const availability = classifyAvailabilityError(response.status, msg, {
           code: parsed.code ?? diagnostics.code, type: parsed.type ?? diagnostics.type,
         });
-        const resetsAtMs = parsed.resetsAtMs ?? hint?.resetsAtMs ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
+        const resetsAtMs = parsed.resetsAtMs ?? structuredHeaderReset ?? hint?.resetsAtMs ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
         return {
           statusCode: parsed.status || response.status,
           message: withLocationGateHint(msg),
@@ -246,7 +252,8 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
           code: safeDiagnosticCode(parsed.code) ?? diagnostics.code,
           request_id: safeRequestId(response, parsed.request_id) || diagnostics.request_id,
           resetsAtMs,
-          ...(hint ? { resetsAtSource: hint.resetsAtSource } : {})
+          ...(hint ? { resetsAtSource: hint.resetsAtSource } : {}),
+          ...quotaEvidence,
         };
       }
     } catch { /* fall through to default parsing */ }
@@ -255,7 +262,10 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
 
   const messageStr = safeDiagnostic(message);
   const finalMessage = withLocationGateHint(messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`);
-  if (structuredReset) return { statusCode: response.status, message: finalMessage, ...diagnostics, ...structuredReset };
+  if (structuredReset) return {
+    statusCode: response.status, message: finalMessage, ...diagnostics,
+    ...(structuredHeaderReset == null ? structuredReset : { resetsAtMs: structuredHeaderReset }), ...quotaEvidence,
+  };
 
   // Provider-reported precise reset time (Retry-After header or "reset at/in"
   // wording). A 403/503 carrying `Retry-After: 3600` used to be discarded, so
@@ -276,48 +286,51 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   return { statusCode: response.status, message: finalMessage, ...diagnostics };
 }
 
-// M05 upstream candidate a07ed95beae8ce295907082220c386e8e7db138b.
-// Parse only authenticated transport context + canonical typed error.details,
-// never recursive quota-looking keys, human prose or parseFloat prefixes.
-// ProtoJSON RetryInfo: googleapis/googleapis at
-// ebd1d23ac613b177828dad42ad8dfb13ba498279/google/rpc/error_details.proto.
-function parseGoogleQuotaReset(response, text) {
+function parsePositiveGoogleDuration(value) {
+  if (typeof value !== "string") return 0;
+  const match = /^(0|[1-9]\d{0,11})(?:\.(\d{1,9}))?s$/.exec(value);
+  if (!match || match[0] !== value) return 0;
+  const seconds = Number(match[1]);
+  const nanos = Number((match[2] || "").padEnd(9, "0"));
+  return seconds <= 315576000000 ? seconds * 1000 + Math.ceil(nanos / 1000000) : 0;
+}
+
+// Only typed Google errors on known routes can affect the retry deadline.
+// ProtoJSON readers accept both the JSON field name and the proto field name.
+export function parseGoogleRetryDeadline(status, error, now = Date.now()) {
   const policy = GOOGLE_QUOTA_RESET_HINTS;
-  if (!policy.statuses.has(response.status)) return null;
-  let error;
-  try { error = JSON.parse(text)?.error; } catch { return null; }
   if (!error || typeof error !== "object" || Array.isArray(error) ||
-      (error.code != null && error.code !== response.status) ||
-      !["RESOURCE_EXHAUSTED", "ABORTED"].includes(error.status) || !Array.isArray(error.details)) return null;
-  const now = Date.now();
-  const timestamps = [];
-  const delays = [];
+      (error.code != null && error.code !== status) || !Array.isArray(error.details)) return null;
+  const unavailable = status === 503 && error.status === "UNAVAILABLE";
+  const quotaStatus = policy.statuses.has(status) && ["RESOURCE_EXHAUSTED", "ABORTED"].includes(error.status);
+  if (!unavailable && !quotaStatus) return null;
+  let timestamp = 0;
+  let retryDelay = 0;
+  let metadataDelay = 0;
   let quotaError = false;
   for (const detail of error.details.slice(0, policy.maxDetails)) {
     if (!detail || typeof detail !== "object" || Array.isArray(detail)) continue;
     if (detail["@type"] === policy.errorInfoType && policy.domains.has(detail.domain) && policy.reasons.has(detail.reason)) {
       quotaError = true;
       const value = parseQuotaTimestamp(detail.metadata?.quotaResetTimeStamp);
-      if (value > now) timestamps.push(value);
+      if (value > now) timestamp = Math.max(timestamp, value);
+      metadataDelay = Math.max(metadataDelay, parsePositiveGoogleDuration(detail.metadata?.quotaResetDelay), parsePositiveGoogleDuration(detail.metadata?.quota_reset_delay));
     }
-    if (detail["@type"] === policy.retryInfoType && typeof detail.retryDelay === "string") {
-      // ProtoJSON Duration has a mandatory seconds suffix and at most 9
-      // fractional digits; accept only positive canonical values.
-      const match = /^(0|[1-9]\d{0,11})(?:\.(\d{1,9}))?s$/.exec(detail.retryDelay);
-      if (!match) continue;
-      const seconds = Number(match[1]);
-      const nanos = Number((match[2] || "").padEnd(9, "0"));
-      const delay = seconds * 1000 + Math.ceil(nanos / 1000000);
-      if (seconds <= 315576000000 && delay > 0) delays.push(now + delay);
+    if (detail["@type"] === policy.retryInfoType) {
+      retryDelay = Math.max(retryDelay, parsePositiveGoogleDuration(detail.retryDelay), parsePositiveGoogleDuration(detail.retry_delay));
     }
   }
   // ABORTED is ordinarily a conflict, not quota. Require typed quota evidence.
   if (error.status === "ABORTED" && !quotaError) return null;
-  const candidates = timestamps.length ? timestamps : delays;
-  if (!candidates.length) return null;
+  const delay = Math.max(retryDelay, metadataDelay);
+  if (!timestamp && !delay) return null;
+  let resetsAtSource = "google.rpc.ErrorInfo.metadata.quotaResetDelay";
+  if (timestamp) resetsAtSource = "google.rpc.ErrorInfo.metadata.quotaResetTimeStamp";
+  else if (retryDelay >= metadataDelay) resetsAtSource = "google.rpc.RetryInfo.retryDelay";
   return {
-    resetsAtMs: Math.min(Math.max(...candidates), now + MAX_RATE_LIMIT_COOLDOWN_MS),
-    resetsAtSource: timestamps.length ? "google.rpc.ErrorInfo.metadata.quotaResetTimeStamp" : "google.rpc.RetryInfo.retryDelay",
+    resetsAtMs: Math.min(timestamp || now + delay, now + MAX_RATE_LIMIT_COOLDOWN_MS),
+    resetsAtSource,
+    ...(quotaStatus ? { googleQuota: true } : {}),
   };
 }
 

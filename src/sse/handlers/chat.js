@@ -779,10 +779,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
-    // Antigravity 409/429: refresh live quota to get exact resetAt before locking
+    // An explicit typed deadline can use the scoped model lock directly.
+    // Other Antigravity 409/429 errors still use the live quota probe.
     let quotaResetMs = null;
     let resetsAtMs = result.resetsAtMs;
-    if (provider === "antigravity" && (result.status === 409 || result.status === 429)) {
+    const hasGoogleQuotaDeadline = result.diagnostics?.googleQuota === true && resetsAtMs > Date.now();
+    if (!hasGoogleQuotaDeadline && provider === "antigravity" && (result.status === 409 || result.status === 429)) {
       quotaResetMs = await handleAntigravityQuotaError(
         credentials.connectionId, result.status, model,
         refreshedCredentials.accessToken, credentials.providerSpecificData

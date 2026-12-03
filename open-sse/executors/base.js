@@ -10,6 +10,8 @@ import { openCodeRetryAt, parseUpstreamErrorBody } from "../utils/error.js";
 import { providerNodeEndpoint } from "../utils/providerNodeUrl.js";
 import { setTimeout as delay } from "node:timers/promises";
 
+export const DEFER_RETRY_TO_ROUTER = Symbol("defer retry to router");
+
 /**
  * BaseExecutor - Base class for provider executors
  */
@@ -114,22 +116,25 @@ export class BaseExecutor {
     // Merge default retry config with provider-specific config
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
 
-    // Schedule retry via retryConfig[statusKey]. Returns true when caller should `urlIndex--; continue`
-    // response (optional) lets a subclass hook compute a dynamic delay (e.g. antigravity Retry-After).
+    // Schedule a retry or let a provider deadline return the current response
+    // to the router without a second origin on the same account.
     const tryRetry = async (urlIndex, statusKey, reason, response = null) => {
       if (transport) return false;
       signal?.throwIfAborted();
       const { attempts, delayMs } = resolveRetryEntry(retryConfig[statusKey]);
-      if (attempts <= 0 || retryAttemptsByUrl[urlIndex] >= attempts) return false;
+      if (attempts <= 0) return false;
+      const withinBudget = retryAttemptsByUrl[urlIndex] < attempts;
+      if (!withinBudget && !(response && this.computeRetryDelay && this.shouldRetry(response.status, urlIndex))) return false;
       // Let the router publish an upstream deadline instead of retrying before it.
       if (response && OPENCODE_QUOTA_PROVIDERS.has(this.provider) && openCodeRetryAt(response)) return false;
       // Hook: subclass may derive delay from the response (headers/body). null → skip retry, use fallback.
       let waitMs = delayMs;
       if (response && this.computeRetryDelay) {
-        const dynamic = await this.computeRetryDelay(response, retryAttemptsByUrl[urlIndex] + 1, delayMs);
-        if (dynamic === false) return false; // hook vetoes retry (e.g. Retry-After too long)
+        const dynamic = await this.computeRetryDelay(response, retryAttemptsByUrl[urlIndex] + 1, delayMs, { signal, withinBudget });
+        if (dynamic === false || dynamic === DEFER_RETRY_TO_ROUTER) return dynamic;
         if (dynamic != null) waitMs = dynamic;
       }
+      if (!withinBudget) return false;
       discardAccountResponse(response);
       signal?.throwIfAborted();
       retryAttemptsByUrl[urlIndex]++;
@@ -181,9 +186,10 @@ export class BaseExecutor {
         const cl = response.headers?.get?.("content-length") || "?";
         dbg("FETCH", `${this.provider.toUpperCase()} ← ${response.status} | ttft=${Date.now() - fetchT0}ms | ct=${ct} | cl=${cl}`);
 
-        if (await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) { urlIndex--; continue; }
+        const retry = await tryRetry(urlIndex, response.status, `status ${response.status}`, response);
+        if (retry === true) { urlIndex--; continue; }
 
-        if (!transport && this.shouldRetry(response.status, urlIndex)) {
+        if (!transport && retry !== DEFER_RETRY_TO_ROUTER && this.shouldRetry(response.status, urlIndex)) {
           discardAccountResponse(response);
           signal?.throwIfAborted();
           log?.debug?.("RETRY", `${response.status} on ${url}, trying fallback ${urlIndex + 1}`);

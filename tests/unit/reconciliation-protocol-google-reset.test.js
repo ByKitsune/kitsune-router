@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseUpstreamError } from "../../open-sse/utils/error.js";
+import { createErrorResult, parseUpstreamError } from "../../open-sse/utils/error.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
+import { GeminiCLIExecutor } from "../../open-sse/executors/gemini-cli.js";
 
 // Upstream candidate a07ed95beae8ce295907082220c386e8e7db138b was
 // untyped/unbounded. ProtoJSON types are pinned to googleapis/googleapis
@@ -29,6 +30,45 @@ describe("Antigravity structured reset metadata through public error parsing", (
     const parsed = await parseUpstreamError(response([retry("31.123456789s")]), executor);
     expect(parsed.resetsAtMs).toBe(now + 31124);
     expect(parsed.resetsAtSource).toBe("google.rpc.RetryInfo.retryDelay");
+  });
+
+  it.each([executor, new GeminiCLIExecutor(), new DefaultExecutor("gemini"), new DefaultExecutor("vertex")])("uses the longest positive alias for $provider", async googleExecutor => {
+    const upstream = response([retry("2s", { retry_delay: "31.123456789s" })], 429, { message: "quota will reset after 1s" });
+    expect(await parseUpstreamError(upstream, googleExecutor)).toMatchObject({
+      resetsAtMs: now + 31124, resetsAtSource: "google.rpc.RetryInfo.retryDelay",
+    });
+  });
+
+  it("uses recognized quota_reset_delay metadata and retains the longer valid relative deadline", async () => {
+    const detail = timestamp(undefined, { metadata: { quota_reset_delay: "65s" } });
+    expect(await parseUpstreamError(response([detail, retry("bad")]), executor)).toMatchObject({
+      resetsAtMs: now + 65000, resetsAtSource: "google.rpc.ErrorInfo.metadata.quotaResetDelay",
+    });
+    expect((await parseUpstreamError(response([detail, retry("12s")]), executor)).resetsAtMs).toBe(now + 65000);
+    expect((await parseUpstreamError(response([detail, retry("80s")]), executor)).resetsAtMs).toBe(now + 80000);
+    expect((await parseUpstreamError(response([{ ...detail, domain: "example.test" }]), executor)).resetsAtMs).toBeFalsy();
+  });
+
+  it("carries a 503 structured deadline without moving an existing Retry-After or interpreting unrelated HTTP statuses", async () => {
+    const delay = retry(null, { retry_delay: "37s" });
+    const unavailable = response([delay], 503, { status: "UNAVAILABLE" });
+    expect((await parseUpstreamError(unavailable, executor)).resetsAtMs).toBe(now + 37000);
+    const withHeader = response([delay], 503, { status: "UNAVAILABLE" });
+    withHeader.headers.set("Retry-After", "60");
+    expect((await parseUpstreamError(withHeader, executor)).resetsAtMs).toBe(now + 60000);
+    expect((await parseUpstreamError(response([delay], 500, { status: "UNAVAILABLE" }), executor)).resetsAtMs).toBeFalsy();
+
+    const legacyHeader = response([delay], 503, { status: "UNAVAILABLE" });
+    legacyHeader.headers.set("x-ratelimit-reset-after", "60.125");
+    expect((await parseUpstreamError(legacyHeader, executor)).resetsAtMs).toBe(now + 60125);
+  });
+
+  it("preserves typed ABORTED quota deadlines in the public error result", async () => {
+    const detail = timestamp(undefined, { metadata: { quota_reset_delay: "37s" } });
+    const parsed = await parseUpstreamError(response([detail], 409, { message: "Request unavailable" }), executor);
+    const outcome = createErrorResult(parsed.statusCode, parsed.message, parsed.resetsAtMs, parsed);
+    expect(outcome).toMatchObject({ status: 429, resetsAtMs: now + 37000 });
+    expect(outcome.response.headers.get("retry-after")).toBe("37");
   });
 
   it("prefers a valid absolute quota reset independent of detail ordering", async () => {

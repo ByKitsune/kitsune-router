@@ -645,8 +645,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     providerErrorDiagnostics = await readProviderError();
     permanentDenial ||= permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
-    if (permanentDenial || alreadyIncurred || accountingUncertain) {
-      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
+    const knownQuota = providerErrorDiagnostics.googleQuota === true;
+    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {
+      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
