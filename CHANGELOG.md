@@ -9,6 +9,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Changed
 
+- Refresh the bundled models.dev observation on December 3. Publish an
+  inventory by provider and model with independent input/output limits, cache
+  rates, native billing units and lifecycle evidence. Preserve the December 2
+  prices for historical requests. [Model inventory](docs/audit/2026-12-03-model-inventory.md)
+- Register the documented Healthcare models on OpenAI Responses, additional
+  Vertex and Claude routes, regional MiniMax M4, OpenCode routes, Jina dense
+  embeddings and additional hosted gateway models. Update published tariffs,
+  account requirements and retirements for the corresponding products.
 - Use built-in SQLite first on Bun. The CLI checks the interpreter selected for
   the server and skips SQLite dependency provisioning when Bun's built-in
   driver works. Native adapters use passive checkpoints. Node and opt-in,
@@ -73,6 +81,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Fixed
 
+- Use current exact-product metadata after a catalog refresh. Align model lists,
+  detailed embedding lookups and dashboard defaults. Publish the minimum known
+  input limit for a combo when every selectable member declares one.
+- Preserve the caller's native Claude cache lifetimes and keep numbered file
+  content intact during tool-output compression. [Upstream issue evidence](docs/audit/2026-12-03-upstream-tracker-evening.md)
 - Remove the extra 2,000 input tokens from fallback usage estimates. Responses
   still mark these counts as estimates when the provider omits usage.
 - Prevent repeated text and refusals when a Codex Responses stream sends an

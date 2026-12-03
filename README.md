@@ -27,6 +27,10 @@ November has a [complete issue triage](docs/audit/2026-11-upstream-issue-triage.
 and [per-release upstream notes](docs/audit/2026-11-upstream-release-artifacts.md).
 The [production roadmap](docs/audit/2026-12-02-production-roadmap.md) links
 274 reports to Kitsune routes and the checks needed to reconcile them.
+The [December 3 model inventory](docs/audit/2026-12-03-model-inventory.md)
+lists provider routes, context and token limits, cache pricing, billing units
+and model lifecycle information. The [latest tracker review](docs/audit/2026-12-03-upstream-tracker-evening.md)
+links the relevant 9Router and CLIProxyAPI changes to local regression tests.
 
 The source dashboard now uses locally bundled DM Sans, a responsive workspace
 layout, smoother Usage interactions and the official ByKitsune artwork. Mobile
