@@ -26,7 +26,7 @@ hot-reload does not re-open the DB (`driver.js:5-6`). `getAdapterSync()` (`drive
 |---|---|---|---|---|
 | 1 | `bun:sqlite` | `process.versions.bun` truthy, then dynamic `import("bun:sqlite")` | not Bun | `driver.js:13-24` → `adapters/bunSqliteAdapter.js` |
 | 2 | `better-sqlite3` | static `import Database from "better-sqlite3"` in the adapter module | Bun runtime (`driver.js:28`) | `driver.js:26-37` → `adapters/betterSqliteAdapter.js` |
-| 3 | `node:sqlite` | Node version gate `maj>22 || (maj==22 && min>=5)` (`driver.js:42-43`), then dynamic import | Bun, or Node < 22.5 | `driver.js:39-52` → `adapters/nodeSqliteAdapter.js` |
+| 3 | `node:sqlite` | Node version gate `maj>22 \|\| (maj==22 && min>=5)` (`driver.js:42-43`), then dynamic import | Bun, or Node < 22.5 | `driver.js:39-52` → `adapters/nodeSqliteAdapter.js` |
 | 4 | `sql.js` | dynamic `import("sql.js")` (a hard dependency, always installable) | never — always tried last | `driver.js:54-63` → `adapters/sqljsAdapter.js` |
 
 `better-sqlite3` is an **`optionalDependency`** (`package.json`), so a failed native build does not

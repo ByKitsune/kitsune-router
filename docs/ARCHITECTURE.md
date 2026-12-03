@@ -1,8 +1,8 @@
 # Kitsune Router Architecture
 
-_Historical architecture snapshot: 2026-10-19; distribution observed then: 1.0.2 container published privately, anonymous access pending, npm blocked._
+_The original architecture review is dated October 19, 2026. The later 1.0.2 distribution record documents a private container and an October 27 npm readback. [1.0.2 release evidence](CHANGELOG_v1.0.2.md)_
 
-**Kitsune Router — Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com), without a mandatory account or provider order. Current source changes and published artifacts have separate verification scopes. See the [changelog](../CHANGELOG.md) and [publication receipt](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) for release status; historical architecture checks below retain their original numeric data and scope. See also [installation](INSTALLATION.md), [migration](MIGRATION.md) and [client integration contracts](INTEGRATIONS.md).
+**Kitsune Router — Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com), without a mandatory account or provider order. The [changelog](../CHANGELOG.md) tracks release status. The [November 5 publication record](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) includes the 1.0.8 registry checks. The architecture checks below retain their original measurements and scope. See also [installation](INSTALLATION.md), [migration](MIGRATION.md) and [client integration contracts](INTEGRATIONS.md).
 
 ## Executive Summary
 

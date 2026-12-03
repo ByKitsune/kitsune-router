@@ -1,5 +1,9 @@
 # Kitsune Router — historical audit & knowledge map
 
+The December 4 reviews (WIB) cover the 1.1.0 dependency refresh and native Bun SQLite measurements under concurrent load. For the schema upgrade and rollback procedure, use the migration guide. [Dependency review](2026-12-04-dependency-refresh.md) · [Native SQLite capacity](2026-12-04-native-sqlite-capacity.md) · [Migration](../MIGRATION.md#sqlite-schema-upgrades)
+
+The December 3 records cover model registration, public discovery and pricing, provider ports, and the disposition of recent 9Router and CLIProxyAPI issues. [Model inventory and CSV](2026-12-03-model-inventory.md) · [Provider ports](2026-12-03-provider-ports.md) · [Upstream reconciliation](2026-12-03-upstream-followup.md) · [Later issue review](2026-12-03-upstream-tracker-evening.md)
+
 The [November 17 deep stability audit](2026-11-17-deep-stability-audit.md)
 records the later provider/translator, old-state database, logging and native
 Codex Images follow-up from `c787fb45`. Its issue survey and final validation

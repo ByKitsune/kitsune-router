@@ -68,26 +68,20 @@ Keep the deployed service's existing absolute `DATA_DIR` and secrets when prepar
 
 ## Local and remote access
 
-Dashboard and API share port **20128**. Do not assume a second dashboard at 3000. A typical source invocation is:
+The dashboard and API share port **20128**.
 
-First follow [source installation](INSTALLATION.md#source-checkout) to provision a private stable `JWT_SECRET` (at least 32 characters) and review the other secrets/state path. `next dev` does not run the CLI's secret generator; missing/short JWT secrets make dashboard login fail. Existing installations must keep their effective values via [migration](MIGRATION.md), not generate replacements at each restart.
+For a fresh checkout, provision a stable `JWT_SECRET` of at least 32 characters before starting the development server. The CLI generates secrets for its own launch path. Existing installations must keep their effective secrets and absolute `DATA_DIR`. [Source installation](INSTALLATION.md#source-checkout) · [Migration](MIGRATION.md)
+
+From the checkout root, start the Bun development server on loopback with the private environment file you prepared.
 
 ```bash
-node --env-file=/absolute/private/kitsune-router.source.env -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun --env-file=/absolute/private/kitsune-router.source.env run dev --hostname 127.0.0.1
 ```
 
-Keep that runtime file outside the checkout when producing standalone builds;
-the build correctly rejects copied secret/state files. Generate fresh secrets
-only for a new installation. Existing deployments preserve their effective
-secret values and absolute `DATA_DIR`; see [source installation](INSTALLATION.md#source-checkout).
-The data-only parent avoids propagating `--env-file` into Next development
-workers' `NODE_OPTIONS`; do not execute the JSON-quoted env file as shell code.
+Keep the runtime file outside the checkout when building a standalone server.
+Bun reads it as data and expands unescaped `$NAME` references. Export values
+that contain literal dollar signs before starting. The source guide also covers
+production startup and Node.js compatibility. [Source installation](INSTALLATION.md#source-checkout)
 
 Local-first describes state/control, not a firewall guarantee. The launcher can bind to all interfaces by default; use `kitsune-router --host 127.0.0.1` for local-only access and review actual listeners. For source deployments use their supported bind settings and network policy.
 

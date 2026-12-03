@@ -8,7 +8,7 @@ Release date: **2026-10-13** · Previous release: **0.9.7**.
 
 This release has two parts: the dependency-advisory remediation that made it a release
 candidate, and the Tier-1 port batch from the 9router upstream sync analysis
-([`docs/audit/07-upstream-sync-2026-10.md`](07-upstream-sync-2026-10.md)). Historical
+([`docs/audit/07-upstream-sync-2026-10.md`](audit/07-upstream-sync-2026-10.md)). Historical
 [0.9.7 documentation](CHANGELOG_v0.9.7.md) remains unchanged.
 
 ## Dependency security
