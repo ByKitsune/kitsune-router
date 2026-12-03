@@ -134,9 +134,6 @@ if (videoCommand) {
 const runtime = resolveServerInterpreter();
 try { ensureSqliteRuntime({ silent: true, runtime }); } catch {}
 
-// Self-heal tray runtime (systray for macOS/Linux only). Windows skipped.
-try { ensureTrayRuntime({ silent: true }); } catch {}
-
 // Auto-setup: generate + persist the runtime secrets (JWT_SECRET, API_KEY_SECRET,
 // MACHINE_ID_SALT) in the user data dir on first run, so `npm i -g` is usable
 // immediately with no manual .env editing. See hooks/runtimeSecrets.js for why
@@ -225,10 +222,15 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-// Auto-relaunch after update: detached process has no TTY → fallback to tray
-if (skipUpdate && !trayMode && !process.stdin.isTTY) {
-  trayMode = true;
-  process.env.TRAY_MODE = "1";
+const headless = noBrowser && !trayMode && !process.stdin.isTTY
+  && process.platform === "linux" && !process.env.DISPLAY;
+if (!headless) {
+  try { ensureTrayRuntime({ silent: true }); } catch {}
+  // A detached update relaunch can still use the tray on a desktop.
+  if (skipUpdate && !trayMode && !process.stdin.isTTY) {
+    trayMode = true;
+    process.env.TRAY_MODE = "1";
+  }
 }
 
 const RUNTIME_FLAGS = [...(runtime.bun ? ["--no-env-file"] : []), "--dns-result-order=ipv4first"];
@@ -832,6 +834,11 @@ function startServer(updatePromise) {
     });
     return trayStartup;
   };
+
+  if (headless) {
+    console.log(`Server: http://${displayHost}:${port}`);
+    return;
+  }
 
   // Tray-only mode: no TUI, just tray icon
   if (trayMode) {
