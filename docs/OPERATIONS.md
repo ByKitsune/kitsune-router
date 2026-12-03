@@ -189,17 +189,38 @@ Correct those saved values in the dashboard to resume routing. Saved compatible
 catalog checks use the configured account transport with a ten-second deadline
 and an 8 MiB response limit, and refuse redirects.
 
-New Vercel, Cloudflare and Deno relays deployed from Proxy Pools require a
-per-deployment gateway credential and an explicit list of trusted HTTPS origins.
-Include the provider's API and token-refresh origins. Relay requests refuse
-redirects and are bounded to 32 MiB of upload and a five-minute deadline. The
-authenticated pool health check confirms relay reachability without contacting
-a provider. Vercel's deployment protection stays under the operator's control.
-To upgrade an older generated relay, deploy a newly named pool, switch its
-account assignments, and retire the previous deployment in its cloud console.
-Gateway updates affect relay deployments generated after the update.
-Cloudflare uploads use one bounded management operation and save the active pool
-only after enabling its workers.dev endpoint.
+### Network workspace and managed relays
+
+Under **Dashboard → Proxy pools → Deploy relay**, select Cloudflare, Deno or
+Vercel. Enter the exact HTTPS origins needed by the account, including its
+token refresh endpoint when applicable. For example, an OpenAI API key uses
+`https://api.openai.com`, Anthropic's Messages API uses
+`https://api.anthropic.com`, Gemini's Developer API uses
+`https://generativelanguage.googleapis.com`, and OpenCode Zen and Go share
+`https://opencode.ai`. OAuth products and regional endpoints can use different
+origins from the same vendor. Each deployment gets its own gateway credential
+and accepts up to 32 origins. The generated handler refuses redirects.
+
+Use **Test proxy** to check a pool before assigning it to a provider
+connection. For managed relays, a passing check measures the authenticated
+round trip between Kitsune and the relay. Check the provider connection
+separately to verify its credentials and route. The dashboard displays the
+last completed diagnostic and its duration. Running a check preserves the
+operator's enable/disable setting. The bulk action lets the operator disable
+enabled pools with a completed, failed check.
+
+The templates stream HTTP uploads and responses, including SSE. Their upload
+ceiling is 32 MiB and the five-minute deadline includes reading the final
+response bytes. Hosting limits can be lower. Vercel Edge accepts requests up
+to 4.5 MB and requires a response to begin within 25 seconds. A provider's
+429 and `Retry-After` are available to Kitsune over the relay.
+[Platform limits and local streaming measurements](audit/2026-12-03-network-workspace.md)
+
+An update to Kitsune changes the templates used by the next deployment. To
+upgrade an existing relay, deploy under a new name, test it, move its account
+assignments, then retire the previous deployment in the cloud console. If a
+deployment times out, inspect its state in the host's dashboard before creating
+another one. Vercel deployment protection stays under the operator's control.
 
 The optional Compose Headroom host mapping is `127.0.0.1:8787:8787`; its internal
 Docker URL remains `http://headroom:8787`. Keep the unauthenticated helper on the

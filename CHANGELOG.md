@@ -9,6 +9,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Changed
 
+- Fix managed relays that returned 502 from Cloudflare for ordinary requests.
+  Stream uploads and provider responses across Cloudflare Workers, Deno Deploy
+  and Vercel Edge. Carry the request method, headers, body and cancellation
+  through the gateway. Preserve provider rate-limit responses. [Network review](docs/audit/2026-12-03-network-workspace.md)
+- Check deployment status and hostname before activating a hosted relay pool.
+  A dashboard health check records round-trip time, preserves the operator's
+  routing setting and discards cancelled or stale observations. [Operator guide](docs/OPERATIONS.md#network-workspace-and-managed-relays)
+- Configure Kitsune in OpenCode V1 and V2 with the correct gateway path and
+  register both the primary model and the explorer model. The OpenCode Free
+  executor forwards the caller's actual tool list. OpenCode throttles stop
+  retries across keys for the same request. [Client setup](docs/INTEGRATIONS.md#opencode)
+- Refresh OpenCode's published Zen and Go chat catalogs. Zen lists nine models
+  with zero text input and output rates. Go adds MiniMax M4 with a one-million-token
+  context window. Go's reference rates measure plan allowance. [Catalog observation](docs/audit/2026-12-03-model-inventory.md)
+
 - Refresh the bundled models.dev observation on December 3. Publish an
   inventory by provider and model with independent input/output limits, cache
   rates, native billing units and lifecycle evidence. Preserve the December 2

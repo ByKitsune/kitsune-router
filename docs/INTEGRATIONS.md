@@ -140,8 +140,10 @@ Kitsune route such as `provider/team/model`, its full client name is
 opencode run --model kitsunerouter/my-route "Reply with hello"
 ```
 
-The dashboard preserves custom model definitions, adapter packages, agent options
-and JSONC comments. If both `opencode.json` and `opencode.jsonc` exist, it reports
+The dashboard uses verified Kitsune route metadata for the input and output
+formats of newly added chat models. For a custom route or combo it leaves these
+fields to OpenCode. Existing model definitions, adapter packages, agent options
+and JSONC comments are preserved. If both `opencode.json` and `opencode.jsonc` exist, it reports
 the two paths so you can choose the file you want to edit.
 
 ## Remote endpoints and errors
