@@ -69,6 +69,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ### Fixed
 
+- Preserve `allowed_tools` and valid Chat controls when translating to Claude.
+  Reject tool policies and explicit output caps the destination cannot represent.
+- Reject saved-state references on the stateless Codex HTTP route and guide
+  clients to resend the complete conversation.
+- Preserve ordered Chat text, thought, and media parts on Gemini and
+  Antigravity responses, including when aggregating SSE into JSON.
+- Honor typed Google retry deadlines across both field spellings. Keep
+  Antigravity on the provider's deadline after the same-account retry budget
+  runs out, and skip credential refresh for a verified Google quota response.
+  [Provider reconciliation](docs/audit/2026-12-03-provider-ports.md)
 - Verify a complete SQLite rollback snapshot before upgrading established
   state. Include committed WAL changes and import the same staged legacy JSON
   generation that was saved for rollback.
