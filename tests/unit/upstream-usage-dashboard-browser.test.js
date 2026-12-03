@@ -471,6 +471,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     const streamTotal = 999;
     vi.doMock("@/lib/usageDb", () => ({
       statsEmitter: emitter,
+      watchCommittedUsage: async () => () => {},
       getUsageStats: async () => mockData(streamTotal),
       getActiveRequests: async () => ({ activeRequests: [], recentRequests: [], errorProvider: "" }),
     }));

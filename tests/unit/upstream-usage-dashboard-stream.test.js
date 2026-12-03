@@ -4,13 +4,15 @@ import { EventEmitter } from "node:events";
 let emitter;
 let getUsageStats;
 let getActiveRequests;
+let releaseWatch;
 
 beforeEach(() => {
   vi.resetModules();
   emitter = new EventEmitter();
   getUsageStats = vi.fn().mockResolvedValue({ totalRequests: 4, pending: {}, recentRequests: [] });
   getActiveRequests = vi.fn().mockResolvedValue({ activeRequests: [], recentRequests: [], errorProvider: "" });
-  vi.doMock("@/lib/usageDb", () => ({ statsEmitter: emitter, getUsageStats, getActiveRequests }));
+  releaseWatch = vi.fn();
+  vi.doMock("@/lib/usageDb", () => ({ statsEmitter: emitter, getUsageStats, getActiveRequests, watchCommittedUsage: async () => releaseWatch }));
 });
 
 afterEach(() => {
@@ -49,6 +51,7 @@ describe("usage dashboard stream", () => {
     expect(await stream.read()).toBeNull();
     expect(emitter.listenerCount("update")).toBe(0);
     expect(emitter.listenerCount("pending")).toBe(0);
+    expect(releaseWatch).toHaveBeenCalledOnce();
   });
 
   it("does not miss an update while the initial snapshot is still loading", async () => {
@@ -56,6 +59,7 @@ describe("usage dashboard stream", () => {
     getUsageStats.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     const stream = await openStream();
     expect(emitter.listenerCount("update")).toBe(1);
+    await vi.waitFor(() => expect(getUsageStats).toHaveBeenCalledOnce());
     emitter.emit("update");
     finish({ totalRequests: 3, pending: {}, recentRequests: [] });
 

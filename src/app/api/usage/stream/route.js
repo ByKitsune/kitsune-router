@@ -1,10 +1,10 @@
-import { getUsageStats, statsEmitter, getActiveRequests } from "@/lib/usageDb";
+import { getUsageStats, statsEmitter, getActiveRequests, watchCommittedUsage } from "@/lib/usageDb";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   const encoder = new TextEncoder();
-  const state = { closed: false, controller: null, keepalive: null, send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false };
+  const state = { closed: false, controller: null, keepalive: null, releaseWatch: null, send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false };
 
   // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.
   const cleanup = (closeStream = false) => {
@@ -13,6 +13,7 @@ export async function GET(request) {
     if (state.send) statsEmitter.off("update", state.send);
     if (state.sendPending) statsEmitter.off("pending", state.sendPending);
     if (state.keepalive) clearInterval(state.keepalive);
+    state.releaseWatch?.();
     request?.signal?.removeEventListener("abort", onAbort);
     if (closeStream && state.controller) {
       try { state.controller.close(); } catch {}
@@ -93,6 +94,15 @@ export async function GET(request) {
       // not missed. Aborts and failed reads remove these listeners immediately.
       statsEmitter.on("update", state.send);
       statsEmitter.on("pending", state.sendPending);
+      try {
+        const release = await watchCommittedUsage();
+        if (state.closed) { release(); return; }
+        state.releaseWatch = release;
+      } catch {
+        console.error("[Usage stream] Failed to watch committed usage");
+        cleanup(true);
+        return;
+      }
       await refreshSnapshot();
       if (state.closed) return;
 

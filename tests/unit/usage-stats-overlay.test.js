@@ -44,6 +44,63 @@ afterEach(async () => {
 });
 
 describe("getUsageStats overlay aggregation", () => {
+  it("uses one committed snapshot if a writer projects more usage between queries", async () => {
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const { DATA_FILE } = await import("../../src/lib/db/paths.js");
+    const { initializeUsagePersistence, enqueueRequestUsage } = await import("../../src/lib/db/repos/usageRepo.js");
+    const { projectOutboxBatch } = await import("../../src/lib/db/helpers/usageOutbox.js");
+    const db = await getAdapter();
+    const writer = db.driver === "bun:sqlite"
+      ? await (await import("../../src/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(DATA_FILE)
+      : await (await import("../../src/lib/db/adapters/nodeSqliteAdapter.js")).createNodeSqliteAdapter(DATA_FILE);
+    try {
+      for (const connection of [db, writer]) {
+        const state = initializeUsagePersistence(connection);
+        state.stopped = true;
+        clearTimeout(state.timer);
+      }
+      const entry = {
+        timestamp: new Date().toISOString(), provider: "snapshot-fixture", model: "snapshot-model",
+        tokens: { prompt_tokens: 12, completion_tokens: 3 },
+      };
+      await saveRequestUsage({ ...entry, eventId: "snapshot-first", latency: { ttft: 80 } });
+      await enqueueRequestUsage({ ...entry, eventId: "snapshot-next", latency: { ttft: 5 } });
+      const get = db.get.bind(db);
+      let projected;
+      const hook = vi.spyOn(db, "get").mockImplementation((sql, parameters) => {
+        const row = get(sql, parameters);
+        if (sql.includes("MIN(ttftMs)")) {
+          hook.mockRestore();
+          projected = projectOutboxBatch(writer, { force: true });
+        }
+        return row;
+      });
+      try {
+        const first = await getUsageStats("all");
+        expect(projected).toBe(1);
+        expect(first).toMatchObject({
+          totalRequests: 1, totalPromptTokens: 12,
+          latency: { samples: 1, ttftMinMs: 80, ttftMedianMs: 80, ttftP90Ms: 80 },
+        });
+        expect(first.recentRequests).toHaveLength(1);
+        expect(first.last10Minutes.reduce((total, bucket) => total + bucket.requests, 0)).toBe(1);
+      } finally {
+        hook.mockRestore();
+      }
+      const next = await getUsageStats("all");
+      expect(next).toMatchObject({ totalRequests: 2, totalPromptTokens: 24, latency: { samples: 2, ttftMinMs: 5 } });
+      expect(next.recentRequests).toHaveLength(2);
+    } finally {
+      await writer.close();
+    }
+  });
+
+  it("includes recorded requests with no provider in daily and rolling totals", async () => {
+    await saveRequestUsage({ eventId: "no-provider", model: "unrouted", tokens: { prompt_tokens: 0, completion_tokens: 0 } });
+    for (const period of ["all", "24h"]) {
+      expect((await getUsageStats(period)).totalRequests).toBe(1);
+    }
+  });
 
   it("calculates lastUsed correctly via SQL MAX aggregation", async () => {
     const ts1 = "2026-08-25T10:00:00.000Z";
