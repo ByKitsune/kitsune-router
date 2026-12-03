@@ -606,13 +606,17 @@ export function clampClaudeOutputTokens(body, ceiling) {
 // - Filter empty messages
 // - Preserve native signed thinking; never synthesize signatures
 // - Fix tool_use/tool_result ordering
-export function prepareClaudeRequest(body, provider = null, apiKey = null, connectionId = null, rawHeaders = null, preserveCallerCache = false) {
+export function prepareClaudeRequest(body, provider = null, apiKey = null, connectionId = null, rawHeaders = null, preserveCallerCache = false, resolvedModel = body.model) {
   if (provider === "claude") validateClaudeThinkingContinuity(body);
   const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, body.model);
-  const modelCaps = applyClaudeModelRestrictions(body, body.model, provider);
-  // quirk: MiniMax's Claude-compatible endpoint rejects Anthropic's output_config (400 invalid params)
-  if (PROVIDERS[provider]?.quirks?.dropOutputConfig) {
-    delete body.output_config;
+  const filtersOutputConfig = PROVIDERS[provider]?.quirks?.dropOutputConfig;
+  // Same-format input can still carry the client's provider-prefixed model ID.
+  const modelCaps = applyClaudeModelRestrictions(body, filtersOutputConfig ? resolvedModel : body.model, provider);
+  // MiniMax's newer models accept only the effort member on the Messages wire.
+  if (filtersOutputConfig) {
+    const effort = body.output_config?.effort;
+    if (modelCaps.thinkingEffortSupported && modelCaps.thinkingEfforts?.includes(effort)) body.output_config = { effort };
+    else delete body.output_config;
   }
 
   // Clamp max_tokens to the model's real output ceiling. Models whose caps

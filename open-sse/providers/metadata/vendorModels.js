@@ -157,7 +157,10 @@ const minimaxLegacy = {
   "MiniMax-M2": { capabilities: caps(204800, null, { reasoning: true, tools: true, thinkingCanDisable: false }) },
 };
 const minimaxM3Caps = caps(1000000, null, { vision: true, videoInput: true, reasoning: true, tools: true, thinkingCanDisable: true });
-const minimaxFlashCaps = caps(1000000, null, { vision: true, videoInput: true, reasoning: true, tools: true, thinkingCanDisable: false });
+const minimaxFlashCaps = caps(1000000, null, {
+  vision: true, videoInput: true, reasoning: true, tools: true, thinkingCanDisable: false,
+  thinkingFormat: "minimax", thinkingEffortSupported: true, thinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+});
 const minimaxNote = "The published pay-as-you-go rates apply to ordinary API keys. Subscription keys draw on plan credits. The current SDK tables list M4, M3.1 Flash and M3, each with a 1,000,000-token context window. Output includes thinking tokens. The standalone input ceiling, output ceiling and cache-write rate are unpublished.";
 const minimaxM4Billing = {
   reviewedAt: "2026-12-03", effectiveFrom: "2026-12-03T15:46:12.393Z",
@@ -165,6 +168,7 @@ const minimaxM4Billing = {
 };
 const minimaxM4Limits = (sdkPage) => ({
   scope: "public-api-specification", catalogProvider: null, catalogModelId: null, catalogAsOf: null,
+  apiDefaultReasoningEffort: "max",
   fieldSources: { contextWindow: sdkPage },
 });
 
@@ -359,7 +363,7 @@ export default {
     },
     "MiniMax-M3.1-Flash": {
       capabilities: minimaxFlashCaps, pricing: { input: 0.15, output: 0.6, cached: 0.015 },
-      limits: { catalogAsOf: asOf },
+      limits: { catalogAsOf: asOf, apiDefaultReasoningEffort: "max" },
       billing: { quoteStatus: "quote-verified", note: `${minimaxNote} M3.1 Flash does not support service_tier. No independent output limit verified (do not copy catalog524288).` },
     },
   }, {
@@ -382,7 +386,7 @@ export default {
     },
     "MiniMax-M3.1-Flash": {
       capabilities: minimaxFlashCaps,
-      limits: { catalogAsOf: asOf },
+      limits: { catalogAsOf: asOf, apiDefaultReasoningEffort: "max" },
       billing: { quoteStatus: "quote-verified", nativeQuote: { input: 1, output: 4, cached: 0.1 } },
     },
   }, {

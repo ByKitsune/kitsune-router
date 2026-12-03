@@ -169,6 +169,12 @@ function unsupportedThinking(param, message) {
   throw error;
 }
 
+function requestedThinkingBudgets(body) {
+  return [["thinking.budget_tokens", body.thinking?.budget_tokens], ["thinking_budget", body.thinking_budget], ["budget_tokens", body.budget_tokens],
+    ["thinkingConfig.thinkingBudget", body.thinkingConfig?.thinkingBudget], ["generationConfig.thinkingConfig.thinkingBudget", body.generationConfig?.thinkingConfig?.thinkingBudget],
+    ["request.generationConfig.thinkingConfig.thinkingBudget", body.request?.generationConfig?.thinkingConfig?.thinkingBudget]];
+}
+
 function disabledThinkingParam(body) {
   if (body.thinking?.type === "disabled") return "thinking.type";
   if (body.thinking === false) return "thinking";
@@ -207,14 +213,24 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     return;
   }
   const publishedOpenAIEfforts = nativeProvider === "openai" && getReviewedModelMetadata("openai", cleanModel)?.limits?.apiReasoningEfforts;
+  const miniMaxEfforts = (nativeProvider === "minimax" || nativeProvider === "minimax-cn") &&
+    getReviewedModelMetadata(nativeProvider, cleanModel)?.capabilities?.thinkingEfforts;
   const strictOpenAI = Array.isArray(publishedOpenAIEfforts);
   const strictZen = nativeProvider === "opencode-zen" && isGpt62Model(cleanModel);
-  if (nativeProvider !== "antigravity" && nativeProvider !== "codex" && !strictOpenAI && !strictZen) return;
+  if (nativeProvider !== "antigravity" && nativeProvider !== "codex" && !strictOpenAI && !strictZen && !miniMaxEfforts) return;
   const context = getThinkingContext(body);
   const requested = localModel(requestedModel || context?.requestedModel || model);
   const parsed = parseSuffix(requested);
   const providerDefault = options.providerThinkingInjected ?? context?.providerDefault ?? false;
   setThinkingContext(body, { requestedModel: requested, ...(providerDefault ? { providerDefault: true, explicitBudget: false } : {}) });
+  if (miniMaxEfforts && !providerDefault) {
+    const disabled = disabledThinkingParam(body);
+    if (disabled) unsupportedThinking(disabled, "this MiniMax model requires thinking; select a published effort or omit the control.");
+    if (body.reasoning_split === false) unsupportedThinking("reasoning_split", "this MiniMax model returns thinking in a separate field.");
+    const numericBudget = [...requestedThinkingBudgets(body), ["reasoning.max_tokens", body.reasoning?.max_tokens]]
+      .find(([, value]) => budgetIntent(value)?.mode === "budget");
+    if (numericBudget || parsed.override?.mode === "budget") unsupportedThinking(numericBudget?.[0] || "model", "this MiniMax model accepts effort levels and has no numeric thinking budget.");
+  }
   const models = nativeProvider === "antigravity" ? getProviderModels(alias) : null;
   const wireEntry = models?.find(value => value.id === parsed.cleanModel) || models?.find(value => value.id === cleanModel) || models?.find(value => {
     const wire = parseSuffix(value.upstreamModelId || value.id);
@@ -236,8 +252,8 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     unsupportedThinking("model", "the thinking suffix is not supported; use a declared effort or remove the suffix.");
   }
 
-  if (nativeProvider === "codex" || strictOpenAI || strictZen) {
-    const levels = strictOpenAI ? publishedOpenAIEfforts : getThinkingLevels(nativeProvider, cleanModel);
+  if (nativeProvider === "codex" || strictOpenAI || strictZen || miniMaxEfforts) {
+    const levels = miniMaxEfforts || (strictOpenAI ? publishedOpenAIEfforts : getThinkingLevels(nativeProvider, cleanModel));
     for (const [param, raw] of efforts) {
       const effort = typeof raw === "string" ? raw.trim().toLowerCase() : null;
       if (strictOpenAI && effort === "auto") continue;
@@ -271,9 +287,7 @@ export function validateThinkingParams(provider, model, body, targetFormat = nul
     if (selected && selected !== effort) unsupportedThinking(param, "conflicting effort controls cannot be preserved; supply one matching effort.");
     selected = effort;
   }
-  const numeric = [["thinking.budget_tokens", body.thinking?.budget_tokens], ["thinking_budget", body.thinking_budget], ["budget_tokens", body.budget_tokens],
-    ["thinkingConfig.thinkingBudget", body.thinkingConfig?.thinkingBudget], ["generationConfig.thinkingConfig.thinkingBudget", body.generationConfig?.thinkingConfig?.thinkingBudget],
-    ["request.generationConfig.thinkingConfig.thinkingBudget", body.request?.generationConfig?.thinkingConfig?.thinkingBudget]];
+  const numeric = requestedThinkingBudgets(body);
   if (parsed.override?.mode === "budget") numeric.push(["model", parsed.override.budget]);
   if (fixed && !providerDefault && context?.explicitBudget !== false) {
     for (const [param, value] of numeric) if (value != null) unsupportedThinking(param, `this route fixes thinking effort to ${fixed}; omit the numeric budget or select a route that supports it.`);
@@ -472,7 +486,7 @@ function restoreNativeClaudeThinkingExtensions(body, extensions) {
 }
 
 // Apply unified thinking config to body in the resolved provider-native format.
-function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, includeThoughts) {
+function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, includeThoughts, targetFormat) {
   const none = cfg.mode === "none";
   const canDisable = caps.thinkingCanDisable !== false;
   // Model cannot disable thinking → clamp "none" to minimal effort instead.
@@ -595,6 +609,15 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       break;
     }
     case "minimax": {
+      if ((provider === "minimax" || provider === "minimax-cn") && caps.thinkingEffortSupported) {
+        if (cfg.mode === "level" && caps.thinkingEfforts?.includes(cfg.level)) {
+          if (targetFormat === "claude") body.output_config = { effort: cfg.level };
+          else body.reasoning_effort = cfg.level;
+        } else if (cfg.mode === "auto") {
+          body.thinking = { type: "adaptive" };
+        }
+        break;
+      }
       // M3 adaptive; M2.x cannot disable (handled via canDisable clamp).
       body.thinking = { type: none && canDisable ? "disabled" : "adaptive" };
       break;
@@ -715,7 +738,7 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
     } : null;
   stripAll(body);
   if (cfg.mode) {
-    applyFormat(fmt, body, cfg, thinkingCaps, supportedLevels, display, provider, includeThoughts);
+    applyFormat(fmt, body, cfg, thinkingCaps, supportedLevels, display, provider, includeThoughts, targetFormat);
   } else {
     // Visibility alone must not select a thinking mode, budget or effort.
     if ((fmt === "gemini-budget" || fmt === "gemini-level") && includeThoughts !== undefined) {

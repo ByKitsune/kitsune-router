@@ -272,7 +272,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   if (targetFormat === FORMATS.CLAUDE) {
     ensureToolCallIds(result, { sanitizeIds: true });
     const apiKey = credentials?.apiKey || credentials?.accessToken || null;
-    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, preserveCallerCache);
+    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, preserveCallerCache, model);
     assertClaudeAllowlist(result, claudeAllowlist);
     if (Array.isArray(result?.messages)) result.messages = ensureTrailingUserTurn(result.messages, clientLastRole);
   }

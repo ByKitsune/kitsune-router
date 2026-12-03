@@ -207,3 +207,71 @@ describe("MiniMax-M3 multi-transport routing", () => {
     expect(wireRequest.body).not.toHaveProperty("stream_options");
   });
 });
+
+const effortModels = ["minimax", "minimax-cn"].flatMap(provider =>
+  ["MiniMax-M4", "MiniMax-M3.1-Flash"].map(model => [provider, model]));
+
+function sendMiniMax(provider, model, sourceFormat, controls) {
+  const responses = sourceFormat === FORMATS.OPENAI_RESPONSES;
+  const endpoint = responses ? "/v1/responses" : sourceFormat === FORMATS.CLAUDE ? "/v1/messages" : "/v1/chat/completions";
+  const content = responses ? { input: "Hello", max_output_tokens: 321 } :
+    { messages: [{ role: "user", content: "Hello" }], max_tokens: 321 };
+  const body = { model: provider + "/" + model, stream: false, ...content, ...controls };
+  return handleChatCore({
+    body, modelInfo: { provider, model }, sourceFormatOverride: sourceFormat,
+    credentials: { apiKey: "test-api-key", providerSpecificData: {} },
+    clientRawRequest: { endpoint, body, headers: { accept: "application/json" } },
+    connectionId: "test-effort", log: { debug() {}, info() {}, warn() {}, error() {} },
+  });
+}
+
+describe("MiniMax documented effort levels", () => {
+  it.each(effortModels)("preserves effort and the output limit across %s/%s transports", async (provider, model) => {
+    const cases = [
+      [FORMATS.CLAUDE, { output_config: { effort: "low", synthetic_extension: "drop" } }, "low"],
+      [FORMATS.OPENAI, { reasoning_effort: "medium" }, "medium"],
+      [FORMATS.OPENAI_RESPONSES, { reasoning: { effort: "xhigh" } }, "xhigh"],
+      [FORMATS.CLAUDE, { output_config: { effort: "max" } }, "max"],
+      [FORMATS.OPENAI, { reasoning_effort: "high" }, "high"],
+      [FORMATS.CLAUDE, {}, undefined],
+    ];
+    for (const [source, body, effort] of cases) {
+      const result = await sendMiniMax(provider, model, source, body);
+      expect(result.success).toBe(true);
+      await result.response.text();
+      const sent = fixture.requests.at(-1);
+      expect(sent.body.max_tokens).toBe(321);
+      if (source === FORMATS.OPENAI) {
+        expect(sent.url).toBe("/v1/chat/completions");
+        expect(sent.body.reasoning_effort).toBe(effort);
+        expect(sent.body).not.toHaveProperty("output_config");
+      } else {
+        expect(sent.url).toBe("/anthropic/v1/messages?beta=true");
+        expect(sent.body.output_config).toEqual(effort ? { effort } : undefined);
+        expect(sent.body).not.toHaveProperty("reasoning_effort");
+      }
+    }
+  });
+
+  it.each([
+    [FORMATS.CLAUDE, { thinking: { type: "disabled" }, output_config: { effort: "high" } }, "thinking.type"],
+    [FORMATS.OPENAI, { reasoning_effort: "none" }, "reasoning_effort"],
+    [FORMATS.OPENAI, { reasoning_split: false }, "reasoning_split"],
+    [FORMATS.CLAUDE, { output_config: { effort: "minimal" } }, "output_config.effort"],
+    [FORMATS.CLAUDE, { thinking: { type: "enabled", budget_tokens: 1024 } }, "thinking.budget_tokens"],
+    [FORMATS.CLAUDE, { output_config: { effort: "high", format: { type: "json_schema", schema: {} } } }, "output_config.format"],
+  ])("rejects unrepresentable %s controls before dispatch (%j)", async (source, controls, param) => {
+    const result = await sendMiniMax("minimax", "MiniMax-M4", source, controls);
+    expect(result.response.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { code: "unsupported_parameter", param } });
+    expect(fixture.requests).toEqual([]);
+  });
+
+  it("keeps the older M3 on the binary thinking protocol", async () => {
+    const result = await sendMiniMax("minimax-cn", "MiniMax-M3", FORMATS.CLAUDE, { thinking: { type: "adaptive" }, output_config: { effort: "high" } });
+    expect(result.success).toBe(true);
+    await result.response.text();
+    expect(fixture.requests[0].body.thinking).toEqual({ type: "adaptive" });
+    expect(fixture.requests[0].body).not.toHaveProperty("output_config");
+  });
+});
