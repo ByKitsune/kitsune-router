@@ -62,6 +62,7 @@ import { POST as chatRoute } from "@/app/api/v1/chat/completions/route.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { resetRateLimiter } from "@/lib/rateLimit/v1Limiter.js";
 import { closeUpstreamPools } from "../../open-sse/utils/proxyFetch.js";
+import { MANAGED_RELAY, withManagedRelayToken } from "../../open-sse/config/managedRelay.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { GithubExecutor } from "../../open-sse/executors/github.js";
 
@@ -80,11 +81,11 @@ function success() {
 function noAccountFaults() {
   expect(io.updateProviderConnection.mock.calls.filter(([, patch]) => Object.keys(patch).some(key => key.startsWith("modelLock_") || key === "lastError") || patch.testStatus === "unavailable")).toEqual([]);
 }
-async function terminal(response) {
+async function terminal(response, code = "routing_configuration_error") {
   expect(response.status).toBe(502);
   expect(response.headers.get("x-should-retry")).toBe("false");
   const json = await response.json();
-  expect(json.error.code).toBe("routing_configuration_error");
+  expect(json.error.code).toBe(code);
   expect(JSON.stringify(json)).not.toMatch(/ProxyFetch|routing-fixture|private-refresh|127\.0\.0\.1|openai|fixture-account/);
   noAccountFaults();
   expect(io.enqueue).not.toHaveBeenCalled();
@@ -141,6 +142,50 @@ afterEach(async () => {
 afterAll(async () => { await closeUpstreamPools({ timeoutMs: 100 }); });
 
 describe("public Chat routing failures are terminal across executor/account/combo boundaries", () => {
+  it.each([
+    [502, "delivery-unconfirmed", "upstream_delivery_unconfirmed"],
+    [504, "delivery-unconfirmed", "upstream_delivery_unconfirmed"],
+    [502, "redirect-refused", "routing_configuration_error"],
+  ])("honors the managed relay's %i %s after one account, URL and model", async (status, failure, code) => {
+    const url = "https://managed.fixture.invalid/primary-relay";
+    const token = "ab".repeat(32);
+    io.policyTarget = true;
+    io.connections[0].providerSpecificData = { vercelRelayUrl: withManagedRelayToken(url, token) };
+    vi.stubGlobal("fetch", (destination, init) => {
+      if (destination !== url) return io.unexpectedNetwork(destination, init);
+      expect(init.headers.get(MANAGED_RELAY.authHeader)).toBe(token);
+      return io.nativeFetch(`${io.origin}/primary-relay`, init);
+    });
+    respond = (_req, res) => { res.writeHead(status, { [MANAGED_RELAY.failureHeader]: failure }); res.end(); };
+    await terminal(await chatRoute(request()), code);
+    expect(wire).toHaveLength(1);
+    expect(io.calls).toHaveLength(1);
+  });
+
+  it("does not retry a relay connection that closes after reading the chat upload", async () => {
+    io.policyTarget = true;
+    io.connections[0].providerSpecificData = { vercelRelayUrl: `${io.origin}/primary-relay` };
+    respond = (req) => { req.socket.destroy(); };
+    await terminal(await chatRoute(request()));
+    expect(wire).toHaveLength(1);
+    expect(io.calls).toHaveLength(1);
+  });
+
+  it("does not replay an uploaded relay POST when the executor's header deadline expires", async () => {
+    io.policyTarget = true;
+    io.connections[0].providerSpecificData = { vercelRelayUrl: `${io.origin}/primary-relay` };
+    const config = io.executor.config;
+    io.executor.config = { ...config, timeoutMs: 150 };
+    respond = (_req, res) => {
+      if (wire.length > 1) res.end(JSON.stringify(success()));
+    };
+    try {
+      await terminal(await chatRoute(request()), "upstream_delivery_unconfirmed");
+      expect(wire).toHaveLength(1);
+      expect(io.calls).toHaveLength(1);
+    } finally { io.executor.config = config; }
+  });
+
   it("refuses a real initial redirect without dispatching another URL/account/model or penalizing health", async () => {
     respond = (_req, res) => { res.writeHead(307, { Location: `${io.origin}/trap` }); res.end(); };
     await terminal(await chatRoute(request()));

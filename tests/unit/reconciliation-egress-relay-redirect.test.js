@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
+import { MANAGED_RELAY, withManagedRelayToken } from "../../open-sse/config/managedRelay.js";
 
 const nativeFetch = globalThis.fetch;
 const target = "https://gemini-upstream.invalid/v1beta/models/fixture:generateContent";
@@ -107,6 +108,90 @@ describe.each([303, 307])("selected relay HTTP %s redirects cannot escape egress
 });
 
 describe("relay redirect refusal preserves transport behavior", () => {
+  it.each([
+    ["POST", false, "delivery-unconfirmed"],
+    ["GET", true, "delivery-unconfirmed"],
+    ["POST", true, null],
+  ])("preserves ordinary 502s (method=%s, managed=%s, marker=%s)", async (method, managed, marker) => {
+    const relay = "https://relay.fixture.invalid/";
+    globalThis.fetch = vi.fn(async (url, init) => {
+      expect(url).toBe(relay);
+      expect(init.headers.has(MANAGED_RELAY.failureHeader)).toBe(false);
+      return new Response("upstream failure", { status: 502, headers: marker ? { [MANAGED_RELAY.failureHeader]: marker } : {} });
+    });
+    const response = await proxyAwareFetch(target, { method, headers: { [MANAGED_RELAY.failureHeader]: "caller-marker" } }, {
+      vercelRelayUrl: managed ? withManagedRelayToken(relay, "ab".repeat(32)) : relay,
+    });
+    expect(response.status).toBe(502);
+    expect(await response.text()).toBe("upstream failure");
+  });
+
+  it("inherits the original Request body when RequestInit.body is null", async () => {
+    const calls = [];
+    const relay = await listen(async (request, response) => {
+      calls.push(await record(request));
+      response.end("accepted");
+    });
+    const request = new Request(target, { method: "POST", headers: { "x-goog-api-key": apiKey }, body });
+    const response = await proxyAwareFetch(request, { body: null }, { vercelRelayUrl: relay });
+    expect(await response.text()).toBe("accepted");
+    expect(calls).toEqual([{ method: "POST", key: apiKey, body, target: "https://gemini-upstream.invalid",
+      path: "/v1beta/models/fixture:generateContent" }]);
+  });
+
+  it.each([false, true])("preserves a Request upload and applies RequestInit overrides (override=%s)", async override => {
+    const calls = [];
+    const relay = await listen(async (request, response) => {
+      calls.push({ ...await record(request), host: request.headers.host, proxyAuth: request.headers["proxy-authorization"] });
+      response.end("accepted");
+    });
+    const headers = key => ({
+      "x-goog-api-key": key, "host": "other-tenant.invalid", "proxy-authorization": "Basic proxy-fixture",
+    });
+    const request = new Request(target, { method: "POST", headers: headers(apiKey), body });
+    const init = override ? { method: "PUT", headers: headers("replacement-key"), body: "replacement-body" } : {};
+    const result = await proxyAwareFetch(request, init, { vercelRelayUrl: relay, strictProxy: true });
+    expect(await result.text()).toBe("accepted");
+    expect(calls).toEqual([{
+      method: override ? "PUT" : "POST", body: override ? "replacement-body" : body,
+      key: override ? "replacement-key" : apiKey, host: new URL(relay).host, proxyAuth: undefined,
+      target: "https://gemini-upstream.invalid", path: "/v1beta/models/fixture:generateContent",
+    }]);
+  });
+
+  it("preserves a Request's cancellation through the account transport and closes its relay stream", async () => {
+    const { createAccountTransport } = await import("../../open-sse/utils/accountTransport.js");
+    let release;
+    const closed = new Promise(resolve => { release = resolve; });
+    const relay = await listen((_request, response) => {
+      response.once("close", () => release(true));
+      response.write("streaming bytes");
+    });
+    const caller = new AbortController();
+    const transport = createAccountTransport(null, {
+      signal: AbortSignal.timeout(2000), proxyOptions: { vercelRelayUrl: relay },
+    });
+    const request = new Request(target, { signal: caller.signal });
+    const response = await transport.fetch(request);
+    const reading = response.text().then(() => "ended", () => "cancelled");
+    caller.abort(new Error("cancel synthetic Request"));
+    expect(await promptly(reading)).toBe("cancelled");
+    expect(await promptly(closed)).toBe(true);
+  });
+
+  it("does not dispatch an aborted Request unless the caller supplies a replacement signal", async () => {
+    let requests = 0;
+    const relay = await listen((_request, response) => { requests++; response.end("accepted"); });
+    const reason = new Error("cancelled before relay dispatch");
+    const request = new Request(target, { signal: AbortSignal.abort(reason) });
+    const policy = { vercelRelayUrl: relay, strictProxy: true };
+    await expect(proxyAwareFetch(request, {}, policy)).rejects.toBe(reason);
+    expect(requests).toBe(0);
+    const response = await proxyAwareFetch(request, { signal: AbortSignal.timeout(2000) }, policy);
+    expect(await response.text()).toBe("accepted");
+    expect(requests).toBe(1);
+  });
+
   it("retains successful non-redirecting relay requests and native credential headers", async () => {
     const requests = [];
     const relay = await listen(async (request, response) => {

@@ -10,7 +10,7 @@ export function discardAccountResponse(response) {
 // exact identity. Share the request/response safety boundary without rebuilding
 // that policy or accidentally selecting another account during a retry.
 export function fetchWithAccountPolicy(url, init = {}, policy = null) {
-  const signal = init.signal;
+  const signal = init.signal === undefined ? url?.signal : init.signal;
   signal?.throwIfAborted();
   return proxyAwareFetch(url, { ...init, redirect: "manual" }, policy).then(response => {
     if (signal?.aborted) {
@@ -56,8 +56,9 @@ export function createAccountTransport(credentials, { signal = null, proxyOption
     signal,
     fetch(url, init = {}) {
       signal?.throwIfAborted();
-      const combined = signal && init.signal && signal !== init.signal
-        ? AbortSignal.any([signal, init.signal]) : signal || init.signal;
+      const requestSignal = init.signal === undefined ? url?.signal : init.signal;
+      const combined = signal && requestSignal && signal !== requestSignal
+        ? AbortSignal.any([signal, requestSignal]) : signal || requestSignal;
       combined?.throwIfAborted();
       return fetchWithAccountPolicy(url, { ...init, ...(combined ? { signal: combined } : {}) }, policy);
     },

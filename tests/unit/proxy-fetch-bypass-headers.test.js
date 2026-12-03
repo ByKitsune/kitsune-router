@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import https from "node:https";
 import tls from "node:tls";
+import dns from "node:dns/promises";
 import { createRequire } from "node:module";
 
 const { authority, leaf } = createRequire(import.meta.url)("../helpers/mitm-certificates.cjs");
@@ -229,9 +230,41 @@ describe("proxyFetch MITM bypass — response shape (#3514)", () => {
     const hanging = await startServer(() => {});
     try {
       await expect(__testing.createBypassRequest(new URL(`https://${HOST}:${hanging.port}/deadline`), HOST, {
-        rejectUnauthorized: false, requestTimeoutMs: 100,
+        method: "GET", rejectUnauthorized: false, requestTimeoutMs: 100,
       })).rejects.toThrow(/deadline/);
     } finally { await hanging.close(); }
+  });
+
+  it("does not replay a POST after the local TLS peer accepted its body and dropped the connection", async () => {
+    const submissions = [];
+    const peer = await startServer(async req => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      submissions.push(Buffer.concat(chunks).toString());
+      req.socket.destroy();
+    });
+    const hostname = "api2.cursor.sh";
+    const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+    const lookup = vi.spyOn(dns.Resolver.prototype, "resolve4").mockResolvedValue([HOST]);
+    const state = globalThis[Symbol.for("kitsunerouter.proxy-fetch.v1")];
+    const fallback = vi.spyOn(state, "original").mockRejectedValue(new Error("offline fallback trap"));
+    for (const key of ["ALL_PROXY", "HTTPS_PROXY", "all_proxy", "https_proxy", "DISABLE_MITM_BYPASS"]) {
+      vi.stubEnv(key, "");
+    }
+    globalThis.__mitmBypassCooldown.delete(hostname);
+    try {
+      await expect(proxyAwareFetch(`https://${hostname}:${peer.port}/offline-submit`, {
+        method: "POST", body: "fixture-job", rejectUnauthorized: false, signal: AbortSignal.timeout(2000),
+      })).rejects.toMatchObject({ code: "UPSTREAM_DELIVERY_UNCONFIRMED" });
+      expect(submissions).toEqual(["fixture-job"]);
+      expect(fallback).not.toHaveBeenCalled();
+    } finally {
+      globalThis.__mitmBypassCooldown.delete(hostname);
+      lookup.mockRestore();
+      fallback.mockRestore();
+      vi.unstubAllEnvs();
+      await peer.close();
+    }
   });
 
   it("returns a cancellable standard Response and explicitly reports bypass as unpooled", async () => {

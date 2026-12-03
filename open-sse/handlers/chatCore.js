@@ -7,6 +7,7 @@ import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens,
 import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { isPermanentAuthDenial } from "../services/accountFallback.js";
@@ -51,10 +52,18 @@ import { getThinkingContext, setThinkingContext } from "../translator/concerns/t
 import { startRequestPhase } from "../utils/requestTiming.js";
 import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES } from "../config/errorConfig.js";
 
-// A local account routing failure is an operator configuration problem. It
-// cannot be healed by replaying the request with another URL/account/model.
-export function createChatRoutingFailure() {
-  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Account routing configuration failed; contact the administrator", undefined, { code: "routing_configuration_error" });
+function routingFailureMessage(error) {
+  return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED
+    ? "The upstream may have accepted this request. Delivery could not be confirmed."
+    : "Account routing configuration failed";
+}
+
+export function createChatRoutingFailure(error) {
+  const uncertain = error?.code === UPSTREAM_DELIVERY_UNCONFIRMED;
+  const message = routingFailureMessage(error);
+  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, uncertain ? message : `${message}; contact the administrator`, undefined, {
+    code: uncertain ? "upstream_delivery_unconfirmed" : "routing_configuration_error",
+  });
   result.response.headers.set("x-should-retry", "false");
   return { ...result, localRoutingFailure: true };
 }
@@ -602,7 +611,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
-      response: { error: routingFailure ? "Account routing configuration failed" : error.message || String(error), status, thinking: null },
+      response: { error: routingFailure ? routingFailureMessage(error) : error.message || String(error), status, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
     })).catch(() => { });
@@ -613,8 +622,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     streamController.handleComplete();
     if (routingFailure) {
-      log?.warn?.("PROXY", "Account routing configuration failed");
-      return createChatRoutingFailure();
+      log?.warn?.("PROXY", routingFailureMessage(error));
+      return createChatRoutingFailure(error);
     }
     if (invalidRequest) return invalidRequest;
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
@@ -717,8 +726,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         discardAccountResponse(providerResponse);
         trackPendingRequest(model, provider, connectionId, false);
         streamController.handleComplete();
-        log?.warn?.("PROXY", "Account routing configuration failed");
-        return createChatRoutingFailure();
+        log?.warn?.("PROXY", routingFailureMessage(e));
+        return createChatRoutingFailure(e);
       }
       if (e?.code === "STALE_CONNECTION_WRITE") {
         discardAccountResponse(providerResponse);
