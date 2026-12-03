@@ -47,9 +47,9 @@ Check requests against those sources before documenting a new parameter or respo
 Run the local documentation contract suite after changes:
 
 ```bash
-npm ci
-npm --prefix tests ci
-npm test -- tests/unit/agent-skills-contract.test.js
+bun install --frozen-lockfile
+bun install --cwd=tests --frozen-lockfile
+bun run test tests/unit/agent-skills-contract.test.js
 ```
 
 These checks validate guide/catalog links, executable example syntax and selected handler contracts without making paid provider calls. They do not certify upstream compatibility.

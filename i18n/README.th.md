@@ -14,7 +14,7 @@ ByKitsune แสดงอย่างโดดเด่นในฐานะผ�
 
 ## สถานะและการติดตั้ง
 
-**Kitsune Router 1.1.0**. ก่อนติดตั้ง ให้ตรวจสอบแท็กรุ่น เวอร์ชันแพ็กเกจ npm และแท็กอิมเมจคอนเทนเนอร์ [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. ก่อนติดตั้ง ให้ตรวจสอบแท็กรุ่น เวอร์ชันแพ็กเกจ npm และแท็กอิมเมจคอนเทนเนอร์ [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
 
 ### ประวัติรุ่นเดือนพฤศจิกายน 2026
 

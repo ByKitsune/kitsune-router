@@ -14,7 +14,7 @@ ByKitsune выделен как основной официальный пров
 
 ## Статус и установка
 
-**Kitsune Router 1.1.0**. Перед установкой проверьте тег релиза, версию пакета npm и тег образа контейнера. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. Перед установкой проверьте тег релиза, версию пакета npm и тег образа контейнера. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
 
 ### История выпусков за ноябрь 2026 года
 

@@ -14,7 +14,7 @@ ByKitsune به‌عنوان ارائه‌دهندهٔ رسمی اصلی برجس
 
 ## وضعیت انتشار و نصب
 
-**Kitsune Router 1.1.0**. پیش از نصب، برچسب انتشار، نسخهٔ بستهٔ npm و برچسب تصویر کانتینر را بررسی کنید. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router)
+**Kitsune Router 1.1.0**. پیش از نصب، برچسب انتشار، نسخهٔ بستهٔ npm و برچسب تصویر کانتینر را بررسی کنید. [GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [ghcr.io/bykitsune/kitsune-router:1.1.0](../DOCKER.md#run-110)
 
 ### سابقهٔ انتشار در نوامبر ۲۰۲۶
 
