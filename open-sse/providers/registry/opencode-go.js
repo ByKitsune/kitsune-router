@@ -21,7 +21,7 @@ const provider = {
     textIcon: "OC",
     website: "https://opencode.ai/auth",
     notice: {
-      text: "OpenCode Go: $10/month; Go Plus: $40/month. Token reference rates measure plan quota, not per-request cash charges. If enabled and Console credits are available, Extra Usage can draw from the balance after plan limits are reached. https://opencode.ai/v2/docs/console/go/",
+      text: "OpenCode Go: $10/month. Go Plus: $40/month. Go Teams: $20/member/month with a two-member minimum. Token reference rates measure plan quota. Extra Usage can draw from the Console balance after plan limits are reached and is enabled by default for Teams. https://opencode.ai/v2/docs/console/go/",
       apiKeyUrl: "https://opencode.ai/auth",
     },
   },

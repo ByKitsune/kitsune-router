@@ -27,10 +27,20 @@ rows include media, subscriptions, credits, and unpublished production prices.
 The export keeps native billing details for these cases.
 
 The frozen inventory uses the quote instant `2026-12-03T15:56:06Z`. To reproduce
-the CSV from the complete source payload matching the capture manifest, run
+the CSV, use revision `888c50569071299ffba0c90a70fe2ed1c6635a2a` and the complete source payload matching the capture manifest. Run
 `bun --no-env-file scripts/export-model-inventory.mjs modelsdev.json 2026-12-03T15:56:06Z > inventory.csv`.
 For a newer capture, use its own manifest, regenerate the bundled references,
 and quote at the intended observation time.
+
+## Later OpenCode observation
+
+At 16:35 UTC on December 3 the Zen catalog still listed 81 chat models. The Go catalog listed 31 after adding `minimax-m4`. A repeat inventory export at 16:36 UTC found one additional registration, `opencode-go/minimax-m4`, bringing the runtime export to 1,685 rows. The 15:40 UTC models.dev capture has no matching Go row. [Zen catalog](https://opencode.ai/zen/v1/models) · [Go catalog](https://opencode.ai/zen/go/v1/models) · [Captured records and SHA-256 hashes](../../open-sse/providers/metadata/opencodeCatalogData.js)
+
+| OpenCode Go route | Published protocols | Context | Maximum input | Maximum output | Go allowance references per million tokens |
+| --- | --- | ---: | --- | ---: | --- |
+| `ocg/minimax-m4` | Chat Completions, Messages | 1,000,000 | Unpublished | 262,144 | USD 0.80 input, 3.10 output, 0.05 cache read |
+
+The reference rates describe Go allowance consumption. The gateway’s cash-usage ledger leaves the monetary rate unknown. The account determines actual access and any Extra Usage charges. [Go plan and pricing](https://opencode.ai/v2/docs/console/go/)
 
 ## Source and scope
 
@@ -89,7 +99,7 @@ and the limitation separately so an operator can identify the affected route.
 
 | Provider | Publisher checks and changes |
 | --- | --- |
-| OpenCode | Zen published 81 supported chat models and Go published 30. The importer now reads chat models from catalogs that also contain decision, embedding, image, video, transcription and realtime endpoints. Invalid chat records still fail the import. New Go catalog routes use the model's published inference endpoint. Earlier ID spellings and wire formats remain available for saved requests. Go reference prices measure plan allowance. Zen keeps the November and December price observations for DeepSeek V4.1 Flash, GLM-5.3, Gemini 4 Argon and Gemini 4 Carbon. [Zen catalog](https://opencode.ai/zen/v1/models) · [Go catalog](https://opencode.ai/zen/go/v1/models) · [Go endpoint guide](https://opencode.ai/v2/docs/console/go/) |
+| OpenCode | At 15:54 UTC, Zen published 81 supported chat models and Go published 30. The importer now reads chat models from catalogs that also contain decision, embedding, image, video, transcription and realtime endpoints. Invalid chat records still fail the import. New Go catalog routes use the model's published inference endpoint. Earlier ID spellings and wire formats remain available for saved requests. Go reference prices measure plan allowance. Zen keeps the November and December price observations for DeepSeek V4.1 Flash, GLM-5.3, Gemini 4 Argon and Gemini 4 Carbon. [Zen catalog](https://opencode.ai/zen/v1/models) · [Go catalog](https://opencode.ai/zen/go/v1/models) · [Go endpoint guide](https://opencode.ai/v2/docs/console/go/) |
 | Kilo and Vercel | Kilo lists eight new exact matches with models.dev, including both rolling TEE aliases and the distinct free and ordinary Flint IDs. Vercel's language catalog confirms Flint v1.1 and SubQ Savant 1.4. Both retain provider-specific prices and ceilings. [Kilo](https://api.kilo.ai/api/gateway/models) · [Vercel](https://ai-gateway.vercel.sh/v1/models) |
 | Fireworks, Chutes and Nebius | Fireworks publishes the exact Kimi K3 Spot router ID. The primary rate per million tokens is USD 1.50 input, 0.15 cached input and 7.50 output. This differs from the models.dev observation of 2.10, 0.21 and 10.50. Chutes lists Ergo TEE with 1,048,576 context and 131,072 output. Nebius lists its active GLM-5.4 flavor with text input and US availability. [Fireworks Spot tariff and model IDs](https://docs.fireworks.ai/guides/spot-serverless.md) · [Chutes catalog](https://llm.chutes.ai/v1/models) · [Nebius flavor catalog](https://tokenfactory.nebius.com/api/public/models_info) |
 | Mistral and Ark | Mistral's structured GLM-5.4 card gives 1,000,000 context tokens and 128,000 output tokens. The card's input list says text and the accompanying description says it handles images, so the router leaves vision unverified. Ark's Coding Plan table confirms 14 lowercase model IDs and marks Kimi K3 for upcoming withdrawal without a date. The registry records native modalities and retains the published K-unit literals alongside models.dev's numeric ceilings. The plan charges quota. [Mistral model card](https://docs.mistral.ai/models/zai-glm-5-4) · [Ark Coding Plan](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md) |

@@ -88,6 +88,18 @@ describe("first-party OpenCode catalogs", () => {
     expect(normalizeOpenCodeModel(raw, "zen")).toBeNull();
   });
 
+  it("registers Go MiniMax M4 on its published Chat and Messages lanes with allowance pricing", () => {
+    const model = "minimax-m4";
+    const row = getReviewedModelMetadata("ocg", model);
+    expect(row.capabilities).toMatchObject({ contextWindow: 1_000_000, maxInput: null, maxOutput: 262_144, vision: true, tools: true });
+    expect(row.billing).toMatchObject({
+      kind: "subscription-reference", invoiceVerified: false, catalogReferencePricing: { input: 0.8, output: 3.1, cached: 0.05 },
+    });
+    expect(getPricingForModel("opencode-go", model)).toMatchObject({ input: null, output: null, cached: null });
+    expect(resolveTransport("opencode-go", "openai", model).baseUrl).toBe("https://opencode.ai/inference/go/openai/v1/chat/completions");
+    expect(resolveTransport("opencode-go", "claude", model).baseUrl).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
+  });
+
   it("reports the Go session restriction as an unverified connection", async () => {
     const result = await validateOpenCodeKey("opencode-go", "fixture", async (_url, { headers }) => {
       expect(headers.Authorization).toBe("Bearer fixture");

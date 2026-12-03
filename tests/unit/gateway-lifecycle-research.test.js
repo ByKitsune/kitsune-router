@@ -12,9 +12,9 @@ describe("official gateway lifecycle and subscription notices", () => {
       expect(row).not.toHaveProperty("upstreamModelId");
     });
   }
-  it("states Go and Go Plus monthly prices, not quota-reference token tariffs", () => {
+  it("states prices for the Go, Go Plus and Go Teams plans", () => {
     expect(go.display.notice.text).toContain("Go: $10/month");
     expect(go.display.notice.text).toContain("Go Plus: $40/month");
-    expect(go.display.notice.text).not.toContain("$5/mo");
+    expect(go.display.notice.text).toContain("Go Teams: $20/member/month with a two-member minimum");
   });
 });
