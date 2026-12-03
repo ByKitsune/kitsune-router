@@ -109,8 +109,11 @@ server, and replace `my-route` with a route configured in Kitsune Router:
 This follows the official [V2 custom-provider configuration](https://opencode.ai/v2/docs/providers/#custom).
 For Responses and processing-speed variants, see the [V2 example](PROCESSING-SPEED.md#opencode-v2).
 
-The current dashboard preset still writes the legacy V1 `provider.kitsunerouter`
-schema. For an installation deliberately using V1, the equivalent manual form is:
+In the dashboard, open **CLI Tools → OpenCode**, select the gateway endpoint and key,
+and choose the models. The preset registers the primary model and the explorer's
+model under the same provider. Existing V2 provider configurations use
+`providers.kitsunerouter.settings`. For a new file the dashboard writes the
+following V1-compatible form, which the V2 loader also accepts.
 
 ```json
 {
@@ -129,9 +132,17 @@ schema. For an installation deliberately using V1, the equivalent manual form is
 }
 ```
 
-In either schema the provider key is `kitsunerouter`. The dashboard preset is
-not a V2 configuration generator. Malformed/unreadable or coexisting `.json`/
-`.jsonc` files require operator resolution, not an empty replacement.
+Run `opencode models` to check the registered names. If `/v1/models` lists a
+Kitsune route such as `provider/team/model`, its full client name is
+`kitsunerouter/provider/team/model`. To send a request with the example combo:
+
+```bash
+opencode run --model kitsunerouter/my-route "Reply with hello"
+```
+
+The dashboard preserves custom model definitions, adapter packages, agent options
+and JSONC comments. If both `opencode.json` and `opencode.jsonc` exist, it reports
+the two paths so you can choose the file you want to edit.
 
 ## Remote endpoints and errors
 

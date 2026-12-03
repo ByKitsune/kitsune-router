@@ -102,11 +102,13 @@ beforeEach(async () => {
   await fs.mkdir(home);
   vi.stubEnv("HOME", home);
   vi.stubEnv("USERPROFILE", home);
+  // Bun caches the OS home independently of process.env changes in a running process.
+  vi.spyOn(os, "homedir").mockReturnValue(home);
   vi.stubEnv("DATA_DIR", path.join(dir, "data"));
   vi.stubEnv("XDG_CONFIG_HOME", "");
   // Exercise config-based installation detection, without invoking an installed CLI.
   vi.stubEnv("PATH", "");
-  configDir = path.join(os.homedir(), ".config", "opencode");
+  configDir = path.join(home, ".config", "opencode");
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
@@ -168,7 +170,7 @@ describe("OpenCode settings preserve existing JSONC", () => {
     const file = await seed(source, name);
     const response = await operations.PATCH();
     expect(response.status).toBe(200);
-    expect(await fs.readFile(file, "utf8")).toBe(source.replace('"model": "kitsunerouter/update",\n', '"model": "",\n'));
+    expect(await fs.readFile(file, "utf8")).toBe(source.replace('"model": "kitsunerouter/update",\n', '\n'));
     expectUnrelated(await readConfig(file));
     expect(await fs.readdir(configDir)).toEqual([name]);
   });
@@ -213,6 +215,88 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect(await fs.readdir(configDir)).toEqual(["opencode.json"]);
     expect((await operations.DELETE()).status).toBe(200);
     expect((await readConfig(file)).agent).toBeUndefined();
+  });
+
+  it("creates a native V2 provider alongside existing providers and resolves every model reference", async () => {
+    const file = await seed('{"providers":{"other":{"env":["OTHER_KEY"]}}}', "opencode.jsonc");
+    const response = await POST(request("POST", { ...applyBody, subagentModel: "oc/team/explorer" }));
+    expect(response.status).toBe(200);
+    const config = await readConfig(file);
+    expect(config.provider).toBeUndefined();
+    expect(config.agent).toBeUndefined();
+    expect(config.providers.other).toEqual({ env: ["OTHER_KEY"] });
+    expect(config.providers.kitsunerouter).toMatchObject({
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: "http://localhost:20128/v1", apiKey: "fixture-key" },
+      models: { "oc/team/explorer": { capabilities: { input: ["text", "image"], output: ["text"] } } },
+    });
+    expect(config.agents.explorer.model).toBe("kitsunerouter/oc/team/explorer");
+    const status = await (await GET()).json();
+    expect(status).toMatchObject({ hasKitsuneRouter: true, opencode: { activeModel: "added", subagentModel: "oc/team/explorer" } });
+  });
+
+  it("reads and clears explicit V2 model selections while preserving user metadata and agent instructions", async () => {
+    const file = await seed(JSON.stringify({
+      providers: { kitsunerouter: {
+        package: "@opencode/ai/providers/openai-compatible/responses",
+        settings: { baseURL: "https://old.example/v1", timeout: 10000 },
+        models: { added: { name: "My alias", modelID: "oc/team/main" } },
+      } },
+      agents: { explorer: { system: "Keep this prompt", model: { providerID: "kitsunerouter", model: "added" } } },
+      model: { providerID: "kitsunerouter", model: "added", variant: "high" },
+    }));
+    expect((await (await GET()).json()).opencode).toMatchObject({ activeModel: "added", subagentModel: "added" });
+    expect((await operations.PATCH()).status).toBe(200);
+    expect((await readConfig(file)).model).toBeUndefined();
+    expect((await operations.POST()).status).toBe(200);
+    expect((await readConfig(file)).providers.kitsunerouter).toMatchObject({
+      package: "@opencode/ai/providers/openai-compatible/responses",
+      settings: { timeout: 10000 },
+      models: { added: { name: "My alias", modelID: "oc/team/main" } },
+    });
+    expect((await DELETE(request("DELETE", undefined, "?model=added"))).status).toBe(200);
+    expect((await readConfig(file)).model).toBe("kitsunerouter/update");
+    expect((await operations.DELETE()).status).toBe(200);
+    const config = await readConfig(file);
+    expect(config.providers).toEqual({});
+    expect(config.agents.explorer.system).toBe("Keep this prompt");
+    expect(config.agents.explorer.model).toBeUndefined();
+    expect(config.model).toBeUndefined();
+  });
+
+  it.each(["/gateway/", "/gateway/v1", "/gateway/v1///"])("POST keeps the gateway prefix and only one version suffix for %s", async (suffix) => {
+    const response = await POST(request("POST", {
+      ...applyBody,
+      baseUrl: `https://router.example.test${suffix}`,
+      models: ["oc/team/main"],
+      activeModel: "oc/team/main",
+      subagentModel: "oc/team/explorer",
+    }));
+    expect(response.status).toBe(200);
+    const { config, opencode } = await (await GET()).json();
+    expect(opencode.baseURL).toBe("https://router.example.test/gateway/v1");
+    expect(config.model).toBe("kitsunerouter/oc/team/main");
+    expect(config.agent.explorer.model).toBe("kitsunerouter/oc/team/explorer");
+    expect(opencode.models).toEqual(["oc/team/main", "oc/team/explorer"]);
+  });
+
+  it("registers an explicit active model and uses it for the explorer by default", async () => {
+    const response = await POST(request("POST", {
+      ...applyBody, models: ["oc/first"], activeModel: "oc/selected", subagentModel: "",
+    }));
+    expect(response.status).toBe(200);
+    const { config, opencode } = await (await GET()).json();
+    expect(config.agent.explorer.model).toBe(config.model);
+    expect(opencode.models).toEqual(["oc/first", "oc/selected"]);
+  });
+
+  it.each([
+    { baseUrl: "https://router.example.test/v1?query=1" },
+    { baseUrl: "file:///etc/" },
+    { models: [null, "  "] },
+  ])("rejects invalid endpoint or model selections before creating a config", async (input) => {
+    expect((await POST(request("POST", { ...applyBody, ...input }))).status).toBe(400);
+    await expect(fs.stat(configDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it.each(["PATCH", "DELETE"])("%s does not create an absent config", async (method) => {

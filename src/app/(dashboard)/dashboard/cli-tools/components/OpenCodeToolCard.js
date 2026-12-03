@@ -6,6 +6,7 @@ import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
 import { rememberEndpoint } from "./cliEndpointPresets";
 import ApiKeySelect from "./ApiKeySelect";
+import { applyOpenCodeSelection, openCodeBaseUrl, openCodeFields, openCodeModelSelection } from "@/shared/utils/opencodeProvider";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
 
 export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, apiKeys, activeProviders, cloudEnabled, initialStatus, tunnelEnabled, tunnelPublicUrl, tailscaleEnabled, tailscaleUrl }) {
@@ -79,7 +80,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
   useEffect(() => {
     if (!isExpanded) return;
     let cancelled = false;
-    if (!status) {
+    if (!status || (status.installed && !status.opencode)) {
       (async () => {
         setChecking(true);
         try {
@@ -114,18 +115,14 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
         if (!cancelled) setSelectedModels(nextModels);
       })();
     }
-    if (status?.opencode?.activeModel) {
-      const nextActiveModel = status.opencode.activeModel;
+    if (status?.opencode) {
+      const nextActiveModel = status.opencode.activeModel || "";
+      const nextSubagentModel = status.opencode.subagentModel || "";
       (async () => {
-        if (!cancelled) setActiveModel(nextActiveModel);
-      })();
-    }
-
-    // Parse subagent settings from agent.explorer if exists
-    if (status?.config?.agent?.explorer?.model?.startsWith("kitsunerouter/")) {
-      const nextSubagentModel = status.config.agent.explorer.model.replace("kitsunerouter/", "");
-      (async () => {
-        if (!cancelled) setSubagentModel(nextSubagentModel);
+        if (!cancelled) {
+          setActiveModel(nextActiveModel);
+          setSubagentModel(nextSubagentModel);
+        }
       })();
     }
     return () => { cancelled = true; };
@@ -153,24 +150,19 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
     }
   };
 
-  const currentBaseUrl = status?.config?.provider?.["kitsunerouter"]?.options?.baseURL || status?.config?.provider?.["9router"]?.options?.baseURL || "";
+  const currentBaseUrl = status?.opencode?.baseURL || status?.config?.provider?.["9router"]?.options?.baseURL || "";
 
   const getConfigStatus = () => {
     if (!status?.installed) return null;
     if (!status.config) return "not_configured";
     if (!status.hasKitsuneRouter) return "not_configured";
-    const url = status.config?.provider?.["kitsunerouter"]?.options?.baseURL || "";
+    const url = status.opencode?.baseURL || "";
     return matchKnownEndpoint(url, { tunnelPublicUrl, tailscaleUrl }) ? "configured" : "other";
   };
 
   const configStatus = getConfigStatus();
 
-  const getEffectiveBaseUrl = () => {
-    const url = customBaseUrl || baseUrl;
-    return url.endsWith("/v1") ? url : `${url}/v1`;
-  };
-
-  const getDisplayUrl = () => customBaseUrl || `${baseUrl}/v1`;
+  const getEffectiveBaseUrl = () => openCodeBaseUrl(customBaseUrl || baseUrl);
 
   const handleApply = async () => {
     setApplying(true);
@@ -236,33 +228,14 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
       : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>"));
 
     const modelsToShow = selectedModels.length > 0 ? selectedModels : ["provider/model-id"];
-    const activeModelToShow = activeModel || selectedModels[0] || modelsToShow[0];
-    const effectiveSubagentModel = subagentModel || activeModelToShow;
+    const selection = openCodeModelSelection(modelsToShow, activeModel || modelsToShow[0], subagentModel);
 
-    const modelsObj = {};
-    modelsToShow.forEach(m => {
-      modelsObj[m] = { name: m, modalities: { input: ["text", "image"], output: ["text"] } };
-    });
-
+    const { providers } = openCodeFields(status?.config);
+    const config = { [providers]: {} };
+    applyOpenCodeSelection(config, selection, getEffectiveBaseUrl() || "<KITSUNE_BASE_URL>/v1", keyToUse);
     return [{
-      filename: "~/.config/opencode/opencode.json",
-      content: JSON.stringify({
-        provider: {
-          "kitsunerouter": {
-            npm: "@ai-sdk/openai-compatible",
-            options: { baseURL: getEffectiveBaseUrl(), apiKey: keyToUse },
-            models: modelsObj,
-          },
-        },
-        model: `kitsunerouter/${activeModelToShow}`,
-        agent: {
-          explorer: {
-            description: "Fast explorer subagent for codebase exploration",
-            mode: "subagent",
-            model: `kitsunerouter/${effectiveSubagentModel}`
-          }
-        }
-      }, null, 2),
+      filename: status?.configPath || "~/.config/opencode/opencode.json",
+      content: JSON.stringify(config, null, 2),
     }];
   };
 
@@ -322,7 +295,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
                   <div className="space-y-3 text-sm">
                     <div>
                       <p className="text-text-muted mb-1">macOS / Linux:</p>
-                      <code className="block px-3 py-2 bg-black/5 dark:bg-white/5 rounded font-mono text-xs">npm install -g opencode-ai</code>
+                      <code className="block px-3 py-2 bg-black/5 dark:bg-white/5 rounded font-mono text-xs">npm install -g @opencode/cli</code>
                     </div>
                     <p className="text-text-muted">After installation, run <code className="px-1 bg-black/5 dark:bg-white/5 rounded">opencode</code> to verify.</p>
                   </div>
@@ -340,7 +313,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
-                    value={customBaseUrl || getDisplayUrl()}
+                    value={customBaseUrl || getEffectiveBaseUrl() || ""}
                     onChange={setCustomBaseUrl}
                     requiresExternalUrl={tool.requiresExternalUrl}
                     tunnelEnabled={tunnelEnabled}
@@ -352,12 +325,12 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
                 </div>
 
                 {/* Current configured */}
-                {status?.config?.provider?.["kitsunerouter"]?.options?.baseURL && (
+                {status?.opencode?.baseURL && (
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                     <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Current</span>
                     <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                     <span className="min-w-0 truncate rounded bg-surface/40 px-2 py-2 text-xs text-text-muted sm:py-1.5">
-                      {status.config.provider["kitsunerouter"].options.baseURL}
+                      {status.opencode.baseURL}
                     </span>
                   </div>
                 )}
