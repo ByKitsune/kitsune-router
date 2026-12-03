@@ -44,26 +44,28 @@ histories; it does not require loading complete request payloads.
 
 ## Source repository and upstream updates
 
-The primary repository is [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router); its default branch is `master`. Use it as `origin` and track `origin/master` for Kitsune changes. The separate `upstream` remote is [decolua/9router](https://github.com/decolua/9router), whose default branch is also `master`. The two histories have diverged; the older `origin/main` branch is not the current Kitsune release branch.
-
-To inspect upstream changes without modifying the checkout or fetching upstream tags:
+Kitsune tracks `origin/master`. Configure the two comparison remotes once in a fresh clone. Remote names are local Git configuration. [Kitsune](https://github.com/ByKitsune/kitsune-router) · [9Router](https://github.com/decolua/9router) · [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
 
 ```bash
-git remote -v
-git fetch origin
-git fetch upstream --no-tags
-git log --oneline origin/master..upstream/master
-git diff --stat origin/master...upstream/master
+git remote add --no-tags 9router https://github.com/decolua/9router.git
+git remote add --no-tags cliproxyapi https://github.com/router-for-me/CLIProxyAPI.git
 ```
 
-Review and test selected changes on a separate branch or worktree before integrating them into Kitsune. Do not automatically merge all of `upstream/master` into the active checkout: provider behavior, branding, settings, and security or migration safeguards can differ. Updating a source checkout does not itself update a separately deployed service.
+Refresh upstream branch references and inspect recent changes with:
 
-The [November 17 reconciliation](audit/2026-11-17-upstream-reconciliation.md)
-records the fetched upstream tip and selective commit/actual-issue review. The
-local branch named `upstream` tracks `upstream/master`; use the explicit
-`refs/heads/upstream` or `refs/remotes/upstream/master` when a command's ref lookup
-would be ambiguous. An ancestry difference is not proof that a semantic fix is
-missing locally, and this workflow does not require a blanket pull or PR merge.
+```bash
+git fetch --multiple --jobs=2 9router cliproxyapi
+git log -20 --oneline 9router/master
+git log -20 --oneline cliproxyapi/main
+git log --oneline cliproxyapi/main..cliproxyapi/dev
+```
+
+Inspect an individual change with `git show <commit>`. For compatible changes,
+run `git cherry-pick -x <commit>` on a working branch to preserve the source SHA.
+CLIProxyAPI implements its gateway in Go. For protocol fixes, port the behavior
+to the corresponding Kitsune handler, exercise the relevant public route and
+cite the source SHA in the commit or audit. The December audit includes examples
+of both released changes and open PRs. [Upstream audit](audit/2026-12-03-upstream-followup.md)
 
 Keep the deployed service's existing absolute `DATA_DIR` and secrets when preparing an upgrade. Never replace or merge an existing active database with a legacy directory just to align names. Back up and verify all state during a planned maintenance window before changing the deployment or moving data; see [MIGRATION.md](MIGRATION.md).
 
