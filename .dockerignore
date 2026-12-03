@@ -31,6 +31,8 @@ verification
 **/.zenrouter
 **/.9router
 **/.sqljs-owner
+**/data.sqlite.sqljs-owner
+**/data.sqlite.native-owners
 **/db.json
 **/*.sqlite
 **/*.sqlite-wal

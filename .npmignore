@@ -16,6 +16,8 @@ data/
 **/.zenrouter/
 **/.9router/
 **/.sqljs-owner/
+**/data.sqlite.sqljs-owner
+**/data.sqlite.native-owners
 **/*.key
 **/*.pem
 **/*.p12

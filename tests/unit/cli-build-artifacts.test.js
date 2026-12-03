@@ -102,7 +102,7 @@ describe("CLI build server artifacts", () => {
     assert.throws(() => ensureSqlJsWasm(appDir, root, cliAppDir), /sql\.js.*mismatch/i);
   });
 
-  it("excludes traced build HOME state while retaining executable server artifacts", () => {
+  it("excludes traced build HOME and SQLite ownership state while retaining executable server artifacts", () => {
     const root = createTempDir();
     const appDir = path.join(root, "kitsunerouter");
     const buildDistDir = path.join(appDir, ".next-cli-build");
@@ -113,10 +113,14 @@ describe("CLI build server artifacts", () => {
     writeFixture(standaloneDir, "cli/.build-home/.kitsune-router/machine-id", "build identity");
     writeFixture(standaloneDir, "cli/.build-home/.kitsune-router/db/data.sqlite", "build database");
     writeFixture(standaloneDir, "cli/.build-home/.config/nextjs-nodejs/config.json", "build settings");
+    writeFixture(standaloneDir, "state/db/data.sqlite.sqljs-owner/traced.json", "sql.js ownership fixture");
+    writeFixture(standaloneDir, "state/db/data.sqlite.native-owners/handle-fixture/traced.json", "native ownership fixture");
 
     copyStandaloneBuild(appDir, buildDistDir, cliAppDir);
 
     assert.equal(fs.existsSync(path.join(cliAppDir, "cli/.build-home")), false);
+    assert.equal(fs.existsSync(path.join(cliAppDir, "state/db/data.sqlite.sqljs-owner")), false);
+    assert.equal(fs.existsSync(path.join(cliAppDir, "state/db/data.sqlite.native-owners")), false);
     assert.equal(fs.readFileSync(path.join(cliAppDir, "server.js"), "utf8"), "standalone server");
     assert.equal(fs.readFileSync(path.join(cliAppDir, ".next-cli-build/server/app/api/v1/messages/route.js"), "utf8"), "messages runtime");
   });

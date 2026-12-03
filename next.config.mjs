@@ -44,6 +44,9 @@ const nextConfig = {
       "./cli/.build-home/**/*", "./cli/app/**/*", "./data/**/*", "./.data/**/*",
       "./.kitsune-router/**/*", "./.zenrouter/**/*", "./.9router/**/*", // Never trace legacy private state.
       "./.env", "./.env.*", "./**/*.sqlite", "./**/*.sqlite-wal", "./**/*.sqlite-shm",
+      "./**/.sqljs-owner", "./**/.sqljs-owner/**/*",
+      "./**/data.sqlite.sqljs-owner", "./**/data.sqlite.sqljs-owner/**/*",
+      "./**/data.sqlite.native-owners", "./**/data.sqlite.native-owners/**/*",
       "./**/secrets.json", "./**/secrets.env", "./**/machine-id", "./**/.npmrc",
     ]
   },

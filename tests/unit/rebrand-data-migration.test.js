@@ -427,6 +427,29 @@ describe("Kitsune Router state migration", () => {
     expect(fs.existsSync(f.target)).toBe(false);
   });
 
+  it("refuses a native ownership reservation even before the database file is opened", () => {
+    const f = fixture();
+    fs.unlinkSync(path.join(f.source, "db", "data.sqlite"));
+    fs.writeFileSync(path.join(f.source, "db.json"), '{"settings":{"theme":"dark"}}');
+    const handle = path.join(f.source, "db", "data.sqlite.native-owners", "handle-abandoned");
+    fs.mkdirSync(handle, { recursive: true, mode: 0o700 });
+
+    expect(() => f.resolve()).toThrow(/native SQLite ownership marker/);
+    expect(fs.existsSync(f.target)).toBe(false);
+    expect(fs.statSync(handle).isDirectory()).toBe(true);
+  });
+
+  it("migrates with an empty native ownership directory and leaves the marker directory at the source", () => {
+    const f = fixture();
+    const marker = path.join("db", "data.sqlite.native-owners");
+    fs.mkdirSync(path.join(f.source, marker), { mode: 0o700 });
+
+    expect(f.resolve()).toBe(f.target);
+    expect(fs.existsSync(path.join(f.target, "db", "data.sqlite"))).toBe(true);
+    expect(fs.existsSync(path.join(f.target, marker))).toBe(false);
+    expect(fs.readdirSync(path.join(f.source, marker))).toEqual([]);
+  });
+
   it.each(["", "not SQLite"])("refuses a missing SQLite header (%s) without generating keys", (content) => {
     const f = fixture();
     fs.writeFileSync(path.join(f.source, "db", "data.sqlite"), content);

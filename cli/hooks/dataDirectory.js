@@ -13,6 +13,7 @@ const STATE_FILES = ["db", "db.json", "usage.json", "disabledModels.json", "requ
 const TRANSIENT_DIRECTORIES = new Set(["runtime", "node", "app", "node_modules", "update"]);
 const SOURCE_LOCK = ".kitsune-router-migration.lock";
 const INCOMPLETE = ".kitsune-router-migration-incomplete";
+const NATIVE_DATABASE_OWNERS = path.join("db", "data.sqlite.native-owners");
 // These are live process proofs/ownership markers, never configuration. In
 // particular only custom-server.js may mint the peer token used by its verifier.
 const PROCESS_ONLY_ENV = new Set(["PEER_TOKEN", "MANAGED_SHUTDOWN", "PROXY_MANAGED"]);
@@ -156,6 +157,7 @@ function retained(relative) {
     && !parts.some((part) => part.endsWith(".sqljs-owner") || part === SOURCE_LOCK || part === INCOMPLETE)
     && !/(?:\.pid|\.sock|\.tmp)$/.test(relative)
     && ![`${database}-wal`, `${database}-shm`, `${database}-journal`].includes(relative)
+    && relative !== NATIVE_DATABASE_OWNERS
     && relative !== path.join("mitm", ".mitm.lock");
 }
 
@@ -230,6 +232,18 @@ function assertStopped(source) {
   }
   if (exists(path.join(source, "db", ".sqljs-owner")) || exists(path.join(source, "db", "data.sqlite.sqljs-owner"))) {
     throw new Error("Legacy sql.js ownership marker needs operator review before migration");
+  }
+  const nativeOwners = path.join(source, NATIVE_DATABASE_OWNERS);
+  const nativeMarker = fs.lstatSync(nativeOwners, { throwIfNoEntry: false });
+  if (nativeMarker) {
+    const message = "Legacy native SQLite ownership marker needs operator review before migration";
+    if (!nativeMarker.isDirectory()) throw new Error(message);
+    const owners = fs.opendirSync(nativeOwners);
+    try {
+      // Reservations are empty directories and can precede the first SQLite
+      // file open. The source inventory and process listing cannot see them.
+      if (owners.readSync() !== null) throw new Error(message);
+    } finally { owners.closeSync(); }
   }
   const database = path.join(source, "db", "data.sqlite");
   const files = [database, `${database}-wal`, `${database}-shm`, `${database}-journal`].filter(exists);

@@ -9,6 +9,9 @@ describe("rebrand packaging does not trace installation state", () => {
       "./.verification/**/*", "./verification/**/*", "./cli/.build-home/**/*",
       "./data/**/*", "./.data/**/*", "./**/secrets.json", "./**/secrets.env",
       "./**/machine-id", "./.env", "./.env.*",
+      "./**/.sqljs-owner", "./**/.sqljs-owner/**/*",
+      "./**/data.sqlite.sqljs-owner", "./**/data.sqlite.sqljs-owner/**/*",
+      "./**/data.sqlite.native-owners", "./**/data.sqlite.native-owners/**/*",
     ]));
   });
 

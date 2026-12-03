@@ -26,6 +26,8 @@ const EXCLUDE_PATTERNS = [
   ".zenrouter",     // Legacy state must never be published
   ".9router",
   ".sqljs-owner",
+  "data.sqlite.sqljs-owner",
+  "data.sqlite.native-owners",
   ".runtime-secrets.lock",
   ".kitsune-router-migration.lock",
   ".kitsune-router-migration-incomplete",

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { copyStandaloneAssets } from "../../scripts/copy-standalone-assets.mjs";
@@ -116,10 +116,16 @@ describe("standalone build assets", () => {
     expect(existsSync(join(standaloneRoot, "custom-server.js"))).toBe(false);
   });
 
-  it("rejects private state already traced beside a nested workspace build", () => {
+  it.each([
+    ".env.local",
+    "state/db/data.sqlite.sqljs-owner/traced.json",
+    "state/db/data.sqlite.native-owners/handle-fixture/traced.json",
+  ])("rejects private state %s already traced beside a nested workspace build", name => {
     const projectRoot = createBuildFixture(".next-cli-build", true);
     const output = join(projectRoot, ".next-cli-build", "standalone", basename(projectRoot));
-    writeFileSync(join(output, ".env.local"), "SYNTHETIC=fixture-only");
+    const traced = join(output, name);
+    mkdirSync(dirname(traced), { recursive: true });
+    writeFileSync(traced, "synthetic fixture");
     expect(() => copyStandaloneAssets({ projectRoot, distDir: ".next-cli-build" })).toThrow("Refusing runtime state");
     expect(() => resolveUiTestServer(projectRoot, ".next-cli-build")).toThrow();
   });
