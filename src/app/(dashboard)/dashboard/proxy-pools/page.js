@@ -6,7 +6,7 @@ import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 import "../profile/operations.css";
 
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { Badge, Button, Card, CardSkeleton, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
+import { Badge, Button, Card, CardSkeleton, Input, Modal, Select, Toggle, ConfirmModal } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
 
 function getStatusVariant(status) {
@@ -32,6 +32,47 @@ function normalizeFormData(data = {}) {
   };
 }
 
+const relayDefaults = {
+  vercel: { vercelToken: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+  cloudflare: { accountId: "", apiToken: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+  deno: { denoToken: "", orgDomain: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+};
+
+const relayOriginModes = [
+  { value: "providers", label: "Provider catalog (automatic)" },
+  { value: "manual", label: "Custom origins only" },
+];
+
+function hasRelayDestinations(form) {
+  return form.originMode === "providers" || Boolean(form.allowedOrigins.trim());
+}
+
+function RelayDestinations({ form, setForm, disabled }) {
+  const automatic = form.originMode === "providers";
+  return (
+    <>
+      <Select
+        label="Relay destinations"
+        options={relayOriginModes}
+        value={form.originMode}
+        onChange={(event) => setForm((previous) => ({ ...previous, originMode: event.target.value }))}
+        disabled={disabled}
+      />
+      <Input
+        label={automatic ? "Additional HTTPS origins (optional)" : "Allowed HTTPS Origins"}
+        value={form.allowedOrigins}
+        onChange={(event) => setForm((previous) => ({ ...previous, allowedOrigins: event.target.value }))}
+        required={!automatic}
+        disabled={disabled}
+        placeholder={automatic ? "https://api.example.com" : "https://api.openai.com, https://api.anthropic.com"}
+        hint={automatic
+          ? "Kitsune includes known provider API and token refresh hosts. Add up to 32 extra HTTPS origins, separated by commas."
+          : "Enter up to 32 HTTPS origins separated by commas, including token refresh hosts. Omit paths."}
+      />
+    </>
+  );
+}
+
 function ProxyPoolsPage() {
   const [proxyPools, setProxyPools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -44,9 +85,9 @@ function ProxyPoolsPage() {
   const [editingProxyPool, setEditingProxyPool] = useState(null);
   const [formData, setFormData] = useState(normalizeFormData());
   const [batchImportText, setBatchImportText] = useState("");
-  const [vercelForm, setVercelForm] = useState({ vercelToken: "", projectName: "", allowedOrigins: "" });
-  const [cloudflareForm, setCloudflareForm] = useState({ accountId: "", apiToken: "", projectName: "", allowedOrigins: "" });
-  const [denoForm, setDenoForm] = useState({ denoToken: "", orgDomain: "", projectName: "", allowedOrigins: "" });
+  const [vercelForm, setVercelForm] = useState(relayDefaults.vercel);
+  const [cloudflareForm, setCloudflareForm] = useState(relayDefaults.cloudflare);
+  const [denoForm, setDenoForm] = useState(relayDefaults.deno);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [deploying, setDeploying] = useState(false);
@@ -373,7 +414,7 @@ function ProxyPoolsPage() {
   };
 
   const openVercelModal = () => {
-    setVercelForm({ vercelToken: "", projectName: "", allowedOrigins: "" });
+    setVercelForm(relayDefaults.vercel);
     setShowVercelModal(true);
   };
 
@@ -383,7 +424,7 @@ function ProxyPoolsPage() {
   };
 
   const openCloudflareModal = () => {
-    setCloudflareForm({ accountId: "", apiToken: "", projectName: "", allowedOrigins: "" });
+    setCloudflareForm(relayDefaults.cloudflare);
     setShowCloudflareModal(true);
   };
 
@@ -393,7 +434,7 @@ function ProxyPoolsPage() {
   };
 
   const openDenoModal = () => {
-    setDenoForm({ denoToken: "", orgDomain: "", projectName: "", allowedOrigins: "" });
+    setDenoForm(relayDefaults.deno);
     setShowDenoModal(true);
   };
 
@@ -403,7 +444,7 @@ function ProxyPoolsPage() {
   };
 
   const handleVercelDeploy = async () => {
-    if (!vercelForm.vercelToken.trim() || !vercelForm.allowedOrigins.trim()) return;
+    if (!vercelForm.vercelToken.trim() || !hasRelayDestinations(vercelForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/vercel-deploy", {
@@ -428,7 +469,7 @@ function ProxyPoolsPage() {
   };
 
   const handleCloudflareDeploy = async () => {
-    if (!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !cloudflareForm.allowedOrigins.trim()) return;
+    if (!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !hasRelayDestinations(cloudflareForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/cloudflare-deploy", {
@@ -453,7 +494,7 @@ function ProxyPoolsPage() {
   };
 
   const handleDenoDeploy = async () => {
-    if (!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !denoForm.allowedOrigins.trim()) return;
+    if (!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !hasRelayDestinations(denoForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/deno-deploy", {
@@ -869,18 +910,12 @@ function ProxyPoolsPage() {
             placeholder="my-relay"
             hint="Unique name for your Vercel project. Leave empty for auto-generated name."
           />
-          <Input
-            label="Allowed HTTPS Origins"
-            value={vercelForm.allowedOrigins}
-            onChange={(e) => setVercelForm((prev) => ({ ...prev, allowedOrigins: e.target.value }))}
-            placeholder="https://api.openai.com, https://api.anthropic.com"
-            hint="Enter comma-separated provider origins without paths. Include the origins used for token refresh."
-          />
+          <RelayDestinations form={vercelForm} setForm={setVercelForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleVercelDeploy}
-              disabled={!vercelForm.vercelToken.trim() || !vercelForm.allowedOrigins.trim() || deploying}
+              disabled={!vercelForm.vercelToken.trim() || !hasRelayDestinations(vercelForm) || deploying}
             >
               {deploying ? "Deploying... (may take ~1 min)" : "Deploy"}
             </Button>
@@ -935,18 +970,12 @@ function ProxyPoolsPage() {
             placeholder="my-relay"
             hint="Unique name for your Cloudflare Worker. Leave empty for auto-generated name."
           />
-          <Input
-            label="Allowed HTTPS Origins"
-            value={cloudflareForm.allowedOrigins}
-            onChange={(e) => setCloudflareForm((prev) => ({ ...prev, allowedOrigins: e.target.value }))}
-            placeholder="https://api.openai.com, https://api.anthropic.com"
-            hint="Enter comma-separated provider origins without paths. Include the origins used for token refresh."
-          />
+          <RelayDestinations form={cloudflareForm} setForm={setCloudflareForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleCloudflareDeploy}
-              disabled={!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !cloudflareForm.allowedOrigins.trim() || deploying}
+              disabled={!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !hasRelayDestinations(cloudflareForm) || deploying}
             >
               {deploying ? "Deploying..." : "Deploy Worker"}
             </Button>
@@ -999,18 +1028,12 @@ function ProxyPoolsPage() {
             placeholder="deno-relay"
             hint="Unique app name. Leave empty for auto-generated name."
           />
-          <Input
-            label="Allowed HTTPS Origins"
-            value={denoForm.allowedOrigins}
-            onChange={(e) => setDenoForm((prev) => ({ ...prev, allowedOrigins: e.target.value }))}
-            placeholder="https://api.openai.com, https://api.anthropic.com"
-            hint="Enter comma-separated provider origins without paths. Include the origins used for token refresh."
-          />
+          <RelayDestinations form={denoForm} setForm={setDenoForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleDenoDeploy}
-              disabled={!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !denoForm.allowedOrigins.trim() || deploying}
+              disabled={!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !hasRelayDestinations(denoForm) || deploying}
             >
               {deploying ? "Deploying..." : "Deploy Relay"}
             </Button>
