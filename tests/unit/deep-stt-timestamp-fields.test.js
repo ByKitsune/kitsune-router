@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import edgePrimitives from "next/dist/compiled/@edge-runtime/primitives/fetch.js";
+import { Response as MultipartResponse } from "undici/index.js";
 import { handleSttCore } from "open-sse/handlers/sttCore.js";
 import { PROVIDER_MEDIA } from "open-sse/providers/index.js";
 
 const state = vi.hoisted(() => ({ nativeFetch: globalThis.fetch }));
 const NativeFormData = globalThis.FormData;
-const NativeResponse = globalThis.Response;
 const NativeFile = globalThis.File;
 const audio = Uint8Array.of(0, 1, 2, 127, 128, 255);
 const transcription = {
@@ -73,7 +73,9 @@ async function receivedForm(index = 0) {
   const request = requests[index];
   expect(request.headers["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
   expect(request.headers.authorization).toBe("Bearer synthetic-timestamp-token");
-  const form = await new NativeResponse(request.body, {
+  // Bun's native parser can rename audio/wav to audio/x-wav. Decode the
+  // captured multipart payload without adapting its declared wire MIME.
+  const form = await new MultipartResponse(request.body, {
     headers: { "content-type": request.headers["content-type"] },
   }).formData();
   const file = form.get("file");

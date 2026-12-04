@@ -56,6 +56,20 @@ describe("native passthrough suffix choices reach the provider payload", () => {
     expect(wire.max_tokens).toBe(4096);
   });
 
+  it.each([{ reasoning_effort: "low" }, { reasoning: { effort: "low" } }])(
+    "converts mixed-format effort controls %j before forwarding a native Messages request", async controls => {
+      const format = { type: "json_schema", schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"], additionalProperties: false } };
+      const wire = await dispatch("claude", "claude-opus-4.7", {
+        ...controls, messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
+        output_config: { format },
+      }, "claude-cli/fixture");
+      expect(wire.output_config).toEqual({ effort: "low", format });
+      expect(wire.thinking?.type).toBe("adaptive");
+      expect(wire).not.toHaveProperty("reasoning_effort");
+      expect(wire).not.toHaveProperty("reasoning");
+    },
+  );
+
   it("fits a generated provider-on budget inside a native Claude client's cap", async () => {
     const wire = await dispatch("claude", "claude-sonnet-4.5", {
       messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
@@ -147,6 +161,17 @@ describe("native passthrough suffix choices reach the provider payload", () => {
     expect(wire.thinking).toEqual({ type: "enabled", budget_tokens: 2048, display: "omitted" });
     expect(wire.output_config.effort).toBe("low");
     expect(wire.max_tokens).toBe(4096);
+  });
+
+  it("keeps native Claude manual thinking and effort when a legacy alias is also present", async () => {
+    const wire = await dispatch("claude", "claude-sonnet-4.6", {
+      messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
+      thinking: { type: "enabled", budget_tokens: 2048, display: "omitted" },
+      output_config: { effort: "low" }, reasoning_effort: "high",
+    }, "claude-cli/fixture");
+    expect(wire.thinking).toEqual({ type: "enabled", budget_tokens: 2048, display: "omitted" });
+    expect(wire.output_config.effort).toBe("low");
+    expect(wire).not.toHaveProperty("reasoning_effort");
   });
 });
 

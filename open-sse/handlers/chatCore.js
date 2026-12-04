@@ -359,20 +359,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (targetFormat === FORMATS.CLAUDE) clampClaudeOutputTokens(translatedBody, capabilities.maxOutput);
     const thinkingContext = getThinkingContext(body);
     if (thinkingContext) setThinkingContext(translatedBody, thinkingContext);
-    // Gateway suffixes and injected defaults need native wire fields even when
-    // translation is bypassed. Retain the client's display/summary options.
-    if (parseSuffix(upstreamModel).override || useProviderThinking) {
-      applyThinking(targetFormat, upstreamModel, translatedBody, provider);
-    }
-    // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-    if (clientTool === "claude") {
-      try {
-        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider);
-      } catch (error) {
-        const invalidRequest = requestParameterError(error);
-        if (invalidRequest) return invalidRequest;
-        throw error;
+    // Gateway defaults, suffixes and compatibility controls still need the
+    // destination's native schema when the caller uses Messages passthrough.
+    const claudeReasoningAlias = targetFormat === FORMATS.CLAUDE && (provider === "claude" || provider === "anthropic") &&
+      (body.reasoning_effort !== undefined || body.reasoning !== undefined);
+    try {
+      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias) {
+        applyThinking(targetFormat, upstreamModel, translatedBody, provider);
       }
+      if (claudeReasoningAlias) {
+        // Native manual/disabled modes can retain independent output_config.
+        // The legacy OpenAI aliases are never valid on the Messages wire.
+        delete translatedBody.reasoning_effort;
+        delete translatedBody.reasoning;
+      }
+      if (clientTool === "claude") {
+        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider);
+      }
+    } catch (error) {
+      const invalidRequest = requestParameterError(error);
+      if (invalidRequest) return invalidRequest;
+      throw error;
     }
   } else {
     try {

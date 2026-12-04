@@ -267,7 +267,7 @@ export class AntigravityExecutor extends BaseExecutor {
     }
 
     // ─── Standard (non-image) request ───
-    const rawContents = body.request?.contents || [];
+    const rawContents = validateGoogleThoughtSignatures(body.request?.contents || [], cleanModel);
     const cleanedContents = [];
 
     // Google Antigravity wire protocol:
@@ -279,20 +279,18 @@ export class AntigravityExecutor extends BaseExecutor {
 
     for (const c of rawContents) {
       let role = c.role;
-      if (c.parts?.some(p => p.functionResponse)) {
+      if (c.parts?.some(p => p?.functionResponse)) {
         role = functionResponseRole;
       }
 
       const validParts = (c.parts || [])
-        .map((part, index) => normalizeThoughtSignaturePart(part, `contents[${cleanedContents.length}].parts[${index}]`))
-        .filter(part => !(part.text === "" && Object.keys(part).length === 1));
+        .filter(part => part && !(part.text === "" && Object.keys(part).length === 1));
 
       if (validParts.length > 0) {
         cleanedContents.push({ role, parts: validParts });
       }
     }
 
-    validateGoogleThoughtSignatures(cleanedContents, cleanModel);
     const mergedContents = normalizeGeminiContents(cleanedContents, cleanModel, { ensureUserTurns: false });
     if (mergedContents.length === 0) {
       mergedContents.push({ role: "user", parts: [{ text: "..." }] });
