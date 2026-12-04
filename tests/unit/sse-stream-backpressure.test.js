@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/usageDb.js", () => ({ trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}) }));
 import { createSSEStream } from "../../open-sse/utils/stream.js";
 import { createStreamController, createDisconnectAwareStream, pipeWithDisconnect } from "../../open-sse/utils/streamHandler.js";
+import { consumeSSEStream } from "../../open-sse/utils/sse.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -52,7 +53,7 @@ describe("locked stream cancellation", () => {
     expect(complete).not.toHaveBeenCalled();
     expect(input.locked).toBe(false);
   });
-  it("awaits and contains rejecting cancel/abort promises and releases the locks", async () => {
+  it("contains rejecting cancel/abort promises and releases the locks", async () => {
     const cancel = vi.fn(async () => { throw new Error("cancel rejected"); });
     const abort = vi.fn(async () => { throw new Error("abort rejected"); });
     const readable = new ReadableStream({ cancel });
@@ -61,6 +62,99 @@ describe("locked stream cancellation", () => {
     await reader.cancel("stop");
     expect(cancel).toHaveBeenCalledTimes(1); expect(abort).toHaveBeenCalledTimes(1);
     expect(readable.locked).toBe(false); expect(writable.locked).toBe(false);
+  });
+  it.each(["terminal", "timeout", "signal", "consumer"])("settles %s while upstream cancellation is unacknowledged", async cause => {
+    const ack = Promise.withResolvers();
+    const cancel = vi.fn(() => ack.promise);
+    const source = new ReadableStream({
+      start(controller) {
+        if (cause === "terminal") {
+          controller.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+        }
+      }, cancel,
+    });
+    const complete = vi.fn();
+    const transform = createSSEStream({ onStreamComplete: complete });
+    const controller = createStreamController();
+    const output = pipeWithDisconnect({ body: source }, transform, controller, null, 30, 30, 0);
+    let settled = false;
+    let result;
+    let error;
+    const reader = cause === "consumer" ? output.getReader() : null;
+    const work = reader ? reader.cancel("test cancel") : new Response(output).text();
+    const done = work.then(value => { result = value; settled = true; }, failure => { error = failure; settled = true; });
+    if (cause === "signal") controller.handleDisconnect("test disconnect");
+    try {
+      await vi.waitFor(() => {
+        expect(settled).toBe(true);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(source.locked).toBe(false);
+        expect(transform.readable.locked).toBe(false);
+        expect(transform.writable.locked).toBe(false);
+      });
+      expect(error).toBeUndefined();
+      if (cause === "terminal") {
+        expect(result).toContain('"finish_reason":"stop"');
+        expect(complete).toHaveBeenCalledTimes(1);
+      } else if (cause === "timeout") expect(result).toContain('"finish_reason":"network_error"');
+    } finally {
+      ack.resolve();
+      await done;
+      reader?.releaseLock();
+    }
+  });
+  it("releases a standalone stream pair even if cancel and abort remain pending", async () => {
+    const ack = Promise.withResolvers();
+    const cancel = vi.fn(() => ack.promise);
+    const abort = vi.fn(() => ack.promise);
+    const readable = new ReadableStream({ cancel });
+    const writable = new WritableStream({ abort });
+    const output = createDisconnectAwareStream({ readable, writable }, createStreamController(), null, 0);
+    let settled = false;
+    const completion = output.cancel("test cancel").then(() => { settled = true; });
+    try {
+      await vi.waitFor(() => {
+        expect(settled).toBe(true);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(abort).toHaveBeenCalledTimes(1);
+        expect(readable.locked).toBe(false);
+        expect(writable.locked).toBe(false);
+      });
+    } finally {
+      ack.resolve();
+      await completion;
+    }
+  });
+  it.each(["terminal", "abort", "deadline"])("ends JSON accumulation for %s while cancel is unacknowledged", async cause => {
+    const ack = Promise.withResolvers();
+    const cancel = vi.fn(() => ack.promise);
+    const controller = new AbortController();
+    const source = new ReadableStream({
+      start(input) {
+        if (cause === "terminal") input.enqueue(encoder.encode("data: [DONE]\n\n"));
+      }, cancel,
+    });
+    const stop = vi.fn(() => false);
+    let finished = false;
+    let error;
+    const completion = consumeSSEStream(source, stop, {
+      signal: controller.signal,
+      deadline: cause === "deadline" ? () => Date.now() + 5 : undefined,
+    }).then(() => { finished = true; }, failure => { error = failure; finished = true; });
+    if (cause === "abort") controller.abort(new Error("test disconnect"));
+    try {
+      await vi.waitFor(() => {
+        expect(finished).toBe(true);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(source.locked).toBe(false);
+      });
+      if (cause === "abort") expect(error).toBe(controller.signal.reason);
+      else expect(error).toBeUndefined();
+      expect(stop).toHaveBeenCalledTimes(cause === "terminal" ? 1 : 0);
+    } finally {
+      ack.resolve();
+      await completion;
+    }
   });
 });
 describe("demand-aware output", () => {

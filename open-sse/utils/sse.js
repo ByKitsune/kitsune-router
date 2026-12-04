@@ -175,8 +175,14 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
   const parser = createSSEParser({ mode });
   const reader = stream.getReader();
   let eof = false;
-  let cancelled = null;
-  const cancel = (reason) => cancelled ??= Promise.resolve().then(() => reader.cancel(reason)).catch(() => {});
+  let cancelled = false;
+  const cancel = reason => {
+    if (eof || cancelled) return;
+    cancelled = true;
+    // A transport can leave its cleanup promise pending after the local read
+    // is closed. Returning the parsed result must stay independent of it.
+    void reader.cancel(reason).catch(() => {});
+  };
   const onAbort = () => { void cancel(signal.reason); };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -207,8 +213,7 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
   } finally {
     signal?.removeEventListener("abort", onAbort);
     parser.reset();
-    if (!eof) await cancel(signal?.reason);
-    if (cancelled) await cancelled;
+    cancel(signal?.reason);
     reader.releaseLock();
   }
 }

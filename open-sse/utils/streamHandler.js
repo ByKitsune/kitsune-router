@@ -145,11 +145,11 @@ export function createDisconnectAwareStream(
     if (cleanupPromise) return cleanupPromise;
     clearInterval(keepaliveTimer);
     streamController.signal?.removeEventListener("abort", onSignalAbort);
-    cleanupPromise = Promise.allSettled([
-      Promise.resolve().then(() => reader.cancel(reason)),
-      Promise.resolve().then(() => writer?.abort(reason)),
-      Promise.resolve().then(() => lifecycle.cancel?.(reason)),
-    ]).then(() => {
+    // ReadableStream cancellation closes the local stream before the source
+    // acknowledges cleanup. Only wait for the local pump to release its state.
+    void Promise.resolve().then(() => reader.cancel(reason)).catch(() => {});
+    void Promise.resolve().then(() => writer?.abort(reason)).catch(() => {});
+    cleanupPromise = Promise.resolve().then(() => lifecycle.cancel?.(reason)).catch(() => {}).then(() => {
       try { reader.releaseLock(); } catch {}
       try { writer?.releaseLock?.(); } catch {}
       transformStream.dispose?.(reason);
@@ -301,7 +301,7 @@ export function pipeWithDisconnect(
   let demandWaiters = [];
   let chunkCount = 0;
   let abortMessage = "upstream connection lost";
-  let cancellation;
+  let upstreamCancelled = false;
   let writerAbort;
   let upstreamEOF = false;
   let removeTerminalListener;
@@ -310,7 +310,11 @@ export function pipeWithDisconnect(
     clearTimeout(stallTimer); stallTimer = null;
   };
   const wakeDemand = () => { const waiters = demandWaiters; demandWaiters = []; for (const resolve of waiters) resolve(); };
-  const cancelUpstream = reason => cancellation ??= Promise.resolve().then(() => upstream.cancel(reason)).catch(() => {}).finally(() => { try { upstream.releaseLock(); } catch {} });
+  const cancelUpstream = reason => {
+    if (upstreamCancelled || upstreamEOF) return;
+    upstreamCancelled = true;
+    void upstream.cancel(reason).catch(() => {});
+  };
   const stop = (reason, terminal = false) => {
     stopped = true; clearStall(); wakeDemand();
     void cancelUpstream(reason);
@@ -363,7 +367,7 @@ export function pipeWithDisconnect(
       stopped = true; wakeDemand(); clearStall();
       streamController.signal?.removeEventListener("abort", onSignalAbort);
       removeTerminalListener?.();
-      if (!upstreamEOF) await cancelUpstream();
+      cancelUpstream();
       if (writerAbort) await writerAbort;
       else if (!upstreamEOF && transformStream.isTerminal?.()) await writer.close().catch(() => {});
       try { upstream.releaseLock(); } catch {}

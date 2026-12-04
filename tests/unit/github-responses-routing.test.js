@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { GithubExecutor } from "../../open-sse/executors/github.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../../open-sse/utils/error.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
@@ -62,6 +63,55 @@ describe("GithubExecutor.execute cached-route guard (#1062)", () => {
     expect(respSpy).not.toHaveBeenCalled();
     expect(baseSpy).toHaveBeenCalled();
     expect(result.via).toBe("chat");
+  });
+});
+
+describe("GithubExecutor response ownership during route fallback", () => {
+  const diagnostic = JSON.stringify({ error: { message: "not accessible via the /chat/completions endpoint" } });
+  const options = {
+    model: "gpt-5.4", body: { messages: [] }, credentials: { accessToken: "test-token" },
+  };
+
+  it("cancels the abandoned chat body before sending the Responses attempt", async () => {
+    const executor = new GithubExecutor();
+    const acknowledgment = Promise.withResolvers();
+    const cancel = vi.fn(() => acknowledgment.promise);
+    const original = new Response(new ReadableStream({ cancel }), { status: 400 });
+    vi.spyOn(original, "clone").mockReturnValue(new Response(diagnostic, { status: 400 }));
+    const retry = new Response("fallback", { status: 503 });
+    proxyAwareFetch.mockResolvedValueOnce(original).mockImplementationOnce(async url => {
+      expect(url).toBe(executor.config.responsesUrl);
+      expect(cancel).toHaveBeenCalledOnce();
+      return retry;
+    });
+    try {
+      expect((await executor.execute(options)).response).toBe(retry);
+    } finally {
+      acknowledgment.resolve();
+    }
+  });
+
+  it("bounds a chunked diagnostic and leaves the original 400 body readable", async () => {
+    const executor = new GithubExecutor();
+    const prefix = diagnostic.padEnd(MAX_UPSTREAM_ERROR_BYTES + 1, " ");
+    const encoder = new TextEncoder();
+    let pulls = 0;
+    const original = new Response(new ReadableStream({
+      pull(controller) {
+        pulls++;
+        if (pulls === 1) controller.enqueue(encoder.encode(prefix));
+        else if (pulls <= 10) controller.enqueue(encoder.encode("more"));
+        else controller.close();
+      },
+    }, { highWaterMark: 0 }), { status: 400 });
+    proxyAwareFetch.mockResolvedValueOnce(original);
+    const result = await executor.execute(options);
+    expect(result.response).toBe(original);
+    expect(original.bodyUsed).toBe(false);
+    expect(pulls).toBeLessThan(11);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(executor.knownCodexModels.has(options.model)).toBe(false);
+    expect(await original.text()).toBe(prefix + "more".repeat(9));
   });
 });
 
