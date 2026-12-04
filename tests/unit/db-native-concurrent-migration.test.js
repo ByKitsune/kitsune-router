@@ -40,6 +40,45 @@ const fixture = String.raw`
   }
 
   const plan = process.argv[1];
+  if (plan === 'upgrades an unstamped legacy SQLite layout') {
+    ensureDirs();
+    const old = await createBunSqliteAdapter(DATA_FILE);
+    old.exec('CREATE TABLE providerConnections (' +
+      'id TEXT PRIMARY KEY, provider TEXT NOT NULL, authType TEXT NOT NULL,' +
+      'isActive INTEGER DEFAULT 1, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);' +
+      'CREATE TABLE usageHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, cost REAL);');
+    old.run('INSERT INTO providerConnections VALUES (?,?,?,?,?,?,?)',
+      ['legacy-account', 'openai', 'apikey', 0, '{"apiKey":"synthetic-retained"}', '2026-12-01', '2026-12-01']);
+    old.run('INSERT INTO usageHistory (timestamp,cost) VALUES (?,?)', ['2026-12-01T07:00:00+07:00', 0.125]);
+    old.close();
+
+    const current = await getAdapter();
+    try {
+      assert.equal(current.driver, 'bun:sqlite');
+      assert.deepEqual(current.get('SELECT name,isActive,data FROM providerConnections'),
+        { name: null, isActive: 0, data: '{"apiKey":"synthetic-retained"}' });
+      assert.deepEqual(current.get('SELECT timestamp,sourceTimestamp,cost FROM usageHistory'),
+        { timestamp: '2026-12-01T00:00:00.000Z', sourceTimestamp: '2026-12-01T07:00:00+07:00', cost: 0.125 });
+      assert(current.all('PRAGMA index_list(providerConnections)').some(row => row.name === 'idx_pc_provider_auth_name'));
+      assert.equal(current.get('PRAGMA quick_check').quick_check, 'ok');
+    } finally { await closeDb(); }
+    const backups = join(DB_DIR, 'backups');
+    const [generation] = readdirSync(backups);
+    const { Database } = await import('bun:sqlite');
+    const restored = new Database(join(backups, generation, 'data.sqlite'), { readonly: true });
+    try {
+      assert.equal(restored.query('PRAGMA quick_check').get().quick_check, 'ok');
+      assert.equal(restored.query('SELECT timestamp FROM usageHistory').get().timestamp, '2026-12-01T07:00:00+07:00');
+      assert(!restored.query('PRAGMA table_info(providerConnections)').all().some(column => column.name === 'name'));
+      assert.equal(restored.query('SELECT name FROM sqlite_schema WHERE name = ?').get('_meta'), null);
+    } finally { restored.close(); }
+    const reopened = await getAdapter();
+    try {
+      assert.equal(reopened.get('SELECT count(*) AS n FROM usageHistory').n, 1);
+      assert.deepEqual(readdirSync(backups), [generation]);
+    } finally { await closeDb(); }
+    process.exit(0);
+  }
   if (plan === 'publishes competing backups in the same second') {
     function fixClock() {
       globalThis.Date = class extends Date {
@@ -174,4 +213,8 @@ it.skipIf(!hasBun || !hasPosixProbe)("preserves native Bun SQLite main-file lock
 
 it.skipIf(!hasBun)("publishes both verified backups when a peer wins the same timestamp path", () => {
   run("publishes competing backups in the same second");
+}, 20000);
+
+it.skipIf(!hasBun)("repairs an unstamped layout before indexing and preserves the pre-upgrade snapshot", () => {
+  run("upgrades an unstamped legacy SQLite layout");
 }, 20000);

@@ -90,6 +90,46 @@ describe("legacy migration recovery without losing credentials", () => {
     expect(fs.readdirSync(path.join(directory, "db", "backups"))).toEqual([]);
   });
 
+  it("imports BOM-prefixed legacy JSON without changing inactive flags or measured zero counts", async () => {
+    const source = path.join(directory, "db.json");
+    const expected = {
+      ...legacy,
+      providerConnections: [{ ...legacy.providerConnections[0], isActive: 0, priority: 0 }],
+      apiKeys: [{ ...legacy.apiKeys[0], isActive: 0 }],
+      proxyPools: [{ id: "inactive-pool", isActive: 0 }],
+    };
+    const bytes = "\ufeff" + JSON.stringify(expected);
+    fs.writeFileSync(source, bytes);
+    fs.writeFileSync(path.join(directory, "usage.json"), JSON.stringify({
+      history: [{ timestamp: "2026-12-01T00:00:00Z", tokens: {
+        prompt_tokens: 0, input_tokens: 12, completion_tokens: 0, output_tokens: 5,
+      } }],
+    }));
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const db = await getAdapter();
+    expect(db.get("SELECT isActive, priority FROM providerConnections")).toEqual({ isActive: 0, priority: 0 });
+    expect(db.get("SELECT isActive FROM apiKeys").isActive).toBe(0);
+    expect(db.get("SELECT isActive FROM proxyPools").isActive).toBe(0);
+    expect(db.get("SELECT promptTokens, completionTokens FROM usageHistory")).toEqual({ promptTokens: 0, completionTokens: 0 });
+    const backups = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backups);
+    expect(fs.readFileSync(path.join(backups, generation, "db.json"), "utf8")).toBe(bytes);
+    expect(fs.readFileSync(source, "utf8")).toBe(bytes);
+  });
+
+  it("leaves an active legacy key restriction and its source intact if the policy cannot be migrated", async () => {
+    const source = path.join(directory, "db.json");
+    const bytes = JSON.stringify({ ...legacy, apiKeys: [{ ...legacy.apiKeys[0], access: { restricted: true, allow: ["combo"] } }] });
+    fs.writeFileSync(source, bytes);
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    await expect(getAdapter()).rejects.toMatchObject({ code: "DB_LEGACY_KEY_POLICY_UNSUPPORTED" });
+    const backupRoot = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backupRoot);
+    expect(fs.readFileSync(path.join(backupRoot, generation, "db.json"), "utf8")).toBe(bytes);
+    expect(fs.readFileSync(source, "utf8")).toBe(bytes);
+    expect(fs.existsSync(path.join(directory, "db", ".migrated-from-json"))).toBe(false);
+  });
+
   it("does not re-read obsolete malformed JSON when a valid SQLite database is authoritative", async () => {
     const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
     const db = await getAdapter();
@@ -321,6 +361,54 @@ describe("safe additive upgrade and indexed account creation", () => {
     const backups = path.join(directory, "db", "backups");
     expect(fs.readdirSync(backups)).toEqual([expect.stringMatching(/^schema-0-to-/)]);
     expect(fs.existsSync(path.join(directory, "db", ".migrated-from-json"))).toBe(false);
+  });
+
+  it("backs up and repairs a current stamp when a known table column or index is missing", async () => {
+    const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
+    const db = await getAdapter();
+    await closeDb();
+    const file = path.join(directory, "db", "data.sqlite");
+    const previous = new DatabaseSync(file);
+    previous.exec("DROP INDEX idx_pc_provider_auth_name; ALTER TABLE providerConnections DROP COLUMN name");
+    previous.prepare("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES(?,?,?,?,?,?)")
+      .run("retained-id", "openai", "apikey", '{"apiKey":"synthetic-preserved"}', "2026-12-01", "2026-12-01");
+    previous.close();
+    const reopened = await getAdapter();
+    expect(reopened).not.toBe(db);
+    expect(reopened.get("SELECT name, data FROM providerConnections")).toEqual({ name: null, data: '{"apiKey":"synthetic-preserved"}' });
+    expect(reopened.all("PRAGMA index_list(providerConnections)").map(row => row.name)).toContain("idx_pc_provider_auth_name");
+    const backupRoot = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backupRoot);
+    const backup = new DatabaseSync(path.join(backupRoot, generation, "data.sqlite"), { readOnly: true });
+    try {
+      expect(backup.prepare("PRAGMA table_info(providerConnections)").all().map(row => row.name)).not.toContain("name");
+      expect(backup.prepare("SELECT data FROM providerConnections").get().data).toBe('{"apiKey":"synthetic-preserved"}');
+    } finally { backup.close(); }
+  });
+
+  it.each(["accessRestricted", "tokenLimit"])("keeps an unsupported active SQLite key policy (%s) in the original and backup", async policy => {
+    const old = await previousDatabase("1");
+    old.exec(`ALTER TABLE apiKeys ADD COLUMN ${policy} INTEGER DEFAULT 0`);
+    old.exec(`UPDATE apiKeys SET ${policy} = 1 WHERE id = 'retained-client'`);
+    old.close();
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    await expect(getAdapter()).rejects.toMatchObject({ code: "DB_LEGACY_KEY_POLICY_UNSUPPORTED" });
+    const backupRoot = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backupRoot);
+    for (const file of [path.join(directory, "db", "data.sqlite"), path.join(backupRoot, generation, "data.sqlite")]) {
+      const check = new DatabaseSync(file, { readOnly: true });
+      try {
+        expect(check.prepare(`SELECT ${policy} AS policy, key, isActive FROM apiKeys`).get()).toEqual({
+          policy: 1, key: "synthetic-client-key", isActive: 1,
+        });
+        expect(check.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("1");
+      } finally { check.close(); }
+    }
+
+    const repaired = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    try { repaired.exec("UPDATE apiKeys SET isActive = 0 WHERE id = 'retained-client'"); }
+    finally { repaired.close(); }
+    expect((await getAdapter()).get("SELECT isActive FROM apiKeys")).toEqual({ isActive: 0 });
   });
 
   it("keeps forward-version database stamps and data intact when an older binary starts", async () => {

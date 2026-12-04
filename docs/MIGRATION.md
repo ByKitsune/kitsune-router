@@ -146,6 +146,19 @@ SQLite data takes precedence over old JSON files. A first JSON import uses the
 verified snapshot copies of the original files and keeps those originals in
 place.
 
+Keep the same persistent volume and effective `DATA_DIR` when upgrading a
+supported older installation. Startup checks the SQLite layout even when the
+migration ledger is already current. Clear additive repairs receive a verified
+snapshot before startup creates missing tables, optional columns or indexes.
+It creates columns before running migrations that depend on them. The legacy
+JSON importer also accepts a UTF-8 byte order mark and preserves explicit zero
+token counters and disabled records encoded as zero.
+
+Startup stops when a schema is corrupt, uses an incompatible primary key, or
+contains active legacy API-key restrictions that the current authorization layer
+cannot enforce. Keep the original volume for recovery. Look for the migration
+error in the server log before making any changes to the database.
+
 ## SQLite engine ownership and recovery
 
 Stop all users of the database before changing engines or rolling back. For

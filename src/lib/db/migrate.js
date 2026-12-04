@@ -45,7 +45,7 @@ function importWithAssertion(adapter, tableName, rows, insertFn, rowMeta) {
 function readLegacyJson(snapshot, source) {
   const bytes = fs.readFileSync(snapshot);
   try {
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const data = JSON.parse(text);
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new TypeError();
     return data;
@@ -103,30 +103,67 @@ function runVersionedMigrations(adapter) {
   return pending;
 }
 
-// ─── Auto-sync (additive only): add missing tables/columns/indexes ───────
-function syncSchemaFromTables(adapter) {
-  for (const [tableName, def] of Object.entries(TABLES)) {
-    // Create table if absent
-    adapter.exec(buildCreateTableSql(tableName, def));
+function incompatibleSchema(problem) {
+  return Object.assign(new Error(`[DB] Incompatible SQLite schema: ${problem}. Preserve the original database for review.`), {
+    code: "DB_SCHEMA_INCOMPATIBLE",
+  });
+}
 
-    // Diff columns
-    const existing = adapter.all(`PRAGMA table_info(${tableName})`);
-    const existingNames = new Set(existing.map((r) => r.name));
-    for (const [colName, colDef] of Object.entries(def.columns)) {
-      if (!existingNames.has(colName)) {
-        // SQLite ADD COLUMN restrictions: no PRIMARY KEY / UNIQUE w/o NULL ok.
-        // We strip PRIMARY KEY / UNIQUE since those are only valid at create time.
-        const safeDef = colDef
-          .replace(/PRIMARY KEY( AUTOINCREMENT)?/i, "")
-          .replace(/UNIQUE/i, "")
-          .trim();
-        adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
-        console.log(`[DB][sync] +column ${tableName}.${colName}`);
+// A current ledger alone cannot prove that every migration committed on an
+// older release. Plan repairs before the backup and recheck under the write lock.
+function planSchemaRepair(adapter) {
+  const objects = new Map(adapter.all("SELECT name, type FROM main.sqlite_schema WHERE type IN ('table', 'index', 'view')")
+    .map(({ name, type }) => [name.toLowerCase(), type]));
+  const repairs = [];
+  for (const [tableName, def] of Object.entries(TABLES)) {
+    const type = objects.get(tableName.toLowerCase());
+    if (type && type !== "table") throw incompatibleSchema(`${tableName} is not a table`);
+    if (!type) {
+      repairs.push(buildCreateTableSql(tableName, def));
+    } else {
+      const existing = adapter.all(`PRAGMA main.table_info(${tableName})`);
+      const columns = new Set(existing.map(row => row.name.toLowerCase()));
+      const primaryKey = def.primaryKey
+        ? def.primaryKey.match(/\w+(?=[,)])/g).map(name => name.toLowerCase())
+        : Object.keys(def.columns).filter(name => /\bPRIMARY KEY\b/i.test(def.columns[name])).map(name => name.toLowerCase());
+      const actualKey = existing.filter(row => row.pk).sort((a, b) => a.pk - b.pk).map(row => row.name.toLowerCase());
+      if (primaryKey.join(",") !== actualKey.join(",")) throw incompatibleSchema(`${tableName} has a different primary key`);
+      for (const [name, definition] of Object.entries(def.columns)) {
+        if (columns.has(name.toLowerCase())) continue;
+        // An absent required value or unique identity cannot be inferred.
+        if (/\bUNIQUE\b|\bNOT NULL\b/i.test(definition) && !/\bDEFAULT\b/i.test(definition)) {
+          throw incompatibleSchema(`${tableName}.${name} is required but missing`);
+        }
+        repairs.push(`ALTER TABLE ${tableName} ADD COLUMN ${name} ${definition}`);
       }
     }
+    for (const sql of def.indexes || []) {
+      const name = /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)/i.exec(sql)?.[1];
+      if (!name) throw new Error("Invalid declarative SQLite index");
+      if (!objects.has(name.toLowerCase())) repairs.push(sql);
+    }
+  }
+  return repairs;
+}
 
-    // Indexes (idempotent)
-    for (const idx of def.indexes || []) adapter.exec(idx);
+function legacyActive(value) {
+  return value === false || value === 0 || value === "0" ? 0 : 1;
+}
+
+function assertLegacyKeyPolicy(adapter, legacyKeys) {
+  const columns = new Set(adapter.all("PRAGMA main.table_info(apiKeys)").map(row => row.name.toLowerCase()));
+  const storedPolicies = [];
+  if (columns.has("accessrestricted")) storedPolicies.push("accessRestricted = 1");
+  if (columns.has("tokenlimit")) storedPolicies.push("tokenLimit > 0");
+  const storedRestrictedKey = storedPolicies.length && adapter.get(`SELECT 1 FROM apiKeys
+    WHERE (${storedPolicies.join(" OR ")})${columns.has("isactive") ? " AND isActive = 1" : ""} LIMIT 1`);
+  const legacyRestrictedKey = Array.isArray(legacyKeys) && legacyKeys.some(key =>
+    legacyActive(key?.isActive) && (key?.access?.restricted === true ||
+      key?.accessRestricted === true || key?.accessRestricted === 1 || Number(key?.tokenLimit) > 0));
+  if (storedRestrictedKey || legacyRestrictedKey) {
+    throw Object.assign(new Error("[DB] An active legacy API key has a model restriction or token limit unsupported by this release. Preserve the original database and retire that key in the old installation before upgrading."), {
+      code: "DB_LEGACY_KEY_POLICY_UNSUPPORTED",
+    });
   }
 }
 
@@ -142,7 +179,7 @@ function importLegacyMain(adapter, data) {
     const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
     adapter.run(
       `INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, provider, authType || "oauth", name || null, email || null, priority || null, isActive === false ? 0 : 1, stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
+      [id, provider, authType || "oauth", name || null, email || null, priority ?? null, legacyActive(isActive), stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
     );
   }, (c) => ({ id: c.id ?? null, provider: c.provider ?? null, name: c.name ?? null }));
 
@@ -158,14 +195,14 @@ function importLegacyMain(adapter, data) {
     const { id, isActive, testStatus, createdAt, updatedAt, ...rest } = p;
     adapter.run(
       `INSERT OR REPLACE INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [id, isActive === false ? 0 : 1, testStatus || "unknown", stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
+      [id, legacyActive(isActive), testStatus || "unknown", stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
     );
   }, (p) => ({ id: p.id ?? null }));
 
   importWithAssertion(adapter, "apiKeys", data.apiKeys || [], (k) => {
     adapter.run(
       `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString()]
+      [k.id, k.key, k.name || null, k.machineId || null, legacyActive(k.isActive), k.createdAt || new Date().toISOString()]
     );
   }, (k) => ({ id: k.id ?? null, name: k.name ?? null }));
 
@@ -206,8 +243,8 @@ function importLegacyUsage(adapter, data) {
         canonical ?? originalTimestamp,
         canonical !== null && canonical !== originalTimestamp ? originalTimestamp : null,
         e.provider || null, e.model || null, e.connectionId || null, e.apiKey || null, e.endpoint || null,
-        t.prompt_tokens || t.input_tokens || 0,
-        t.completion_tokens || t.output_tokens || 0,
+        t.prompt_tokens ?? t.input_tokens ?? 0,
+        t.completion_tokens ?? t.output_tokens ?? 0,
         e.cost ?? null,
         e.status || "ok",
         stringifyJson(t),
@@ -252,7 +289,8 @@ export async function runMigrationOnce(adapter) {
   const prepared = readSchemaState(adapter);
   const fresh = isFreshDb(adapter, prepared.hasMeta);
   const { schemaVersion: storedSchemaVer, migrationVersion: storedMigrationVer } = prepared;
-  const schemaChanging = !fresh && (storedSchemaVer < SCHEMA_VERSION || storedMigrationVer < latestVersion());
+  const schemaChanging = !fresh && (storedSchemaVer < SCHEMA_VERSION || storedMigrationVer < latestVersion() ||
+    planSchemaRepair(adapter).length > 0);
   const appVersion = getAppVersion();
   let backupDir;
   let legacy;
@@ -287,16 +325,20 @@ export async function runMigrationOnce(adapter) {
     const locked = readSchemaState(adapter);
     const schemaChanged = locked.schemaVersion !== storedSchemaVer || locked.migrationVersion !== storedMigrationVer;
     const preparingMigration = fresh || schemaChanging;
-    if (schemaChanged || (preparingMigration && adapter.get("PRAGMA main.data_version").data_version !== sourceVersion)) {
+    const repairs = planSchemaRepair(adapter);
+    assertLegacyKeyPolicy(adapter, legacy?.main?.apiKeys);
+    if (schemaChanged || (!preparingMigration && repairs.length > 0) ||
+        (preparingMigration && adapter.get("PRAGMA main.data_version").data_version !== sourceVersion)) {
       const peerCompleted = preparingMigration && locked.appVersion === appVersion &&
         locked.schemaVersion === SCHEMA_VERSION && locked.migrationVersion === latestVersion() &&
-        (!legacy || getMetaSync(adapter, "migratedAt", null));
+        repairs.length === 0 && (!legacy || getMetaSync(adapter, "migratedAt", null));
       if (peerCompleted) return null;
       throw Object.assign(new Error("[DB] The database changed during migration preparation. Retry startup after other writers stop."), { code: "DB_MIGRATION_SOURCE_CHANGED" });
     }
+    // Materialize known columns before any dependent index or versioned repair.
+    for (const sql of repairs) adapter.exec(sql);
     const appliedMigrations = runVersionedMigrations(adapter);
-    syncSchemaFromTables(adapter);
-    durableUsageMigration.up(adapter);
+    if (!appliedMigrations.includes(durableUsageMigration)) durableUsageMigration.up(adapter);
     setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
     if (legacy) {
       importLegacyMain(adapter, legacy.main);
