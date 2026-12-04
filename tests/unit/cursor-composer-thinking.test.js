@@ -45,7 +45,7 @@ describe("CursorExecutor Composer thinking-field responses", () => {
 
     expect(payload.choices[0].message.content).toBe("OK");
     expect(JSON.stringify(payload)).not.toContain("private reasoning");
-    expect(payload.usage.completion_tokens).toBeGreaterThan(0);
+    expect(payload.usage).toEqual({ prompt_tokens: 13, completion_tokens: 1, total_tokens: 14, estimated: true });
   });
 
   it("streams only visible content after </think> for Composer responses", async () => {
@@ -66,7 +66,7 @@ describe("CursorExecutor Composer thinking-field responses", () => {
 
     expect(content).toBe("OK");
     expect(JSON.stringify(events)).not.toContain("private reasoning");
-    expect(events.at(-1).usage.completion_tokens).toBeGreaterThan(0);
+    expect(events.at(-1).usage).toEqual({ prompt_tokens: 13, completion_tokens: 1, total_tokens: 14, estimated: true });
   });
 
   it("does not treat thinking as visible output for non-Composer models", async () => {

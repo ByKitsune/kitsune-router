@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { initializeOutbox, acceptOutbox, projectOutboxBatch, usageOutboxMetrics } from "../helpers/usageOutbox.js";
+import { initializeOutbox, hasAcceptedUsage, queueOutboxAcceptance, admitUsage, projectOutboxBatch, scheduleOutbox, usageOutboxMetrics } from "../helpers/usageOutbox.js";
 import { readScopeRevision } from "../helpers/scopedCache.js";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
@@ -41,15 +41,17 @@ function accountUsageKey(connectionId, model, provider) {
 }
 
 const PENDING_TIMEOUT_MS = 60 * 1000;
-const RING_CAP = 50;
+const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 const USAGE_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
 const COMPONENT_COST_FIELDS = ["inputCost", "cachedCost", "outputCost"];
 const PRICING_RECOVERY_BATCH_SIZE = 128;
-const PRICING_RECOVERY_SCOPE = "usagePricingRecovery";
 const acceptedQuoteTimestamp = Symbol.for("kitsunerouter.usage.acceptedQuoteTimestamp");
 const pricingRecoveries = globalThis[Symbol.for("kitsunerouter.db.pricingRecoveries")] ||= new WeakMap();
+const committedUsageWatches = globalThis[Symbol.for("kitsunerouter.db.committedUsageWatches")] ||= new WeakMap();
+const COMMITTED_USAGE_POLL_MS = 1000;
+const COMMITTED_USAGE_DEBOUNCE_MS = 250;
 
 // In-memory state shared across Next.js modules
 if (!global._pendingRequests) global._pendingRequests = { byModel: {}, byAccount: {} };
@@ -63,7 +65,6 @@ if (!global._statsEmitter) {
   hardenEmitter(global._statsEmitter, { name: "statsEmitter", cap: 50, warnAt: 40 });
 }
 if (!global._pendingTimers) global._pendingTimers = {};
-if (!global._recentRing) global._recentRing = { items: [], initialized: false };
 if (!global._connectionMapCache) global._connectionMapCache = { map: {}, ts: 0 };
 if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update: null };
 // Only terminal HTTP failure counts, never request payloads or identities. At
@@ -77,21 +78,65 @@ if (!pendingRequests[pendingBucketKey]) Object.defineProperty(pendingRequests, p
 const pendingBuckets = pendingRequests[pendingBucketKey];
 const lastErrorProvider = global._lastErrorProvider;
 const pendingTimers = global._pendingTimers;
-const recentRing = global._recentRing;
 const connCache = global._connectionMapCache;
 const statsEmitTimers = global._statsEmitTimers;
 const requestFailureCounts = global._requestFailureCounts;
 
 export const statsEmitter = global._statsEmitter;
 
-function scheduleStatsEvent(event, delayMs = 150) {
+function committedUsageCount(db) {
+  return db.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'")?.value ?? "0";
+}
+
+function scheduleStatsEvent(event, delayMs = 150, db) {
   const key = event === "update" ? "update" : "pending";
   if (statsEmitTimers[key]) return;
   statsEmitTimers[key] = setTimeout(() => {
     statsEmitTimers[key] = null;
+    const watch = committedUsageWatches.get(db);
+    if (watch) {
+      // This notification already covers commits visible before it is emitted.
+      // Advance the baseline so the next poll does not report them again.
+      try { watch.count = committedUsageCount(db); } catch { /* retry on the next poll */ }
+    }
     statsEmitter.emit(event);
   }, delayMs);
   statsEmitTimers[key]?.unref?.();
+}
+
+export async function watchCommittedUsage() {
+  const db = await getAdapter();
+  let watch = committedUsageWatches.get(db);
+  if (!watch) {
+    const outbox = initializeUsagePersistence(db);
+    watch = { count: committedUsageCount(db), subscribers: 0, timer: null };
+    // Projection increments the lifetime count in the same transaction as
+    // history and daily totals. An accepted outbox event alone stays invisible.
+    watch.timer = setInterval(() => {
+      if (outbox.closed) {
+        clearInterval(watch.timer);
+        committedUsageWatches.delete(db);
+        return;
+      }
+      try {
+        const count = committedUsageCount(db);
+        if (count === watch.count) return;
+        watch.count = count;
+        scheduleStatsEvent("update", COMMITTED_USAGE_DEBOUNCE_MS, db);
+      } catch { /* retain the previous count and retry on the next poll */ }
+    }, COMMITTED_USAGE_POLL_MS);
+    watch.timer.unref?.();
+    committedUsageWatches.set(db, watch);
+  }
+  watch.subscribers++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--watch.subscribers > 0) return;
+    clearInterval(watch.timer);
+    committedUsageWatches.delete(db);
+  };
 }
 
 function getLocalDateKey(timestamp) {
@@ -140,10 +185,27 @@ function addToCounter(target, key, values) {
   if (values.meta) Object.assign(target[key], values.meta);
 }
 
-function aggregateEntryToDay(day, entry) {
+function legacyCachedTokens(tokens) {
+  return tokens?.cached_tokens ?? tokens?.cache_read_input_tokens ?? tokens?.prompt_cache_hit_tokens;
+}
+
+function nestedCachedTokens(tokens) {
+  const promptCached = tokens?.prompt_tokens_details?.cached_tokens;
+  return promptCached === undefined ? tokens?.input_tokens_details?.cached_tokens : promptCached;
+}
+
+function validCachedTokenCount(raw) {
+  const count = typeof raw === "string" && raw.trim() ? Number(raw) : raw;
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+function reportedCachedTokens(tokens) {
+  return validCachedTokenCount(legacyCachedTokens(tokens) ?? nestedCachedTokens(tokens)) ?? 0;
+}
+
+function aggregateEntryToDay(day, entry, cachedTokens = reportedCachedTokens(entry.tokens)) {
   const promptTokens = entry.tokens?.prompt_tokens ?? entry.tokens?.input_tokens ?? 0;
   const completionTokens = entry.tokens?.completion_tokens ?? entry.tokens?.output_tokens ?? 0;
-  const cachedTokens = entry.tokens?.cached_tokens ?? entry.tokens?.cache_read_input_tokens ?? entry.tokens?.prompt_cache_hit_tokens ?? 0;
   const { cost, inputCost, cachedCost, outputCost } = entry;
   const vals = { promptTokens, completionTokens, cachedTokens, cost, inputCost, cachedCost, outputCost, costCoverage: requestCostCoverage(entry) };
 
@@ -179,13 +241,6 @@ function aggregateEntryToDay(day, entry) {
   addToCounter(day.byEndpoint, epKey, { ...vals, meta: { endpoint, rawModel: entry.model, provider: entry.provider } });
 }
 
-function pushToRing(entry) {
-  recentRing.items.push(entry);
-  if (recentRing.items.length > RING_CAP) {
-    recentRing.items = recentRing.items.slice(-RING_CAP);
-  }
-}
-
 export function invalidateUsageConnectionCache() {
   connCache.map = {};
   connCache.ts = 0;
@@ -210,24 +265,36 @@ async function getConnectionMapCached() {
   return connCache.map;
 }
 
-async function ensureRingInitialized() {
-  try {
-    const db = await getAdapter();
-    const revision = readScopeRevision(db, [PRICING_RECOVERY_SCOPE]);
-    if (recentRing.initialized && recentRing.revision === revision) return;
-    const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ORDER BY id DESC LIMIT ?`, [RING_CAP]);
-    recentRing.items = rows.reverse().map((r) => ({
-      timestamp: r.timestamp, provider: r.provider, model: r.model, connectionId: r.connectionId,
-      apiKey: r.apiKey, endpoint: r.endpoint, cost: r.cost, status: r.status,
-      tokens: parseJson(r.tokens, {}),
-      ...readCostComponents(r.meta),
-    }));
-    recentRing.initialized = true;
-    recentRing.revision = revision;
-  } catch {}
+function readRecentUsage(db) {
+  // The outbox commits each attempt once. The row identity distinguishes equal
+  // requests, including rows committed by another process or recovered at startup.
+  const rows = db.all(`SELECT id, timestamp, provider, model, endpoint, status, promptTokens, completionTokens,
+      cost, tokens, meta, ttftMs, totalMs FROM usageHistory ORDER BY id DESC LIMIT ?`,
+    [RECENT_USAGE_LIMIT]);
+  return rows.map(row => {
+    const tokens = parseJson(row.tokens, {}) || {};
+    return {
+      id: Number(row.id), timestamp: row.timestamp, model: row.model, provider: row.provider || "",
+      endpoint: row.endpoint, status: row.status || "ok",
+      promptTokens: tokens.prompt_tokens ?? tokens.input_tokens ?? row.promptTokens ?? 0,
+      completionTokens: tokens.completion_tokens ?? tokens.output_tokens ?? row.completionTokens ?? 0,
+      cachedTokens: reportedCachedTokens(tokens),
+      ttftMs: row.ttftMs, totalMs: row.totalMs,
+      cost: row.cost, ...readCostComponents(row.meta),
+    };
+  });
 }
 
 async function calculateCost(provider, model, tokens, timestamp) {
+  if (tokens?.token_counts_missing === true || tokens?.token_counts_partial === true) {
+    return {
+      cost: null, pricing: null,
+      breakdown: { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null },
+    };
+  }
+  const legacyCached = legacyCachedTokens(tokens);
+  const nestedCached = legacyCached == null ? nestedCachedTokens(tokens) : undefined;
+  const cachedCount = nestedCached === undefined ? undefined : validCachedTokenCount(nestedCached);
   try {
     const [{ getPricingForModel }, { calculateCostBreakdown }] = await Promise.all([
       import("./pricingRepo.js"), import("open-sse/providers/pricing.js"),
@@ -235,25 +302,28 @@ async function calculateCost(provider, model, tokens, timestamp) {
     const pricing = provider && model ? await getPricingForModel(provider, model, { timestamp, recordProvenance: true }) : null;
 
     // Keep pricing math centralized, including unknown and unused tariffs.
-    const breakdown = calculateCostBreakdown(tokens, pricing);
+    // The pricing calculator reads flat cache counters. A supplied malformed
+    // nested value must reach its invalid-counter path, not its missing default.
+    const pricingTokens = cachedCount === undefined ? tokens : { ...tokens, cached_tokens: cachedCount ?? Number.NaN };
+    const breakdown = calculateCostBreakdown(pricingTokens, pricing);
     return { cost: breakdown.totalCost, breakdown, pricing: structuredClone(pricing) };
   } catch (e) {
     console.error("Error calculating cost:", e);
     // A failed calculation cannot establish a used component's price. Zero
     // usage is still free, and unused components do not acquire unknown costs.
     const input = tokens?.prompt_tokens ?? tokens?.input_tokens ?? 0;
-    const cached = tokens?.cached_tokens ?? tokens?.cache_read_input_tokens ?? tokens?.prompt_cache_hit_tokens ?? 0;
+    const cached = cachedCount === undefined ? legacyCached ?? 0 : cachedCount;
     const creation = tokens?.cache_creation_input_tokens ?? tokens?.cache_creation_tokens
       ?? (tokens?.cache_creation_5m_tokens ?? 0) + (tokens?.cache_creation_1h_tokens ?? 0);
     const output = tokens?.completion_tokens ?? tokens?.output_tokens ?? 0;
     const reasoning = tokens?.reasoning_tokens ?? 0;
     const breakdown = {
-      inputCost: input > cached + creation ? null : 0,
-      cachedCost: cached > 0 ? null : 0,
+      inputCost: cached === null || input > cached + creation ? null : 0,
+      cachedCost: cached === null || cached > 0 ? null : 0,
       cacheCreationCost: creation > 0 ? null : 0,
       outputCost: output > reasoning ? null : 0,
       reasoningCost: reasoning > 0 ? null : 0,
-      totalCost: tokens?.usage_invalid === true || tokens?.cache_write_invalid === true || input > 0 || output > 0 || cached > 0 || creation > 0 || reasoning > 0 || tokens?.total_tokens > 0 ? null : 0,
+      totalCost: tokens?.usage_invalid === true || tokens?.cache_write_invalid === true || cached === null || input > 0 || output > 0 || cached > 0 || creation > 0 || reasoning > 0 || tokens?.total_tokens > 0 ? null : 0,
     };
     return { cost: breakdown.totalCost, breakdown };
   }
@@ -336,52 +406,27 @@ export async function getActiveRequests() {
     }
   }
 
-  await ensureRingInitialized();
-  const seen = new Set();
-  const recentRequests = [...recentRing.items]
-    .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-    .map((e) => {
-      const t = e.tokens || {};
-      return {
-        timestamp: e.timestamp, model: e.model, provider: e.provider || "",
-        promptTokens: t.prompt_tokens ?? t.input_tokens ?? 0,
-        completionTokens: t.completion_tokens ?? t.output_tokens ?? 0,
-        status: e.status || "ok",
-        cost: e.cost, inputCost: e.inputCost, cachedCost: e.cachedCost, outputCost: e.outputCost,
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
-
+  const recentRequests = readRecentUsage(await getAdapter());
   const errorProvider = (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "";
   return { activeRequests, recentRequests, errorProvider };
 }
 
 export function initializeUsagePersistence(db) {
-  return initializeOutbox(db, projectUsageEvent, entry => {
-    pushToRing({ ...entry, apiKey: null });
-    scheduleStatsEvent("update", 250);
-  });
+  return initializeOutbox(db, projectUsageEvent, () => scheduleStatsEvent("update", COMMITTED_USAGE_DEBOUNCE_MS, db));
 }
 
 function projectUsageEvent(db, entry) {
   if (db.get(`SELECT id FROM usageHistory WHERE eventId = ?`, [entry.eventId])) return null;
   const tokens = entry.tokens || {};
+  const projectedCachedTokens = reportedCachedTokens(tokens);
   const canonical = canonicalUsageTimestamp(entry.timestamp);
   const timestamp = canonical ?? entry.timestamp ?? "";
   const sourceTimestamp = entry.sourceTimestamp ?? (canonical !== null && canonical !== entry.timestamp ? entry.timestamp : null);
-  const result = db.run(
+  db.run(
     `INSERT INTO usageHistory(eventId, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, ttftMs, totalMs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [entry.eventId, timestamp, sourceTimestamp, entry.provider, entry.model, entry.connectionId, entry.apiKey, entry.endpoint,
       tokens.prompt_tokens ?? tokens.input_tokens ?? 0, tokens.completion_tokens ?? tokens.output_tokens ?? 0,
-      entry.cost, entry.status, stringifyJson(tokens), stringifyJson({ inputCost: entry.inputCost, cachedCost: entry.cachedCost, outputCost: entry.outputCost, quote: entry.quote, dateKey: entry.dateKey, canonicalTokens: entry.canonicalTokens }),
+      entry.cost, entry.status, stringifyJson(tokens), stringifyJson({ inputCost: entry.inputCost, cachedCost: entry.cachedCost, outputCost: entry.outputCost, quote: entry.quote, dateKey: entry.dateKey, canonicalTokens: entry.canonicalTokens, projectedCachedTokens }),
       Number.isFinite(entry.latency?.ttft) && entry.latency.ttft > 0 ? Math.round(entry.latency.ttft) : null,
       Number.isFinite(entry.latency?.total) && entry.latency.total > 0 ? Math.round(entry.latency.total) : null]);
   const dateKey = entry.dateKey || (canonical !== null ? getLocalDateKey(timestamp) : null);
@@ -392,11 +437,11 @@ function projectUsageEvent(db, entry) {
       costCoverage: requestCostCoverage({ cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 }),
       byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
     };
-    aggregateEntryToDay(day, entry);
+    aggregateEntryToDay(day, entry, projectedCachedTokens);
     db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
   }
   db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`);
-  return { ...entry, timestamp, _persistedUsageId: Number(result.lastInsertRowid) };
+  return true;
 }
 
 function agreesWithRecordedCosts(recorded, next) {
@@ -445,6 +490,7 @@ function recoverUsageRow(db, row, resolveTariff, calculateBreakdown) {
   if (!pricing) return false;
   const rawTokens = parseJson(row.tokens, null);
   const tokens = canonicalizeUsage(rawTokens);
+  if (tokens?.token_counts_partial === true) return false;
   if (!(tokens?.total_tokens > 0) || (rawTokens?.total_tokens > 0 && rawTokens.total_tokens !== tokens.total_tokens
     && !Object.hasOwn(rawTokens, "cache_read_input_tokens") && !Object.hasOwn(rawTokens, "cache_creation_input_tokens"))) return false;
   tokens.actualServiceTier = rawTokens.actualServiceTier;
@@ -512,7 +558,6 @@ async function recoverUsagePricing(db, signal) {
           FROM usageHistory WHERE id > ? AND id <= ? AND cost IS NULL ORDER BY id LIMIT ?`,
         [afterId, maximum, PRICING_RECOVERY_BATCH_SIZE]);
         const changes = rows.filter(row => recoverUsageRow(db, row, resolveTariff, calculateCostBreakdown)).length;
-        if (changes) db.run("INSERT INTO _meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1", [`cacheRevision:${PRICING_RECOVERY_SCOPE}`]);
         return { checked: rows.length, recovered: changes, lastId: rows.at(-1)?.id };
       });
       checked += result.checked;
@@ -524,7 +569,7 @@ async function recoverUsagePricing(db, signal) {
     }
     return { checked, recovered };
   } finally {
-    if (recovered) scheduleStatsEvent("update");
+    if (recovered) scheduleStatsEvent("update", 150, db);
   }
 }
 
@@ -569,40 +614,36 @@ export async function enqueueRequestUsage(entry) {
     if (!entry.eventId) Object.defineProperty(entry, "eventId", { value: eventId, configurable: true });
     if (!entry.timestamp) entry.timestamp = submitted.timestamp;
   } catch {}
+  const pending = state.admissions.get(eventId);
+  if (pending) return pending;
   let snapshot = state.snapshots.get(entry);
   if (!snapshot || snapshot.eventId !== eventId) {
     snapshot = { ...submitted, eventId, dateKey: timestamp !== null ? getLocalDateKey(submitted.timestamp) : null, canonicalTokens: canonicalizeUsage(submitted.tokens) };
     // The accounting quote retains the literal accepted timestamp as provenance,
     // while its record/index uses UTC. Keep this bookkeeping off the payload.
     Object.defineProperty(snapshot, acceptedQuoteTimestamp, { value: originalTimestamp });
-    state.snapshots.set(entry, snapshot);
   }
-  let operation = state.admissions.get(eventId);
-  if (!operation) {
-    if (state.accepting.size >= 256) {
-      state.rejected++;
-      throw Object.assign(new Error("Usage acceptance capacity exceeded; retry with the same eventId"), { code: "USAGE_ACCEPT_BUSY", eventId });
+  // Count the complete input snapshot (including canonical tokens or a frozen
+  // retry quote) while it waits. Only the active pricing group can expand it.
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+  const operation = admitUsage(state, eventId, bytes, async () => {
+    if (hasAcceptedUsage(db, eventId)) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
+    if (!Object.hasOwn(snapshot, "quote")) {
+      const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
+      snapshot.cost = cost;
+      snapshot.inputCost = addNullableCost(breakdown.inputCost, breakdown.cacheCreationCost);
+      snapshot.cachedCost = breakdown.cachedCost;
+      snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
+      snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
     }
-    operation = (async () => {
-      const existing = db.get(`SELECT eventId FROM usageHistory WHERE eventId = ?`, [eventId])
-        || db.get(`SELECT eventId FROM usageOutbox WHERE eventId = ?`, [eventId]);
-      if (existing) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
-      if (!Object.hasOwn(snapshot, "quote")) {
-        const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
-        snapshot.cost = cost;
-        snapshot.inputCost = addNullableCost(breakdown.inputCost, breakdown.cacheCreationCost);
-        snapshot.cachedCost = breakdown.cachedCost;
-        snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
-        snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
-      }
-      return acceptOutbox(db, snapshot);
-    })();
-    state.admissions.set(eventId, operation);
-    state.accepting.add(operation);
-    operation.catch(() => { state.errors++; });
-    operation.finally(() => { state.admissions.delete(eventId); state.accepting.delete(operation); }).catch(() => {});
-  }
-  return operation;
+    return queueOutboxAcceptance(db, snapshot);
+  });
+  // Preserve a frozen quote if a write fails and this caller retries. Once
+  // the receipt is durable the database owns the identity and quote.
+  state.snapshots.set(entry, snapshot);
+  const receipt = await operation;
+  if (state.snapshots.get(entry) === snapshot) state.snapshots.delete(entry);
+  return receipt;
 }
 
 function backfillUsageEndpoint(db, eventId, endpoint) {
@@ -612,7 +653,8 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
     row = db.get(`SELECT * FROM usageHistory WHERE eventId = ?`, [eventId]);
     if (!row || row.endpoint) return;
     db.run(`UPDATE usageHistory SET endpoint = ? WHERE eventId = ? AND endpoint IS NULL`, [endpoint, eventId]);
-    const dateKey = parseJson(row.meta, {})?.dateKey || (canonicalUsageTimestamp(row.timestamp) !== null ? getLocalDateKey(row.timestamp) : null);
+    const meta = parseJson(row.meta, {});
+    const dateKey = meta?.dateKey || (canonicalUsageTimestamp(row.timestamp) !== null ? getLocalDateKey(row.timestamp) : null);
     if (dateKey === null) return;
     const daily = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
     if (!daily) return;
@@ -622,8 +664,11 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
     const old = day.byEndpoint?.[oldKey];
     if (old) {
       const entry = { ...row, tokens: parseJson(row.tokens, {}), ...readCostComponents(row.meta) };
+      // Move the contribution already included in this daily summary. Older
+      // rows did not add nested cache counts, although live history can read them.
+      const cachedTokens = meta?.projectedCachedTokens ?? validCachedTokenCount(legacyCachedTokens(entry.tokens)) ?? 0;
       const one = { byEndpoint: {} };
-      aggregateEntryToDay(one, { ...entry, endpoint: "Unknown" });
+      aggregateEntryToDay(one, { ...entry, endpoint: "Unknown" }, cachedTokens);
       const values = one.byEndpoint[oldKey];
       for (const field of ["requests", "promptTokens", "completionTokens", "cachedTokens", "cost", ...COMPONENT_COST_FIELDS]) {
         if (Number.isFinite(old[field]) && Number.isFinite(values[field])) old[field] -= values[field];
@@ -641,7 +686,7 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
         }
       }
       const target = {};
-      aggregateEntryToDay(target, { ...entry, endpoint });
+      aggregateEntryToDay(target, { ...entry, endpoint }, cachedTokens);
       const next = target.byEndpoint[nextKey];
       addToCounter(day.byEndpoint, nextKey, { ...next, costCoverage: next.costCoverage, meta: { endpoint, rawModel: row.model, provider: row.provider } });
       db.run(`UPDATE usageDaily SET data = ? WHERE dateKey = ?`, [stringifyJson(day), dateKey]);
@@ -683,15 +728,22 @@ export async function flushUsageQueue({ deadline = Date.now() + 5000, stop = fal
   const state = initializeUsagePersistence(db);
   if (stop) state.stopped = true;
   if (state.timer) { clearTimeout(state.timer); state.timer = null; }
-  while (Date.now() < deadline) {
-    if (state.accepting.size) await Promise.race([Promise.allSettled([...state.accepting]), new Promise(resolve => setTimeout(resolve, 10))]);
-    try { projectOutboxBatch(db, { force: true }); }
-    catch { state.errors++; }
-    const metrics = usageOutboxMetrics(db);
-    if (!metrics.depth && !metrics.accepting) return { ...metrics, drained: true };
-    await new Promise(resolve => setTimeout(resolve, 5));
+  try {
+    while (Date.now() < deadline) {
+      let processed = 0;
+      try { processed = projectOutboxBatch(db, { force: true }); }
+      catch { state.errors++; }
+      if (!state.admissions.size && !db.get("SELECT 1 AS pending FROM usageOutbox LIMIT 1")) {
+        const metrics = usageOutboxMetrics(db);
+        if (!metrics.depth) return { ...metrics, drained: true };
+      }
+      await new Promise(resolve => setTimeout(resolve, processed ? 0 : 5));
+    }
+    return { ...usageOutboxMetrics(db), drained: false };
+  } finally {
+    // Another worker may accept usage after an idle or timed-out flush.
+    if (!stop) scheduleOutbox(db);
   }
-  return { ...usageOutboxMetrics(db), drained: false };
 }
 
 export async function getUsageHistory(filter = {}) {
@@ -716,14 +768,86 @@ export async function getUsageHistory(filter = {}) {
   }));
 }
 
-function loadDaysInRange(adapter, maxDays) {
+function loadDaysInRange(adapter, maxDays, today = new Date()) {
   if (maxDays == null) {
     return adapter.all(`SELECT dateKey, data FROM usageDaily`);
   }
-  const today = new Date();
   const cutoff = new Date(today.getFullYear(), today.getMonth(), today.getDate() - maxDays + 1);
   const cutoffKey = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
   return adapter.all(`SELECT dateKey, data FROM usageDaily WHERE dateKey >= ?`, [cutoffKey]);
+}
+
+function readUsageLatency(db, dateStart, nowIso) {
+  try {
+    const where = `${dateStart ? "WHERE timestamp >= ? AND timestamp <= ?" : "WHERE timestamp <= ?"} AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
+    const params = dateStart ? [dateStart, nowIso] : [nowIso];
+    const row = db.get(
+      `SELECT COUNT(*) AS n, MIN(ttftMs) AS min, MAX(ttftMs) AS max, AVG(ttftMs) AS mean
+         FROM usageHistory ${where} AND ttftMs IS NOT NULL`, params
+    );
+    if (!row?.n) return undefined;
+
+    // Keep the percentile queries in the same snapshot as the sample count.
+    const pick = fraction => {
+      const offset = Math.min(row.n - 1, Math.floor(row.n * fraction));
+      return db.get(
+        `SELECT ttftMs FROM usageHistory ${where} AND ttftMs IS NOT NULL ORDER BY ttftMs ASC LIMIT 1 OFFSET ?`,
+        [...params, offset]
+      )?.ttftMs ?? null;
+    };
+    return {
+      samples: row.n,
+      ttftMinMs: row.min,
+      ttftMeanMs: Math.round(row.mean),
+      ttftMedianMs: pick(0.5),
+      ttftP90Ms: pick(0.9),
+      ttftMaxMs: row.max,
+    };
+  } catch {
+    // Latency measurements are optional in a usage response.
+    return undefined;
+  }
+}
+
+function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, maxDays }) {
+  const nowIso = now.toISOString();
+  return db.readTransaction(() => {
+    const snapshot = {
+      recentRequests: readRecentUsage(db),
+      recent10: db.all(
+        `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory
+           WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
+        [tenMinutesAgo.toISOString(), nowIso]
+      ),
+      latency: readUsageLatency(db, dateStart, nowIso),
+    };
+    if (useDailySummary) {
+      const cutoff = new Date(maxDays ? now.getTime() - maxDays * 86400000 : 0).toISOString();
+      const params = [cutoff, nowIso];
+      const where = `WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
+      snapshot.days = loadDaysInRange(db, maxDays, now);
+      snapshot.modelLastUsed = db.all(
+        `SELECT model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY model, provider`, params
+      );
+      snapshot.accountLastUsed = db.all(
+        `SELECT connectionId, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory
+           ${where} AND connectionId IS NOT NULL GROUP BY connectionId, model, provider`, params
+      );
+      snapshot.apiKeyLastUsed = db.all(
+        `SELECT apiKey, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY apiKey, model, provider`, params
+      );
+      snapshot.endpointLastUsed = db.all(
+        `SELECT endpoint, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY endpoint, model, provider`, params
+      );
+    } else {
+      snapshot.history = db.all(
+        `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens, meta
+           FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
+        [dateStart, nowIso]
+      );
+    }
+    return snapshot;
+  });
 }
 
 export async function getUsageStats(period = "all") {
@@ -752,30 +876,22 @@ export async function getUsageStats(period = "all") {
   const apiKeyMap = {};
   for (const k of allApiKeys) apiKeyMap[k.key] = { name: k.name, id: k.id, createdAt: k.createdAt };
 
-  // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = db.all(`SELECT timestamp, provider, model, tokens, status, cost, meta FROM usageHistory ORDER BY id DESC LIMIT 100`);
-  const seen = new Set();
-  const recentRequests = recentRows
-    .map((r) => {
-      const t = parseJson(r.tokens, {}) || {};
-      return {
-        timestamp: r.timestamp, model: r.model, provider: r.provider || "",
-        promptTokens: t.prompt_tokens ?? t.input_tokens ?? 0,
-        completionTokens: t.completion_tokens ?? t.output_tokens ?? 0,
-        cachedTokens: t.cached_tokens ?? t.cache_read_input_tokens ?? t.prompt_cache_hit_tokens ?? 0,
-        status: r.status || "ok",
-        cost: r.cost, ...readCostComponents(r.meta),
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
+  const now = new Date();
+  const currentMinuteStart = Math.floor(now.getTime() / 60000) * 60000;
+  const tenMinutesAgo = new Date(currentMinuteStart - 9 * 60 * 1000);
+  const useDailySummary = period !== "24h" && period !== "today";
+  const maxDays = { "7d": 7, "30d": 30, "60d": 60 }[period] ?? null;
+  let dateStart = null;
+  if (period === "today") {
+    const startOfDay = new Date(now);
+    startOfDay.setHours(0, 0, 0, 0);
+    dateStart = startOfDay.toISOString();
+  } else if (period === "24h") {
+    dateStart = new Date(now.getTime() - PERIOD_MS["24h"]).toISOString();
+  } else if (maxDays) {
+    dateStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - maxDays + 1).toISOString();
+  }
+  const snapshot = readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, maxDays });
 
   const stats = {
     totalRequests: 0,
@@ -785,9 +901,10 @@ export async function getUsageStats(period = "all") {
     last10Minutes: [],
     pending: pendingRequests,
     activeRequests: [],
-    recentRequests,
+    recentRequests: snapshot.recentRequests,
     errorProvider: (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
   };
+  if (snapshot.latency) stats.latency = snapshot.latency;
 
   // Active requests
   for (const [connectionId, models] of Object.entries(pendingRequests.byAccount)) {
@@ -804,21 +921,13 @@ export async function getUsageStats(period = "all") {
     }
   }
 
-  // last10Minutes — query 10min window
-  const now = new Date();
-  const currentMinuteStart = new Date(Math.floor(now.getTime() / 60000) * 60000);
-  const tenMinutesAgo = new Date(currentMinuteStart.getTime() - 9 * 60 * 1000);
   const bucketMap = {};
   for (let i = 0; i < 10; i++) {
-    const ts = currentMinuteStart.getTime() - (9 - i) * 60 * 1000;
+    const ts = currentMinuteStart - (9 - i) * 60 * 1000;
     bucketMap[ts] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 };
     stats.last10Minutes.push(bucketMap[ts]);
   }
-  const recent10 = db.all(
-    `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
-    [tenMinutesAgo.toISOString(), now.toISOString()]
-  );
-  for (const r of recent10) {
+  for (const r of snapshot.recent10) {
     const tt = new Date(r.timestamp).getTime();
     const minuteStart = Math.floor(tt / 60000) * 60000;
     if (bucketMap[minuteStart]) {
@@ -829,24 +938,8 @@ export async function getUsageStats(period = "all") {
     }
   }
 
-  const useDailySummary = period !== "24h" && period !== "today";
-  const periodDays = { "7d": 7, "30d": 30, "60d": 60 };
-  let dateStart = null;
-  if (period === "today") {
-    const startOfDay = new Date(now);
-    startOfDay.setHours(0, 0, 0, 0);
-    dateStart = startOfDay.toISOString();
-  } else if (period === "24h") {
-    dateStart = new Date(now.getTime() - PERIOD_MS["24h"]).toISOString();
-  } else if (periodDays[period]) {
-    dateStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - periodDays[period] + 1).toISOString();
-  }
-
   if (useDailySummary) {
-    const maxDays = periodDays[period] || null;
-    const dayRows = loadDaysInRange(db, maxDays);
-
-    for (const dr of dayRows) {
+    for (const dr of snapshot.days) {
       const dateKey = dr.dateKey;
       const day = parseJson(dr.data, {});
       mergeCostCoverage(stats, day);
@@ -854,6 +947,7 @@ export async function getUsageStats(period = "all") {
       stats.totalCompletionTokens += day.completionTokens || 0;
       stats.totalCachedTokens += day.cachedTokens || 0;
       stats.totalCost = addNullableCost(stats.totalCost, day.cost);
+      stats.totalRequests += day.requests ?? Object.values(day.byProvider || {}).reduce((sum, p) => sum + (p.requests || 0), 0);
       addCostComponents(stats, day);
 
       for (const [prov, p] of Object.entries(day.byProvider || {})) {
@@ -956,36 +1050,22 @@ export async function getUsageStats(period = "all") {
       }
     }
 
-    // Overlay precise lastUsed timestamps from history via efficient SQL aggregation
-    const overlayCutoffIso = new Date(maxDays ? Date.now() - maxDays * 86400000 : 0).toISOString();
-
-    const maxModelRows = db.all(
-      `SELECT model, provider, MAX(timestamp) AS lastUsed FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL} GROUP BY model, provider`,
-      [overlayCutoffIso, now.toISOString()]
-    );
-    for (const r of maxModelRows) {
+    // Overlay the precise last-used timestamps on the daily summaries.
+    for (const r of snapshot.modelLastUsed) {
       const modelKey = r.provider ? `${r.model} (${r.provider})` : r.model;
       if (stats.byModel[modelKey] && new Date(r.lastUsed) > new Date(stats.byModel[modelKey].lastUsed)) {
         stats.byModel[modelKey].lastUsed = r.lastUsed;
       }
     }
 
-    const maxAccountRows = db.all(
-      `SELECT connectionId, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory WHERE connectionId IS NOT NULL AND timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL} GROUP BY connectionId, model, provider`,
-      [overlayCutoffIso, now.toISOString()]
-    );
-    for (const r of maxAccountRows) {
+    for (const r of snapshot.accountLastUsed) {
       const accountKey = accountUsageKey(r.connectionId, r.model, r.provider);
       if (stats.byAccount[accountKey] && new Date(r.lastUsed) > new Date(stats.byAccount[accountKey].lastUsed)) {
         stats.byAccount[accountKey].lastUsed = r.lastUsed;
       }
     }
 
-    const maxApiKeyRows = db.all(
-      `SELECT apiKey, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL} GROUP BY apiKey, model, provider`,
-      [overlayCutoffIso, now.toISOString()]
-    );
-    for (const r of maxApiKeyRows) {
+    for (const r of snapshot.apiKeyLastUsed) {
       const apiKeyKey = (r.apiKey && typeof r.apiKey === "string")
         ? `${apiKeyIdentity(r.apiKey, apiKeyMap[r.apiKey])}|${r.model}|${r.provider || "unknown"}`
         : `local-no-key|${r.model}|${r.provider || "unknown"}`;
@@ -994,11 +1074,7 @@ export async function getUsageStats(period = "all") {
       }
     }
 
-    const maxEndpointRows = db.all(
-      `SELECT endpoint, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL} GROUP BY endpoint, model, provider`,
-      [overlayCutoffIso, now.toISOString()]
-    );
-    for (const r of maxEndpointRows) {
+    for (const r of snapshot.endpointLastUsed) {
       const endpoint = r.endpoint || "Unknown";
       const endpointKey = `${endpoint}|${r.model}|${r.provider || "unknown"}`;
       if (stats.byEndpoint[endpointKey] && new Date(r.lastUsed) > new Date(stats.byEndpoint[endpointKey].lastUsed)) {
@@ -1006,17 +1082,12 @@ export async function getUsageStats(period = "all") {
       }
     }
   } else {
-    // 24h / today: live history
-    const filtered = db.all(
-      `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens, meta FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
-      [dateStart, now.toISOString()]
-    );
-
-    for (const r of filtered) {
+    stats.totalRequests = snapshot.history.length;
+    for (const r of snapshot.history) {
       const tokens = parseJson(r.tokens, {}) || {};
       const promptTokens = tokens.prompt_tokens ?? tokens.input_tokens ?? r.promptTokens ?? 0;
       const completionTokens = tokens.completion_tokens ?? tokens.output_tokens ?? r.completionTokens ?? 0;
-      const cachedTokens = tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? tokens.prompt_cache_hit_tokens ?? 0;
+      const cachedTokens = reportedCachedTokens(tokens);
       const entryCost = r.cost;
       const components = readCostComponents(r.meta);
       const recordedCosts = { costCoverage: requestCostCoverage({ cost: entryCost, ...components }) };
@@ -1109,44 +1180,6 @@ export async function getUsageStats(period = "all") {
       addCostComponents(epe, components);
       if (new Date(r.timestamp) > new Date(epe.lastUsed)) epe.lastUsed = r.timestamp;
     }
-  }
-
-  stats.totalRequests = Object.values(stats.byProvider).reduce((sum, p) => sum + (p.requests || 0), 0);
-  // Latency aggregates over rows that actually recorded a measurement.
-  // percentiles via SQL so the whole window is considered, not a sample.
-  try {
-    const where = `${dateStart ? "WHERE timestamp >= ? AND timestamp <= ?" : "WHERE timestamp <= ?"} AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
-    const latencyParams = dateStart ? [dateStart, now.toISOString()] : [now.toISOString()];
-    const row = db.get(
-      `SELECT COUNT(*) AS n,
-              MIN(ttftMs) AS min,
-              MAX(ttftMs) AS max,
-              AVG(ttftMs) AS mean
-         FROM usageHistory ${where} AND ttftMs IS NOT NULL`,
-      latencyParams
-    );
-    if (row && row.n > 0) {
-      // Median and p90 by offset. Fine for the row counts this gateway produces;
-      // avoids pulling the full window into memory just to sort it.
-      const pick = (fraction) => {
-        const off = Math.min(row.n - 1, Math.floor(row.n * fraction));
-        const r = db.get(
-          `SELECT ttftMs FROM usageHistory ${where} AND ttftMs IS NOT NULL ORDER BY ttftMs ASC LIMIT 1 OFFSET ?`,
-          [...latencyParams, off]
-        );
-        return r?.ttftMs ?? null;
-      };
-      stats.latency = {
-        samples: row.n,
-        ttftMinMs: row.min,
-        ttftMeanMs: Math.round(row.mean),
-        ttftMedianMs: pick(0.5),
-        ttftP90Ms: pick(0.9),
-        ttftMaxMs: row.max,
-      };
-    }
-  } catch {
-    // Latency is additive; a failure here must not break the stats call.
   }
 
   return stats;

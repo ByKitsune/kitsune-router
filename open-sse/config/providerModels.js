@@ -1,5 +1,7 @@
 import { PROVIDERS } from "./providers.js";
+import { getReviewedModelMetadata } from "../providers/metadata/reviewed.js";
 import REGISTRY from "../providers/registry/index.js";
+import { canonicalizeProviderId } from "../providers/identity.js";
 // PROVIDER_MODELS now built from providers/registry (transport + models co-located)
 import { PROVIDER_MODELS } from "../providers/index.js";
 import { modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats, normalizeModelId } from "../providers/models/schema.js";
@@ -9,7 +11,7 @@ export { PROVIDER_MODELS };
 
 // Helper functions
 export function getProviderModels(aliasOrId) {
-  return PROVIDER_MODELS[aliasOrId] || [];
+  return PROVIDER_MODELS[aliasOrId] || getModelsByProviderId(canonicalizeProviderId(aliasOrId));
 }
 
 export function getDefaultModel(aliasOrId) {
@@ -26,7 +28,8 @@ export function isAdvertisedModel(aliasOrId, model) {
   const provider = REGISTRY.find((entry) => entry.id === aliasOrId
     || entry.alias === aliasOrId || entry.uiAlias === aliasOrId
     || entry.aliases?.includes(aliasOrId));
-  return !provider?.models?.some((entry) => entry.id === model.id && entry.deprecated === true);
+  return !provider?.models?.some((entry) => entry.id === model.id && entry.deprecated === true)
+    && getReviewedModelMetadata(aliasOrId, model.id)?.limits?.routeAvailable !== false;
 }
 
 export function filterAdvertisedModels(aliasOrId, models) {

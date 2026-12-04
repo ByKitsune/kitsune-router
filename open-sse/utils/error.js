@@ -1,5 +1,6 @@
-import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "../config/errorConfig.js";
+import { ANTIGRAVITY_TOS_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
 
 export { extractResetsAtMs } from "../services/accountFallback.js";
@@ -16,14 +17,22 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
   const diagnosticChunks = [];
   let bytesRead = 0;
   let complete = false;
-  let cancelPromise = null;
-  const onAbort = () => { if (!cancelPromise) cancelPromise = reader.cancel(signal.reason).catch(() => {}); };
+  let cancelled = false;
+  const cancel = reason => {
+    if (cancelled) return;
+    cancelled = true;
+    // Cancel closes local reads immediately even when transport cleanup is pending.
+    void reader.cancel(reason).catch(() => {});
+  };
+  const onAbort = () => cancel(signal.reason);
+  const timer = setTimeout(cancel, UPSTREAM_ERROR_BODY_TIMEOUT_MS);
+  timer.unref?.();
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (signal?.aborted) onAbort();
     while (bytesRead < maxBytes) {
       const { done, value } = await reader.read();
-      if (done) { complete = true; break; }
+      if (done) { complete = !cancelled; break; }
       const remaining = maxBytes - bytesRead;
       const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
       chunks.push(decoder.decode(chunk, { stream: true }));
@@ -34,14 +43,10 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
       if (value.byteLength > remaining) break;
     }
   } catch {} finally {
+    clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
-    try {
-      // Reuse the same cancellation promise as the abort handler; awaiting it
-      // guarantees upstream cleanup completes before the reader is released,
-      // and a client abort cannot race a second cancel() past the first.
-      if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
-      await cancelPromise;
-    } catch {} finally { reader.releaseLock(); }
+    if (!complete) cancel();
+    reader.releaseLock();
   }
   chunks.push(decoder.decode());
   diagnosticChunks.push(diagnosticDecoder.decode());
@@ -51,24 +56,26 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
   return { body: chunks.join(""), diagnostic: diagnosticChunks.join(""), complete, truncated: bytesRead >= maxBytes };
 }
 
-function boundedUsageFields(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const fields = new Set([
+const usageFields = new Set([
     "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens",
     "cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation_tokens", "cache_creation_5m_tokens", "cache_creation_1h_tokens",
     "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens",
     "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount", "cachedContentTokenCount",
+    "prompt_token_count", "candidates_token_count", "thoughts_token_count", "total_token_count", "cached_content_token_count",
     "estimated", "usage_invalid", "cache_write_invalid", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens", "ttl_30m_tokens", "ttl_12h_tokens",
-  ]);
-  const nested = new Set(["prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details", "cache_creation", "cache_write_tokens_details"]);
+]);
+const usageDetailFields = new Set(["prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details", "cache_creation", "cache_write_tokens_details"]);
+
+function boundedUsageFields(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const copy = (source, depth = 0) => {
     const target = {};
     let invalid = false;
     for (const [key, item] of Object.entries(source)) {
-      if (fields.has(key)) {
+      if (usageFields.has(key)) {
         if (item === null || ["number", "boolean"].includes(typeof item) || typeof item === "string" && item.length <= 128) target[key] = item;
         else invalid = true;
-      } else if (nested.has(key)) {
+      } else if (usageDetailFields.has(key)) {
         if (depth < 2 && item && typeof item === "object" && !Array.isArray(item)) {
           const child = copy(item, depth + 1);
           target[key] = child;
@@ -83,14 +90,17 @@ function boundedUsageFields(value) {
     if (invalid) target.usage_invalid = true;
     return target;
   };
-  return copy(value);
+  const result = copy(value);
+  const cost = reportedUsageCost(value);
+  if (cost !== undefined) result.cost = cost;
+  return result;
 }
 
 function accountingEvidence(value) {
   const project = source => {
     if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
     const result = {};
-    for (const key of ["usage", "usageMetadata"]) {
+    for (const key of ["usage", "usageMetadata", "usage_metadata"]) {
       const usage = boundedUsageFields(source[key]);
       if (usage) result[key] = usage;
     }
@@ -158,15 +168,10 @@ export async function writeStreamError(writer, statusCode, message) {
 }
 
 
-// Google Cloud Code Assist regional allowlist rejection (Antigravity/Gemini
-// free tier): "User location is not supported for the API use."
-// (FAILED_PRECONDITION). Google evaluates this from the SERVER's egress IP
-// region (plus account signals) — not from anything in the request body — so
-// reshaping the payload or retrying can never help. The hint below is worded
-// to avoid ERROR_RULES trigger phrases so this error keeps its fail-fast,
-// no-cooldown, no-fallback classification in accountFallback.js.
+// Google's location precondition does not identify which eligibility check failed.
+// Keep the diagnostic separate from the fallback and cooldown rules.
 const GOOGLE_LOCATION_GATE_RE = /user location is not supported/i;
-const ROUTER_LOCATION_GATE_HINT = "[Kitsune Router hint: Google decided this from your server's egress IP region (the Antigravity free tier enforces its own regional allowlist) — not from your request content, account, or quota. Options: (1) send this connection through a proxy/VPN exiting in a supported region, (2) use Claude models on the same Antigravity account (unaffected), (3) turn off TUN-mode VPN / IPv6 egress to Google and retry. Details: docs/antigravity-location-error.md]";
+const ROUTER_LOCATION_GATE_HINT = "[Kitsune Router hint: Check service availability for your account and region. Compare the official client on the same host and network with the same account and model. For support, keep the timestamp and any request or trace ID. See docs/antigravity-location-error.md.]";
 
 export function withLocationGateHint(message) {
   if (typeof message !== "string" || message.length === 0) return message;
@@ -190,6 +195,15 @@ function isCopilotContextOverflow(response, executor, bodyText) {
     /^Your input exceeds the context window of this model\.(?:\s+Please adjust your input and try again\.)?$/i.test(error.message.trim());
 }
 
+function isAntigravityPolicyDenied(body) {
+  return [body?.error, body?.response?.error].some(error =>
+    (error?.code == null || error.code === 403 || error.code === 7) &&
+    (error?.status == null || error.status === "PERMISSION_DENIED") &&
+    Array.isArray(error?.details) && error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails).some(detail =>
+      detail?.["@type"] === GOOGLE_QUOTA_RESET_HINTS.errorInfoType &&
+      ANTIGRAVITY_TOS_DENIAL.domains.has(detail.domain) && ANTIGRAVITY_TOS_DENIAL.reasons.has(detail.reason)));
+}
+
 /**
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
@@ -199,14 +213,21 @@ function isCopilotContextOverflow(response, executor, bodyText) {
 export async function parseUpstreamError(response, executor = null, onResponseBody = null, { signal } = {}) {
   const capture = await readBoundedErrorBody(response, onResponseBody ? MAX_UPSTREAM_ACCOUNTING_BYTES : MAX_UPSTREAM_ERROR_BYTES, signal);
   const bodyText = capture.diagnostic;
-  if (onResponseBody) {
-    let parsed;
+  const inspectPolicyDenial = executor?.provider === "antigravity" && response.status === 403 && capture.complete && !capture.truncated && !signal?.aborted;
+  let parsed;
+  if (onResponseBody || inspectPolicyDenial) {
     try { parsed = JSON.parse(capture.body); } catch {}
+  }
+  if (onResponseBody) {
     const object = parsed && typeof parsed === "object" && !Array.isArray(parsed);
-    const uncertain = capture.truncated === true || (!object && (!capture.complete || /^\s*\{/.test(capture.body))) || Array.isArray(parsed);
+    const uncertain = capture.truncated === true || !capture.complete || (!object && /^\s*\{/.test(capture.body)) || Array.isArray(parsed);
     onResponseBody(object ? accountingEvidence(parsed) : null, { complete: capture.complete, uncertain });
   }
   const generic = parseUpstreamErrorBody(response, bodyText);
+  if (inspectPolicyDenial && isAntigravityPolicyDenied(parsed)) {
+    return { statusCode: response.status, message: ANTIGRAVITY_TOS_DENIAL.message,
+      type: ERROR_TYPES[403].type, code: UPSTREAM_ACCOUNT_POLICY_DENIED, request_id: generic.request_id };
+  }
   if (capture.complete && !capture.truncated && !signal?.aborted && capture.body === bodyText &&
       isCopilotContextOverflow(response, executor, bodyText)) {
     generic.code = "context_length_exceeded";
@@ -221,23 +242,29 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     const openCode = parseOpenCodeQuota(response, capture.complete && !capture.truncated ? bodyText : "");
     if (openCode) return { statusCode: response.status, message: message || DEFAULT_ERROR_MESSAGES[response.status], ...diagnostics, ...openCode };
   }
-  const structuredReset = executor?.provider === "antigravity"
-    ? parseGoogleQuotaReset(response, bodyText) : null;
+  let structuredReset = null;
+  if (GOOGLE_QUOTA_RESET_HINTS.providers.has(executor?.provider)
+      && capture.complete && !capture.truncated && capture.body === bodyText && !signal?.aborted) {
+    try { structuredReset = parseGoogleRetryDeadline(response.status, JSON.parse(bodyText)?.error); } catch { /* Non-JSON error. */ }
+  }
+  const structuredHeaderReset = structuredReset ? retryAfterDateMs(response.headers.get("retry-after")) : null;
+  const quotaEvidence = structuredReset?.googleQuota ? { type: "quota_error", googleQuota: true } : null;
 
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
   if (executor && typeof executor.parseError === "function") {
     try {
-      const parsed = executor.parseError(response, bodyText, generic);
+      const parsed = executor.parseError(response, bodyText, generic, structuredReset);
       if (parsed && typeof parsed === "object") {
         // Antigravity's legacy retry parser expands details as message text.
         // A typed reset adds no public diagnostic fields from that private map.
-        const msg = (structuredReset && message) || safeMessageDiagnostic(parsed.message) || message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+        const fallbackMessage = DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+        const msg = structuredReset ? (message || fallbackMessage) : (safeMessageDiagnostic(parsed.message) || message || fallbackMessage);
         // Executor parse wins; fill resetsAtMs from generic patterns when absent — PR #3612
-        const hint = parsed.resetsAtMs == null ? structuredReset : null;
+        const hint = parsed.resetsAtMs == null && structuredHeaderReset == null ? structuredReset : null;
         const availability = classifyAvailabilityError(response.status, msg, {
           code: parsed.code ?? diagnostics.code, type: parsed.type ?? diagnostics.type,
         });
-        const resetsAtMs = parsed.resetsAtMs ?? hint?.resetsAtMs ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
+        const resetsAtMs = parsed.resetsAtMs ?? structuredHeaderReset ?? hint?.resetsAtMs ?? (RESET_BEARING_STATUSES.has(response.status) || availability.kind ? extractResetsAtMs(response, msg) : null);
         return {
           statusCode: parsed.status || response.status,
           message: withLocationGateHint(msg),
@@ -246,7 +273,8 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
           code: safeDiagnosticCode(parsed.code) ?? diagnostics.code,
           request_id: safeRequestId(response, parsed.request_id) || diagnostics.request_id,
           resetsAtMs,
-          ...(hint ? { resetsAtSource: hint.resetsAtSource } : {})
+          ...(hint ? { resetsAtSource: hint.resetsAtSource } : {}),
+          ...quotaEvidence,
         };
       }
     } catch { /* fall through to default parsing */ }
@@ -255,7 +283,10 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
 
   const messageStr = safeDiagnostic(message);
   const finalMessage = withLocationGateHint(messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`);
-  if (structuredReset) return { statusCode: response.status, message: finalMessage, ...diagnostics, ...structuredReset };
+  if (structuredReset) return {
+    statusCode: response.status, message: finalMessage, ...diagnostics,
+    ...(structuredHeaderReset == null ? structuredReset : { resetsAtMs: structuredHeaderReset }), ...quotaEvidence,
+  };
 
   // Provider-reported precise reset time (Retry-After header or "reset at/in"
   // wording). A 403/503 carrying `Retry-After: 3600` used to be discarded, so
@@ -276,48 +307,51 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   return { statusCode: response.status, message: finalMessage, ...diagnostics };
 }
 
-// M05 upstream candidate a07ed95beae8ce295907082220c386e8e7db138b.
-// Parse only authenticated transport context + canonical typed error.details,
-// never recursive quota-looking keys, human prose or parseFloat prefixes.
-// ProtoJSON RetryInfo: googleapis/googleapis at
-// ebd1d23ac613b177828dad42ad8dfb13ba498279/google/rpc/error_details.proto.
-function parseGoogleQuotaReset(response, text) {
+function parsePositiveGoogleDuration(value) {
+  if (typeof value !== "string") return 0;
+  const match = /^(0|[1-9]\d{0,11})(?:\.(\d{1,9}))?s$/.exec(value);
+  if (!match || match[0] !== value) return 0;
+  const seconds = Number(match[1]);
+  const nanos = Number((match[2] || "").padEnd(9, "0"));
+  return seconds <= 315576000000 ? seconds * 1000 + Math.ceil(nanos / 1000000) : 0;
+}
+
+// Only typed Google errors on known routes can affect the retry deadline.
+// ProtoJSON readers accept both the JSON field name and the proto field name.
+export function parseGoogleRetryDeadline(status, error, now = Date.now()) {
   const policy = GOOGLE_QUOTA_RESET_HINTS;
-  if (!policy.statuses.has(response.status)) return null;
-  let error;
-  try { error = JSON.parse(text)?.error; } catch { return null; }
   if (!error || typeof error !== "object" || Array.isArray(error) ||
-      (error.code != null && error.code !== response.status) ||
-      !["RESOURCE_EXHAUSTED", "ABORTED"].includes(error.status) || !Array.isArray(error.details)) return null;
-  const now = Date.now();
-  const timestamps = [];
-  const delays = [];
+      (error.code != null && error.code !== status) || !Array.isArray(error.details)) return null;
+  const unavailable = status === 503 && error.status === "UNAVAILABLE";
+  const quotaStatus = policy.statuses.has(status) && ["RESOURCE_EXHAUSTED", "ABORTED"].includes(error.status);
+  if (!unavailable && !quotaStatus) return null;
+  let timestamp = 0;
+  let retryDelay = 0;
+  let metadataDelay = 0;
   let quotaError = false;
   for (const detail of error.details.slice(0, policy.maxDetails)) {
     if (!detail || typeof detail !== "object" || Array.isArray(detail)) continue;
     if (detail["@type"] === policy.errorInfoType && policy.domains.has(detail.domain) && policy.reasons.has(detail.reason)) {
       quotaError = true;
       const value = parseQuotaTimestamp(detail.metadata?.quotaResetTimeStamp);
-      if (value > now) timestamps.push(value);
+      if (value > now) timestamp = Math.max(timestamp, value);
+      metadataDelay = Math.max(metadataDelay, parsePositiveGoogleDuration(detail.metadata?.quotaResetDelay), parsePositiveGoogleDuration(detail.metadata?.quota_reset_delay));
     }
-    if (detail["@type"] === policy.retryInfoType && typeof detail.retryDelay === "string") {
-      // ProtoJSON Duration has a mandatory seconds suffix and at most 9
-      // fractional digits; accept only positive canonical values.
-      const match = /^(0|[1-9]\d{0,11})(?:\.(\d{1,9}))?s$/.exec(detail.retryDelay);
-      if (!match) continue;
-      const seconds = Number(match[1]);
-      const nanos = Number((match[2] || "").padEnd(9, "0"));
-      const delay = seconds * 1000 + Math.ceil(nanos / 1000000);
-      if (seconds <= 315576000000 && delay > 0) delays.push(now + delay);
+    if (detail["@type"] === policy.retryInfoType) {
+      retryDelay = Math.max(retryDelay, parsePositiveGoogleDuration(detail.retryDelay), parsePositiveGoogleDuration(detail.retry_delay));
     }
   }
   // ABORTED is ordinarily a conflict, not quota. Require typed quota evidence.
   if (error.status === "ABORTED" && !quotaError) return null;
-  const candidates = timestamps.length ? timestamps : delays;
-  if (!candidates.length) return null;
+  const delay = Math.max(retryDelay, metadataDelay);
+  if (!timestamp && !delay) return null;
+  let resetsAtSource = "google.rpc.ErrorInfo.metadata.quotaResetDelay";
+  if (timestamp) resetsAtSource = "google.rpc.ErrorInfo.metadata.quotaResetTimeStamp";
+  else if (retryDelay >= metadataDelay) resetsAtSource = "google.rpc.RetryInfo.retryDelay";
   return {
-    resetsAtMs: Math.min(Math.max(...candidates), now + MAX_RATE_LIMIT_COOLDOWN_MS),
-    resetsAtSource: timestamps.length ? "google.rpc.ErrorInfo.metadata.quotaResetTimeStamp" : "google.rpc.RetryInfo.retryDelay",
+    resetsAtMs: Math.min(timestamp || now + delay, now + MAX_RATE_LIMIT_COOLDOWN_MS),
+    resetsAtSource,
+    ...(quotaStatus ? { googleQuota: true } : {}),
   };
 }
 
@@ -445,7 +479,9 @@ function safeMessageDiagnostic(value) {
 }
 
 function safeDiagnosticCode(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : safeDiagnostic(value);
+  const code = typeof value === "number" && Number.isFinite(value) ? value : safeDiagnostic(value);
+  // This gateway code represents confirmed typed evidence, never provider text.
+  return code === UPSTREAM_ACCOUNT_POLICY_DENIED ? undefined : code;
 }
 
 function safeRequestId(response, value) {

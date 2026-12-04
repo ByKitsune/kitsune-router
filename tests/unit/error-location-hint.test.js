@@ -4,16 +4,15 @@ import { checkFallbackError } from "../../open-sse/services/accountFallback.js";
 
 const GOOGLE_MSG = "User location is not supported for the API use.";
 
-// Google's Cloud Code Assist regional allowlist rejection (Antigravity/Gemini
-// free tier) is decided from the server's egress IP — never from payload
-// content. Kitsune Router must surface an actionable hint instead of a bare 400,
-// WITHOUT changing the fail-fast / no-cooldown classification (accounts stay safe).
 describe("Google location-gate error hint", () => {
-  it("appends the hint to the exact Google message", () => {
+  it("adds account and client diagnostics while preserving the Google message", () => {
     const out = withLocationGateHint(GOOGLE_MSG);
     expect(out).toContain(GOOGLE_MSG);
     expect(out).toContain("[Kitsune Router hint:");
-    expect(out).toContain("proxy");
+    expect(out).toContain("account and region");
+    expect(out).toContain("official client on the same host and network with the same account and model");
+    expect(out).toContain("request or trace ID");
+    expect(out).not.toMatch(/free tier|proxy|VPN|unaffected/i);
   });
 
   it("is idempotent (never double-appends)", () => {
@@ -33,10 +32,11 @@ describe("Google location-gate error hint", () => {
   it("parseUpstreamError (generic path) carries the hint to clients", async () => {
     const res = new Response(
       JSON.stringify({ error: { code: 400, message: GOOGLE_MSG, status: "FAILED_PRECONDITION" } }),
-      { status: 400, headers: { "Content-Type": "application/json" } }
+      { status: 400, headers: { "Content-Type": "application/json", "x-request-id": "google-request-123" } }
     );
     const parsed = await parseUpstreamError(res, null);
     expect(parsed.statusCode).toBe(400);
+    expect(parsed.request_id).toBe("google-request-123");
     expect(parsed.message).toContain(GOOGLE_MSG);
     expect(parsed.message).toContain("[Kitsune Router hint:");
   });

@@ -13,13 +13,14 @@ const INITIAL_PASSWORD_PLACEHOLDERS = new Set([
   "change-me-to-a-long-random-secret-change-me-in-production-min-32-chars",
 ]);
 
-// True when the effective login password is still the public default:
-// no custom hash stored in settings AND no real INITIAL_PASSWORD env set.
-// The login page uses this to hide the default-password hint once rotated.
-export function usesDefaultPassword(settings) {
-  if (settings?.password) return false;
+function getInitialPassword() {
   const raw = process.env.INITIAL_PASSWORD?.trim();
-  return !raw || INITIAL_PASSWORD_PLACEHOLDERS.has(raw);
+  return !raw || INITIAL_PASSWORD_PLACEHOLDERS.has(raw) ? DEFAULT_PASSWORD : raw;
+}
+
+// The login page uses the effective password state to show the rotation hint.
+export function usesDefaultPassword(settings) {
+  return !settings?.password && getInitialPassword() === DEFAULT_PASSWORD;
 }
 
 /**
@@ -137,13 +138,10 @@ export function clearDashboardAuthCookie(cookieStore) {
 }
 
 // Verify the current dashboard password (re-auth for sensitive actions).
-export async function verifyDashboardPassword(password) {
+export async function verifyDashboardPassword(password, currentSettings) {
   if (typeof password !== "string" || !password) return false;
-  const settings = await getSettings();
+  const settings = currentSettings ?? await getSettings();
   const storedHash = settings?.password;
   if (storedHash) return bcrypt.compare(password, storedHash);
-  const raw = process.env.INITIAL_PASSWORD?.trim();
-  const isPlaceholder = !raw || raw === "change-me" || raw === "change-me-to-a-long-random-secret" || raw === "change-me-to-a-long-random-secret-change-me-in-production-min-32-chars";
-  const initialPassword = isPlaceholder ? DEFAULT_PASSWORD : raw;
-  return password === initialPassword;
+  return password === getInitialPassword();
 }

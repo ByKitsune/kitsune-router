@@ -28,7 +28,4 @@ private `DATA_DIR` and effective secrets during an upgrade; follow
 should choose provider/proxy/compression endpoints. Provider access and paid
 inference remain separate from local test results.
 
-For current source findings, dependency audit limitations and verification,
-read the [October closing review](docs/audit/26-security-stability-and-1.0.5-closing-2026-10-31.md)
-and [1.0.5 source notes](docs/CHANGELOG_v1.0.5.md). A source bump is separate from
-npm/GHCR publication and production deployment.
+The 1.1.0 dependency review records the resolved packages, upstream changes and audit scope. The migration guide covers state backups and recovery. Earlier findings and mitigations remain available in the audit index. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md) · [Migration and recovery](docs/MIGRATION.md) · [Audit index](docs/audit/README.md)

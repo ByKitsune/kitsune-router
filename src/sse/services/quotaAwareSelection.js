@@ -1,3 +1,8 @@
+import { getModelQuotaFamily, getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
+import { CODEX_REVIEW_SUFFIX } from "open-sse/providers/models/helpers.js";
+import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+
 export const DEFAULT_QUOTA_CACHE_TTL_MS = 45_000;
 export const DEFAULT_STALE_OK_MS = 300_000;
 
@@ -36,6 +41,40 @@ export function hasExhaustedBlockingQuota(quotas, sessionKey) {
   );
 }
 
+function quotaScopeTokens(value) {
+  return value.toLowerCase().match(/[a-z0-9]+/g) || [];
+}
+
+function applicableQuotas(provider, quotas, model) {
+  const entries = Object.entries(quotas);
+  const sessionKey = PROVIDER_SESSION_KEYS[provider] || "session";
+  const route = typeof model === "string"
+    ? stripModelContextMarker(stripThinkingSuffix(stripModelContextMarker(model).model)).model : "";
+  if (provider === "codex") {
+    const alias = PROVIDER_ID_TO_ALIAS.codex;
+    const family = getModelQuotaFamily(alias, route) === "review" || route.endsWith(CODEX_REVIEW_SUFFIX)
+      ? "review"
+      : /(?:^|[-/])spark(?:$|[-/])/.test(getModelUpstreamId(alias, route)) ? "spark" : null;
+    const routeSession = family && `${family}_session`;
+    return {
+      entries: entries.filter(([name]) => !/^(?:review|spark)_/.test(name) || name.startsWith(`${family}_`)),
+      sessionKey: routeSession && quotas[routeSession] ? routeSession : sessionKey,
+    };
+  }
+  if (provider !== "claude") return { entries, sessionKey };
+
+  const wireModel = getModelUpstreamId(PROVIDER_ID_TO_ALIAS.claude, route);
+  const modelTokens = quotaScopeTokens(wireModel);
+  return { entries: entries.filter(([name]) => {
+    const scope = /^weekly\s+(.+)\s+\(7d\)$/i.exec(name)?.[1];
+    if (!scope) return true;
+    const tokens = quotaScopeTokens(scope);
+    if (tokens[0] === "claude") tokens.shift();
+    return tokens.length > 0 && modelTokens.some((_, index) =>
+      tokens.every((token, offset) => modelTokens[index + offset] === token));
+  }), sessionKey };
+}
+
 function fractionFromQuota(quota) {
   if (!quota) return null;
   if (quota.unlimited === true) return 1;
@@ -57,20 +96,22 @@ function fractionFromQuota(quota) {
   return null;
 }
 
-export function normalizeQuotasToSnapshot(providerId, usage) {
+export function normalizeQuotasToSnapshot(providerId, usage, model = null, now = null) {
   const quotas = usage?.quotas || {};
-  const sessionKey = PROVIDER_SESSION_KEYS[providerId] || "session";
-  const primary = quotas[sessionKey] || Object.values(quotas)[0] || null;
+  const { entries, sessionKey } = applicableQuotas(providerId, quotas, model);
+  const [primaryKey, primary] = (quotas[sessionKey] ? [sessionKey, quotas[sessionKey]] : entries[0]) || [null, null];
   const remainingFraction = fractionFromQuota(primary);
-  const blockingExhausted = hasExhaustedBlockingQuota(quotas, sessionKey);
+  let blockingExhausted = false;
   let blockingResetAt = null;
-  for (const [name, quota] of Object.entries(quotas)) {
+  for (const [name, quota] of entries) {
     if (!isBlockingQuotaName(name, sessionKey) || !isQuotaExhausted(quota)) continue;
     const resetAt = quota?.resetAt || null;
-    if (!resetAt) continue;
+    const resetMs = Date.parse(resetAt);
+    if (now !== null && Number.isFinite(resetMs) && resetMs <= now) continue;
+    blockingExhausted = true;
     // All exhausted windows must reset before this account is selectable.
-    if (!Number.isFinite(Date.parse(resetAt))) continue;
-    if (!blockingResetAt || Date.parse(resetAt) > Date.parse(blockingResetAt)) {
+    if (!Number.isFinite(resetMs)) continue;
+    if (!blockingResetAt || resetMs > Date.parse(blockingResetAt)) {
       blockingResetAt = resetAt;
     }
   }
@@ -81,7 +122,7 @@ export function normalizeQuotasToSnapshot(providerId, usage) {
     resetAt: primary?.resetAt || null,
     blockingResetAt,
     unlimited: primary?.unlimited === true,
-    primaryKey: primary ? sessionKey : null,
+    primaryKey,
     blockingExhausted,
     unknown: remainingFraction === null && !primary,
     fetchedAt: Date.now(),

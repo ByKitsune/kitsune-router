@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { fmtCompact } from "@/shared/utils/format.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -47,6 +48,7 @@ function fixture({ reducedMotion = false } = {}) {
       if (id === "prop-types") return require(id);
       if (id === "motion/react") return { useReducedMotion: () => reducedMotion };
       if (id === "@/shared/components/Card") return { __esModule: true, default: "Card" };
+      if (id === "@/shared/utils/format.js") return { fmtCompact };
       if (id === "recharts") return Object.fromEntries(["AreaChart", "Area", "XAxis", "YAxis", "CartesianGrid", "Tooltip", "ResponsiveContainer"].map(name => [name, name]));
       throw new Error(`Unexpected fixture import: ${id}`);
     },
@@ -92,6 +94,8 @@ describe("UsageChart controlled snapshot rendering", () => {
     const chart = fixture();
     const tree = chart.render({ period: "30d", periodLabel: "30D", snapshot: { period: "today", data: sample }, snapshotPeriodLabel: "Today" });
     expect(widget(tree, "AreaChart").props.data).toEqual(sample);
+    expect(widget(tree, "YAxis").props.tickFormatter(2_400_000_000)).toBe("2.4B");
+    expect(widget(tree, "Tooltip").props.formatter(2_500_000_000_000)).toEqual(["2.5T", "Tokens"]);
     expect(widget(tree, "Card").props["aria-busy"]).toBe(true);
     expect(text(tree)).toContain("Showing Today chart data while 30D loads.");
   });

@@ -115,6 +115,19 @@ describe("Claude outbound request header contract", () => {
     expect(sent.headers.get("authorization")).toBe("Bearer gateway-secret");
   });
 
+  it.each([
+    "http://api.anthropic.com/v1/messages",
+    "https://api.anthropic.com:8443/v1/messages",
+    "https://api.anthropic.com/v1/messages/count_tokens",
+  ])("does not forward caller session or capability information to %s", async baseUrl => {
+    const sent = await outbound(new DefaultExecutor("claude"), requestBody(null, "metadata-session"), credentials({
+      rawHeaders: { "anthropic-beta": "browser-control-2026-01-01", "x-claude-code-session-id": "private-session" },
+      runtimeTransport: { baseUrl, format: "claude", headers: {} },
+    }));
+    expect(sent.headers.has("x-claude-code-session-id")).toBe(false);
+    expect(sent.headers.get("anthropic-beta") || "").not.toContain("browser-control-2026-01-01");
+  });
+
   it("reads inbound Headers objects and keeps different accounts' sessions separate", async () => {
     const executor = new DefaultExecutor("claude");
     const first = await outbound(executor, requestBody(), credentials({ rawHeaders: new Headers({ "x-claude-code-session-id": "first" }) }));

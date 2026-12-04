@@ -14,6 +14,7 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
+import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS as CACHE_TTL_MS,
   MODEL_CATALOG_TIMEOUT_MS as TIMEOUT_MS,
@@ -163,8 +164,14 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
     tid = setTimeout(() => controller.abort(), TIMEOUT_MS);
     const authHeader = fetcher.authHeader || "Authorization";
     const authPrefix = fetcher.authPrefix ?? (authHeader.toLowerCase() === "authorization" ? "Bearer " : "");
-    const headers = { "Content-Type": "application/json", ...fetcher.headers, [authHeader]: `${authPrefix}${apiKey}` };
     let pageUrl = new URL(url);
+    const publicCatalog = authProfile === undefined && pageUrl.origin === PUBLIC_API_ORIGINS[providerId];
+    const headers = {
+      "Content-Type": "application/json",
+      ...fetcher.headers,
+      ...(publicCatalog ? { "User-Agent": KITSUNE_API_USER_AGENT } : {}),
+      [authHeader]: `${authPrefix}${apiKey}`,
+    };
     if (fetcher.pagination === "anthropic") pageUrl.searchParams.set("limit", "1000");
     if (fetcher.pagination === "google") pageUrl.searchParams.set("pageSize", "1000");
     const raw = [];

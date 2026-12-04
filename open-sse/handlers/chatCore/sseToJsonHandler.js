@@ -2,7 +2,7 @@ import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClie
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
-import { FORMATS } from "../../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, formatDoneLine } from "./requestDetail.js";
 import { acceptUsageRecord } from "./streamingHandler.js";
@@ -12,13 +12,16 @@ import { normalizeTypedContent } from "../../translator/concerns/typedContent.js
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "../../utils/chatDelta.js";
 import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
+import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
+import { geminiFinishReason } from "../../translator/concerns/finishReason.js";
+import { geminiUsageMetadata } from "../../translator/concerns/usage.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { getResponseServiceTier, getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
-import { extractUsage, canonicalizeUsage, mergeUsage } from "../../utils/usageTracking.js";
+import { canonicalizeUsage, mergeUsageSnapshot } from "../../utils/usageTracking.js";
 import { toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, consumeSSEStream, isValidStreamIndex, SSE_COMPLETION_GRACE_MS } from "../../utils/sse.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
@@ -87,11 +90,10 @@ export function responsesJsonToClaudeMessage(response) {
 }
 
 export function createSSEAggregationState(targetFormat, sourceFormat, model) {
-  const gemini = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX];
   return {
     ...initState(FORMATS.OPENAI), model, targetFormat, sourceFormat: FORMATS.OPENAI, clientFormat: sourceFormat,
     collectNativeResponse: (targetFormat === FORMATS.CLAUDE && sourceFormat === FORMATS.CLAUDE) ||
-      (gemini.includes(targetFormat) && gemini.includes(sourceFormat)),
+      (isGoogleFormat(targetFormat) && isGoogleFormat(sourceFormat)),
   };
 }
 
@@ -109,7 +111,21 @@ function mergeToolExtraContent(previous, next) {
   return merged;
 }
 
-function createSSEAggregator(fallbackModel, targetFormat, translationState) {
+function appendOrderedGoogleParts(entry, delta) {
+  const parts = openAIContentToGeminiParts(delta);
+  if (!parts.length) return;
+  const retained = entry.googleParts ??= [];
+  const scalar = !Array.isArray(delta.content) && parts.length === 1 && typeof parts[0].text === "string";
+  const previous = retained.at(-1);
+  if (scalar && entry.previousGoogleScalar && previous.thought === parts[0].thought) {
+    previous.text += parts[0].text;
+  } else {
+    for (const part of parts) retained.push(part);
+  }
+  entry.previousGoogleScalar = scalar;
+}
+
+function createSSEAggregator(fallbackModel, targetFormat, translationState, provider = null) {
   const state = translationState || createSSEAggregationState(targetFormat, FORMATS.OPENAI, fallbackModel);
   const choices = new Map();
   const chatFinished = new Set();
@@ -122,8 +138,10 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
   let terminal = false;
   let completionDeadline = null;
   let stopped = false;
+  const googleClient = isGoogleFormat(state.clientFormat);
+  let sawChat = false;
   const fail = message => { streamError ||= { type: "stream_error", code: "stream_disconnected", message }; };
-  const append = chunk => {
+  const append = (chunk, collectOrderedParts = false) => {
     if (chunk == null) return;
     normalizeChatDeltaFields(chunk);
     discardEmptyChatToolDeltas(chunk);
@@ -131,13 +149,15 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
     if (failure) { streamError ||= failure.error; return; }
     first ||= { id: chunk.id, created: chunk.created, model: chunk.model };
     actualServiceTier = getResponseServiceTier(chunk) ?? actualServiceTier;
-    if (chunk.usage) usage = chunk.usage;
+    if (chunk.usage && (!usage || Object.keys(chunk.usage).some(field => field !== "cost"))) usage = chunk.usage;
     for (const choice of chunk.choices || []) {
       const index = choice.index ?? 0;
       if (!isValidStreamIndex(index)) throw new RangeError("Invalid upstream choice index");
       const entry = choices.get(index) || { content: [], reasoning: [], refusal: [], details: [], images: [], tools: new Map(), finishReason: null };
       choices.set(index, entry);
       const delta = choice.delta || {};
+      // Preserve the native part order before normalizing Chat's text and reasoning fields.
+      if (collectOrderedParts) appendOrderedGoogleParts(entry, delta);
       normalizeTypedContent(delta);
       if (typeof delta.content === "string") entry.content.push(delta.content);
       if (typeof delta.refusal === "string") entry.refusal.push(delta.refusal);
@@ -170,26 +190,34 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
         return false;
       }
       const parsed = !chunk.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...chunk, type: event.event } : chunk;
-      incurredUsage = mergeUsage(incurredUsage, extractUsage(parsed));
-      actualServiceTier = getResponseServiceTier(parsed) ?? actualServiceTier;
+      incurredUsage = mergeUsageSnapshot(incurredUsage, parsed);
+      actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
       const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
       if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
       const isChat = Array.isArray(parsed.choices);
       const type = event.event || parsed.type;
       const nativeTerminal = !isChat && (targetFormat === FORMATS.CLAUDE ? type === "message_stop"
         : targetFormat === FORMATS.OLLAMA ? parsed.done === true
-          : (parsed.candidates || parsed.response?.candidates)?.some(candidate => Boolean(candidate.finishReason)));
+          : (parsed.candidates || parsed.response?.candidates)?.some(geminiFinishReason));
       if (isChat) {
+        sawChat = true;
         normalizeChatDeltaFields(parsed);
         discardEmptyChatToolDeltas(parsed);
         for (const choice of parsed.choices) if (choice.finish_reason) chatFinished.add(choice.index ?? 0);
         if (parsed.choices.some(choice => ["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason))) append(parsed);
-        else for (const converted of chatToolIdentities.process(parsed)) append(converted);
+        else for (const converted of chatToolIdentities.process(parsed)) append(converted, googleClient);
       } else for (const converted of translateResponse(targetFormat, FORMATS.OPENAI, parsed, state) || []) append(converted);
       if (isChat) terminal = choices.size > 0 && [...choices.keys()].every(index => chatFinished.has(index));
       else if (nativeTerminal) terminal = true;
       if (streamError) { stopped = true; return false; }
-      if (nativeTerminal) { stopped = true; return false; }
+      // Google can follow the final candidate with a separate usage frame.
+      // A terminal candidate is enough to complete, but allow that accounting
+      // trailer to arrive within the same bounded grace used for Chat usage.
+      const googleUsage = isGoogleFormat(targetFormat) && (geminiUsageMetadata(parsed.response) || geminiUsageMetadata(parsed));
+      if ((nativeTerminal && !isGoogleFormat(targetFormat)) || (terminal && googleUsage)) {
+        stopped = true;
+        return false;
+      }
       if (terminal) completionDeadline ??= Date.now() + SSE_COMPLETION_GRACE_MS;
       else completionDeadline = null;
       return true;
@@ -200,7 +228,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
       return { ...(observedUsage ? { usage: observedUsage } : {}), ...(actualServiceTier ? { service_tier: actualServiceTier } : {}) };
     },
     result() {
-      if (terminal && !streamError) for (const chunk of chatToolIdentities.flushCompleted()) append(chunk);
+      if (terminal && !streamError) for (const chunk of chatToolIdentities.flushCompleted()) append(chunk, googleClient);
       if (!streamError && targetFormat !== FORMATS.OPENAI) for (const chunk of translateResponse(targetFormat, FORMATS.OPENAI, null, state) || []) append(chunk);
       if (!terminal && !streamError) fail("Upstream stream closed without a terminal event");
       if (streamError) return {
@@ -209,9 +237,26 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState) {
         ...(actualServiceTier ? { service_tier: actualServiceTier } : {}),
       };
       if (!first) return null;
+      if (usage && sawChat) {
+        usage = { ...usage };
+        // A Chat trailer can carry output counts separately from input counts.
+        if (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
+          incurredUsage?.prompt_tokens !== undefined && incurredUsage.estimated !== true) {
+          usage.prompt_tokens = incurredUsage.prompt_tokens;
+          if (incurredUsage.prompt_tokens_details) usage.prompt_tokens_details ??= incurredUsage.prompt_tokens_details;
+          if (usage.total_tokens === undefined && Number.isSafeInteger(usage.prompt_tokens) && Number.isSafeInteger(usage.completion_tokens)) {
+            const total = usage.prompt_tokens + usage.completion_tokens;
+            if (Number.isSafeInteger(total) && usage.prompt_tokens >= 0 && usage.completion_tokens >= 0) usage.total_tokens = total;
+          }
+        }
+        if (incurredUsage?.cost !== undefined) usage.cost = incurredUsage.cost;
+        else delete usage.cost;
+      }
+      const orderedChoices = [...choices.entries()].sort((a, b) => a[0] - b[0]);
+      if (googleClient && sawChat) state.googleChatParts = orderedChoices[0]?.[1].googleParts || [];
       return {
         id: first.id || `chatcmpl-${Date.now()}`, object: "chat.completion", created: first.created || Math.floor(Date.now() / 1000), model: first.model || fallbackModel || "unknown",
-        choices: [...choices.entries()].sort((a, b) => a[0] - b[0]).map(([index, entry]) => ({ index, finish_reason: entry.finishReason,
+        choices: orderedChoices.map(([index, entry]) => ({ index, finish_reason: entry.finishReason,
           message: { role: "assistant", content: entry.content.join("") || (entry.tools.size ? null : ""),
             ...(entry.refusal.length ? { refusal: entry.refusal.join("") } : {}), ...(entry.reasoning.length ? { reasoning_content: entry.reasoning.join("") } : {}),
             ...(entry.details.length ? { reasoning_details: entry.details } : {}), ...(entry.images.length ? { images: entry.images } : {}),
@@ -239,11 +284,15 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel, targetFormat = F
   finally { parser.reset(); }
 }
 
-export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort } = {}) {
-  const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState);
+export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort, provider } = {}) {
+  const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState, provider);
   try {
     await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline });
-    return aggregate.result();
+    const result = aggregate.result();
+    // Preserve native error fields in the result and record the measured
+    // accounting snapshot from all frames before and including the failure.
+    if (result?.error && translationState) translationState.errorAccountingUsage = aggregate.snapshot().usage;
+    return result;
   } catch (error) {
     if (signal?.aborted) {
       await onAbort?.(aggregate.snapshot());
@@ -270,7 +319,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     request: extractRequestConfig(body, stream),
     providerRequest: finalBody || translatedBody || null
   };
-  const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
+  const persist = (tokens, status, accounting) => acceptUsageRecord({ provider, model, tokens, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: accounting });
+  const onAbort = snapshot => persist(extractUsageFromResponse(snapshot), "aborted", getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot));
 
   // Codex/Responses API SSE path
   // Branch on the UPSTREAM format (targetFormat = format we spoke to the provider in),
@@ -283,7 +333,6 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       const usage = jsonResponse.usage || {};
       const recordedUsage = extractUsageFromResponse(jsonResponse);
       ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, jsonResponse);
-      await acceptUsageRecord({ provider, model, tokens: recordedUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: ctx.serviceTier });
       const nativeFailure = extractResponseError(jsonResponse) || unsupportedResponseMedia(targetFormat, sourceFormat, jsonResponse);
       const failure = outputBudgetError(jsonResponse, sourceFormat, body)
         || (nativeFailure ? createErrorResult(
@@ -291,6 +340,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
           nativeFailure.error.message || "Upstream Responses stream failed",
           null, nativeFailure.error
         ) : null);
+      await persist(recordedUsage, failure ? "error" : "ok", ctx.serviceTier);
       if (failure) {
         appendLog({ tokens: recordedUsage, status: `FAILED ${failure.response.status}` });
         const totalLatency = Date.now() - requestStartTime;
@@ -382,18 +432,20 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   try {
     const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
     aggregationState.toolNameMap = toolNameMap;
-    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort }), toolNameMap);
+    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider }), toolNameMap);
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     const usage = parsed.usage || {};
     ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, parsed);
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, eventId: usageEventId, timestamp: usageTimestamp, silent: true, serviceTier: ctx.serviceTier });
     const failure = extractResponseError(parsed);
     if (failure) {
-      appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
+      const accounted = aggregationState.errorAccountingUsage || usage;
+      await persist(accounted, "error", ctx.serviceTier);
+      appendLog({ tokens: accounted, status: `FAILED ${failure.status}` });
       return createErrorResult(failure.status, failure.error.message || "Upstream SSE stream failed", null, failure.error);
     }
-    const budgetError = outputBudgetError(parsed, sourceFormat, body);
+    const budgetError = outputBudgetError(parsed, sourceFormat, body, aggregationState.googleChatParts);
     if (budgetError) {
+      await persist(usage, "error", ctx.serviceTier);
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
       const totalLatency = Date.now() - requestStartTime;
       saveRequestDetail(buildRequestDetail({
@@ -406,9 +458,11 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     }
     const emptyError = emptyNonfinalCompletionError(parsed, usage);
     if (emptyError) {
+      await persist(usage, "error", ctx.serviceTier);
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
       return emptyError;
     }
+    await persist(usage, "ok", ctx.serviceTier);
     if (onRequestSuccess) await onRequestSuccess();
     appendLog({ tokens: usage, status: "200 OK" });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
@@ -440,7 +494,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     // body; share the native JSON conversion so terminal semantics agree.
     const finalBody = aggregationState.nativeResponse
       ? sourceFormat === FORMATS.CLAUDE ? decloakToolNames(aggregationState.nativeResponse, toolNameMap) : nativeGeminiResponseToClient(aggregationState.nativeResponse, sourceFormat)
-      : openAICompletionToClient(parsed, sourceFormat, customToolNames);
+      : openAICompletionToClient(parsed, sourceFormat, customToolNames, aggregationState.googleChatParts);
     normalizeResponseIdentity(finalBody, clientRawRequest?.body?.model);
 
     return { success: true, response: new Response(JSON.stringify(finalBody), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };

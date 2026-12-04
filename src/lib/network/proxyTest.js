@@ -25,7 +25,7 @@ function normalizeString(value) {
   return String(value).trim();
 }
 
-export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
+export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, signal } = {}) {
   const normalizedProxyUrl = normalizeString(proxyUrl);
   if (!normalizedProxyUrl) {
     return { ok: false, status: 400, error: "proxyUrl is required" };
@@ -38,6 +38,7 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
       ? Math.min(timeoutMsRaw, 30000)
       : DEFAULT_TIMEOUT_MS;
 
+  const startedAt = performance.now();
   let dispatcher;
 
   try {
@@ -52,14 +53,13 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
     }
 
     const controller = new AbortController();
-    const startedAt = Date.now();
     const timer = setTimeout(() => controller.abort(), normalizedTimeoutMs);
 
     try {
       const res = await undiciFetch(normalizedTestUrl, {
         method: "HEAD",
         dispatcher,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         headers: {
           "User-Agent": "Kitsune Router",
         },
@@ -70,22 +70,23 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
         status: res.status,
         statusText: res.statusText,
         url: normalizedTestUrl,
-        elapsedMs: Date.now() - startedAt,
+        elapsedMs: Math.round(performance.now() - startedAt),
       };
     } catch (err) {
-      const message =
-        err?.name === "AbortError"
-          ? "Proxy test timed out"
-          : getErrorMessage(err);
-      return { ok: false, status: 500, error: message };
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      if (signal?.aborted) return { ok: false, status: 499, error: "Proxy test cancelled", elapsedMs };
+      if (controller.signal.aborted) return { ok: false, status: 504, error: "Proxy test timed out", elapsedMs };
+      return { ok: false, status: 502, error: getErrorMessage(err), elapsedMs };
     } finally {
       clearTimeout(timer);
     }
   } finally {
     try {
-      await dispatcher?.close?.();
+      // This dispatcher belongs to one HEAD probe. A graceful close would
+      // wait for a proxy that accepted TCP but never answered CONNECT.
+      await dispatcher?.destroy();
     } catch {
-      // ignore
+      // Preserve the diagnostic response if transport cleanup fails.
     }
   }
 }

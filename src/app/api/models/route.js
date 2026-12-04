@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getModelAliases, setModelAlias, getCustomModels } from "@/models";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { AI_MODELS } from "@/shared/constants/config";
 import { getProviderAlias } from "@/shared/constants/providers";
 import { getModelKind, PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
@@ -24,16 +25,21 @@ export async function GET() {
     const customByModel = new Map((await getCustomModels())
       .filter((m) => m?.id && getModelKind(m, "llm") === "llm")
       .map((m) => [canonicalKey(m.providerAlias, m.id), m]));
-    const isDisabled = (provider, model) => Object.entries(disabled).some(([token, ids]) =>
-      canonicalizeProviderId(token) === canonicalizeProviderId(provider) && Array.isArray(ids) && ids.includes(model));
+    const disabledMatchers = new Map();
     const models = [];
     const seen = new Set();
     const rows = [...AI_MODELS, ...[...customByModel.values()].map((m) => ({ provider: m.providerAlias, model: m.id, name: m.name || m.id }))];
     for (const m of rows) {
       const key = canonicalKey(m.provider, m.model);
-      if (seen.has(key) || isDisabled(m.provider, m.model)) continue;
-      seen.add(key);
+      if (seen.has(key)) continue;
       const providerId = canonicalizeProviderId(m.provider);
+      let isDisabled = disabledMatchers.get(providerId);
+      if (!isDisabled) {
+        isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabled, providerId));
+        disabledMatchers.set(providerId, isDisabled);
+      }
+      if (isDisabled(m.model)) continue;
+      seen.add(key);
       const providerAlias = getProviderAlias(providerId) || m.provider;
       const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
       const declared = PROVIDER_MODELS[staticAlias]?.find((row) => row.id === m.model && getModelKind(row, "llm") === "llm");

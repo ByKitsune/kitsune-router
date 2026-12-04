@@ -15,6 +15,9 @@ export const FORMATS = {
   COMMANDCODE: "commandcode"
 };
 
+const googleFormats = new Set([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX]);
+export const isGoogleFormat = format => googleFormats.has(format);
+
 /**
  * Detect source format from request URL pathname + body.
  * Returns null to fall back to body-based detection.

@@ -27,8 +27,10 @@ export default {
   },
   models: [
     { id: "zai-glm-5-3", name: "Z.ai GLM 5.3" },
+    { id: "zai-glm-5-4", name: "Z.ai GLM 5.4" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "mistral-large-4-0", name: "Mistral Large 4 (26.10)"},
+    { id: "mistral-large", name: "Mistral Large 4 (Current)" },
     {id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash (Mistral)"},
     { id: "mistral-large-4", name: "Mistral Large 4" },
     { id: "ministral-14b-2512", name: "ministral 14b 2512" },
@@ -36,8 +38,8 @@ export default {
     { id: "ministral-3b-2512", name: "ministral 3b 2512" },
     { id: "mistral-large-latest", name: "Mistral Large 4 (Latest)" },
     { id: "mistral-small-latest", name: "Mistral Small 4" },
-    { id: "codestral-latest", name: "Codestral" },
-    { id: "mistral-medium-latest", name: "Mistral Medium 3.5" },
+    { id: "codestral-latest", name: "Codestral", deprecated: true, deprecationDate: "2026-12-31", deprecationNotice: "Mistral has scheduled Codestral 25.08 and this alias to retire December 31, 2026." },
+    { id: "mistral-medium-latest", name: "Mistral Medium 3.5", deprecated: true, deprecationDate: "2027-04-30", deprecationNotice: "Mistral has scheduled Medium 3.5 and this alias to retire April 30, 2027. Mistral recommends Large 4." },
     { id: "codestral-embed-2505", name: "Codestral Embed 2505", kind: "embedding" },
     { id: "mistral-embed", name: "Mistral Embed", kind: "embedding" },
   ],

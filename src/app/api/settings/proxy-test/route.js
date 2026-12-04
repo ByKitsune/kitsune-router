@@ -8,6 +8,7 @@ export async function POST(request) {
       proxyUrl: body?.proxyUrl,
       testUrl: body?.testUrl,
       timeoutMs: body?.timeoutMs,
+      signal: request.signal,
     });
 
     if (result?.ok) {

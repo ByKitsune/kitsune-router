@@ -157,10 +157,19 @@ export function prepareServiceTierRequest(provider, model, body, providerService
   return { selection, requestedServiceTier: selection ?? null, wireServiceTier: wire ?? null, requiresResponses };
 }
 
-export function getResponseServiceTier(response, eventType = response?.type ?? response?.data?.type) {
+export function getResponseServiceTier(response, eventType = response?.type ?? response?.data?.type, provider = null) {
   const snapshot = response?.response ?? response?.data?.response ?? response;
   if (["response.created", "response.queued", "response.in_progress"].includes(eventType)
     || ["queued", "in_progress"].includes(snapshot?.status)) return null;
+  if (provider === "anthropic") {
+    const speed = snapshot?.usage?.speed ?? snapshot?.message?.usage?.speed;
+    if (speed === "standard") return "default";
+    if (speed === "fast") return "fast";
+    if (speed !== undefined) return null;
+    // The stream aggregator carries the native usage.speed as service_tier.
+    const delivered = snapshot?.service_tier;
+    return delivered === "fast" || delivered === "default" ? delivered : null;
+  }
   const value = snapshot?.service_tier ?? response?.service_tier;
   return typeof value === "string" && value ? value : null;
 }
@@ -181,9 +190,9 @@ export function getGeminiServiceTierSelection(requested, headers) {
 
 /** Preserve raw actual spelling: a requested Fast may have run at Standard. */
 export function getServiceTierAccounting(provider, selection = null, response = null) {
-  if (provider !== "gemini" && !supportsServiceTiers(provider)) return null;
+  if (provider !== "gemini" && provider !== "anthropic" && !supportsServiceTiers(provider)) return null;
   const requestedServiceTier = selection?.requestedServiceTier ?? null;
-  const actualServiceTier = (provider === "gemini" ? null : getResponseServiceTier(response)) ?? selection?.actualServiceTier ?? null;
+  const actualServiceTier = (provider === "gemini" ? null : getResponseServiceTier(response, undefined, provider)) ?? selection?.actualServiceTier ?? null;
   const wire = selection?.wireServiceTier ?? requestedServiceTier;
   // The pricing layer requires an explicit tariff for confirmed premium tiers.
   // Auto is a policy echo, not proof of Standard or paid-tier delivery.

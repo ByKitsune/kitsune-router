@@ -1,15 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
-import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, selectAnthropicBeta, parseRejectedAnthropicBetaFlags, parseAnthropicBetaFlags, requiredAnthropicBetaFlags } from "../providers/shared.js";
+import { ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_API_VERSIONS, selectAnthropicBeta, parseRejectedAnthropicBetaFlags, parseAnthropicBetaFlags, requiredAnthropicBetaFlags } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { KIRO_CLI_USER_AGENT } from "../config/clientVersions.js";
+import { KIRO_CLI_USER_AGENT, KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
+import { CLAUDE_FEATURE_BETAS } from "../config/claudeBetaCapabilities.js";
 import { allowsClaudeManualInterleaving, getThinkingContext, setThinkingContext, reconcileClaudeThinkingBudget } from "../translator/concerns/thinking.js";
 import { setBounded, CACHE_LIMITS } from "../utils/boundedCache.js";
 import { prepareServiceTierRequest } from "../providers/serviceTiers.js";
@@ -193,16 +195,8 @@ export class DefaultExecutor extends BaseExecutor {
     if (rt?.baseUrl) {
       return rt.urlSuffix ? `${rt.baseUrl}${rt.urlSuffix}` : rt.baseUrl;
     }
-    if (this.provider?.startsWith?.("openai-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || OPENAI_COMPAT_BASE;
-      const normalized = baseUrl.replace(/\/$/, "");
-      const path = resolveOpenAICompatibleApiType(this.provider, credentials) === "responses" ? "/responses" : "/chat/completions";
-      return `${normalized}${path}`;
-    }
-    if (this.provider?.startsWith?.("anthropic-compatible-")) {
-      const baseUrl = credentials?.providerSpecificData?.baseUrl || ANTHROPIC_COMPAT_BASE;
-      const normalized = baseUrl.replace(/\/$/, "");
-      return `${normalized}/messages`;
+    if (this.provider?.startsWith?.("openai-compatible-") || this.provider?.startsWith?.("anthropic-compatible-")) {
+      return super.buildUrl(model, stream, urlIndex, credentials);
     }
     // urlSuffix (e.g. ?beta=true) declared per-provider in registry
     if (this.config.urlSuffix) {
@@ -245,13 +239,31 @@ export class DefaultExecutor extends BaseExecutor {
     for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
     applyAuth(headers, desc, credentials);
 
-    let isOfficialAnthropic = false;
+    let endpoint;
     try {
-      const endpoint = url || this.buildUrl(model, stream, 0, credentials);
-      isOfficialAnthropic = new URL(endpoint).hostname === "api.anthropic.com";
+      endpoint = new URL(url || this.buildUrl(model, stream, 0, credentials));
     } catch { /* No valid endpoint: do not forward client identity. */ }
-    if ((this.provider === "claude" || this.provider === "anthropic") && isOfficialAnthropic) {
-      const blocked = rejectedBetaFlags(credentials);
+    if (credentials.apiKey && endpoint && endpoint.origin === PUBLIC_API_ORIGINS[this.provider]) {
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === "user-agent") delete headers[name];
+      }
+      headers["User-Agent"] = KITSUNE_API_USER_AGENT;
+    }
+    const officialMessages = isAnthropicMessages(endpoint);
+    const isAnthropicApiKey = this.provider === "anthropic" && credentials.apiKey;
+    if (isAnthropicApiKey && officialMessages) {
+      const version = this.readClientHeader(credentials, "anthropic-version");
+      if (version != null) {
+        if (!ANTHROPIC_MESSAGES_API_VERSIONS.includes(version)) {
+          throw Object.assign(new Error(`The requested API version must be ${ANTHROPIC_MESSAGES_API_VERSIONS.join(" or ")}.`),
+            { code: "unsupported_parameter", param: "anthropic-version" });
+        }
+        delete headers["Anthropic-Version"];
+        headers["anthropic-version"] = version;
+      }
+    }
+    if ((this.provider === "claude" || isAnthropicApiKey) && officialMessages) {
+      const blocked = this.provider === "claude" ? rejectedBetaFlags(credentials) : null;
       // Native API keys retain their API feature defaults, without acquiring the
       // OAuth/Claude Code product profile used by selectAnthropicBeta(). Caller
       // capability betas still travel with the body fields that require them.
@@ -263,6 +275,11 @@ export class DefaultExecutor extends BaseExecutor {
       for (const value of parseAnthropicBetaFlags(incoming)) {
         if (this.provider === "anthropic" && (value.startsWith("claude-code-") || value.startsWith("oauth-"))) continue;
         if (!(body?.thinking?.display === "summarized" && value === "redact-thinking-2026-02-12")) flags.add(value);
+      }
+      // Fast mode is public on the newer supported models. Anthropic's
+      // Messages API still requires this opt-in for the Opus 5 preview.
+      if (isAnthropicApiKey && model === "claude-opus-5" && body?.speed === "fast") {
+        flags.add(CLAUDE_FEATURE_BETAS.fastMode);
       }
       delete headers["anthropic-beta"];
       headers["Anthropic-Beta"] = [...flags].join(",");
@@ -283,7 +300,7 @@ export class DefaultExecutor extends BaseExecutor {
     // Strip first-party Claude Code identity headers for non-Anthropic anthropic-compatible upstreams
     if (this.provider?.startsWith?.("anthropic-compatible-")) {
       // Resolve the actual outbound URL, not a substring in configured metadata.
-      if (!isOfficialAnthropic) {
+      if (!officialMessages) {
         // Some third-party Anthropic-compatible gateways require Bearer auth in
         // addition to x-api-key. Send both (x-api-key already set above) so
         // gateways that read either header succeed.
@@ -318,7 +335,7 @@ export class DefaultExecutor extends BaseExecutor {
     // per-account rejected-beta denylist on retries. A reseller beta header is
     // not evidence that it implements Anthropic's manual-interleaving contract.
     if ((rt?.format || this.config.format) === "claude" || this.provider?.startsWith?.("anthropic-compatible-")) {
-      const interleaved = this.provider === "claude" && isOfficialAnthropic &&
+      const interleaved = this.provider === "claude" && officialMessages &&
         allowsClaudeManualInterleaving(body, model, headers);
       // Other Claude-format vendors (e.g. DeepSeek) have unrelated thinking modes.
       if (/^claude-/.test(model || "")) reconcileClaudeThinkingBudget(body, interleaved);
@@ -345,7 +362,7 @@ export class DefaultExecutor extends BaseExecutor {
     // body fields. Return rejections unchanged so the client can adapt the pair.
     if (this.provider !== "claude" || result.response.status !== HTTP_STATUS.BAD_REQUEST) return result;
     try {
-      if (new URL(result.url).origin !== "https://api.anthropic.com") return result;
+      if (!isAnthropicMessages(new URL(result.url))) return result;
     } catch { return result; }
 
     let bodyText;
@@ -357,12 +374,14 @@ export class DefaultExecutor extends BaseExecutor {
     const rejected = parseRejectedAnthropicBetaFlags(bodyText);
     if (rejected.length === 0) return result;
 
+    const sent = new Set(parseAnthropicBetaFlags(new Headers(result.headers).get("anthropic-beta")));
     const required = requiredAnthropicBetaFlags(result.transformedBody,
       this.readClientHeader(options.credentials, "anthropic-beta"));
-    if (rejected.some(flag => required.has(flag))) return result;
+    if (rejected.some(flag => !sent.has(flag) || required.has(flag))) return result;
 
     rememberRejectedBeta(options.credentials, rejected);
     options.log?.debug?.("RETRY", `claude rejected beta flag(s) ${rejected.join(", ")} — retrying without them`);
+    discardAccountResponse(result.response);
     return super.execute(options);
   }
 

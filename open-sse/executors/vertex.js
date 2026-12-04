@@ -1,6 +1,7 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { VERTEX_CONFIG } from "../config/vertexConfig.js";
+import { VERTEX_GEMINI_4 } from "../config/vertexGemini4.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { parseVertexSaJson, refreshVertexToken, refreshGoogleToken } from "../services/tokenRefresh.js";
 import { getRefreshProxyKey } from "../services/tokenRefresh/dedup.js";
@@ -189,9 +190,11 @@ export class VertexExecutor extends BaseExecutor {
     }
 
     // G04 / upstream 9c141910: explicit raw-key projects honor their location,
-    // defaulting to global. OAuth retains its regional default; projectless
-    // raw-key connections retain the legacy publishers endpoint.
-    const location = configuredLocation || (usesOAuth ? VERTEX_CONFIG.oauthDefaultLocation : VERTEX_CONFIG.defaultLocation);
+    // defaulting to global. The reviewed Gemini 4 cards list global but do not
+    // list the legacy us-central1 default. Always honor an explicit location.
+    const globalModel = Object.hasOwn(VERTEX_GEMINI_4, modelId) || modelId === "gemini-3.1-pro-preview-customtools";
+    const regionalDefault = usesOAuth && !globalModel;
+    const location = configuredLocation || (regionalDefault ? VERTEX_CONFIG.oauthDefaultLocation : VERTEX_CONFIG.defaultLocation);
     const scope = projectId ? `projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/` : "";
     const url = new URL(`${VERTEX_CONFIG.origin}/${VERTEX_CONFIG.apiVersion}/${scope}${VERTEX_CONFIG.publisherPath}/${encodeURIComponent(modelId)}:${action}`);
     if (stream) url.searchParams.set("alt", "sse");

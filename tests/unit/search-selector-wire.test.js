@@ -102,6 +102,15 @@ afterEach(() => {
 });
 
 describe("search selector reaches the final upstream wire", () => {
+  it.each([{ model: "minimax/search" }, { provider: "minimax", model: "MiniMax-M4" }])(
+    "rejects the retired MiniMax search adapter before credential selection for %j", async selector => {
+      const response = await handleSearch(request(selector));
+      expect(response.status).toBe(400);
+      expect(mocks.logWarn).toHaveBeenCalledWith("SEARCH", "Provider does not support web search", { provider: "minimax" });
+      expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+      expect(wire).toHaveLength(0);
+    },
+  );
   it("uses the grounding default when model is the bare Gemini provider selector", async () => {
     const response = await handleSearch(request({ model: "gemini" }));
     expect(response.status).toBe(200);

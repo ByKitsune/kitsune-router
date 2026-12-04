@@ -92,7 +92,7 @@ vi.mock("@/sse/utils/logger.js", () => ({
   debug() {}, info() {}, warn() {}, error() {}, errorLine() {}, line() {}, nextTag: () => "", tagForSession: () => "", fmtThink: () => "auto", maskKey: () => "fixture",
 }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: () => { throw new Error("Unexpected network"); } }));
-vi.mock("open-sse/executors/index.js", () => ({ getExecutor: () => ({ execute: io.execute, refreshCredentials: io.refresh }), hasSpecializedExecutor: () => true }));
+vi.mock("open-sse/executors/index.js", () => ({ getExecutor: provider => ({ provider, execute: io.execute, refreshCredentials: io.refresh }), hasSpecializedExecutor: () => true }));
 vi.mock("open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
   logClientRawRequest() {}, logRawRequest() {}, logTargetRequest() {}, logProviderResponse() {}, logConvertedResponse() {}, logError() {},
 }) }));
@@ -130,6 +130,55 @@ beforeEach(() => {
 });
 
 describe("routed credential persistence fences", () => {
+  it("returns a typed Antigravity policy denial before refresh or selecting another account", async () => {
+    const model = "gemini-3.8-flash";
+    io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "test-project" });
+    io.markUnavailable.mockResolvedValue({ shouldFallback: true });
+    io.execute.mockResolvedValueOnce({
+      ...result(), response: Response.json({ response: { error: {
+        code: 403, status: "PERMISSION_DENIED", details: [
+          { "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+            metadata: { appeal_url: "https://example.invalid/account/private-id" } },
+        ],
+      } } }, { status: 403 }),
+    });
+    const response = await handleChat(new Request("http://127.0.0.1:20128/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        model: `antigravity/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
+      }),
+    }));
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const body = await response.json();
+    expect(body.error).toMatchObject({ code: "upstream_account_policy_denied", type: "permission_error" });
+    expect(JSON.stringify(body)).not.toContain("private-id");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("honors a typed Google 403 quota deadline without refreshing or replaying inference", async () => {
+    const model = "gemini-3.1-pro-preview";
+    io.credentials.mockResolvedValue({ ...credential(), provider: "gemini-cli", projectId: "test-project" });
+    io.execute.mockResolvedValueOnce({
+      response: Response.json({ error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Request unavailable", details: [
+        { "@type": "type.googleapis.com/google.rpc.RetryInfo", retry_delay: "37s" },
+      ] } }, { status: 403 }),
+      url: "https://upstream.invalid/generate", headers: {}, transformedBody: null,
+    });
+    const response = await handleChat(new Request("http://127.0.0.1:20128/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        model: `gemini-cli/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
+      }),
+    }));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("37");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).toHaveBeenCalledWith("account", 429, expect.objectContaining({ googleQuota: true }), "gemini-cli", model, expect.any(Number), null);
+  });
+
   it("merges a reactive metadata patch without losing OAuth or strict proxy fields", async () => {
     const selected = credential();
     io.credentials.mockResolvedValue(selected);

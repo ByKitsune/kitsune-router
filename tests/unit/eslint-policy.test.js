@@ -107,6 +107,12 @@ describe("ESLint application policy", () => {
     expect(findings.some((message) => message.fatal)).toBe(false);
     expect(findings.every((message) => message.ruleId === null && /ignored/i.test(message.message))).toBe(true);
   });
+
+  it("ignores the generated CLI application while retaining launcher and hook linting", async () => {
+    expect(await eslint.isPathIgnored("cli/app/custom-server.js")).toBe(true);
+    expect(await eslint.isPathIgnored("cli/cli.js")).toBe(false);
+    expect(await eslint.isPathIgnored("cli/hooks/sqliteRuntime.js")).toBe(false);
+  });
 });
 
 describe("internal navigation policy", () => {

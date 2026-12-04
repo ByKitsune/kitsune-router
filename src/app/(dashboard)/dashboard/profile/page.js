@@ -14,6 +14,7 @@ import { APP_CONFIG } from "@/shared/constants/config";
 import { onLocaleChange } from "@/i18n/runtime";
 import { readDisplayLocale } from "@/shared/constants/locales";
 import LocaleBadge from "@/shared/components/LocaleBadge";
+import { resolveDashboardAuthMode } from "@/shared/utils/dashboardAuthMode.js";
 import ObservabilityControl from "./ObservabilityControl";
 
 function ProfilePage() {
@@ -23,6 +24,7 @@ function ProfilePage() {
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [isShuttingDown, setIsShuttingDown] = useState(false);
   const [settings, setSettings] = useState({ fallbackStrategy: "fill-first" });
+  const currentAuth = resolveDashboardAuthMode(settings);
   const [loading, setLoading] = useState(true);
   const [observabilitySaving, setObservabilitySaving] = useState(false);
   const [observabilityError, setObservabilityError] = useState("");
@@ -41,6 +43,7 @@ function ProfilePage() {
     oidcLoginLabel: "Sign in with OIDC",
   });
   const [oidcClientSecret, setOidcClientSecret] = useState("");
+  const [ssoPassword, setSsoPassword] = useState("");
   const [oidcStatus, setOidcStatus] = useState({ type: "", message: "" });
   const [oidcLoading, setOidcLoading] = useState(false);
   const [oidcTestLoading, setOidcTestLoading] = useState(false);
@@ -85,15 +88,16 @@ function ProfilePage() {
       .then((res) => res.json())
       .then((data) => {
         setSettings(data);
+        const savedAuth = resolveDashboardAuthMode(data);
         setOidcForm({
-          authMode: data?.authMode || "password",
+          authMode: ["oidc", "saml"].includes(savedAuth.authMode) ? "sso" : savedAuth.authMode,
           oidcIssuerUrl: data?.oidcIssuerUrl || "",
           oidcClientId: data?.oidcClientId || "",
           oidcScopes: data?.oidcScopes || "openid profile email",
           oidcLoginLabel: data?.oidcLoginLabel || "Sign in with OIDC",
         });
         setOidcClientSecret("");
-        setSsoTypeTab(data?.ssoType || "saml");
+        setSsoTypeTab(savedAuth.ssoType || "saml");
         setSamlForm({
           samlEntryPoint: data?.samlEntryPoint || "",
           samlIssuer: data?.samlIssuer || "urn:kitsunerouter:sp",
@@ -102,12 +106,7 @@ function ProfilePage() {
           samlAttributeEmail: data?.samlAttributeEmail || "email",
           samlAttributeName: data?.samlAttributeName || "name",
         });
-        if (
-          data?.authMode === "sso" ||
-          data?.authMode === "saml" ||
-          data?.authMode === "oidc" ||
-          data?.authMode === "both"
-        ) {
+        if (savedAuth.activeSsoType) {
           setOidcExpanded(true);
         }
         setProxyForm({
@@ -376,12 +375,13 @@ function ProfilePage() {
         oidcClientId: clientId,
         oidcScopes: scopes || "openid profile email",
         oidcLoginLabel: loginLabel || "Sign in with OIDC",
+        currentPassword: ssoPassword,
       };
       if (secret) {
         payload.oidcClientSecret = secret;
       }
 
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/sso", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -398,10 +398,11 @@ function ProfilePage() {
           oidcLoginLabel: data?.oidcLoginLabel || loginLabel || "Sign in with OIDC",
         });
         setOidcClientSecret("");
+        setSsoPassword("");
         setOidcStatus({
           type: "success",
           message:
-            authMode === "oidc"
+            authMode === "sso"
               ? "OIDC login enabled"
               : authMode === "both"
                 ? "Password and OIDC login enabled"
@@ -433,35 +434,14 @@ function ProfilePage() {
     setOidcTestStatus({ type: "", message: "" });
 
     try {
-      const saveRes = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          authMode: oidcForm.authMode || settings.authMode || "password",
-          oidcIssuerUrl: issuerUrl,
-          oidcClientId: clientId,
-          oidcScopes: scopes || "openid profile email",
-          oidcLoginLabel: oidcForm.oidcLoginLabel.trim() || "Sign in with OIDC",
-          ...(secret ? { oidcClientSecret: secret } : {}),
-        }),
-      });
-
-      const saved = await saveRes.json().catch(() => ({}));
-      if (!saveRes.ok) {
-        setOidcTestStatus({
-          type: "error",
-          message: saved.error || "Failed to save OIDC settings before testing",
-        });
-        return;
-      }
-
       const res = await fetch("/api/auth/oidc/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          issuerUrl: saved.oidcIssuerUrl || issuerUrl,
-          clientId: saved.oidcClientId || clientId,
-          scopes: saved.oidcScopes || scopes || "openid profile email",
+          issuerUrl,
+          clientId,
+          scopes: scopes || "openid profile email",
+          ...(secret ? { clientSecret: secret } : {}),
         }),
       });
 
@@ -572,9 +552,10 @@ function ProfilePage() {
         samlLoginLabel: samlForm.samlLoginLabel.trim() || "Sign in with SAML SSO",
         samlAttributeEmail: samlForm.samlAttributeEmail.trim() || "email",
         samlAttributeName: samlForm.samlAttributeName.trim() || "name",
+        currentPassword: ssoPassword,
       };
 
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/sso", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -583,6 +564,7 @@ function ProfilePage() {
       const data = await res.json();
       if (res.ok) {
         setSettings((prev) => ({ ...prev, ...data }));
+        setSsoPassword("");
         setSamlForm({
           samlEntryPoint: data?.samlEntryPoint || payload.samlEntryPoint,
           samlIssuer: data?.samlIssuer || payload.samlIssuer,
@@ -895,7 +877,7 @@ function ProfilePage() {
               <div className="flex-1 min-w-0">
                 <p className="font-medium text-sm sm:text-base">Require login</p>
                 <p className="text-xs sm:text-sm text-text-muted">
-                  When ON, dashboard requires password. When OFF, access without login.
+                  Turning this off allows access without login from this device only. Remote access still requires login.
                 </p>
               </div>
               <Toggle
@@ -977,10 +959,10 @@ function ProfilePage() {
             <div className="flex-1 min-w-0">
               <h3 className="text-base sm:text-lg font-semibold">Single Sign-On (SSO)</h3>
               <p className="text-xs text-text-muted">
-                {settings.authMode === "sso" || settings.authMode === "oidc" || settings.authMode === "saml"
-                  ? `${settings.ssoType === "saml" ? "SAML 2.0" : "OIDC"} SSO active`
-                  : settings.authMode === "both"
-                    ? `Password + ${settings.ssoType === "saml" ? "SAML 2.0" : "OIDC"} active`
+                {currentAuth.activeSsoType && currentAuth.authMode === "both"
+                  ? `Password + ${currentAuth.ssoType === "saml" ? "SAML 2.0" : "OIDC"} active`
+                  : currentAuth.activeSsoType
+                    ? `${currentAuth.ssoType === "saml" ? "SAML 2.0" : "OIDC"} SSO active`
                     : "Optional SSO via Okta, Entra ID, Keycloak, or OIDC"}
               </p>
             </div>
@@ -1046,13 +1028,7 @@ function ProfilePage() {
                       desc: "Allow password or SSO login.",
                     },
                   ].map((option) => {
-                    const currentMode = oidcForm.authMode;
-                    const active =
-                      option.value === "password"
-                        ? currentMode === "password"
-                        : option.value === "sso"
-                          ? currentMode === "sso" || currentMode === "saml" || currentMode === "oidc"
-                          : currentMode === "both";
+                    const active = option.value === oidcForm.authMode;
                     return (
                       <button
                         key={option.value}
@@ -1073,6 +1049,19 @@ function ProfilePage() {
                   })}
                 </div>
               </div>
+
+              {settings.requireLogin === false && (
+                <div className="space-y-2">
+                  <label htmlFor="sso-current-password" className="font-medium text-sm">Current password</label>
+                  <Input
+                    id="sso-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={ssoPassword}
+                    onChange={(event) => setSsoPassword(event.target.value)}
+                  />
+                </div>
+              )}
 
               {ssoTypeTab === "saml" ? (
                 /* SAML Configuration Panel */
@@ -1443,15 +1432,15 @@ function ProfilePage() {
                 </div>
               )}
 
-              {settings.authMode === "oidc" || settings.authMode === "saml" || settings.authMode === "sso" ? (
+              {currentAuth.activeSsoType && currentAuth.authMode !== "both" ? (
                 <p className="text-xs sm:text-sm text-amber-600 dark:text-amber-400">
-                  SSO login ({settings.ssoType === "saml" ? "SAML 2.0" : "OIDC"}) is currently active. Password login is disabled until you switch back.
+                  SSO login ({currentAuth.ssoType === "saml" ? "SAML 2.0" : "OIDC"}) is currently active. Password login is disabled until you switch back.
                 </p>
               ) : null}
 
-              {settings.authMode === "both" && (
+              {currentAuth.activeSsoType && currentAuth.authMode === "both" && (
                 <p className="text-xs sm:text-sm text-amber-600 dark:text-amber-400">
-                  Password and SSO login ({settings.ssoType === "saml" ? "SAML 2.0" : "OIDC"}) are both active.
+                  Password and SSO login ({currentAuth.ssoType === "saml" ? "SAML 2.0" : "OIDC"}) are both active.
                 </p>
               )}
             </div>

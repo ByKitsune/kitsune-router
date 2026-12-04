@@ -16,37 +16,8 @@ vi.mock("@/app/api/usage/[connectionId]/route.js", () => ({
   refreshAndUpdateCredentials: vi.fn(),
 }));
 
-vi.mock("@/shared/constants/config", () => ({
-  QUOTA_AUTOPING_CONFIG: {
-    tickIntervalMs: 60000,
-    pingLeadMs: 5000,
-    refreshAheadMs: 300000,
-    failureCooldownMs: 900000,
-    providers: {
-      claude: {
-        settingsKey: "claudeAutoPing",
-        quotaKey: "session (5h)",
-        pingModel: "claude-haiku-4-5-20251001",
-        pingText: "hi",
-        pingMaxTokens: 1,
-      },
-      codex: {
-        settingsKey: "codexAutoPing",
-        quotaKey: "session",
-        pingWhenResetAtSlides: true,
-        resetAtDriftMs: 30000,
-        minPingIntervalMs: 600000,
-        skipWhenBlockingQuotaExhausted: true,
-        pingModel: "gpt-5.5",
-        pingText: "hi",
-        pingInstructions: "Reply with OK.",
-        pingReasoningEffort: "none",
-      },
-    },
-  },
-}));
-
-vi.mock("open-sse/providers/shared.js", () => ({
+vi.mock("open-sse/providers/shared.js", async importOriginal => ({
+  ...await importOriginal(),
   CLAUDE_CLI_SPOOF_HEADERS: { "anthropic-version": "2023-06-01" },
 }));
 
@@ -278,7 +249,7 @@ describe("quota auto-ping", () => {
     expect(deps.updateProviderConnection).not.toHaveBeenCalled();
   });
 
-  it("sends one tiny gpt-5.5 Codex request through the executor", async () => {
+  it("sends one tiny request on a currently supported Codex model through the executor", async () => {
     deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { "codex-1": true } } });
     deps.getProviderConnections.mockImplementation(async ({ provider }) => (
       provider === "codex"
@@ -295,7 +266,7 @@ describe("quota auto-ping", () => {
     const executor = deps.getExecutor.mock.results[0].value;
     expect(deps.getExecutor).toHaveBeenCalledWith("codex");
     expect(executor.execute).toHaveBeenCalledWith(expect.objectContaining({
-      model: "gpt-5.5",
+      model: "gpt-6-luna",
       stream: true,
       credentials: expect.objectContaining({
         accessToken: "token",
@@ -303,7 +274,7 @@ describe("quota auto-ping", () => {
         providerSpecificData: { workspaceId: "ws-1" },
       }),
       body: {
-        model: "gpt-5.5",
+        model: "gpt-6-luna",
         input: [{
           type: "message",
           role: "user",

@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { OpenCodeExecutor, _resetOpencodeSessionCache } from "../../open-sse/executors/opencode.js";
-import { clearSessionStore } from "../../open-sse/utils/sessionManager.js";
+import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 
 const CHILD_SESSION = "ses_019a01234567AbCdEf01234567";
 const PARENT_SESSION = "ses_019a01234567Parent01234567";
 const OTHER_SESSION = "ses_019a01234567Other012345678";
-const CANONICAL_SESSION = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const UPSTREAM_RESPONSE = {
   id: "chatcmpl-session-test",
   object: "chat.completion",
@@ -15,8 +13,6 @@ const UPSTREAM_RESPONSE = {
 let requests;
 
 beforeEach(() => {
-  clearSessionStore();
-  _resetOpencodeSessionCache();
   requests = [];
   vi.stubGlobal("fetch", vi.fn(async (url, options) => {
     requests.push({ url, headers: new Headers(options.headers), body: JSON.parse(options.body) });
@@ -53,18 +49,18 @@ describe("OpenCode upstream session identity", () => {
     expect(request.headers.get("x-opencode-request")).toBe("msg_native_child_turn");
   });
 
-  it("uses one canonical session for legacy native clients and does not invent a parent", async () => {
+  it("preserves the supplied legacy session value without issuing replacement IDs", async () => {
     const executor = new OpenCodeExecutor();
     const headers = { "user-agent": "opencode/1.18.34", "x-opencode-session": "legacy-child-session" };
     const first = await execute(executor, headers);
     const second = await execute(executor, headers);
     const session = first.headers.get("x-opencode-session");
 
-    expect(session).toMatch(CANONICAL_SESSION);
+    expect(session).toBe("legacy-child-session");
     expect(first.headers.get("x-opencode-session-id")).toBe(session);
     expect(second.headers.get("x-opencode-session-id")).toBe(session);
     expect(second.headers.get("x-opencode-session")).toBe(session);
-    expect(second.headers.get("x-opencode-request")).toBe(first.headers.get("x-opencode-request"));
+    expect(second.headers.has("x-opencode-request")).toBe(false);
     expect(first.headers.has("x-opencode-parent-session-id")).toBe(false);
     expect(first.headers.has("x-parent-session-id")).toBe(false);
   });
@@ -121,7 +117,7 @@ describe("OpenCode upstream session identity", () => {
 
     expect(request.headers.get("x-opencode-session-id")).toBe(baseline.headers.get("x-opencode-session-id"));
     expect(request.headers.get("x-opencode-session")).toBe(baseline.headers.get("x-opencode-session"));
-    expect(request.headers.get("x-opencode-session-id")).toMatch(CANONICAL_SESSION);
+    expect(request.headers.has("x-opencode-session-id")).toBe(false);
     expect(request.headers.get("x-opencode-session-id")).not.toBe(CHILD_SESSION);
     expect(request.headers.get("x-opencode-request")).toBe(baseline.headers.get("x-opencode-request"));
     expect(request.headers.get("x-opencode-project")).toBe(baseline.headers.get("x-opencode-project"));

@@ -47,7 +47,8 @@ function request(headers = {}, method = "GET", pathname = "cowork-settings") {
 }
 
 function localHeaders(extra = {}) {
-  return { "x-kitsune-router-peer-token": fixture.peerToken, "x-kitsune-router-real-ip": "127.0.0.1", ...extra };
+  return { host: "localhost:20128", "x-kitsune-router-peer-token": fixture.peerToken,
+    "x-kitsune-router-real-ip": "127.0.0.1", ...extra };
 }
 
 beforeEach(() => {
@@ -80,7 +81,7 @@ function expectNoSecrets(data) {
 }
 
 describe("CLI status host-secret boundary", () => {
-  it("keeps remote overview public when login is disabled without reading Cowork files or exposing credentials", async () => {
+  it("limits overview data when called without trusted local context", async () => {
     const response = await allStatuses(request({}, "GET", "all-statuses"));
     expect(response.status).toBe(200);
     const data = await response.json();
@@ -95,6 +96,7 @@ describe("CLI status host-secret boundary", () => {
     {},
     { host: "localhost", origin: "http://localhost:20128", "x-forwarded-for": "127.0.0.1", "x-kitsune-router-real-ip": "127.0.0.1" },
     { "x-kitsune-router-peer-token": "forged-peer", "x-kitsune-router-real-ip": "127.0.0.1" },
+    localHeaders({ host: "router.example" }),
     localHeaders({ "x-kitsune-router-via-proxy": "1" }),
     localHeaders({ origin: "https://attacker.example" }),
     { "x-kitsune-router-cli-token": "forged-cli-token" },

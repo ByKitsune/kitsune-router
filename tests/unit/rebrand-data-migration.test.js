@@ -14,6 +14,7 @@ const secrets = require("../../cli/hooks/runtimeSecrets.js");
 const dataDirectorySource = fs.readFileSync(new URL("../../cli/hooks/dataDirectory.js", import.meta.url), "utf8");
 const homes = [];
 const JWT_SECRET = "synthetic-stable-secret-not-production";
+const bunSqlite = process.versions.bun ? require("bun:sqlite") : undefined;
 
 function fixture(name = "zenrouter") {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-migration-"));
@@ -42,7 +43,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const home of homes.splice(0)) fs.r
 // production must still refuse a same-user process it cannot inspect.
 // Permission faults, cross-platform checks and race windows never load
 // production HOME, env, machine IDs or execute OS commands.
-function loadResolver(f, { filesystem = {}, platform = process.platform, versions = process.versions, uid = process.getuid?.() ?? 1000, sqlite, execute = () => { throw new Error("Unexpected OS command in migration test"); } } = {}) {
+function loadResolver(f, { filesystem = {}, platform = process.platform, versions = process.versions, uid = process.getuid?.() ?? 1000, sqlite = bunSqlite, execute = () => { throw new Error("Unexpected OS command in migration test"); } } = {}) {
   const isolatedFs = {
     ...fs,
     readdirSync(file, ...args) {
@@ -426,6 +427,29 @@ describe("Kitsune Router state migration", () => {
     expect(fs.existsSync(f.target)).toBe(false);
   });
 
+  it("refuses a native ownership reservation even before the database file is opened", () => {
+    const f = fixture();
+    fs.unlinkSync(path.join(f.source, "db", "data.sqlite"));
+    fs.writeFileSync(path.join(f.source, "db.json"), '{"settings":{"theme":"dark"}}');
+    const handle = path.join(f.source, "db", "data.sqlite.native-owners", "handle-abandoned");
+    fs.mkdirSync(handle, { recursive: true, mode: 0o700 });
+
+    expect(() => f.resolve()).toThrow(/native SQLite ownership marker/);
+    expect(fs.existsSync(f.target)).toBe(false);
+    expect(fs.statSync(handle).isDirectory()).toBe(true);
+  });
+
+  it("migrates with an empty native ownership directory and leaves the marker directory at the source", () => {
+    const f = fixture();
+    const marker = path.join("db", "data.sqlite.native-owners");
+    fs.mkdirSync(path.join(f.source, marker), { mode: 0o700 });
+
+    expect(f.resolve()).toBe(f.target);
+    expect(fs.existsSync(path.join(f.target, "db", "data.sqlite"))).toBe(true);
+    expect(fs.existsSync(path.join(f.target, marker))).toBe(false);
+    expect(fs.readdirSync(path.join(f.source, marker))).toEqual([]);
+  });
+
   it.each(["", "not SQLite"])("refuses a missing SQLite header (%s) without generating keys", (content) => {
     const f = fixture();
     fs.writeFileSync(path.join(f.source, "db", "data.sqlite"), content);
@@ -509,10 +533,13 @@ describe("Kitsune Router state migration", () => {
   it.skipIf(process.platform === "win32")("recovers committed WAL pages using only a scratch copy and leaves original WAL/SHM bytes intact", () => {
     const f = fixture();
     const database = path.join(f.source, "db", "data.sqlite");
-    // Exit without close to leave a crash-recovery WAL with committed rows.
-    const code = `const { DatabaseSync }=require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO settings VALUES ('wal-setting','committed')"); process.exit(0);`;
+    // SIGKILL prevents runtime shutdown hooks from checkpointing the WAL.
+    const code = `const Database = process.versions.bun ? require('bun:sqlite').Database : require('node:sqlite').DatabaseSync;
+      const db = new Database(process.argv[1]);
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO settings VALUES ('wal-setting','committed')");
+      process.kill(process.pid, 'SIGKILL');`;
     const child = spawnSync(process.execPath, ["-e", code, database], { encoding: "utf8", timeout: 5000, env: { HOME: f.home, DATA_DIR: f.source, PATH: process.env.PATH || "" } });
-    expect(child.status, child.stderr).toBe(0);
+    expect(child.signal, child.stderr).toBe("SIGKILL");
     const files = [database, `${database}-wal`, `${database}-shm`].filter(file => fs.existsSync(file));
     expect(files).toContain(`${database}-wal`);
     const originals = files.map(file => fs.readFileSync(file));

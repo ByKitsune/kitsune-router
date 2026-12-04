@@ -80,6 +80,10 @@ claude --model my-route
 
 Use a route you have configured and verified for Messages. Shell variables affect that process; do not globally overwrite a working provider setup without review. The dashboard writes Claude settings under `env` in `~/.claude/settings.json`, not top-level `baseUrl`/`defaultModel` properties. Claude Desktop is a separate product; an arbitrary `~/.claude/config.json` is not a supported universal desktop routing recipe.
 
+For a route using a first-party Anthropic API key, a Messages client can send `anthropic-version: 2026-10-21` to opt into the current public API contract. Requests without that header use `2023-06-01`. The newer contract rejects `temperature`, `top_p`, and `top_k` on all models and adds content restrictions. Claude OAuth and compatible routes use their configured API versions. [Anthropic migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21)
+
+On that API-key route, sending `speed: "fast"` with `claude-opus-5` adds the provider's documented Fast preview beta header. The upstream validates account availability. Stable Fast models such as Opus 5.5 and Fable 5.2 use the `speed` field directly. [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)
+
 ## OpenCode
 
 For OpenCode V2, add the provider to your existing `opencode.jsonc`, preserving
@@ -105,8 +109,11 @@ server, and replace `my-route` with a route configured in Kitsune Router:
 This follows the official [V2 custom-provider configuration](https://opencode.ai/v2/docs/providers/#custom).
 For Responses and processing-speed variants, see the [V2 example](PROCESSING-SPEED.md#opencode-v2).
 
-The current dashboard preset still writes the legacy V1 `provider.kitsunerouter`
-schema. For an installation deliberately using V1, the equivalent manual form is:
+In the dashboard, open **CLI Tools → OpenCode**, select the gateway endpoint and key,
+and choose the models. The preset registers the primary model and the explorer's
+model under the same provider. Existing V2 provider configurations use
+`providers.kitsunerouter.settings`. For a new file the dashboard writes the
+following V1-compatible form, which the V2 loader also accepts.
 
 ```json
 {
@@ -125,9 +132,19 @@ schema. For an installation deliberately using V1, the equivalent manual form is
 }
 ```
 
-In either schema the provider key is `kitsunerouter`. The dashboard preset is
-not a V2 configuration generator. Malformed/unreadable or coexisting `.json`/
-`.jsonc` files require operator resolution, not an empty replacement.
+Run `opencode models` to check the registered names. If `/v1/models` lists a
+Kitsune route such as `provider/team/model`, its full client name is
+`kitsunerouter/provider/team/model`. To send a request with the example combo:
+
+```bash
+opencode run --model kitsunerouter/my-route "Reply with hello"
+```
+
+The dashboard uses verified Kitsune route metadata for the input and output
+formats of newly added chat models. For a custom route or combo it leaves these
+fields to OpenCode. Existing model definitions, adapter packages, agent options
+and JSONC comments are preserved. If both `opencode.json` and `opencode.jsonc` exist, it reports
+the two paths so you can choose the file you want to edit.
 
 ## Remote endpoints and errors
 

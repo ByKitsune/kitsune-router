@@ -2,16 +2,12 @@
 
 **Your models. Your routes.** 无需 ByKitsune 账户或固定顺序；启动器要求 Node.js >=22.19.0。
 
-**1.0.8 已发布到 npm、GitHub Release 和规范 GHCR。** 此版本修复了 SQLite/tray 依赖保留问题；产物标识、验证结果和获取方式以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。GHCR 匿名 pull-grant 观测到 HTTP 401，须与认证读取分开判断；仅凭该响应不能断言 visibility 为 private，也不能推断发布工作流缺少写入权限。
+**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
-**1.0.7 发布历史与已知问题：** 从不可变源码 `b7f77d07` 发布到 npm、GHCR 和 GitHub Release 的 1.0.7，已确认存在顺序执行 `--no-save` 安装时 SQLite/tray 相互裁剪的问题。修复内容及各渠道的实际结果以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准；旧标签和历史产物保持不变。
-
-**1.0.2 历史记录（当时的验证结果）：** **Your models. Your routes.** 无需 ByKitsune 账户或固定顺序。**1.0.2 容器已私有发布，匿名拉取待确认，npm 受阻。** Runtime 固定于 `65c8b97d`。先用 [源码](/zh-CN/getting-started/installation/) 或 [获授权私有容器](/zh-CN/deployment/cloud/)；下列命令仅 **npm** 发布/读回成功后适用，要求 Node.js >=22.19.0。容器发布不等于 npm 启动器已发布。
-
-## 1.0.8 启动器
+## 1.1.1 启动器
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.1 --host 127.0.0.1
 ```
 
 ## 配置

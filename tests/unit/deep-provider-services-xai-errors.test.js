@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
+import { fetch as fixtureFetch } from "undici/index.js";
 
 const route = vi.hoisted(() => ({ origin: "" }));
 vi.mock("../../src/lib/oauth/constants/xai.js", async importOriginal => {
@@ -7,7 +8,6 @@ vi.mock("../../src/lib/oauth/constants/xai.js", async importOriginal => {
   return { ...actual, XAI_CONFIG: {
     ...actual.XAI_CONFIG,
     get discoveryUrl() { return `${route.origin}/discovery`; },
-    get tokenUrl() { return `${route.origin}/token`; },
   } };
 });
 const servers = [];
@@ -17,12 +17,22 @@ const listen = async handler => {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   return `http://127.0.0.1:${server.address().port}`;
 };
-beforeEach(() => { vi.resetModules(); });
+beforeEach(() => {
+  vi.resetModules();
+  vi.stubGlobal("fetch", (url, options) => {
+    const target = String(url);
+    const init = { ...options, dispatcher: undefined };
+    if (target === "https://auth.x.ai/oauth2/token") return fixtureFetch(`${route.origin}/token`, init);
+    if (target === `${route.origin}/discovery`) return fixtureFetch(target, init);
+    throw new Error("Fixture forbids unintended egress");
+  });
+});
 afterEach(async () => {
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
+  vi.unstubAllGlobals();
 });
 afterAll(async () => { const { closeUpstreamPools } = await import("../../open-sse/utils/proxyFetch.js"); await closeUpstreamPools(); });
 const log = () => ({ warn: vi.fn(), error: vi.fn() });

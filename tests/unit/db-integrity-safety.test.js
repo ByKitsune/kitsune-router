@@ -40,6 +40,36 @@ function createBackupSentinels(count = 5) {
 }
 
 describe("database startup integrity gate", () => {
+  it.each([
+    ["SQLITE_BUSY", 5, "database is locked"],
+    ["SQLITE_IOERR_READ", 266, "disk I/O error"],
+    ["ERR_SQLITE_ERROR", 5, "database is locked"],
+  ])("stops startup and preserves the operational result %s", async (code, errcode, message) => {
+    const { runMigrationOnce } = await import("@/lib/db/migrate.js");
+    const failure = Object.assign(new Error(message), { code, errcode });
+    const transaction = vi.fn();
+    const adapter = { all() { throw failure; }, transaction };
+    await expect(runMigrationOnce(adapter)).rejects.toBe(failure);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["SQLITE_CORRUPT_INDEX", 779],
+    ["ERR_SQLITE_ERROR", 779],
+    ["ERR_SQLITE_ERROR", 26],
+  ])("diagnoses a native corruption result %s / %d", async (code, errcode) => {
+    const { assertDatabaseIntegrity } = await import("@/lib/db/integrity.js");
+    const failure = Object.assign(new Error("synthetic SQLite failure"), { code, errcode });
+    const adapter = { all() { throw failure; } };
+    expect(() => assertDatabaseIntegrity(adapter)).toThrow(expect.objectContaining({ code: "SQLITE_CORRUPT", cause: failure }));
+  });
+
+  it("refuses to migrate on an incomplete quick_check result", async () => {
+    const { assertDatabaseIntegrity } = await import("@/lib/db/integrity.js");
+    expect(() => assertDatabaseIntegrity({ all: () => [{ unexpected: "ok" }] }))
+      .toThrow(expect.objectContaining({ code: "SQLITE_CORRUPT" }));
+  });
+
   it("fails closed before schema mutation or backup pruning", async () => {
     const backupsDir = createBackupSentinels();
     const mutations = [];

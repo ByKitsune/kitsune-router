@@ -265,29 +265,55 @@ describe("container preload without wrapper processes or secret output", () => {
 });
 
 describe.skipIf(process.platform === "win32")("start.sh uses one validated persistent container path", () => {
-  function runStart({ content, dataDir, existing = true, noEnvFile = false } = {}) {
+  function runStart({ content, dataDir, existing = true, previousRunning = true, noEnvFile = false, failure } = {}) {
     const f = fixture();
     const script = path.join(f.directory, "start.sh");
     const envFile = path.join(f.directory, ".env");
     const log = path.join(f.directory, "docker-calls.jsonl");
     fs.copyFileSync(path.join(root, "start.sh"), script);
     if (!noEnvFile) fs.writeFileSync(envFile, content ?? "INITIAL_PASSWORD=private-test-canary\n");
+    // The mocked container exits after the first failed probe. Advance to
+    // its next status immediately instead of waiting for Docker's polling delay.
+    fs.writeFileSync(path.join(f.directory, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     const docker = path.join(f.directory, "docker");
     fs.writeFileSync(docker, `#!${process.execPath}
       const fs = require('node:fs');
       const args = process.argv.slice(2);
-      fs.appendFileSync(process.env.FIXTURE_DOCKER_LOG, JSON.stringify(args) + '\\n');
-      if (args[0] === 'container' && args[1] === 'inspect' && process.env.FIXTURE_EXISTING !== '1') process.exit(1);
+      const file = process.env.FIXTURE_DOCKER_LOG;
+      const previousCalls = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+      fs.appendFileSync(file, JSON.stringify(args) + '\\n');
+      const unhealthy = process.env.FIXTURE_FAILURE.startsWith('health');
+      if (args[0] === 'image' && args[1] === 'inspect') console.log('candidate-image');
+      if (args[0] === 'run') {
+        console.log(process.env.FIXTURE_FAILURE === 'health-mutated' && previousCalls.includes('["exec"') ? 'schema-after' : 'schema-before');
+      }
+      if (args[0] === 'container' && args[1] === 'inspect') {
+        if (args[3] === '{{.Id}} {{.State.Running}}') {
+          if (process.env.FIXTURE_EXISTING !== '1') process.exit(1);
+          console.log('previous-id ' + process.env.FIXTURE_PREVIOUS_RUNNING);
+        } else if (args[3] === '{{.Name}}') {
+          console.log('/retained-existing-container-previous');
+        } else if (args[3] === '{{.State.Running}}') {
+          console.log(!(unhealthy && previousCalls.includes('["exec"')));
+        }
+      }
+      if (args[0] === 'create') {
+        if (process.env.FIXTURE_FAILURE === 'create') process.exit(1);
+        console.log('candidate-id');
+      }
+      if (args[0] === 'exec' && unhealthy) process.exit(1);
     `, { mode: 0o700 });
     const result = spawnSync("bash", [script], {
       encoding: "utf8", timeout: 5000,
       env: {
         PATH: `${f.directory}:${process.env.PATH || ""}`, HOME: f.directory,
         KITSUNE_ROUTER_DATA_VOLUME: "retained-existing-volume", KITSUNE_ROUTER_CONTAINER: "retained-existing-container",
-        FIXTURE_DOCKER_LOG: log, FIXTURE_EXISTING: existing ? "1" : "0",
+        FIXTURE_DOCKER_LOG: log, FIXTURE_EXISTING: existing ? "1" : "0", TMPDIR: f.directory,
+        FIXTURE_PREVIOUS_RUNNING: String(previousRunning), FIXTURE_FAILURE: failure || "",
         ...(dataDir === undefined ? {} : { DATA_DIR: dataDir }),
       },
     });
+    expect(result.error).toBeUndefined();
     const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
     if (!noEnvFile) expect(fs.readFileSync(envFile, "utf8")).toBe(content ?? "INITIAL_PASSWORD=private-test-canary\n");
     expect(result.stdout + result.stderr).not.toContain("private-test-canary");
@@ -296,10 +322,14 @@ describe.skipIf(process.platform === "win32")("start.sh uses one validated persi
 
   function expectMount(f, target) {
     expect(f.result.status, f.result.stderr).toBe(0);
-    const run = f.calls.find(args => args[0] === "run");
+    const run = f.calls.find(args => args[0] === "create");
     expect(run[run.indexOf("-e") + 1]).toBe(`DATA_DIR=${target}`);
     expect(run[run.indexOf("-v") + 1]).toBe(`retained-existing-volume:${target}`);
-    expect(f.calls.map(args => args[0])).toEqual(["build", "container", "stop", "rm", "run"]);
+    expect(run[run.indexOf("-p") + 1]).toBe("127.0.0.1:20128:20128");
+    expect(run.at(-1)).toBe("candidate-image");
+    expect(run).not.toContain("--restart");
+    expect(f.calls).toContainEqual(["update", "--restart", "unless-stopped", "candidate-id"]);
+    expect(f.calls.map(args => args[0])).toEqual(["build", "image", "container", "stop", "run", "rename", "create", "start", "container", "exec", "update", "rm"]);
     expect(f.calls.some(args => args.includes("--volumes") || args.includes("-v") && args[0] === "rm")).toBe(false);
   }
 
@@ -340,5 +370,32 @@ describe.skipIf(process.platform === "win32")("start.sh uses one validated persi
     const f = runStart({ content: "export DATA_DIR=/somewhere\n" });
     expect(f.result.status).not.toBe(0);
     expect(f.calls).toEqual([]);
+  });
+
+  it.each(["create", "health"])("restores the old container when replacement fails %s", failure => {
+    const f = runStart({ failure });
+    expect(f.result.status).not.toBe(0);
+    expect(f.calls).toContainEqual(["container", "inspect", "--format", "{{.Name}}", "previous-id"]);
+    expect(f.calls).toContainEqual(["rename", "previous-id", "retained-existing-container"]);
+    expect(f.calls.at(-1)).toEqual(["start", "previous-id"]);
+    expect(f.calls.filter(args => args[0] === "rm")).toEqual(failure === "health" ? [["rm", "-f", "candidate-id"]] : []);
+  });
+
+  it("keeps the previous container stopped if the failed replacement changed SQLite schema", () => {
+    const f = runStart({ failure: "health-mutated" });
+    expect(f.result.status).not.toBe(0);
+    expect(f.result.stderr).toContain("The SQLite generation changed or could not be verified");
+    expect(f.calls).toContainEqual(["rename", "previous-id", "retained-existing-container"]);
+    expect(f.calls.filter(args => args[0] === "start")).toEqual([["start", "candidate-id"]]);
+    const readbacks = f.calls.filter(args => args[0] === "run");
+    expect(readbacks).toHaveLength(2);
+    expect(readbacks.every(args => args.includes("type=volume,source=retained-existing-volume,target=/state,readonly") && args.includes("none"))).toBe(true);
+  });
+
+  it("leaves a stopped previous container stopped and named on failure", () => {
+    const f = runStart({ previousRunning: false, failure: "create" });
+    expect(f.result.status).not.toBe(0);
+    expect(f.calls.at(-1)).toEqual(["rename", "previous-id", "retained-existing-container"]);
+    expect(f.calls.some(args => args[0] === "start" || args[0] === "stop" || args[0] === "rm")).toBe(false);
   });
 });

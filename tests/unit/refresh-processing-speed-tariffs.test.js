@@ -5,7 +5,7 @@ import { prepareServiceTierRequest } from "../../open-sse/providers/serviceTiers
 const usage = { prompt_tokens: 100000, cached_tokens: 20000, completion_tokens: 10000, reasoning_tokens: 6000 };
 describe("all published native OpenAI processing-speed quotes reach costing", () => {
   it.each([
-    ["gpt-6-sol", 0.528], ["gpt-5.6-sol", 1.056], ["gpt-5.6-terra", 0.568], ["gpt-5.6-luna", 0.0568],
+    ["gpt-6-sol", 0.528], ["gpt-5.6-sol", 1.42], ["gpt-5.6", 1.42], ["gpt-5.6-terra", 0.568], ["gpt-5.6-luna", 0.0568],
     ["gpt-5.5", 1.775], ["gpt-5.4", 0.71], ["gpt-5.4-mini", 0.213], ["gpt-5.2", 0.567],
     ["gpt-5.1", 0.405], ["gpt-5", 0.405], ["gpt-5-mini", 0.0729], ["gpt-4.1", 0.4375],
     ["gpt-4.1-mini", 0.0875], ["gpt-4.1-nano", 0.025], ["gpt-4o", 0.5525], ["gpt-4o-mini", 0.0325],

@@ -4,9 +4,11 @@ import {
   getProviderAlias,
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
+  isCustomEmbeddingProvider,
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getProviderNodes } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels } from "open-sse/services/qoderModels.js";
@@ -22,7 +24,8 @@ import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { canonicalizeProviderId as resolveProviderAlias, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
-import { applyReviewedCapabilities, getReviewedModelMetadata, getPublicModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
+import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { getComboTokenLimits } from "./comboLimits.js";
@@ -159,6 +162,8 @@ function inferKindFromUnknownModelId(modelId) {
 // Provider matches kindFilter when its serviceKinds intersect the requested kinds.
 // LLM is the default kind for providers missing serviceKinds.
 function providerMatchesKinds(providerId, kindFilter) {
+  if (isCustomEmbeddingProvider(providerId)) return kindFilter.includes("embedding");
+  if (isOpenAICompatibleProvider(providerId) && kindFilter.includes("embedding")) return true;
   const provider = AI_PROVIDERS[providerId];
   const kinds = Array.isArray(provider?.serviceKinds) && provider.serviceKinds.length > 0
     ? provider.serviceKinds
@@ -247,8 +252,21 @@ export async function buildModelsList(kindFilter) {
   } catch (e) {
     console.log("Could not fetch disabled models");
   }
-  const isDisabled = (alias, modelId) => Array.isArray(disabledByAlias[alias]) && disabledByAlias[alias].includes(modelId);
 
+  return listModelsFromState(kindFilter, {
+    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias,
+  });
+}
+
+// The inventory uses the same discovery rules against an explicitly empty
+// configuration. It never loads persisted credentials, aliases or operator data.
+export function buildStaticModelsList(kindFilter) {
+  return listModelsFromState(kindFilter, {
+    connections: [], hasConfiguredConnections: false, combos: [], customModels: [], modelAliases: {}, disabledByAlias: {},
+  });
+}
+
+async function listModelsFromState(kindFilter, { connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias }) {
   const activeConnectionByProvider = new Map();
   for (const conn of connections) {
     const providerId = resolveProviderAlias(conn.provider);
@@ -256,7 +274,7 @@ export async function buildModelsList(kindFilter) {
   }
 
   let providerNodes = [];
-  if (connections.some((conn) => isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider))) {
+  if (connections.some((conn) => isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider) || isCustomEmbeddingProvider(conn.provider))) {
     try {
       providerNodes = await getProviderNodes();
     } catch {
@@ -311,10 +329,11 @@ export async function buildModelsList(kindFilter) {
 
     const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
     const outputAlias = (
-      conn?.providerSpecificData?.prefix
+      nodesByProvider.get(providerId)?.prefix || conn?.providerSpecificData?.prefix
       || (!hasConfiguredConnections ? staticAlias : getProviderAlias(providerId))
       || staticAlias
     ).trim();
+    const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
     const providerModels = [...getModelsByProviderId(providerId)];
     // Ollama's TTS candidates are stored under ttsConfig, not the unfiltered
     // general model table used by chat pickers. Keep their kind in this index,
@@ -447,13 +466,13 @@ export async function buildModelsList(kindFilter) {
         ...(liveRows.get(modelId)?.keys() || []),
         ...(customRows.get(modelId)?.keys() || []),
       ]);
-      if (!kinds.size) kinds.add(inferKindFromUnknownModelId(modelId));
+      if (!kinds.size) kinds.add(isCustomEmbeddingProvider(providerId) ? "embedding" : inferKindFromUnknownModelId(modelId));
       const kind = [...kinds].find((k) => kindFilter.includes(k)
         || (k === "imageToText" && kindFilter.includes(LLM_KIND))
         || (k === LLM_KIND && kindFilter.includes("imageToText")));
       if (!kind) continue;
       const allowAsLlm = kind === "imageToText" && kindFilter.includes(LLM_KIND);
-      if (isDisabled(outputAlias, modelId) || isDisabled(staticAlias, modelId) || isDisabled(providerId, modelId)) continue;
+      if (isDisabled(modelId)) continue;
 
       // Do not advertise a model its own registry entry marks deprecated.
       // Without this the flag was UI-only and the id still reached clients (e.g.
@@ -535,7 +554,7 @@ export async function buildModelsList(kindFilter) {
 
     // Web search/fetch — provider IS the model, expose as {alias}/search and/or {alias}/fetch with explicit kind
     const providerInfo = AI_PROVIDERS[providerId];
-    if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled(outputAlias, "search") && !isDisabled(staticAlias, "search") && !isDisabled(providerId, "search")) {
+    if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled("search")) {
       models.push({
         id: `${outputAlias}/search`,
         object: "model",
@@ -543,7 +562,7 @@ export async function buildModelsList(kindFilter) {
         owned_by: outputAlias,
       });
     }
-    if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled(outputAlias, "fetch") && !isDisabled(staticAlias, "fetch") && !isDisabled(providerId, "fetch")) {
+    if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled("fetch")) {
       models.push({
         id: `${outputAlias}/fetch`,
         object: "model",
@@ -572,7 +591,11 @@ export async function buildModelsList(kindFilter) {
       if (!modelId || (hasConfiguredConnections && !activeConnectionByProvider.has(providerId) && !AI_PROVIDERS[providerId]?.noAuth)) return null;
       const key = `${providerId}/${modelId}`;
       const listed = catalogModels.get(key);
-      if (listed) return { contextWindow: listed.context_length, maxOutput: listed.max_completion_tokens };
+      if (listed) return {
+        contextWindow: listed.context_length,
+        maxInput: listed.max_input_tokens,
+        maxOutput: listed.max_completion_tokens,
+      };
       return withDeclaredCapabilities(
         getCapabilitiesForModel(providerId, modelId),
         modelMetadata(declaredModels.get(key)),
@@ -583,6 +606,7 @@ export async function buildModelsList(kindFilter) {
   for (const { combo, entry } of llmCombos) {
     const limits = getComboTokenLimits(combo, comboContext);
     if (Number.isFinite(limits.contextWindow)) entry.context_length = limits.contextWindow;
+    if (Number.isFinite(limits.maxInput)) entry.max_input_tokens = limits.maxInput;
     if (Number.isFinite(limits.maxOutput)) entry.max_completion_tokens = limits.maxOutput;
   }
 

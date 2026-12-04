@@ -40,16 +40,17 @@ describe("hosted billing contracts", () => {
   });
 
   it.each([
-    ["morph-kimik3", 500000, 2.0915],
-    ["morph-glm53-744b", 500000, 1.042],
-    ["morph-glm53flash", 500000, 0.1232],
-    ["morph-dsv41flash", 0, 0.266],
-    ["morph-dsv4flash", 500000, 0.0851],
-  ])("uses %s's hosted tariff for cache-inclusive usage and output-billed reasoning", (id, cached, expected) => {
+    ["morph-kimik3", 500000, 2.0915, 1.725],
+    ["morph-glm53-744b", 500000, 1.042, 1.1129],
+    ["morph-glm53flash", 500000, 0.1232, 0.1516],
+    ["morph-dsv41flash", 0, 0.266, 0.085],
+    ["morph-dsv4flash", 500000, 0.0851, 0.0851],
+  ])("uses %s's dated hosted tariffs for cache-inclusive usage and output-billed reasoning", (id, cached, november, december) => {
     // https://www.morphllm.com/api/models/json publishes cost_usd per token.
-    // The two ready GLM routes use the November 17 rates. The 100K output
-    // tokens include the 60K reasoning tokens.
+    // The 100K output tokens already include the 60K reasoning tokens.
     const tokens = { prompt_tokens: 1000000, cached_tokens: cached, completion_tokens: 100000, reasoning_tokens: 60000 };
-    expect(calculateCostFromTokens(tokens, getPricingForModel("morph", id))).toBeCloseTo(expected, 12);
+    for (const [timestamp, expected] of [["2026-11-17T22:59:13.316Z", november], ["2026-12-03T15:45:39.483Z", december]]) {
+      expect(calculateCostFromTokens(tokens, getPricingForModel("morph", id, { timestamp }))).toBeCloseTo(expected, 12);
+    }
   });
 });

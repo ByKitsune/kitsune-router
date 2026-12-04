@@ -1,129 +1,93 @@
 import { NextResponse } from "next/server";
+import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
 import { createProxyPool } from "@/models";
+import { getRelayProjectName, managedRelaySource, prepareManagedRelay, publicProxyPool } from "@/lib/network/managedRelayDeployment";
+import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
 
-// Relay worker source code deployed to Cloudflare
-const RELAY_WORKER_CODE = `
-export default {
-  async fetch(request, env, ctx) {
-    const target = request.headers.get("x-relay-target");
-    const relayPath = request.headers.get("x-relay-path") || "/";
-    
-    if (!target) {
-      return new Response(JSON.stringify({ error: "Missing x-relay-target header" }), {
-        status: 400,
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    const targetUrl = target.replace(/\\/$/, "") + relayPath;
-    const newRequestInit = {
-      method: request.method,
-      headers: new Headers(request.headers),
-    };
-
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      newRequestInit.body = request.body;
-      newRequestInit.duplex = "half";
-    }
-
-    newRequestInit.headers.delete("x-relay-target");
-    newRequestInit.headers.delete("x-relay-path");
-    newRequestInit.headers.delete("host");
-
-    try {
-      const response = await fetch(targetUrl, newRequestInit);
-      return new Response(response.body, {
-        status: response.status,
-        headers: response.headers,
-      });
-    } catch (error) {
-      return new Response(JSON.stringify({ error: error.message }), {
-        status: 502,
-        headers: { "content-type": "application/json" },
-      });
-    }
-  },
-};
-`;
+const CLOUDFLARE_DEPLOY_TIMEOUT_MS = 30_000;
+const MAX_CLOUDFLARE_RESPONSE_BYTES = 64 * 1024;
 
 // POST /api/proxy-pools/cloudflare-deploy
 export async function POST(request) {
   try {
-    const body = await request.json();
-    const accountId = body.accountId?.trim();
-    const apiToken = body.apiToken?.trim();
-    const projectName = body.projectName?.trim() || `relay-${Date.now().toString(36)}`;
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid Cloudflare deployment request" }, { status: 400 });
+    }
+    const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+    const apiToken = typeof body.apiToken === "string" ? body.apiToken.trim() : "";
+    const projectName = getRelayProjectName(body.projectName);
 
     if (!accountId || !apiToken) {
       return NextResponse.json({ error: "Cloudflare Account ID and API Token are required" }, { status: 400 });
     }
+    if (!/^[0-9a-f]{32}$/i.test(accountId)) {
+      return NextResponse.json({ error: "Invalid Cloudflare Account ID" }, { status: 400 });
+    }
+    if (!projectName) return NextResponse.json({ error: "Invalid relay project name" }, { status: 400 });
 
-    // 1. Upload Worker Script
+    const relay = prepareManagedRelay(body.allowedOrigins, body.originMode);
+    if (relay.error) return NextResponse.json({ error: relay.error }, { status: 400 });
+
     const workerScriptUrl = `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/${projectName}`;
-    
-    // Cloudflare requires multipart/form-data for worker script upload
-    const formData = new FormData();
-    formData.append("index.js", new Blob([RELAY_WORKER_CODE], { type: "application/javascript+module" }), "index.js");
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(CLOUDFLARE_DEPLOY_TIMEOUT_MS)]);
+    const authorizedFetch = (url, init = {}) => fetch(url, {
+      ...init, signal, redirect: "error",
+      headers: { ...init.headers, Authorization: `Bearer ${apiToken}` },
+    });
+
+    // A workers.dev account subdomain is required for the pool URL. Verify it
+    // before creating a Worker so an account setup error leaves no deployment.
+    const subdomainRes = await authorizedFetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/subdomain`, { cache: "no-store" });
+    if (!subdomainRes.ok) {
+      await subdomainRes.body?.cancel().catch(() => {});
+      return NextResponse.json({
+        error: "Could not read the account's workers.dev subdomain. Check the account, API token permissions and workers.dev setup in Cloudflare.",
+      }, { status: subdomainRes.status });
+    }
+    const subdomainData = await readJsonResponse(subdomainRes, MAX_CLOUDFLARE_RESPONSE_BYTES);
+    const subdomain = subdomainData?.result?.subdomain;
+    if (typeof subdomain !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)) {
+      return NextResponse.json({ error: "Configure a workers.dev subdomain in Cloudflare before deploying this relay." }, { status: 400 });
+    }
+    const deployUrl = `https://${projectName}.${subdomain}.workers.dev`;
+
+    // Serialize with matching multipart primitives before using the configured
+    // transport, which may be native fetch, Next's wrapper, or Undici.
+    const formData = new MultipartFormData();
+    formData.append("index.js", new Blob([managedRelaySource("cloudflare", relay)], { type: "application/javascript+module" }), "index.js");
     formData.append("metadata", new Blob([JSON.stringify({
       main_module: "index.js",
-      compatibility_date: "2024-03-20",
+      compatibility_date: "2026-11-17",
       observability: { enabled: true }
     })], { type: "application/json" }), "metadata.json");
 
-    const uploadRes = await fetch(workerScriptUrl, {
+    const upload = new MultipartRequest(workerScriptUrl, { method: "PUT", body: formData });
+    const uploadRes = await authorizedFetch(workerScriptUrl, {
       method: "PUT",
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-      },
-      body: formData,
+      headers: { "Content-Type": upload.headers.get("content-type") },
+      body: await upload.arrayBuffer(),
     });
 
+    await uploadRes.body?.cancel().catch(() => {});
     if (!uploadRes.ok) {
-      const err = await uploadRes.json().catch(() => ({}));
-      console.error("Cloudflare upload error:", err);
       return NextResponse.json(
-        { error: err.errors?.[0]?.message || "Failed to upload Worker to Cloudflare" },
+        { error: "Failed to upload Worker to Cloudflare" },
         { status: uploadRes.status }
       );
     }
 
-    // 2. Enable workers.dev subdomain for the script
-    const enableSubdomainRes = await fetch(`${workerScriptUrl}/subdomain`, {
+    const enableSubdomainRes = await authorizedFetch(`${workerScriptUrl}/subdomain`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        "Content-Type": "application/json",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: true }),
     });
 
+    await enableSubdomainRes.body?.cancel().catch(() => {});
     if (!enableSubdomainRes.ok) {
-      const err = await enableSubdomainRes.json().catch(() => ({}));
-      console.error("Cloudflare subdomain enable error:", err);
-      // We don't fail completely here, just continue
-    }
-
-    // 3. Get the workers.dev subdomain for the account to construct the final URL
-    let deployUrl = "";
-    const subdomainRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/subdomain`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        "Content-Type": "application/json",
-      },
-    });
-
-    if (subdomainRes.ok) {
-      const subdomainData = await subdomainRes.json();
-      if (subdomainData.result && subdomainData.result.subdomain) {
-        deployUrl = `https://${projectName}.${subdomainData.result.subdomain}.workers.dev`;
-      }
-    }
-
-    if (!deployUrl) {
-       return NextResponse.json(
-        { error: "Worker deployed but failed to retrieve workers.dev subdomain. Make sure you have setup a workers.dev subdomain in Cloudflare Dashboard." },
-        { status: 400 }
+      return NextResponse.json(
+        { error: "Worker uploaded but Cloudflare could not enable its workers.dev subdomain" },
+        { status: enableSubdomainRes.status }
       );
     }
 
@@ -131,15 +95,18 @@ export async function POST(request) {
     const proxyPool = await createProxyPool({
       name: projectName,
       proxyUrl: deployUrl,
+      relayToken: relay.token,
+      allowedOrigins: relay.allowedOrigins,
+      originMode: relay.originMode,
       type: "cloudflare",
       noProxy: "",
       isActive: true,
       strictProxy: false,
     });
 
-    return NextResponse.json({ proxyPool, deployUrl }, { status: 201 });
+    return NextResponse.json({ proxyPool: publicProxyPool(proxyPool), deployUrl }, { status: 201 });
   } catch (error) {
-    console.log("Error deploying Cloudflare relay:", error);
-    return NextResponse.json({ error: error.message || "Deploy failed" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to deploy Cloudflare relay" },
+      { status: error.name === "TimeoutError" ? 504 : 502 });
   }
 }

@@ -179,7 +179,14 @@ describe("late OpenAI errors reach every client format", () => {
     ]).pipeThrough(transform));
     expect(output).toContain("partial answer");
     expect(output).toContain("Queue limit");
-    expect(output).toContain("10605");
+    if (sourceFormat === FORMATS.GEMINI) {
+      const terminal = output.split("\n").filter(line => line.startsWith("data: {")).at(-1);
+      expect(JSON.parse(terminal.slice(6))).toEqual({
+        error: { code: 502, status: "UNAVAILABLE", message: "Queue limit" },
+      });
+    } else {
+      expect(output).toContain("10605");
+    }
     expect(output).not.toContain("response.completed");
     expect(output).not.toContain('"status":"completed"');
     expect(output).not.toContain('"finish_reason":"stop"');

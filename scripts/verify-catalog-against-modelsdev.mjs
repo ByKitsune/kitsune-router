@@ -10,7 +10,7 @@ import { getCapabilitiesForModel } from "../open-sse/providers/capabilities.js";
 import { getModelsDevProviderId } from "../open-sse/providers/catalogProviders.js";
 import { getReviewedModelMetadata } from "../open-sse/providers/metadata/reviewed.js";
 import { hasPrimaryCapabilityAuthority } from "../open-sse/providers/metadata/modelsDevCapabilityResolution.js";
-import { inferModelKind } from "../open-sse/providers/models/schema.js";
+import { modelKind } from "../open-sse/providers/models/schema.js";
 
 const args = process.argv.slice(2);
 if (!args[0] || args[0].startsWith("--")) {
@@ -28,7 +28,7 @@ const rows = [];
 
 for (const provider of REGISTRY) {
   for (const model of provider.models || []) {
-    const kind = inferModelKind(model) || "llm";
+    const kind = modelKind(model, provider);
     const sourceProvider = getModelsDevProviderId(provider.id);
     const sourceModel = model.upstreamModelId || model.id;
     const reference = sourceProvider && catalog[sourceProvider]?.models?.[sourceModel];
@@ -49,7 +49,7 @@ for (const provider of REGISTRY) {
     if (Number.isFinite(model.maxOutputTokens)) row.registryMaxOutputTokens = model.maxOutputTokens;
     if (!reference) {
       summary.unmatchedRows++;
-      row.status = sourceProvider ? "no-literal-reference" : "no-equivalent-product";
+      row.status = sourceProvider && Object.hasOwn(catalog, sourceProvider) ? "no-literal-reference" : "no-equivalent-product";
       rows.push(row);
       continue;
     }

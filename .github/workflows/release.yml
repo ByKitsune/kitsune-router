@@ -6,7 +6,6 @@ on:
       tag:
         description: "Stable release tag (must match all package versions)"
         required: true
-        default: "v1.0.8"
 
 permissions:
   contents: write
@@ -33,15 +32,15 @@ jobs:
       KITSUNE_ROUTER_PEER_TOKEN: test-peer-token-for-ci-1234567890abcdef
     steps:
       - name: Checkout exact release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.19.0
+          node-version: 24.23.0
           registry-url: "https://registry.npmjs.org"
           cache: npm
           cache-dependency-path: |
@@ -50,9 +49,9 @@ jobs:
             cli/package-lock.json
             gitbook/package-lock.json
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Isolate application state before dependency lifecycle scripts
         run: node scripts/release-publication-helpers.mjs isolate
@@ -120,7 +119,7 @@ jobs:
 
       - name: Persist original tarball before immutable npm publication
         if: steps.tarball.outputs.build == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ steps.tarball.outputs.name }}
           path: ${{ steps.tarball.outputs.file }}
@@ -143,7 +142,7 @@ jobs:
         run: node scripts/release-publication-helpers.mjs latest "${RELEASE_TAG#v}"
 
       - name: Create GitHub Release and upload assets
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ inputs.tag }}
           name: "Kitsune Router ${{ inputs.tag }}"
@@ -161,7 +160,7 @@ jobs:
 
       - name: Preserve exact-SHA source verification evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: verification-${{ github.sha }}
           path: verification/${{ github.sha }}/

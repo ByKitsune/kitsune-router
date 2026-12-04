@@ -1,3 +1,4 @@
+import { MINIMAX_TEXT_MODELS } from "../metadata/minimaxCatalog.js";
 import { CLAUDE_API_HEADERS } from "../shared.js";
 
 export default {
@@ -55,15 +56,7 @@ export default {
     },
   ],
   models: [
-    { id: "MiniMax-M3", name: "MiniMax M3" },
-    { id: "MiniMax-M3.1-Flash", name: "MiniMax M3.1 Flash" },
-    { id: "MiniMax-M2.7", name: "MiniMax M2.7" },
-    { id: "MiniMax-M2.7-highspeed", name: "MiniMax M2.7 Highspeed" },
-    { id: "MiniMax-M2.5", name: "MiniMax M2.5" },
-    { id: "MiniMax-M2.5-highspeed", name: "MiniMax M2.5 Highspeed" },
-    { id: "MiniMax-M2.1", name: "MiniMax M2.1" },
-    { id: "MiniMax-M2.1-highspeed", name: "MiniMax M2.1 Highspeed" },
-    { id: "MiniMax-M2", name: "MiniMax M2" },
+    ...MINIMAX_TEXT_MODELS,
     { id: "minimax-image-01", name: "MiniMax Image 01", params: ["n","size","response_format"], kind: "image" },
     { id: "speech-2.8-hd", name: "Speech 2.8 HD", kind: "tts" },
     { id: "speech-2.8-turbo", name: "Speech 2.8 Turbo", kind: "tts" },
@@ -74,14 +67,9 @@ export default {
     { id: "speech-01-hd", name: "Speech 01 HD", kind: "tts" },
     { id: "speech-01-turbo", name: "Speech 01 Turbo", kind: "tts" },
   ],
-  serviceKinds: ["llm","image","imageToText","webSearch","tts"],
+  serviceKinds: ["llm","image","imageToText","tts"],
   ttsConfig: { baseUrl: "https://api.minimax.io/v1/t2a_v2", authType: "apikey", authHeader: "bearer", format: "minimax-tts" },
   imageConfig: { baseUrl: "https://api.minimaxi.com/v1/images/generations" },
-  searchViaChat: {
-    defaultModel: "MiniMax-M2.7",
-    endpoint: "https://api.minimaxi.com/v1/text/chatcompletion_v2",
-    pricingUrl: "https://www.minimaxi.com/document/price",
-  },
   features: {
     usage: true,
     usageApikey: true,

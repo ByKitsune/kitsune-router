@@ -166,7 +166,7 @@ describe("embeddings transport reconciliation", () => {
         providerSpecificData: { baseUrl: "https://embedding.invalid/v1", strictProxy: true, vercelRelayUrl: relay } },
     });
     expect(result.status).toBe(502);
-    expect(result.error).toMatch(/timeout/i);
+    expect(result.error).toMatch(/timeout|timed out/i);
     expect(paths).toHaveLength(3);
     expect(paths).toEqual(["/v1/embeddings", "/v1/oauth/token", "/v1/embeddings"]);
   });

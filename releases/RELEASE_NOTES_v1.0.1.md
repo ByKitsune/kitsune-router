@@ -2,7 +2,7 @@
 
 **Your models. Your routes.**
 
-**Status: immutable source tag retained after failed publication workflows.** [`v1.0.1`](https://github.com/ByKitsune/kitsune-router/tree/v1.0.1) remains at **`745834026a5a9f55dffce40c0ad01bf3106e8237`**. No canonical GHCR 1.0.1 image was published; the npm publish command failed and public readback returned HTTP 404 on 2026-10-27. No GitHub Release 1.0.1 was created. The next authorized version is [1.0.2](RELEASE_NOTES_v1.0.2.md), not a replacement of this tag.
+**Status: immutable source tag retained after failed publication workflows.** [`v1.0.1`](https://github.com/ByKitsune/kitsune-router/tree/v1.0.1) remains at **`745834026a5a9f55dffce40c0ad01bf3106e8237`**. No canonical GHCR 1.0.1 image was published; the npm publish command failed and public readback returned HTTP 404 on 2026-10-27. No GitHub Release 1.0.1 was created. The next authorized version was [1.0.2](RELEASE_NOTES_v1.0.2.md).
 
 Kitsune Router is the provider-neutral, local-first continuation of ZenRouter/9Router, maintained and sponsored by [ByKitsune](https://bykitsune.com). You choose models, accounts and routing order. No ByKitsune account or hosted API purchase is required; configured upstreams still receive your inference requests.
 
@@ -16,7 +16,7 @@ The recorded **9,029 passing tests** belong to that 1.0.0 candidate, not the 1.0
 
 - **Ownership regression harness:** isolate tests to owned synthetic process inventories and include denial coverage after the 1.0.0 workflow failure. **Production migration ownership checks are unchanged**: native/same-UID unreadable state still fails closed. This is not a general non-root migration allowance.
 - **Mobile API-key row wrapping:** retain long endpoint keys and their controls on narrow screens. Recorded source test results do not independently certify every responsive layout.
-- **Documentation at the attempt:** target 1.0.1 while preserving the immutable 1.0.0 attempt and original 0.x archives. Current installation instructions now target 1.0.2.
+- **Documentation at the attempt:** target 1.0.1 while preserving the immutable 1.0.0 attempt and original 0.x archives. Installation instructions for the subsequent attempt targeted 1.0.2.
 
 PR #1 merged to master at `ce752a9f`. The source checks and publication outcomes below are distinct; the merge does not establish registry availability or a production deployment.
 
@@ -40,7 +40,7 @@ Read [MIGRATION.md](../docs/MIGRATION.md), [installation](../docs/INSTALLATION.m
 
 ## Historical installation targets — not current guidance
 
-These were the attempted 1.0.1 targets, not evidence of an installable release. Use [current installation](../docs/INSTALLATION.md) and the pending [1.0.2 notes](RELEASE_NOTES_v1.0.2.md) instead.
+These were the attempted 1.0.1 targets, not evidence of an installable release. Use [current installation](../docs/INSTALLATION.md) and the [1.0.2 publication record](RELEASE_NOTES_v1.0.2.md).
 
 Requires **Node.js >=22.19.0**:
 

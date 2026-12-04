@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => {
     imageCore: vi.fn(),
     sttCore: vi.fn(),
     ttsCore: vi.fn(),
+    listGenericTtsVoices: vi.fn(),
     videoCore: vi.fn(),
     enqueueRequestUsage: vi.fn(),
     logger: {
@@ -67,6 +68,10 @@ vi.mock("open-sse/handlers/search/index.js", async importOriginal => ({
 vi.mock("open-sse/handlers/imageGenerationCore.js", () => ({ handleImageGenerationCore: mocks.imageCore }));
 vi.mock("open-sse/handlers/sttCore.js", () => ({ handleSttCore: mocks.sttCore }));
 vi.mock("open-sse/handlers/ttsCore.js", () => ({ handleTtsCore: mocks.ttsCore }));
+vi.mock("@/sse/services/ttsVoices.js", () => ({
+  listGenericTtsVoices: mocks.listGenericTtsVoices,
+  listStoredTtsVoices: vi.fn(),
+}));
 vi.mock("open-sse/handlers/videoCore.js", async (importOriginal) => ({
   ...await importOriginal(),
   handleVideoProxyCore: mocks.videoCore,
@@ -447,12 +452,12 @@ describe("shared inference admission and response semantics", () => {
   it("leaves passive catalog, voices and OPTIONS routes outside the inference budget", async () => {
     const catalog = await getModelInfo(request("/v1/models/info?id=brave/search"));
     expect(catalog.status).toBe(200);
-    global.fetch.mockResolvedValueOnce(Response.json({ voices: [{ id: "fixture-voice", name: "Fixture", lang: "en-US" }] }));
+    mocks.listGenericTtsVoices.mockResolvedValueOnce({ data: { voices: [{ id: "fixture-voice", name: "Fixture", lang: "en-US" }] } });
     const voices = await getVoices(request("/v1/audio/voices?provider=edge-tts&lang=en-US"));
     expect(voices.status).toBe(200);
     expect((await voices.json()).data[0].id).toBe("fixture-voice");
-    expect(global.fetch).toHaveBeenCalledWith("http://localhost/api/media-providers/tts/voices?provider=edge-tts&lang=en-US", { cache: "no-store" });
-    global.fetch.mockClear();
+    expect(mocks.listGenericTtsVoices).toHaveBeenCalledWith("edge-tts", { lang: "en-US", signal: expect.any(AbortSignal) });
+    expect(global.fetch).not.toHaveBeenCalled();
     for (const options of [searchOptions, imageOptions, speechOptions, transcriptionOptions, fetchOptions, videoOptions]) {
       expect((await options()).status).toBe(200);
     }

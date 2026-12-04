@@ -1,14 +1,12 @@
 // Guards D3: antigravity 429/503 retry merged into base via computeRetryDelay hook.
 import { describe, it, expect } from "vitest";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
+import { DEFER_RETRY_TO_ROUTER } from "../../open-sse/executors/base.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../../open-sse/utils/error.js";
 
 const MAX = 10000;
 function res(status, headers = {}, body = null) {
-  return {
-    status,
-    headers: { get: (k) => headers[k.toLowerCase()] ?? null },
-    clone: () => ({ text: async () => (body == null ? "" : JSON.stringify(body)) }),
-  };
+  return body == null ? new Response(null, { status, headers }) : Response.json(body, { status, headers });
 }
 
 describe("antigravity computeRetryDelay hook (D3)", () => {
@@ -18,13 +16,29 @@ describe("antigravity computeRetryDelay hook (D3)", () => {
     expect(await ag.computeRetryDelay(res(429, { "retry-after": "5" }), 1)).toBe(5000);
   });
 
-  it("vetoes (false) when Retry-After exceeds cap", async () => {
-    expect(await ag.computeRetryDelay(res(429, { "retry-after": "60" }), 1)).toBe(false);
+  it("returns the provider response when Retry-After exceeds the in-executor cap", async () => {
+    expect(await ag.computeRetryDelay(res(429, { "retry-after": "60" }), 1)).toBe(DEFER_RETRY_TO_ROUTER);
   });
 
   it("parses retry time from error body when no header", async () => {
     const r = res(429, {}, { error: { message: "quota will reset after 3s" } });
     expect(await ag.computeRetryDelay(r, 1)).toBe(3000);
+  });
+
+  it.each([[429, "RESOURCE_EXHAUSTED"], [503, "UNAVAILABLE"]])("honors a typed snake_case delay on HTTP %i before unstructured prose", async (status, reason) => {
+    const make = retry_delay => res(status, {}, { error: { code: status, status: reason, message: "quota will reset after 1s", details: [
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retry_delay },
+    ] } });
+    const upstream = make("3.500000001s");
+    expect(await ag.computeRetryDelay(upstream, 1)).toBe(3501);
+    expect((await upstream.json()).error.details[0]).toMatchObject({ retry_delay: "3.500000001s" });
+    expect(await ag.computeRetryDelay(make("37s"), 1)).toBe(DEFER_RETRY_TO_ROUTER);
+  });
+
+  it("vetoes another same-URL retry when the inspection would exceed its byte budget", async () => {
+    const upstream = new Response("x".repeat(MAX_UPSTREAM_ERROR_BYTES + 1), { status: 429 });
+    expect(await ag.computeRetryDelay(upstream, 1)).toBe(false);
+    expect((await upstream.text()).length).toBe(MAX_UPSTREAM_ERROR_BYTES + 1);
   });
 
   it("exponential backoff for 429 when no retry info", async () => {

@@ -54,6 +54,7 @@ MIN_NODE_MAJOR=22
 MIN_NODE_MINOR=19
 MIN_NODE_PATCH=0
 MIN_BUN_VERSION=1.4.4
+INSTALL_BUN_VERSION=1.4.5
 PREFERRED_RUNTIME="${KITSUNE_ROUTER_RUNTIME:-bun}"
 RUNTIME=""
 NODE_CMD=""
@@ -551,8 +552,8 @@ check_runtime() {
         return 0
       fi
       if [ "$SKIP_DEPS" = false ] && ! is_termux; then
-        log_info "Installing Bun v${MIN_BUN_VERSION}..."
-        if (set -o pipefail; curl -fsSL https://bun.com/install | bash -s -- "bun-v${MIN_BUN_VERSION}") >/dev/null 2>&1; then
+        log_info "Installing Bun v${INSTALL_BUN_VERSION}..."
+        if (set -o pipefail; curl -fsSL https://bun.com/install | bash -s -- "bun-v${INSTALL_BUN_VERSION}") >/dev/null 2>&1; then
           export PATH="${BUN_INSTALL:-$HOME/.bun}/bin:$PATH"
           if select_bun_runtime; then
             log_success "Bun $("$BUN_CMD" --version) installed"

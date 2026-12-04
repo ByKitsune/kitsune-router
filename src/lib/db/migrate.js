@@ -4,7 +4,7 @@ import { LEGACY_FILES, DB_DIR, DATA_FILE } from "./paths.js";
 import { TABLES, buildCreateTableSql, SCHEMA_VERSION } from "./schema.js";
 import { MIGRATIONS, latestVersion } from "./migrations/index.js";
 import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
-import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
+import { publishBackup, backupFile, backupDatabase, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
 import { stringifyJson } from "./helpers/jsonCol.js";
 import { assertDatabaseIntegrity } from "./integrity.js";
@@ -17,36 +17,6 @@ const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
 
 // Track per-adapter so reusing same adapter skips re-run, but new adapter (after reset) re-runs.
 const _migratedAdapters = new WeakSet();
-
-function secureBackupPermissions(file, directory = false) {
-  if (!file || process.platform === "win32") return;
-  let fd;
-  try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    const stat = fs.fstatSync(fd);
-    if (directory ? !stat.isDirectory() : (!stat.isFile() || stat.nlink > 1)) {
-      throw new Error("Refusing non-regular or hard-linked backup");
-    }
-    const mode = directory ? 0o700 : 0o600;
-    fs.fchmodSync(fd, mode);
-    if ((fs.fstatSync(fd).mode & 0o777) !== mode) throw new Error("Backup permissions are not owner-only");
-  } catch (cause) {
-    const error = new Error("[DB] Cannot secure backup permissions", { cause });
-    error.code = "DB_BACKUP_PERMISSIONS";
-    throw error;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
-function assertNewBackup(file) {
-  try {
-    fs.lstatSync(file);
-    throw new Error("Backup already exists; refusing overwrite");
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-}
 
 // Thrown when row-count assertion fails. Outer transaction rolls back,
 // legacy db.json kept intact, marker not written → next boot retries.
@@ -72,31 +42,49 @@ function importWithAssertion(adapter, tableName, rows, insertFn, rowMeta) {
   }
 }
 
-function readLegacyJson(file) {
-  let source;
-  try { source = fs.lstatSync(file); }
-  catch (error) { if (error.code === "ENOENT") return null; throw error; }
-  if (!source.isFile() || source.nlink > 1) throw new Error("Refusing non-regular or hard-linked backup source");
-  const bytes = fs.readFileSync(file, "utf-8");
+function readLegacyJson(snapshot, source) {
+  const bytes = fs.readFileSync(snapshot);
   try {
-    const data = JSON.parse(bytes);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const data = JSON.parse(text);
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new TypeError();
     return data;
   } catch {
     // JSON.parse diagnostics can quote credential-bearing input. Keep the
     // original file and refuse all schema/import stamps with a fixed message.
-    throw Object.assign(new Error(`[DB] Invalid legacy JSON object: ${file}. Preserve and repair this file before retrying migration.`), { code: "DB_LEGACY_INVALID_JSON" });
+    throw Object.assign(new Error(`[DB] Invalid legacy JSON object: ${source}. Preserve and repair this file before retrying migration.`), { code: "DB_LEGACY_INVALID_JSON" });
   }
 }
 
-function isFreshDb(adapter) {
-  // Table _meta may not exist yet on truly fresh DB
-  try {
-    const row = adapter.get(`SELECT COUNT(*) as c FROM _meta`);
-    return !row || row.c === 0;
-  } catch {
-    return true;
+function isFreshDb(adapter, hasMeta) {
+  // Some old SQLite installations have application tables but no metadata.
+  // Their database remains authoritative over any retained legacy JSON.
+  return (!hasMeta || !adapter.get("SELECT 1 AS found FROM _meta LIMIT 1")) &&
+    !adapter.get("SELECT 1 AS found FROM main.sqlite_schema WHERE type='table' AND name <> '_meta' AND name NOT GLOB 'sqlite_*' LIMIT 1");
+}
+
+function readSchemaState(adapter) {
+  const hasMeta = !!adapter.get("SELECT 1 AS found FROM main.sqlite_schema WHERE type='table' AND name='_meta'");
+  const appVersion = hasMeta ? getMetaSync(adapter, "appVersion", null) : null;
+  const schemaVersion = hasMeta ? (Number.parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0) : 0;
+  const migrationVersion = hasMeta ? (Number.parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0) : 0;
+  if (schemaVersion > SCHEMA_VERSION || migrationVersion > latestVersion()) {
+    throw Object.assign(new Error("[DB] This database schema requires a newer Kitsune Router release. To roll back, use the verified pre-upgrade backup."), { code: "DB_SCHEMA_TOO_NEW" });
   }
+  return { hasMeta, appVersion, schemaVersion, migrationVersion };
+}
+
+function shouldRecordAppVersion(running, previous) {
+  if (!previous) return true;
+  const release = /^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$/;
+  const runningParts = release.exec(running);
+  const previousParts = release.exec(previous);
+  if (!runningParts || !previousParts) return false;
+  for (let index = 1; index <= 3; index++) {
+    const difference = Number(runningParts[index]) - Number(previousParts[index]);
+    if (difference) return difference > 0;
+  }
+  return !runningParts[4] && !!previousParts[4];
 }
 
 // ─── Versioned migrations runner (skip-version safe) ─────────────────────
@@ -105,52 +93,77 @@ function runVersionedMigrations(adapter) {
   adapter.exec(buildCreateTableSql("_meta", TABLES._meta));
 
   const current = parseInt(getMetaSync(adapter, "schemaVersion", "0"), 10) || 0;
-  const target = latestVersion();
-  if (current >= target) return { applied: 0, from: current, to: current };
-
   const pending = MIGRATIONS.filter((m) => m.version > current);
-  let lastApplied = current;
   for (const m of pending) {
     adapter.transaction(() => {
       m.up(adapter);
       setMetaSync(adapter, "schemaVersion", m.version);
     });
-    lastApplied = m.version;
-    console.log(`[DB][migrate] applied #${m.version} ${m.name}`);
   }
-  return { applied: pending.length, from: current, to: lastApplied };
+  return pending;
 }
 
-// ─── Auto-sync (additive only): add missing tables/columns/indexes ───────
-function syncSchemaFromTables(adapter) {
-  for (const [tableName, def] of Object.entries(TABLES)) {
-    // Create table if absent
-    adapter.exec(buildCreateTableSql(tableName, def));
+function incompatibleSchema(problem) {
+  return Object.assign(new Error(`[DB] Incompatible SQLite schema: ${problem}. Preserve the original database for review.`), {
+    code: "DB_SCHEMA_INCOMPATIBLE",
+  });
+}
 
-    // Diff columns
-    const existing = adapter.all(`PRAGMA table_info(${tableName})`);
-    const existingNames = new Set(existing.map((r) => r.name));
-    for (const [colName, colDef] of Object.entries(def.columns)) {
-      if (!existingNames.has(colName)) {
-        // SQLite ADD COLUMN restrictions: no PRIMARY KEY / UNIQUE w/o NULL ok.
-        // We strip PRIMARY KEY / UNIQUE since those are only valid at create time.
-        const safeDef = colDef
-          .replace(/PRIMARY KEY( AUTOINCREMENT)?/i, "")
-          .replace(/UNIQUE/i, "")
-          .trim();
-        try {
-          adapter.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${safeDef}`);
-          console.log(`[DB][sync] +column ${tableName}.${colName}`);
-        } catch (e) {
-          console.warn(`[DB][sync] add column ${tableName}.${colName} failed: ${e.message}`);
+// A current ledger alone cannot prove that every migration committed on an
+// older release. Plan repairs before the backup and recheck under the write lock.
+function planSchemaRepair(adapter) {
+  const objects = new Map(adapter.all("SELECT name, type FROM main.sqlite_schema WHERE type IN ('table', 'index', 'view')")
+    .map(({ name, type }) => [name.toLowerCase(), type]));
+  const repairs = [];
+  for (const [tableName, def] of Object.entries(TABLES)) {
+    const type = objects.get(tableName.toLowerCase());
+    if (type && type !== "table") throw incompatibleSchema(`${tableName} is not a table`);
+    if (!type) {
+      repairs.push(buildCreateTableSql(tableName, def));
+    } else {
+      const existing = adapter.all(`PRAGMA main.table_info(${tableName})`);
+      const columns = new Set(existing.map(row => row.name.toLowerCase()));
+      const primaryKey = def.primaryKey
+        ? def.primaryKey.match(/\w+(?=[,)])/g).map(name => name.toLowerCase())
+        : Object.keys(def.columns).filter(name => /\bPRIMARY KEY\b/i.test(def.columns[name])).map(name => name.toLowerCase());
+      const actualKey = existing.filter(row => row.pk).sort((a, b) => a.pk - b.pk).map(row => row.name.toLowerCase());
+      if (primaryKey.join(",") !== actualKey.join(",")) throw incompatibleSchema(`${tableName} has a different primary key`);
+      for (const [name, definition] of Object.entries(def.columns)) {
+        if (columns.has(name.toLowerCase())) continue;
+        // An absent required value or unique identity cannot be inferred.
+        if (/\bUNIQUE\b|\bNOT NULL\b/i.test(definition) && !/\bDEFAULT\b/i.test(definition)) {
+          throw incompatibleSchema(`${tableName}.${name} is required but missing`);
         }
+        repairs.push(`ALTER TABLE ${tableName} ADD COLUMN ${name} ${definition}`);
       }
     }
-
-    // Indexes (idempotent)
-    for (const idx of def.indexes || []) {
-      try { adapter.exec(idx); } catch {}
+    for (const sql of def.indexes || []) {
+      const name = /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)/i.exec(sql)?.[1];
+      if (!name) throw new Error("Invalid declarative SQLite index");
+      if (!objects.has(name.toLowerCase())) repairs.push(sql);
     }
+  }
+  return repairs;
+}
+
+function legacyActive(value) {
+  return value === false || value === 0 || value === "0" ? 0 : 1;
+}
+
+function assertLegacyKeyPolicy(adapter, legacyKeys) {
+  const columns = new Set(adapter.all("PRAGMA main.table_info(apiKeys)").map(row => row.name.toLowerCase()));
+  const storedPolicies = [];
+  if (columns.has("accessrestricted")) storedPolicies.push("accessRestricted = 1");
+  if (columns.has("tokenlimit")) storedPolicies.push("tokenLimit > 0");
+  const storedRestrictedKey = storedPolicies.length && adapter.get(`SELECT 1 FROM apiKeys
+    WHERE (${storedPolicies.join(" OR ")})${columns.has("isactive") ? " AND isActive = 1" : ""} LIMIT 1`);
+  const legacyRestrictedKey = Array.isArray(legacyKeys) && legacyKeys.some(key =>
+    legacyActive(key?.isActive) && (key?.access?.restricted === true ||
+      key?.accessRestricted === true || key?.accessRestricted === 1 || Number(key?.tokenLimit) > 0));
+  if (storedRestrictedKey || legacyRestrictedKey) {
+    throw Object.assign(new Error("[DB] An active legacy API key has a model restriction or token limit unsupported by this release. Preserve the original database and retire that key in the old installation before upgrading."), {
+      code: "DB_LEGACY_KEY_POLICY_UNSUPPORTED",
+    });
   }
 }
 
@@ -166,7 +179,7 @@ function importLegacyMain(adapter, data) {
     const { id, provider, authType, name, email, priority, isActive, createdAt, updatedAt, ...rest } = c;
     adapter.run(
       `INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, provider, authType || "oauth", name || null, email || null, priority || null, isActive === false ? 0 : 1, stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
+      [id, provider, authType || "oauth", name || null, email || null, priority ?? null, legacyActive(isActive), stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
     );
   }, (c) => ({ id: c.id ?? null, provider: c.provider ?? null, name: c.name ?? null }));
 
@@ -182,14 +195,14 @@ function importLegacyMain(adapter, data) {
     const { id, isActive, testStatus, createdAt, updatedAt, ...rest } = p;
     adapter.run(
       `INSERT OR REPLACE INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [id, isActive === false ? 0 : 1, testStatus || "unknown", stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
+      [id, legacyActive(isActive), testStatus || "unknown", stringifyJson(rest), createdAt || new Date().toISOString(), updatedAt || new Date().toISOString()]
     );
   }, (p) => ({ id: p.id ?? null }));
 
   importWithAssertion(adapter, "apiKeys", data.apiKeys || [], (k) => {
     adapter.run(
       `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [k.id, k.key, k.name || null, k.machineId || null, k.isActive === false ? 0 : 1, k.createdAt || new Date().toISOString()]
+      [k.id, k.key, k.name || null, k.machineId || null, legacyActive(k.isActive), k.createdAt || new Date().toISOString()]
     );
   }, (k) => ({ id: k.id ?? null, name: k.name ?? null }));
 
@@ -230,8 +243,8 @@ function importLegacyUsage(adapter, data) {
         canonical ?? originalTimestamp,
         canonical !== null && canonical !== originalTimestamp ? originalTimestamp : null,
         e.provider || null, e.model || null, e.connectionId || null, e.apiKey || null, e.endpoint || null,
-        t.prompt_tokens || t.input_tokens || 0,
-        t.completion_tokens || t.output_tokens || 0,
+        t.prompt_tokens ?? t.input_tokens ?? 0,
+        t.completion_tokens ?? t.output_tokens ?? 0,
         e.cost ?? null,
         e.status || "ok",
         stringifyJson(t),
@@ -272,107 +285,100 @@ export async function runMigrationOnce(adapter) {
   // deliberately manual so startup never replaces newer data with a backup.
   assertDatabaseIntegrity(adapter, DATA_FILE);
 
-  // Capture freshness BEFORE migrations stamp _meta (otherwise we'd misclassify
-  // a brand-new DB as non-fresh once schemaVersion is written).
-  const fresh = isFreshDb(adapter);
-  const previousAppVersion = fresh ? null : getMetaSync(adapter, "appVersion", null);
-
-  const alreadyImported = fs.existsSync(MIGRATED_MARKER);
-  // Retained JSON is no longer authoritative after SQLite initialization. Do
-  // not read obsolete files on every restart, but validate the complete source
-  // set before a fresh import so a broken main file cannot be skipped while a
-  // valid secondary file publishes the one-time migration marker.
-  const inspectLegacy = fresh && !alreadyImported;
-  const legacyMain = inspectLegacy ? readLegacyJson(LEGACY_FILES.main) : null;
-  const legacyUsage = inspectLegacy ? readLegacyJson(LEGACY_FILES.usage) : null;
-  const legacyDisabled = inspectLegacy ? readLegacyJson(LEGACY_FILES.disabled) : null;
-  const legacyDetails = inspectLegacy ? readLegacyJson(LEGACY_FILES.details) : null;
-  const hasLegacy = !!(legacyMain || legacyUsage || legacyDisabled || legacyDetails);
-  const importLegacy = fresh && hasLegacy && !alreadyImported;
+  const sourceVersion = adapter.get("PRAGMA main.data_version").data_version;
+  const prepared = readSchemaState(adapter);
+  const fresh = isFreshDb(adapter, prepared.hasMeta);
+  const { schemaVersion: storedSchemaVer, migrationVersion: storedMigrationVer } = prepared;
+  const schemaChanging = !fresh && (storedSchemaVer < SCHEMA_VERSION || storedMigrationVer < latestVersion() ||
+    planSchemaRepair(adapter).length > 0);
+  const appVersion = getAppVersion();
   let backupDir;
+  let legacy;
   const t0 = Date.now();
 
-  if (importLegacy) {
-    // Mandatory backup refusal must leave an unstamped DB that can retry after
-    // repair. Validate the complete source set before copying any of it, so a
-    // later symlink/hardlink cannot strand a partial same-timestamp backup.
-    const sources = Object.values(LEGACY_FILES).filter(file => {
-      let stat;
-      try { stat = fs.lstatSync(file); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
-      if (!stat.isFile() || stat.nlink > 1) throw new Error("Refusing non-regular or hard-linked backup source");
-      return true;
-    });
-    backupDir = makeBackupDir("migrate-from-json");
-    secureBackupPermissions(backupDir, true);
-    for (const file of sources) {
-      assertNewBackup(path.join(backupDir, path.basename(file)));
-      secureBackupPermissions(backupFile(file, backupDir));
+  if (fresh && !fs.existsSync(MIGRATED_MARKER)) {
+    const sources = Object.entries(LEGACY_FILES).filter(([, file]) => fs.lstatSync(file, { throwIfNoEntry: false }));
+    if (sources.length) {
+      legacy = {};
+      backupDir = publishBackup("migrate-from-json", stage => sources.map(([key, file]) => {
+        const snapshot = backupFile(file, stage);
+        if (!snapshot) throw new Error("Legacy backup source changed during import");
+        legacy[key] = readLegacyJson(snapshot, file);
+        return snapshot;
+      }));
     }
   }
 
-  // Prune stale backups every boot so old oversized backups shrink to KEEP.
-  pruneOldBackups();
-
-  // Detect a pending schema change via the central SCHEMA_VERSION const.
-  // A lightweight backup is taken BEFORE any schema mutation below.
-  const storedSchemaVer = fresh ? 0 : (parseInt(getMetaSync(adapter, "backupSchemaVersion", "0"), 10) || 0);
-  const schemaChanging = !fresh && storedSchemaVer < SCHEMA_VERSION;
   if (schemaChanging) {
     try {
-      const backupDir = makeBackupDir(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`);
-      secureBackupPermissions(backupDir, true);
-      assertNewBackup(path.join(backupDir, "data.sqlite"));
-      // Backup creation stays inside the private DB/backups ancestry. Harden
-      // the completed file before pruning or proceeding with schema changes.
-      secureBackupPermissions(backupDbLite(adapter, backupDir));
-      pruneOldBackups();
+      backupDir = publishBackup(`schema-${storedSchemaVer}-to-${SCHEMA_VERSION}`, stage => [backupDatabase(adapter, stage)]);
       console.log(`[DB][migrate] pre-schema backup ${storedSchemaVer} → ${SCHEMA_VERSION}: ${backupDir}`);
-    } catch (e) {
-      if (e.code === "DB_BACKUP_PERMISSIONS") throw e;
-      console.warn(`[DB][migrate] pre-schema backup failed (continuing): ${e.message}`);
+    } catch (cause) {
+      if (cause.code === "DB_BACKUP_PERMISSIONS") throw cause;
+      throw Object.assign(new Error(`[DB] Pre-schema backup failed: ${cause.message}. Repair the backup destination and retry startup.`, { cause }), { code: "DB_SCHEMA_BACKUP_FAILED" });
     }
   }
 
   const initialize = () => {
-    runVersionedMigrations(adapter);
-    syncSchemaFromTables(adapter);
-    adapter.transaction(() => durableUsageMigration.up(adapter));
+    // Recheck support while holding the write lock. A different version may
+    // have upgraded the very same file since the preflight reads or snapshot.
+    const locked = readSchemaState(adapter);
+    const schemaChanged = locked.schemaVersion !== storedSchemaVer || locked.migrationVersion !== storedMigrationVer;
+    const preparingMigration = fresh || schemaChanging;
+    const repairs = planSchemaRepair(adapter);
+    assertLegacyKeyPolicy(adapter, legacy?.main?.apiKeys);
+    if (schemaChanged || (!preparingMigration && repairs.length > 0) ||
+        (preparingMigration && adapter.get("PRAGMA main.data_version").data_version !== sourceVersion)) {
+      const peerCompleted = preparingMigration && locked.appVersion === appVersion &&
+        locked.schemaVersion === SCHEMA_VERSION && locked.migrationVersion === latestVersion() &&
+        repairs.length === 0 && (!legacy || getMetaSync(adapter, "migratedAt", null));
+      if (peerCompleted) return null;
+      throw Object.assign(new Error("[DB] The database changed during migration preparation. Retry startup after other writers stop."), { code: "DB_MIGRATION_SOURCE_CHANGED" });
+    }
+    // Materialize known columns before any dependent index or versioned repair.
+    for (const sql of repairs) adapter.exec(sql);
+    const appliedMigrations = runVersionedMigrations(adapter);
+    if (!appliedMigrations.includes(durableUsageMigration)) durableUsageMigration.up(adapter);
     setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
-    if (importLegacy) {
-      importLegacyMain(adapter, legacyMain);
-      importLegacyUsage(adapter, legacyUsage);
-      importLegacyDisabled(adapter, legacyDisabled);
-      importLegacyDetails(adapter, legacyDetails);
-      setMetaSync(adapter, "appVersion", getAppVersion());
-      setMetaSync(adapter, "backupSchemaVersion", SCHEMA_VERSION);
+    if (legacy) {
+      importLegacyMain(adapter, legacy.main);
+      importLegacyUsage(adapter, legacy.usage);
+      importLegacyDisabled(adapter, legacy.disabled);
+      importLegacyDetails(adapter, legacy.details);
       setMetaSync(adapter, "migratedAt", new Date().toISOString());
     }
     preserveLegacyBrandSettings(adapter, {
-      legacyInstallation: importLegacy || (typeof previousAppVersion === "string" && /^0\./.test(previousAppVersion)),
+      legacyInstallation: !!legacy || /^0\./.test(locked.appVersion ?? ""),
     });
+    if (shouldRecordAppVersion(appVersion, locked.appVersion)) setMetaSync(adapter, "appVersion", appVersion);
+    return appliedMigrations;
   };
-  // Fresh schema stamps and imported rows commit together. Any SQL/import
-  // failure rolls back the stamps as well; failed adapters are never memoized.
+  // Schema changes and their stamps commit together for both fresh and
+  // established databases. Failed initialization can be retried after repair.
+  const synchronous = (fresh || schemaChanging) && !adapter.singleProcessOnly ? adapter.get("PRAGMA main.synchronous").synchronous : null;
+  const strengthenCommit = synchronous !== null && synchronous < 2;
+  if (strengthenCommit) adapter.exec("PRAGMA main.synchronous = FULL");
+  let appliedMigrations;
   try {
-    if (fresh) adapter.transaction(initialize);
-    else initialize();
+    appliedMigrations = adapter.transaction(initialize);
+    // The JSON marker must never be written ahead of SQL.js's debounced disk save.
+    if (fresh || schemaChanging) adapter.flushDurable?.();
   } catch (error) {
     if (error instanceof MigrationAborted) console.error(`[DB][migrate] aborted: ${error.message} | legacy JSON kept | backup: ${backupDir}`);
     throw error;
+  } finally {
+    if (strengthenCommit) adapter.exec(`PRAGMA main.synchronous = ${synchronous}`);
   }
 
-  if (importLegacy) {
-    try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString()); } catch {}
-    pruneOldBackups();
-    console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
+  if (appliedMigrations === null) {
     _migratedAdapters.add(adapter);
     return;
   }
-
-  // Track app version for informational purposes only. App version bumps no
-  // longer trigger a DB backup — only real schema changes (SCHEMA_VERSION) do.
-  const newVer = getAppVersion();
-  const oldVer = getMetaSync(adapter, "appVersion", null);
-  if (oldVer !== newVer) setMetaSync(adapter, "appVersion", newVer);
+  for (const migration of appliedMigrations) console.log(`[DB][migrate] applied #${migration.version} ${migration.name}`);
+  if (legacy) {
+    try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString(), { flag: "wx", mode: 0o600 }); } catch {}
+    console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
+  }
+  pruneOldBackups();
   _migratedAdapters.add(adapter);
 }

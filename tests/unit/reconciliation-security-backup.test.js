@@ -63,7 +63,7 @@ async function nativeAdapter() {
   adapters.push(adapter);
   adapter.exec("CREATE TABLE synthetic_state(id TEXT PRIMARY KEY, value TEXT); CREATE TABLE requestDetails(id TEXT PRIMARY KEY, data TEXT)");
   adapter.run("INSERT INTO synthetic_state VALUES (?, ?)", ["fixture", "synthetic-only-secret"]);
-  adapter.run("INSERT INTO requestDetails VALUES (?, ?)", ["excluded", "synthetic-request-payload"]);
+  adapter.run("INSERT INTO requestDetails VALUES (?, ?)", ["retained", "synthetic-request-payload"]);
   return adapter;
 }
 
@@ -176,26 +176,26 @@ describe.skipIf(process.platform === "win32")("private backup writers before any
     expect(fs.readFileSync(source)).toEqual(bytes);
   });
 
-  it("precreates a private SQLite backup before ATTACH and produces an integrity-checked lightweight copy", async () => {
+  it("precreates a private SQLite backup before VACUUM and keeps all tables and their rows", async () => {
     const adapter = await nativeAdapter();
     const directory = backups.makeBackupDir("synthetic-sqlite");
     const destination = path.join(directory, "data.sqlite");
     const exec = adapter.exec.bind(adapter);
-    let beforeAttach;
+    let beforeVacuum;
     vi.spyOn(adapter, "exec").mockImplementation(sql => {
-      if (/^ATTACH DATABASE/.test(sql)) {
-        beforeAttach = fs.existsSync(destination) ? { mode: fs.statSync(destination).mode & 0o777, size: fs.statSync(destination).size } : null;
+      if (/^VACUUM main INTO/.test(sql)) {
+        beforeVacuum = fs.existsSync(destination) ? { mode: fs.statSync(destination).mode & 0o777, size: fs.statSync(destination).size } : null;
       }
       return exec(sql);
     });
-    expect(backups.backupDbLite(adapter, directory)).toBe(destination);
-    expect(beforeAttach).toEqual({ mode: 0o600, size: 0 });
+    expect(backups.backupDatabase(adapter, directory)).toBe(destination);
+    expect(beforeVacuum).toEqual({ mode: 0o600, size: 0 });
     expect(fs.statSync(destination).mode & 0o777).toBe(0o600);
     const copy = new DatabaseSync(destination, { readOnly: true });
     try {
       expect(copy.prepare("PRAGMA quick_check").get().quick_check).toBe("ok");
       expect(copy.prepare("SELECT value FROM synthetic_state WHERE id = ?").get("fixture").value).toBe("synthetic-only-secret");
-      expect(copy.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name)).toEqual(["synthetic_state"]);
+      expect(copy.prepare("SELECT data FROM requestDetails WHERE id = ?").get("retained").data).toBe("synthetic-request-payload");
     } finally {
       copy.close();
     }
@@ -212,34 +212,66 @@ describe.skipIf(process.platform === "win32")("private backup writers before any
     if (kind === "symlink") fs.symlinkSync(sentinel, destination);
     if (kind === "hardlink") fs.linkSync(sentinel, destination);
     const inode = fs.lstatSync(destination).ino;
-    expect(() => backups.backupDbLite(adapter, directory)).toThrow();
+    expect(() => backups.backupDatabase(adapter, directory)).toThrow();
     expect(fs.readFileSync(destination, "utf8")).toBe("synthetic-prior-backup");
     expect(fs.lstatSync(destination).ino).toBe(inode);
     expect(fs.readFileSync(sentinel, "utf8")).toBe("synthetic-prior-backup");
     expect(fs.statSync(sentinel).mode & 0o777).toBe(0o640);
   });
 
-  it("rejects unenforced owner-only permissions before native ATTACH", async () => {
+  it("rejects unenforced owner-only permissions before native VACUUM", async () => {
     const adapter = await nativeAdapter();
     const directory = backups.makeBackupDir("synthetic-attach-permissions");
     const chmod = fs.fchmodSync;
     vi.spyOn(fs, "fchmodSync").mockImplementation((fd, mode) => chmod(fd, fs.fstatSync(fd).isFile() ? 0o644 : mode));
     let failure;
-    try { backups.backupDbLite(adapter, directory); } catch (error) { failure = error; }
+    try { backups.backupDatabase(adapter, directory); } catch (error) { failure = error; }
     expect(failure).toMatchObject({ code: "DB_BACKUP_PERMISSIONS" });
     expect(fs.readdirSync(directory)).toEqual([]);
     expect(adapter.all("PRAGMA database_list").map(row => row.name)).toEqual(["main"]);
     expect(adapter.get("SELECT value FROM synthetic_state WHERE id = ?", ["fixture"]).value).toBe("synthetic-only-secret");
   });
 
-  it("does not report a sql.js ATTACH failure as a completed host backup", async () => {
+  it("flushes and verifies a SQL.js backup on the host outside its virtual filesystem", async () => {
     const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
     const adapter = await createSqlJsAdapter(path.join(root, "fallback.sqlite"));
     adapters.push(adapter);
-    adapter.exec("CREATE TABLE synthetic_state(value TEXT)");
+    adapter.exec("CREATE TABLE synthetic_state(value TEXT); INSERT INTO synthetic_state VALUES ('retained')");
     const directory = backups.makeBackupDir("synthetic-fallback");
-    expect(() => backups.backupDbLite(adapter, directory)).toThrow();
-    expect(fs.readdirSync(directory)).toEqual([]);
+    const copy = new DatabaseSync(backups.backupDatabase(adapter, directory), { readOnly: true });
+    try {
+      expect(copy.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      expect(copy.prepare("SELECT value FROM synthetic_state").get()).toEqual({ value: "retained" });
+    } finally { copy.close(); }
+  });
+
+  it("retains completed backups despite newer incomplete generations", async () => {
+    const { BACKUPS_DIR } = await import("@/lib/db/paths.js");
+    const { source } = legacyFile();
+    const published = Array.from({ length: 4 }, (_, i) => {
+      const file = backups.publishBackup(`migrate-from-json-${i}`, directory => [
+        backups.backupFile(source, directory, "db.json"),
+      ]);
+      const age = new Date(Date.now() + i * 1000);
+      fs.utimesSync(file, age, age);
+      return file;
+    });
+    const failed = backups.makeBackupDir("migrate-from-json-interrupted");
+    fs.writeFileSync(path.join(failed, "db.json"), '{"partial":');
+    const damaged = backups.publishBackup("migrate-from-json-truncated", directory => [
+      backups.backupFile(source, directory, "db.json"),
+    ]);
+    fs.truncateSync(path.join(damaged, "db.json"), 16);
+    const future = new Date(Date.now() + 10_000);
+    for (const file of [failed, damaged]) fs.utimesSync(file, future, future);
+
+    expect(() => backups.publishBackup("migrate-from-json-abort", () => {
+      throw new Error("synthetic interrupted generation");
+    })).toThrow("synthetic interrupted generation");
+    expect(fs.readdirSync(BACKUPS_DIR).some(name => name.includes(".pending-") || name.includes("json-abort"))).toBe(false);
+    backups.pruneOldBackups();
+    expect(fs.existsSync(published[0])).toBe(false);
+    expect([...published.slice(1), failed, damaged].every(file => fs.existsSync(file))).toBe(true);
   });
 });
 

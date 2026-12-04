@@ -14,7 +14,7 @@ afterAll(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 const current = { contextWindow: 200000, maxOutput: 64000 };
 function entry(model) { return { provider: "openrouter", model, current }; }
 function publish(data, version = reader.CATALOG_VERSION) {
-  fs.writeFileSync(path.join(dataDir, "model-catalog.json"), JSON.stringify({ v: version, ...data }));
+  fs.writeFileSync(path.join(dataDir, "model-catalog.json"), JSON.stringify({ v: version, syncedAt: Date.UTC(2030, 0, 1), ...data }));
   reader.invalidateCatalog();
 }
 

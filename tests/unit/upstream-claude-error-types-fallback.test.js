@@ -9,6 +9,7 @@ afterEach(() => { diagnostics.verify(); });
 // upstream transport are replaced with synthetic in-memory fixtures.
 const io = vi.hoisted(() => ({
   connections: [], combo: null, execute: vi.fn(), enqueue: vi.fn(),
+  nativeFetch: vi.fn(),
   getProviderConnections: vi.fn(), getProviderConnectionById: vi.fn(), updateProviderConnection: vi.fn(),
   getSettings: vi.fn(), unexpectedDb: vi.fn(), unexpectedNetwork: vi.fn(),
 }));
@@ -39,7 +40,9 @@ vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: a
   logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(),
   logProviderResponse: vi.fn(), logConvertedResponse: vi.fn(), logError: vi.fn(),
 }) }));
-vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: io.unexpectedNetwork }));
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
+  proxyAwareFetch: (...args) => (io.nativeFetch.getMockImplementation() ? io.nativeFetch : io.unexpectedNetwork)(...args),
+}));
 vi.mock("../../open-sse/executors/index.js", () => ({ getExecutor: () => ({ execute: io.execute }), hasSpecializedExecutor: () => true }));
 vi.mock("../../open-sse/translator/concerns/image.js", () => ({
   encodeDataUri: (mimeType, base64) => `data:${mimeType};base64,${base64}`,
@@ -50,6 +53,7 @@ const { handleChat } = await import("@/sse/handlers/chat.js");
 const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.js");
 const { POST: chatPost } = await import("../../src/app/api/v1/chat/completions/route.js");
 const { POST: responsesPost } = await import("../../src/app/api/v1/responses/route.js");
+const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
 const firstModel = "gpt-5.5";
 const secondModel = "gpt-5.4";
 
@@ -79,6 +83,7 @@ beforeEach(() => {
   io.connections = [connection("account-a"), connection("account-b")];
   io.combo = null;
   io.execute.mockReset();
+  io.nativeFetch.mockReset();
   io.enqueue.mockReset().mockImplementation(async entry => ({ accepted: true, eventId: entry.eventId }));
   io.unexpectedDb.mockReset().mockImplementation(() => { throw new Error("Unexpected database"); });
   io.unexpectedNetwork.mockReset().mockImplementation(() => { throw new Error("Unexpected network"); });
@@ -100,6 +105,164 @@ afterEach(() => {
     expect(io.unexpectedDb).not.toHaveBeenCalled();
     expect(io.unexpectedNetwork).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
+});
+
+describe("caller cache durations on the native Messages route", () => {
+  const model = "claude-sonnet-5-5";
+  const short = { type: "ephemeral", ttl: "5m" };
+  const long = { type: "ephemeral", ttl: "1h" };
+  const implicit = { type: "ephemeral" };
+  const system = cache_control => [{ type: "text", text: "cached system", cache_control }, { type: "text", text: "volatile suffix" }];
+  const tool = cache_control => ({ name: "lookup", input_schema: { type: "object" }, cache_control });
+
+  it.each([
+    ["explicit five minutes", { system: system(short), tools: [tool(short)] }],
+    ["implicit five minutes", { system: system(implicit), tools: [tool(implicit)] }],
+    ["mixed durations", { system: system(short), tools: [tool(long)] }],
+    ["automatic caching", { cache_control: short, system: [{ type: "text", text: "system" }], tools: [{ name: "lookup", input_schema: { type: "object" } }] }],
+    ["message breakpoint", { system: [{ type: "text", text: "system" }], tools: [], messages: [{ role: "user", content: [{ type: "text", text: "stable", cache_control: short }, { type: "text", text: "suffix" }] }] }],
+  ])("sends %s to the official API at the caller's selected breakpoints", async (_name, payload) => {
+    io.connections = [connection("account-a", "anthropic")];
+    const executor = new DefaultExecutor("anthropic");
+    io.execute.mockImplementation(options => executor.execute(options));
+    io.nativeFetch.mockResolvedValue(Response.json({ type: "message", id: "msg_cache", role: "assistant", model,
+      content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 1 } }));
+    const response = await messagesPost(request(`anthropic/${model}`, "/v1/messages", payload));
+    expect(response.status).toBe(200);
+    const [[url, options]] = io.nativeFetch.mock.calls;
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    const sent = JSON.parse(options.body);
+    expect(sent.cache_control).toEqual(payload.cache_control);
+    expect(sent.system.map(block => block.cache_control)).toEqual(payload.system.map(block => block.cache_control));
+    expect((sent.tools || []).map(block => block.cache_control)).toEqual(payload.tools.map(block => block.cache_control));
+    const markedMessages = messages => messages.flatMap(msg => Array.isArray(msg.content) ? msg.content : []).filter(block => block.cache_control);
+    expect(markedMessages(sent.messages)).toEqual(markedMessages(payload.messages || []));
+  });
+});
+
+describe("official Anthropic API-key rate-limit headers on Messages", () => {
+  const officialUrl = "https://api.anthropic.com/v1/messages";
+  const model = "claude-sonnet-5-5";
+  const make429 = (headers, url = officialUrl) => {
+    const response = Response.json({ type: "error", error: { type: "rate_limit_error", message: "Rate limit reached" } }, { status: 429, headers });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
+  };
+
+  it.each([null, "30"])("keeps the account on cooldown until all reported exhausted windows reopen (Retry-After=%s)", async retryAfter => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+    try {
+      io.connections = [connection("account-a", "anthropic")];
+      const executor = new DefaultExecutor("anthropic");
+      io.execute.mockImplementation(options => executor.execute(options));
+      io.nativeFetch.mockImplementation(async () => make429({
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "2026-12-05T00:10:00Z",
+        "anthropic-ratelimit-output-tokens-remaining": "0",
+        "anthropic-ratelimit-output-tokens-reset": "2026-12-05T11:00:00Z",
+        "anthropic-ratelimit-input-tokens-remaining": "25",
+        "anthropic-ratelimit-input-tokens-reset": "2026-12-05T23:00:00Z",
+        ...(retryAfter !== null ? { "retry-after": retryAfter } : {}),
+      }));
+      const first = await messagesPost(request(`anthropic/${model}`));
+      expect(first.status).toBe(429);
+      expect(first.headers.get("retry-after")).toBe("39600");
+      const patch = io.updateProviderConnection.mock.calls.find(([, patch]) => patch.errorCode === 429)?.[1];
+      expect(Object.entries(patch).find(([field]) => field.startsWith("modelLock_"))?.[1]).toBe("2026-12-05T11:00:00.000Z");
+
+      vi.setSystemTime(new Date("2026-12-05T07:00:00Z"));
+      const stillBlocked = await messagesPost(request(`anthropic/${model}`));
+      expect(stillBlocked.status).toBe(429);
+      expect(stillBlocked.headers.get("retry-after")).toBe("14400");
+      expect(io.nativeFetch).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    [officialUrl, "2026-02-30T12:00:00Z"],
+    ["https://relay.example/v1/messages", "2026-12-05T23:00:00Z"],
+  ])("keeps standard Retry-After for invalid or unofficial reset metadata (%s, %s)", async (finalUrl, reset) => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+    try {
+      io.connections = [connection("account-a", "anthropic")];
+      io.execute.mockImplementation(async () => ({
+        response: make429({
+          "anthropic-ratelimit-requests-remaining": "0",
+          "anthropic-ratelimit-requests-reset": reset,
+          "retry-after": "30",
+        }, finalUrl), responseFormat: "claude", url: officialUrl, headers: {},
+      }));
+      const result = await messagesPost(request(`anthropic/${model}`));
+      expect(result.status).toBe(429);
+      expect(result.headers.get("retry-after")).toBe("30");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("exposes only valid headers from the final real Anthropic executor attempt and leaves aggregate cooldown unchanged", async () => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    io.connections = ["account-a", "account-b"].map(id => ({ ...connection(id, "anthropic"), apiKey: `fixture-${id}` }));
+    const executor = new DefaultExecutor("anthropic");
+    io.execute.mockImplementation(options => executor.execute(options));
+    io.nativeFetch.mockImplementation(async (url, options) => {
+      expect(url).toBe(officialUrl);
+      const key = new Headers(options.headers).get("x-api-key");
+      if (key === "fixture-account-a") return make429({
+        "anthropic-ratelimit-requests-limit": "150", "anthropic-ratelimit-output-tokens-limit": "12000", "retry-after": "90",
+      });
+      expect(key).toBe("fixture-account-b");
+      return make429({
+        "anthropic-ratelimit-requests-limit": "250", "anthropic-ratelimit-requests-remaining": "0", "retry-after": "60",
+        "anthropic-ratelimit-tokens-reset": "2026-12-04T16:00:00.250+01:00",
+        "anthropic-ratelimit-output-tokens-reset": "2026-02-30T12:00:00Z",
+        "anthropic-ratelimit-input-tokens-limit": "9007199254740992",
+        "anthropic-ratelimit-input-tokens-remaining": "20, 100",
+        "anthropic-ratelimit-unified-5h-reset": "1",
+        "anthropic-workspace-id": "private-workspace-fixture", "set-cookie": "private-cookie-fixture",
+      });
+    });
+
+    const result = await messagesPost(request(`anthropic/${model}`));
+    expect(result.status).toBe(429);
+    expect((await result.json()).error.type).toBe("rate_limit_error");
+    expect(result.headers.get("anthropic-ratelimit-requests-limit")).toBe("250");
+    expect(result.headers.get("anthropic-ratelimit-requests-remaining")).toBe("0");
+    expect(result.headers.get("anthropic-ratelimit-tokens-reset")).toBe("2026-12-04T16:00:00.250+01:00");
+    expect(Number(result.headers.get("retry-after"))).toBeGreaterThanOrEqual(59);
+    expect(Number(result.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    for (const header of ["output-tokens-limit", "output-tokens-reset", "input-tokens-limit", "input-tokens-remaining", "unified-5h-reset"]) {
+      expect(result.headers.get(`anthropic-ratelimit-${header}`)).toBeNull();
+    }
+    expect(result.headers.get("anthropic-workspace-id")).toBeNull();
+    expect(result.headers.get("set-cookie")).toBeNull();
+    expect(attempts()).toEqual([["account-a", model], ["account-b", model]]);
+
+    const later = await messagesPost(request(`anthropic/${model}`));
+    expect(later.status).toBe(429);
+    expect(later.headers.get("anthropic-ratelimit-requests-limit")).toBeNull();
+    expect(io.nativeFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["anthropic", "/v1/chat/completions", officialUrl, officialUrl],
+    ["claude", "/v1/messages", officialUrl, officialUrl],
+    ["anthropic", "/v1/messages", "https://api.anthropic.com.example/v1/messages", officialUrl],
+    ["anthropic", "/v1/messages", officialUrl, "https://relay.example/v1/messages"],
+  ])("keeps rate metadata private for %s on %s (%s → %s)", async (provider, endpoint, url, finalUrl) => {
+    diagnostics.expectError(`❌ ${provider} [429]: [429]: Rate limit reached`);
+    io.connections = [connection("account-a", provider)];
+    io.execute.mockImplementation(async () => ({
+      response: make429({ "anthropic-ratelimit-requests-limit": "250" }, finalUrl), responseFormat: "claude", url, headers: {},
+    }));
+    const post = endpoint === "/v1/messages" ? messagesPost : chatPost;
+    const result = await post(request(`${provider}/${model}`, endpoint));
+    expect(result.status).toBe(429);
+    expect(result.headers.get("anthropic-ratelimit-requests-limit")).toBeNull();
+  });
 });
 
 describe("Responses invalid input through actual account and combo selection", () => {

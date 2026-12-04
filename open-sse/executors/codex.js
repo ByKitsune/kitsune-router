@@ -20,13 +20,14 @@ import { CODEX_SSE_PEEK_TIMEOUT_MS, DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRe
 import { dbg } from "../utils/debugLog.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
-import { getOpenAIResponsesEventName } from "../utils/responsesStreamHelpers.js";
+import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent } from "../utils/responsesStreamHelpers.js";
 import { prepareServiceTierRequest } from "../providers/serviceTiers.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
 import { captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
 const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
+const CODEX_SSE_BILLING_CODES = new Set(["credit_balance_exhausted", "insufficient_quota"]);
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = [
   "selected model is at capacity",
   "model_at_capacity",
@@ -35,6 +36,7 @@ const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = [
 ];
 const CODEX_SSE_USER_OUTPUT_EVENTS = new Set([
   "response.output_text.delta",
+  "response.refusal.delta",
   "response.function_call_arguments.delta",
   "response.custom_tool_call_input.delta",
   "response.reasoning_summary_text.delta",
@@ -75,6 +77,17 @@ const RESPONSES_API_ALLOWLIST = new Set([
   "reasoning", "service_tier", "include", "prompt_cache_key", "prompt_cache_options", "client_metadata",
   "text", "parallel_tool_calls"
 ]);
+
+function validateCodexHttpContinuation(body) {
+  // The Codex HTTP request is stateless and forces store:false. Dropping a
+  // saved-state reference would dispatch a different conversation.
+  const param = ["previous_response_id", "conversation"].find(key => body?.[key] != null);
+  if (param) {
+    throw Object.assign(new Error(`The selected HTTP route does not support ${param}. Resend the full conversation in input without ${param}.`), {
+      code: "unsupported_parameter", param,
+    });
+  }
+}
 
 // Convert role=system → role=developer in body.input (keeps content in cacheable prefix)
 function convertSystemToDeveloperRole(body) {
@@ -193,19 +206,19 @@ function findNestedMessage(value, depth = 0) {
 }
 
 
-function codexSseErrorResponse(status, message, clientError = false) {
+function codexSseErrorResponse(status, message, { clientError = false, billingCode = null } = {}) {
   // Keep the error `code` meaningful so callers can branch on it. The previous
   // single "upstream_error" value made a context overflow indistinguishable
   // from a genuine gateway fault.
-  const code = clientError
+  const code = billingCode ?? (clientError
     ? "invalid_request_error"
     : status === HTTP_STATUS.SERVICE_UNAVAILABLE
       ? "service_unavailable"
-      : "upstream_error";
+      : "upstream_error");
   return new Response(JSON.stringify({
     error: {
       message,
-      type: status >= 500 ? "server_error" : "invalid_request_error",
+      type: billingCode ? "billing_error" : status >= 500 ? "server_error" : "invalid_request_error",
       code,
     }
   }), {
@@ -306,6 +319,7 @@ export class CodexExecutor extends BaseExecutor {
 
   async execute(args) {
     args.signal?.throwIfAborted();
+    validateCodexHttpContinuation(args.body);
     // URL selection happens before transformation in BaseExecutor. Never use
     // a shared executor flag or consume the app's marker for a later auth retry.
     args = { ...args, body: cloneRequestBody(args.body),
@@ -323,13 +337,14 @@ export class CodexExecutor extends BaseExecutor {
 
     // Retry loop for SSE-level overloaded errors (200 OK body contains event: error)
     // Reuses 503 retry config — same semantic: upstream temporarily unavailable
+    const nativeResponsesStream = args.sourceFormat === FORMATS.OPENAI_RESPONSES && args.clientWantsStream === true;
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
     const { attempts, delayMs } = resolveRetryEntry(retryConfig[503]);
     let attempt = 0;
     while (true) {
       args.signal?.throwIfAborted();
       const result = await super.execute(args);
-      const peek = await this._peekSseTransientError(result.response, args.signal);
+      const peek = await this._peekSseTransientError(result.response, args.signal, nativeResponsesStream);
       if (!peek.matched) {
         // Replace body with re-assembled stream (prefix bytes already read + rest)
         if (peek.replacementBody) {
@@ -346,10 +361,14 @@ export class CodexExecutor extends BaseExecutor {
       // credential is healthy and the identical request would fail on every one.
       if (peek.clientError) {
         args.log?.warn?.("RETRY", `CODEX | SSE client error "${peek.message}" — not an account fault`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, true);
+        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, { clientError: true });
         return result;
       }
-      if (peek.accountFallback) {
+      if (peek.billingCode) {
+        result.response = codexSseErrorResponse(HTTP_STATUS.PAYMENT_REQUIRED, peek.message, { billingCode: peek.billingCode });
+        return result;
+      }
+      if (peek.accountFallback || nativeResponsesStream) {
         args.log?.warn?.("RETRY", `CODEX | SSE account fallback "${peek.message}"`);
         result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
         return result;
@@ -367,8 +386,9 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   // Bound preheader inspection, then replay the exact prefix and any outstanding read.
-  // Only complete SSE payloads can establish real output or a pre-output failure.
-  async _peekSseTransientError(response, signal) {
+  // Native SSE can hand off on a complete Responses startup event. Other
+  // callers wait for semantic output, a classified failure or the peek bound.
+  async _peekSseTransientError(response, signal, nativeResponsesStream) {
     if (!response || !response.ok || !response.body
       || response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "text/event-stream") {
       return { matched: null, message: null, accountFallback: false, clientError: false, replacementBody: null };
@@ -388,6 +408,7 @@ export class CodexExecutor extends BaseExecutor {
     let message = null;
     let accountFallback = false;
     let clientError = false;
+    let billingCode = null;
     const reasoningState = {};
 
     const inspectFrame = () => {
@@ -401,13 +422,28 @@ export class CodexExecutor extends BaseExecutor {
       const type = getOpenAIResponsesEventName(name, data);
       if (CODEX_SSE_USER_OUTPUT_EVENTS.has(type)
         && typeof data?.delta === "string" && data.delta.length > 0) return true;
+      if ((type === "response.output_text.done" && typeof data?.text === "string" && data.text.length > 0)
+        || (type === "response.refusal.done" && typeof data?.refusal === "string" && data.refusal.length > 0)) return true;
       if (captureResponsesReasoning({ event: type, data }, reasoningState)) return true;
       const items = data?.item ? [data.item] : data?.response?.output;
       if (Array.isArray(items) && items.some(item => item?.type === RESPONSES_ITEM.REASONING &&
         typeof item.encrypted_content === "string" && item.encrypted_content.length > 0)) return true;
 
       const error = data?.error || data?.response?.error;
-      if (!error && type !== "error" && type !== "response.failed") return false;
+      // Commit as soon as the provider supplies usage or generates a tool call.
+      // Replaying the exact stream preserves accounting and avoids repeating work.
+      if ([data, data?.response, error].some(value => value?.usage != null || value?.usageMetadata != null)
+        || (Array.isArray(items) && items.some(item => typeof item?.type === "string" && /_call(?:_output)?$/.test(item.type)))
+        || (type === "response.output_item.done" && Array.isArray(data?.item?.content)
+          && data.item.content.some(part => (typeof part?.text === "string" && part.text.length > 0)
+            || (typeof part?.refusal === "string" && part.refusal.length > 0)))
+        || /^response\.\w+_call\.(?:in_progress|searching|interpreting|generating|completed|done)$/.test(type)
+        || ["response.completed", "response.incomplete", "response.done"].includes(type)) return true;
+      if (!error && type !== "error" && type !== "response.failed") {
+        return nativeResponsesStream && (type === "response.created" || type === "response.in_progress") &&
+          typeof data?.response?.id === "string" && data.response.id.length > 0 &&
+          !isOpenAIResponsesTerminalEvent(name, data);
+      }
       const lowerError = JSON.stringify(error || data).toLowerCase();
       // Request-scoped failures are checked FIRST: upstream reports context
       // overflow as `response.failed` too, and matching that generic pattern
@@ -419,6 +455,15 @@ export class CodexExecutor extends BaseExecutor {
         accountFallback = false;
         message = findNestedMessage(error || data) || clientHit;
         return true;
+      }
+      if (type === "error" || type === "response.failed") {
+        const diagnostic = error || data;
+        billingCode = [diagnostic.code, diagnostic.type].find(value => CODEX_SSE_BILLING_CODES.has(value)) || null;
+        if (billingCode) {
+          matched = billingCode;
+          message = "The Codex account has insufficient credits.";
+          return true;
+        }
       }
       const accountHit = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find(pattern => lowerError.includes(pattern));
       matched = accountHit || (type === "response.failed" ? "response.failed" : null);
@@ -463,8 +508,9 @@ export class CodexExecutor extends BaseExecutor {
       onAbort = () => reject(signal.reason);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
-    const cancelReader = async reason => {
-      try { await reader.cancel(reason); } catch { /* Cancellation may race an upstream error. */ }
+    const cancelReader = reason => {
+      // The underlying source can leave its cancellation acknowledgement pending.
+      try { void reader.cancel(reason).catch(() => {}); } catch { /* The upstream may already have errored. */ }
       finally { try { reader.releaseLock(); } catch { /* Already released. */ } }
     };
 
@@ -473,6 +519,7 @@ export class CodexExecutor extends BaseExecutor {
         signal?.throwIfAborted();
         pendingRead = reader.read();
         const result = await Promise.race([pendingRead, deadlinePromise, abortPromise]);
+        signal?.throwIfAborted();
         if (result === deadline) break;
         pendingRead = null;
         if (result.done) {
@@ -490,7 +537,7 @@ export class CodexExecutor extends BaseExecutor {
       }
     } catch (error) {
       if (signal?.aborted) {
-        await cancelReader(signal.reason);
+        cancelReader(signal.reason);
         throw signal.reason;
       }
       readError = error;
@@ -501,8 +548,8 @@ export class CodexExecutor extends BaseExecutor {
     }
 
     if (matched) {
-      await cancelReader();
-      return { matched, message, accountFallback, clientError, replacementBody: null };
+      cancelReader();
+      return { matched, message, accountFallback, clientError, billingCode, replacementBody: null };
     }
 
     let finished = false;
@@ -525,7 +572,7 @@ export class CodexExecutor extends BaseExecutor {
           finished = true;
           signal.removeEventListener("abort", onReplayAbort);
           controller.error(signal.reason);
-          void cancelReader(signal.reason);
+          cancelReader(signal.reason);
         };
         signal?.addEventListener("abort", onReplayAbort, { once: true });
         if (signal?.aborted) onReplayAbort();
@@ -547,10 +594,10 @@ export class CodexExecutor extends BaseExecutor {
           controller.error(error);
         }
       },
-      async cancel(reason) {
+      cancel(reason) {
         finished = true;
         signal?.removeEventListener("abort", onReplayAbort);
-        await cancelReader(reason);
+        cancelReader(reason);
       },
     });
     return { matched: null, message: null, accountFallback: false, clientError: false, replacementBody };
@@ -586,6 +633,7 @@ export class CodexExecutor extends BaseExecutor {
    * Image fetching is handled separately in prefetchImages() so this stays sync.
    */
   transformRequest(model, body, stream, credentials) {
+    validateCodexHttpContinuation(body);
     // Preserve the caller's native cache policy rather than silently lowering
     // it to the upstream default. Other API surfaces have different lifetime
     // vocabularies, so reject unsupported intent before dispatch.
@@ -692,7 +740,6 @@ export class CodexExecutor extends BaseExecutor {
     delete body.metadata; // Cursor sends this but Codex doesn't support it
     delete body.stream_options; // Cursor sends this but Codex doesn't support it
     delete body.safety_identifier; // Droid CLI sends this but Codex doesn't support it
-    delete body.previous_response_id; // store=false → backend can't resolve previous resp; avoid 404
 
     const serviceTier = prepareServiceTierRequest(this.provider, body.model, body, null, credentials);
 

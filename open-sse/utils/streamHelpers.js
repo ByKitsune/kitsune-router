@@ -1,6 +1,7 @@
 import { FORMATS } from "../translator/formats.js";
 import { extractReasoningText } from "../translator/concerns/reasoning.js";
 import { CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
+import { geminiFunctionCall } from "../translator/concerns/geminiToolIds.js";
 
 export function parseSSELine(line, format = null) {
   if (!line) return null;
@@ -57,11 +58,15 @@ const RESPONSES_TOKEN_DELTAS = new Set([
 
 const nonEmptyText = (value) => typeof value === "string" && value.length > 0;
 
+export function hasChatDeltaText(delta) {
+  return nonEmptyText(delta?.content) || Boolean(extractReasoningText(delta));
+}
+
 export function hasSemanticContent(chunk, eventName = null) {
   if (!chunk || chunk.error || chunk.response?.error) return false;
   if (Array.isArray(chunk.choices) && chunk.choices.some((choice) => {
     const delta = choice?.delta;
-    return nonEmptyText(delta?.content) || Boolean(extractReasoningText(delta)) ||
+    return hasChatDeltaText(delta) ||
       (Array.isArray(delta?.tool_calls) && delta.tool_calls.some((call) => nonEmptyText(call?.function?.name) || nonEmptyText(call?.function?.arguments)));
   })) return true;
 
@@ -70,7 +75,7 @@ export function hasSemanticContent(chunk, eventName = null) {
   if (chunk.content_block?.type === CLAUDE_BLOCK.TOOL_USE && nonEmptyText(chunk.content_block.name)) return true;
 
   const parts = (chunk.candidates || chunk.response?.candidates)?.[0]?.content?.parts;
-  if (Array.isArray(parts) && parts.some((part) => nonEmptyText(part?.text) || nonEmptyText(part?.functionCall?.name))) return true;
+  if (Array.isArray(parts) && parts.some((part) => nonEmptyText(part?.text) || nonEmptyText(geminiFunctionCall(part)?.name))) return true;
   if (nonEmptyText(chunk.message?.content) || nonEmptyText(chunk.message?.thinking)) return true;
 
   const type = eventName || chunk.type || chunk.event;

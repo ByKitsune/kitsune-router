@@ -91,6 +91,14 @@ function catalog(url, local = false) {
 }
 
 describe("provider validation uses a pinned, bounded transport", () => {
+  it.each(["?version=2026", "#primary"])("requires base URL path semantics before dialing for %s", async suffix => {
+    const response = await probe(`${origin}/v1${suffix}`);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("Base URL") });
+    expect(received).toEqual([]);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it.each(TYPES)("pins public DNS for %s without a second lookup", async (type) => {
     lookup.mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }]).mockResolvedValue([{ address: "127.0.0.1", family: 4 }]);
     const response = await probe(origin, type);

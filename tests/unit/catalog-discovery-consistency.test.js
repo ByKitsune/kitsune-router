@@ -70,6 +70,13 @@ it("preserves noAuth connection prefixes, whitelists, disabled lists and kind fi
   expect((await buildModelsList(["tts"])).some(m => m.owned_by === "speech")).toBe(false);
 });
 
+it("hides dispatch aliases of a disabled model and keeps review-only disables scoped", async () => {
+  connect("codex", { enabledModels: ["gpt-6-sol", "gpt-6-sol-review", "gpt-6-luna", "gpt-6-luna-review"] });
+  mocks.getDisabledModels.mockResolvedValue({ cx: ["gpt-6-sol(max)", "gpt-6-luna-review"] });
+  const rows = await buildModelsList(["llm"]);
+  expect(rows.filter(row => row.owned_by === "cx").map(row => row.id)).toEqual(["cx/gpt-6-luna"]);
+});
+
 
 it("does not overlay another provider's custom declaration", async () => {
   connect("anthropic", { enabledModels: ["claude-sonnet-4-6"] });

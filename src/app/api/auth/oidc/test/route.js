@@ -1,21 +1,12 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { getSettings } from "@/lib/localDb";
 import { fetchOidcDiscovery, getPublicOrigin, normalizeOidcIssuerUrl, OidcRequestError, probeOidcClientSecret } from "@/lib/auth/oidc";
-import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
-
-async function canAccessTestRoute() {
-  const settings = await getSettings();
-  if (settings.requireLogin === false) return true;
-
-  const cookieStore = await cookies();
-  const token = cookieStore.get("auth_token")?.value;
-  return await verifyDashboardAuthToken(token);
-}
+import { isAuthenticated } from "@/dashboardGuard";
 
 export async function POST(request) {
   try {
-    if (!(await canAccessTestRoute())) {
+    const settings = await getSettings();
+    if (!(await isAuthenticated(request, settings))) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -25,8 +16,6 @@ export async function POST(request) {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new OidcRequestError("OIDC test request body must be an object");
     }
-    const settings = await getSettings();
-
     const issuerUrl = normalizeOidcIssuerUrl(String(body.issuerUrl || settings.oidcIssuerUrl || ""));
     const clientId = String(body.clientId || settings.oidcClientId || "").trim();
     const scopes = String(body.scopes || settings.oidcScopes || "openid profile email").trim() || "openid profile email";

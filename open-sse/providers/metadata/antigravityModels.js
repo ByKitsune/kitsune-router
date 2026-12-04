@@ -37,6 +37,14 @@ const sourceEvidence = [
     retrievedAt: "2026-10-21T10:48:03.444071+00:00",
   },
 ];
+const currentPlanEvidence = {
+  url: modelsSource,
+  finalUrl: modelsSource,
+  status: 200,
+  sha256: "68f198910c1ffcaa36964a5503be400c60cc147affdf722a4701132428f3a267",
+  bytes: 14926,
+  retrievedAt: "2026-12-02T12:19:16Z",
+};
 const unknownPlans = {
   free: "unknown", googleAiPlus: "unknown", googleAiProTrial: "unknown",
   googleAiProNonTrial: "unknown", googleAiUltra: "unknown", enterprise: "unknown",
@@ -48,6 +56,11 @@ const paidNonTrialPlans = {
 const enterpriseOnlyPlans = {
   free: "unavailable", googleAiPlus: "unavailable", googleAiProTrial: "unavailable",
   googleAiProNonTrial: "unavailable", googleAiUltra: "unavailable", enterprise: "available",
+};
+const currentEnterpriseOnly = {
+  asOf: "2026-12-02",
+  plans: enterpriseOnlyPlans,
+  sourceEvidence: [currentPlanEvidence, ...sourceEvidence],
 };
 const productSurfaces = {
   app: "available", cli: "available", ideExtensions: "available", standaloneIde: "unknown",
@@ -113,45 +126,42 @@ const families = [
   {
     ids: ANTIGRAVITY_ARGON_MODELS.map(({ id }) => id),
     availability: {
-      displayName: "Gemini 4 Argon", plans: paidNonTrialPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 4 Argon", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-4-argon" }, gatewayObservation: rejectedSample,
     },
   },
   {
     ids: ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.8-flash"],
     availability: {
-      displayName: "Gemini 3.8 Flash",
-      plans: {
-        free: "available", googleAiPlus: "available", googleAiProTrial: "available",
-        googleAiProNonTrial: "available", googleAiUltra: "available", enterprise: "available",
-      },
+      ...currentEnterpriseOnly, displayName: "Gemini 3.8 Flash",
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.8-flash" }, gatewayObservation: workingSample,
     },
   },
   {
     ids: ["gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low"],
     availability: {
-      displayName: "Gemini 3.7 Flash", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.7 Flash", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.7-flash" }, gatewayObservation: rejectedSample,
     },
   },
   {
     ids: ["gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low"],
     availability: {
-      displayName: "Gemini 3.6 Flash", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.6 Flash", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.6-flash" }, gatewayObservation: rejectedSample,
     },
   },
   {
     ids: ["gemini-pro-agent", "gemini-3.1-pro-low"],
     availability: {
-      displayName: "Gemini 3.1 Pro", plans: enterpriseOnlyPlans, surfaces: appCliExtensionsOnly,
+      ...currentEnterpriseOnly, displayName: "Gemini 3.1 Pro", surfaces: appCliExtensionsOnly,
       enterprise: { ...firstPartyEnterprise, apiModelId: "gemini-3.1-pro-preview" }, gatewayObservation: rejectedSample,
     },
   },
   ...["sonnet", "opus"].map(family => ({
     ids: [`claude-${family}-5-5-high`, `claude-${family}-5-5-medium`, `claude-${family}-5-5-low`, `claude-${family}-5-5`],
     availability: {
+      asOf: "2026-12-02", sourceEvidence: [currentPlanEvidence, ...sourceEvidence],
       displayName: `Claude ${family === "sonnet" ? "Sonnet" : "Opus"} 5.5 (thinking)`, plans: paidNonTrialPlans,
       enterprise: { ...partnerEnterprise, apiModelId: `claude-${family}-5-5-<level>` }, gatewayObservation: rejectedSample,
     },
@@ -259,7 +269,7 @@ export default {
     ...availabilityModels,
     ...Object.fromEntries(ANTIGRAVITY_ARGON_MODELS.map(({ id }) => [id, {
       ...availabilityModels[id],
-      description: "Gemini 4 Argon in Antigravity App, CLI and IDE extensions, not the standalone IDE. Eligible plans are non-trial Google AI Pro, Ultra and Gemini Enterprise; product eligibility does not verify this gateway's route or account entitlement.",
+      description: "Gemini 4 Argon in Antigravity App, CLI and IDE extensions. Google lists the model for Gemini Enterprise. Enterprise provisioning and inference are outside this gateway's Cloud Code connection.",
       capabilities: {
         contextWindow: ANTIGRAVITY_ARGON_CONTEXT_WINDOW,
         maxInput: null,

@@ -6,12 +6,12 @@
 
 [English](README.md) · [仓库](https://github.com/ByKitsune/kitsune-router) · [更新日志](CHANGELOG.md) · [迁移指南](docs/MIGRATION.md)
 
-## 当前源码维护
+## 2026 年 11 月源码维护记录
 
 [11 月 17 日依赖与运行时审计](docs/audit/2026-11-17-dependency-runtime-audit.md)
 记录稳定依赖更新、SQLite/OAuth 资源上限、视频取消与响应完整性、工具流一致性，
 以及 Codex 缓存时限支持。客户端发布版本与 SDK/API/签名协议分别核对；
-版本头不能授予账户权限，也不能保证账户不会被封禁。这些源码变更尚未发布新产物。
+版本头不能授予账户权限，也不能保证账户不会被封禁。该审计记录的是当时的源码状态。
 [上游对照审计](docs/audit/2026-11-17-upstream-reconciliation.md)记录分叉历史与实际问题的
 选择性修复，包括 STT multipart、模型选择／目录和托盘就绪状态。
 
@@ -23,6 +23,10 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 ## 发布状态
 
+**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](DOCKER.md#run-111)
+
+### 2026 年 11 月发布记录
+
 **1.0.8 已发布到 npm、GitHub Release 和规范 GHCR。** 此版本修复了 SQLite/tray 依赖保留问题；产物标识、验证结果和获取方式以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。GHCR 匿名 pull-grant 观测到 HTTP 401，须与认证读取分开判断；仅凭该响应不能断言 visibility 为 private，也不能推断发布工作流缺少写入权限。
 
 **公开 npm 版本验证：** 在 Node 24.19.0／npm 11.17.0 下，对 registry 中精确的 `@bykitsune/router@1.0.8` 使用一次性脚本批准后完成正常全局安装。随后两次离线 CLI 启动、help/version、密钥与会话持久性、mode 0600 私密文件及清理均通过；未观测到警告、错误或启动时 npm 执行。该结果仅对应已验证环境，具体限制见上方记录。
@@ -31,21 +35,20 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 **1.0.2 分发历史（当时的读回结果）：**
 
-**1.0.2 容器已发布，匿名拉取待确认，npm 仍受阻。** 源码固定于不可变 `v1.0.2` / `65c8b97d783becab3f1e1210d2ab9ce67992e13b`（9,041 通过、100 跳过、零失败）。恢复已发布 GHCR `1.0.2` 与 `latest`，认证摘要/来源/SPDX 读回及已发布镜像独立 smoke 通过。但 [容器包](https://github.com/orgs/ByKitsune/packages/container/package/kitsune-router) 最近读回仍为 **private**；所有者选择将其设为 Public，尚未确认完成，匿名 grant 为 HTTP 401。npm 因 E403 未发布，用户自行替换 token 也未确认。没有 GitHub Release 1.0.2 或生产部署。包 `@bykitsune/router`、命令 `kitsune-router` 不变；npm 命令仅 npm 发布/读回成功后适用，目前可用源码或获授权的私有容器访问。见 [分发证据](releases/RELEASE_NOTES_v1.0.2.md)。
+**1.0.2 容器已发布，匿名拉取待确认，npm 仍受阻。** 源码固定于不可变 `v1.0.2` / `65c8b97d783becab3f1e1210d2ab9ce67992e13b`（9,041 通过、100 跳过、零失败）。恢复已发布 GHCR `1.0.2` 与 `latest`，认证摘要/来源/SPDX 读回及已发布镜像独立 smoke 通过。但 [1.0.2 容器记录](releases/RELEASE_NOTES_v1.0.2.md)显示，当时该软件包仍为 **private**；所有者选择将其设为 Public，尚未确认完成，匿名 grant 为 HTTP 401。npm 因 E403 未发布，用户自行替换 token 也未确认。没有 GitHub Release 1.0.2 或生产部署。包 `@bykitsune/router`、命令 `kitsune-router` 不变；npm 命令仅 npm 发布/读回成功后适用，目前可用源码或获授权的私有容器访问。见 [分发证据](releases/RELEASE_NOTES_v1.0.2.md)。
 
 旧标签均不移动：`v1.0.1` 固定于 `745834026a5a9f55dffce40c0ad01bf3106e8237`，SSH/CI 通过，但 GHCR 门槛在登录/推送前失败，未发布规范 1.0.1 镜像；npm 发布命令失败，原因尚未知，2026-10-27 公开读回为 HTTP 404，未创建 GitHub Release 1.0.1。`v1.0.0` 固定于 `390a65677c06a30084386d2a2adf8b0c48709281`，迁移测试失败后未发布 npm/GHCR。见 [1.0.1 尝试](releases/RELEASE_NOTES_v1.0.1.md) 与 [1.0.2 草案](releases/RELEASE_NOTES_v1.0.2.md)：接续确定性时钟测试和清晰 npm 诊断，不改变生产排序或所有权拒绝策略，也不沿用旧测试数量。0.x 来源保留。
 
-[文档预览](https://rebrand-candidate.kitsune-router-docs.pages.dev/en/) 位于已验证的官方 Cloudflare 账户/项目，尚未更新到已验证 1.0.2 源码；它不是发布、生产部署或自定义域名/DNS 变更证明。
+[1.0.2 发布记录](releases/RELEASE_NOTES_v1.0.2.md)记载，当时官方 Cloudflare 项目的文档预览仍使用旧版文档。当前安装步骤见[安装指南](docs/INSTALLATION.md)。
 
 ## 安装和启动
 
-当前源码默认使用 **Bun >=1.4.4**。已发布的 1.0.8 npm 启动器支持 **Node.js >=22.19.0**。
+npm 启动器需要 Node.js 22.19.0 或更高版本。从源码运行时使用 Bun。
 
 ```bash
-# 仅在 npm 1.0.8 发布并读回验证成功后：
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.1
 # 或：
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -118,7 +121,7 @@ curl http://localhost:20128/v1/models \
 
 提供协议转换、多账户/模型回退、用量统计，以及可选 RTK/Headroom 等压缩功能。支持情况取决于具体传输与模型；无法表示的参数或文档可能明确拒绝。没有固定节省比例、无限免费额度或不中断运行的保证。成本估算不是账单；未知价格不等于免费，订阅积分不等于 API 美元费用。
 
-当前容器 `ghcr.io/bykitsune/kitsune-router:1.0.8` 已发布，仅面向 **linux/amd64**。摘要与认证验证结果见[发布记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)；匿名 pull-grant 观测到 HTTP 401，不足以证明包的 visibility 设置。请按该记录中的访问要求获取，不复用旧版摘要。Docker Hub 的发布不能由 GHCR 结果推断；保留既有私有状态，并参阅 [Docker](DOCKER.md)、[安装](docs/INSTALLATION.md)及[迁移](docs/MIGRATION.md)。
+Compose 示例固定使用 Linux amd64 的 `ghcr.io/bykitsune/kitsune-router:1.1.1`。 运行 `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1`，使用当前 registry 访问权限查询镜像摘要和平台。 [Docker](DOCKER.md) · [安装](docs/INSTALLATION.md) · [迁移](docs/MIGRATION.md)
 
 **历史 1.0.2 容器记录：** 已发布容器仅面向 **linux/amd64**：`ghcr.io/bykitsune/kitsune-router:1.0.2`，当前须获授权私有访问；匿名拉取需先确认 Public 设置与无认证读回。认证读回及已发布镜像 smoke 已通过，摘要锁定见 [Docker](DOCKER.md)。Docker Hub 仍未验证。原生 Windows/macOS 迁移仍未验证，远程部署须自行配置认证、HTTPS 和代理策略。云同步已移除，不存在默认托管 Kitsune 服务。详见 [安装](docs/INSTALLATION.md)、[运维](docs/OPERATIONS.md)、[架构](docs/ARCHITECTURE.md) 和 [验证记录](docs/CHANGELOG_v1.0.2.md)。
 

@@ -12,6 +12,7 @@ vi.mock("@/shared/utils/ssrfGuard", () => ({
 
 import { verifyOidcIdToken } from "../../src/lib/auth/oidc.js";
 import { GET as callback } from "../../src/app/api/auth/oidc/callback/route.js";
+import { GET as start } from "../../src/app/api/auth/oidc/start/route.js";
 
 const issuer = "https://identity.example.invalid";
 const audience = "synthetic-router-client";
@@ -37,7 +38,8 @@ beforeEach(() => {
   ]);
   fixture.cookies = {
     get: name => values.has(name) ? { value: values.get(name) } : undefined,
-    set: vi.fn(), delete: vi.fn(),
+    set: vi.fn((name, value) => values.set(name, value)),
+    delete: vi.fn(name => values.delete(name)),
   };
   fixture.fetch.mockReset().mockImplementation(async url => {
     if (String(url).endsWith("/.well-known/openid-configuration")) return Response.json({
@@ -63,8 +65,14 @@ function verify(idToken, nonce = loginNonce) {
   return verifyOidcIdToken({ idToken, issuer, audience, jwksUri: `${issuer}/jwks`, nonce });
 }
 
-function callbackRequest() {
-  return new NextRequest("http://localhost:20128/api/auth/oidc/callback?code=synthetic-code&state=synthetic-login-state");
+function callbackRequest(state = "synthetic-login-state") {
+  const url = new URL("http://localhost:20128/api/auth/oidc/callback?code=synthetic-code");
+  url.searchParams.set("state", state);
+  return new NextRequest(url);
+}
+
+function startRequest() {
+  return new NextRequest("http://localhost:20128/api/auth/oidc/start");
 }
 
 describe("OIDC ID tokens are bound to the initiating login nonce", () => {
@@ -106,5 +114,59 @@ describe("OIDC ID tokens are bound to the initiating login nonce", () => {
     expect(fixture.cookies.set).toHaveBeenCalledWith("auth_token", expect.any(String), expect.objectContaining({
       httpOnly: true, sameSite: "lax", path: "/",
     }));
+  });
+});
+
+describe("OIDC dashboard mode and current settings", () => {
+  it.each([
+    ["sso", "oidc"], ["both", "oidc"], ["oidc", "saml"],
+  ])("completes the real start/callback for %s with stored ssoType %s", async (authMode, ssoType) => {
+    Object.assign(fixture.settings, { authMode, ssoType });
+    const outbound = new URL((await start(startRequest())).headers.get("location"));
+    expect(outbound.origin).toBe(issuer);
+    expect(outbound.pathname).toBe("/authorize");
+    expect(outbound.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(outbound.searchParams.get("client_id")).toBe(audience);
+    const nonce = outbound.searchParams.get("nonce");
+    const state = outbound.searchParams.get("state");
+    expect(fixture.cookies.get("oidc_state")?.value).toBe(state);
+    fixture.token = await signedToken(nonce);
+    const response = await callback(callbackRequest(state));
+    expect(new URL(response.headers.get("location")).pathname).toBe("/dashboard");
+    expect(fixture.cookies.get("auth_token")?.value).toEqual(expect.any(String));
+  });
+
+  it.each([
+    ["password", "oidc"], ["both", "saml"], ["sso", "saml"], ["saml", "oidc"], ["sso", "invalid"],
+  ])("refuses both HTTP endpoints for disabled OIDC mode %s/%s", async (authMode, ssoType) => {
+    Object.assign(fixture.settings, { authMode, ssoType });
+    for (const response of [await start(startRequest()), await callback(callbackRequest())]) {
+      expect(new URL(response.headers.get("location")).searchParams.get("error")).toBe("oidc_not_configured");
+    }
+    expect(fixture.fetch).not.toHaveBeenCalled();
+    expect(fixture.cookies.set).not.toHaveBeenCalled();
+  });
+
+  it("does not exchange a pending authorization code with a changed issuer", async () => {
+    const outbound = new URL((await start(startRequest())).headers.get("location"));
+    fixture.fetch.mockClear();
+    fixture.settings.oidcIssuerUrl = "https://replacement.example.invalid";
+    const response = await callback(callbackRequest(outbound.searchParams.get("state")));
+    expect(new URL(response.headers.get("location")).searchParams.get("error")).toBe("oidc_invalid_state");
+    expect(fixture.fetch).not.toHaveBeenCalled();
+    expect(fixture.cookies.get("auth_token")).toBeUndefined();
+  });
+
+  it("does not issue a session when OIDC is disabled during a valid callback", async () => {
+    const outbound = new URL((await start(startRequest())).headers.get("location"));
+    fixture.token = await signedToken(outbound.searchParams.get("nonce"));
+    const fetch = fixture.fetch.getMockImplementation();
+    fixture.fetch.mockImplementation(async (url, ...options) => {
+      if (String(url).endsWith("/jwks")) fixture.settings.authMode = "password";
+      return fetch(url, ...options);
+    });
+    const response = await callback(callbackRequest(outbound.searchParams.get("state")));
+    expect(new URL(response.headers.get("location")).searchParams.get("error")).toBe("oidc_not_configured");
+    expect(fixture.cookies.get("auth_token")).toBeUndefined();
   });
 });

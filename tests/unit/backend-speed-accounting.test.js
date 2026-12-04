@@ -32,6 +32,65 @@ function context(requested, sourceFormat = "openai") {
   };
 }
 
+describe("first-party Claude Fable 5.2 pricing", () => {
+  const model = "claude-fable-5-2";
+  const timestamp = "2026-12-02T12:00:00Z";
+  const nativeUsage = { input_tokens: 20, cache_read_input_tokens: 5, output_tokens: 5 };
+  const reply = usage => ({ id: "msg_fixture", type: "message", role: "assistant", model,
+    stop_reason: "end_turn", content: [{ type: "text", text: "ok" }], usage,
+  });
+  const options = { ...context("fast", "claude"), provider: "anthropic", model, targetFormat: "claude" };
+
+  it.each([["standard", "default", 0.000361], ["fast", "fast", 0.000722], [undefined, null, null]])(
+    "prices the delivered native usage.speed %s", async (speed, delivered, expected) => {
+      const result = await handleNonStreamingResponse({ ...options, providerResponse: Response.json(reply({ ...nativeUsage, speed })) });
+      expect(result.success).toBe(true);
+      const { tokens } = enqueueRequestUsage.mock.calls[0][0];
+      expect(tokens).toMatchObject({ requestedServiceTier: "fast", actualServiceTier: delivered });
+      const pricing = getPricingForModel("anthropic", model, { timestamp });
+      expect(pricing).toMatchObject({ cache_creation: 10, cache_creation_1h: 16, service_tiers: { fast: { cache_creation: 20, cache_creation_1h: 32 } } });
+      const cost = calculateCostBreakdown(tokens, pricing).totalCost;
+      if (expected === null) expect(cost).toBeNull();
+      else expect(cost).toBeCloseTo(expected, 12);
+      expect(calculateCostBreakdown(tokens, getPricingForModel("anthropic", model, { timestamp: "2026-11-08T12:00:00Z" })).totalCost).toBeNull();
+      expect(calculateCostBreakdown(tokens, getPricingForModel("claude", model, { timestamp })).totalCost).toBeNull();
+    });
+
+  it("carries the final delivery evidence through streamed Messages and forced JSON", async () => {
+    const events = [
+      { type: "message_start", message: { ...reply({ input_tokens: 20, cache_read_input_tokens: 5, speed: "fast" }), content: [], stop_reason: null } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5, speed: "standard" } },
+      { type: "message_stop" },
+    ];
+    const { onStreamComplete } = buildOnStreamComplete({ ...options, stream: true });
+    const transform = createSSEStream({ provider: "anthropic", model, sourceFormat: "claude", targetFormat: "claude", onStreamComplete });
+    await expect(new Response(new Response(sse(events)).body.pipeThrough(transform)).text()).resolves.toContain('"speed":"standard"');
+    const providerResponse = new Response(sse(events), { headers: { "content-type": "text/event-stream" } });
+    const result = await handleForcedSSEToJson({ ...options, providerResponse });
+    expect(result.success).toBe(true);
+    expect(enqueueRequestUsage.mock.calls).toHaveLength(2);
+    for (const [entry] of enqueueRequestUsage.mock.calls) {
+      expect(entry.tokens).toMatchObject({ requestedServiceTier: "fast", actualServiceTier: "default" });
+    }
+  });
+});
+
+describe("first-party Claude Opus Fast pricing", () => {
+  it.each([
+    ["claude-opus-5-5", { input: 8, output: 40, cached: 0.4, cache_creation: 10, cache_creation_1h: 16 }, 0.012],
+    ["claude-opus-5", { input: 10, output: 50, cached: 1, cache_creation: 12.5, cache_creation_1h: 20 }, 0.015],
+  ])("prices delivered %s Fast on the native API", (model, rates, expected) => {
+    const native = getPricingForModel("anthropic", model);
+    const usage = { prompt_tokens: 1000, completion_tokens: 100, actualServiceTier: "fast" };
+    expect(native.service_tiers.fast).toMatchObject(rates);
+    expect(calculateCostBreakdown(usage, native).totalCost).toBeCloseTo(expected, 12);
+    expect(calculateCostBreakdown(usage, getPricingForModel("claude", model)).totalCost).toBeNull();
+  });
+});
+
 describe("requested versus delivered processing speed", () => {
   it.each([
     ["fast", "default", 0.00009], ["fast", "priority", 0.00018], ["ultrafast", "ultrafast", 0.00054],

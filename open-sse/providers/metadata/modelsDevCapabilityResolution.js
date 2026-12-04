@@ -1,15 +1,28 @@
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
+import { getModelsDevProviderId } from "../catalogProviders.js";
 import { MODELS_DEV_CAPABILITY_REFERENCES, MODELS_DEV_CAPABILITY_SOURCE } from "./modelsDevCapabilities.js";
+import {
+  MODELS_DEV_CAPABILITY_REFERENCES as historicalReferences,
+  MODELS_DEV_CAPABILITY_SOURCE as historicalSource,
+} from "./modelsDevCapabilities20261030.js";
 
 const key = (provider, model) => `${provider}\0${model}`;
 const references = new Map();
-for (const [provider, model, product, sourceModel, capabilities] of MODELS_DEV_CAPABILITY_REFERENCES) {
-  const identity = key(provider, model);
-  if (references.has(identity)) throw new Error(`Duplicate capability reference: ${provider}/${model}`);
-  references.set(identity, { provider, model, product, sourceModel, capabilities });
+for (const { rows, source } of [
+  { rows: historicalReferences, source: historicalSource },
+  { rows: MODELS_DEV_CAPABILITY_REFERENCES, source: MODELS_DEV_CAPABILITY_SOURCE },
+]) {
+  const seen = new Set();
+  for (const [provider, model, product, sourceModel, capabilities] of rows) {
+    if (getModelsDevProviderId(provider) !== product) continue;
+    const identity = key(provider, model);
+    if (seen.has(identity)) throw new Error(`Duplicate capability reference: ${provider}/${model}`);
+    seen.add(identity);
+    references.set(identity, { provider, model, product, sourceModel, capabilities, source });
+  }
 }
 
-export function getModelsDevCapabilityReference(provider, model) {
+function getBundledReference(provider, model) {
   if (!provider || typeof model !== "string") return null;
   const canonical = canonicalizeProviderId(provider);
   const exact = references.get(key(canonical, model));
@@ -18,6 +31,11 @@ export function getModelsDevCapabilityReference(provider, model) {
   // never strip a namespace, free suffix, product qualifier or regional suffix.
   const upstream = getDeclaredUpstreamModelId(canonical, model);
   return upstream !== model ? references.get(key(canonical, upstream)) || null : null;
+}
+
+export function getModelsDevCapabilityReference(provider, model) {
+  const bundled = getBundledReference(provider, model);
+  return (bundled && globalThis.__kitsuneRouterCatalogSource?.getNewerReference?.(bundled)) || bundled;
 }
 
 /** Fill family guesses from an exact product while respecting stronger facts. */
@@ -44,12 +62,17 @@ export function applyExactCatalogCapabilities(base, provider, model, reviewed, p
   return result;
 }
 
-export function getPublicCapabilityCatalogReference(provider, model) {
+function discoveryReference(provider, model) {
   const reference = getModelsDevCapabilityReference(provider, model);
+  return reference || (typeof model === "string" && globalThis.__kitsuneRouterCatalogSource?.getLiveReference?.(canonicalizeProviderId(provider), model));
+}
+
+export function getPublicCapabilityCatalogReference(provider, model) {
+  const reference = discoveryReference(provider, model);
   return reference ? {
-    source: MODELS_DEV_CAPABILITY_SOURCE.sourceUrl,
-    repository: MODELS_DEV_CAPABILITY_SOURCE.repository,
-    asOf: MODELS_DEV_CAPABILITY_SOURCE.retrievedAtUtc.slice(0, 10),
+    source: reference.source.sourceUrl,
+    repository: reference.source.repository,
+    asOf: reference.source.retrievedAtUtc.slice(0, 10),
     product: reference.product,
     model: reference.sourceModel,
     kind: "exact-product-catalog-reference",
@@ -62,7 +85,7 @@ export function getPublicCapabilityCatalogReference(provider, model) {
 // tool compatibility must not make an assumed/default flag look independently
 // established in model discovery or the dashboard.
 export function getCapabilityVerification(provider, model, capabilities, reviewed, declared) {
-  const reference = getModelsDevCapabilityReference(provider, model);
+  const reference = discoveryReference(provider, model);
   const result = {};
   for (const field of ["vision", "pdf", "audioInput", "videoInput", "imageOutput", "audioOutput", "tools", "reasoning", "search", "contextWindow", "maxInput", "maxOutput", "structuredOutput", "temperature"]) {
     const value = capabilities?.[field];

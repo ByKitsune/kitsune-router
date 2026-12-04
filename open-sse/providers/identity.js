@@ -75,6 +75,7 @@ export const PROVIDER_IDENTITIES = {
   "fish": "fish-audio",
   "fish-audio": "fish-audio",
   "fl": "featherless",
+  "ftstoresz": "ftstoresz",
   "gb": "grok-cli",
   "gc": "gemini-cli",
   "gcli": "grok-cli",
@@ -247,6 +248,7 @@ export const PROVIDER_STORAGE_ALIASES = {
   "firecrawl": "firecrawl",
   "fireworks": "fireworks",
   "fish-audio": "fish",
+  "ftstoresz": "ftstoresz",
   "gemini": "gemini",
   "gemini-cli": "gc",
   "github": "gh",
@@ -329,6 +331,9 @@ export const PROVIDER_STORAGE_ALIASES = {
 };
 
 export const DECLARED_UPSTREAM_MODEL_IDS = {
+  "alitp-intl": {
+    "qwen4-max-preview": "qwen4-max"
+  },
   "antigravity": {
     "claude-opus-5-5": "claude-opus-5-5-high(high)",
     "claude-opus-5-5-high": "claude-opus-5-5-high(high)",

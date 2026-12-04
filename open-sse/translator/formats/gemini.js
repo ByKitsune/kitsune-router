@@ -1,7 +1,7 @@
 // Gemini helper functions for translator
 
 import { safeParseJSON } from "../concerns/json.js";
-import { normalizeMediaPart, splitToolResultContent, isExplicitToolMediaPart } from "../concerns/multimodal.js";
+import { normalizeMediaPart, splitToolResultContent, isExplicitToolMediaPart, googleInlineTextBlob } from "../concerns/multimodal.js";
 import { GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { isGemini4Model } from "../../config/models.js";
@@ -65,7 +65,10 @@ export function convertOpenAIContentToParts(content) {
   } else if (Array.isArray(content)) {
     for (const item of content) {
       const start = parts.length;
-      if (item.type === OPENAI_BLOCK.TEXT && item.text && item.text.trim() !== "") {
+      const inlineText = googleInlineTextBlob(item);
+      if (inlineText) {
+        parts.push({ inlineData: inlineText });
+      } else if (item.type === OPENAI_BLOCK.TEXT && item.text && item.text.trim() !== "") {
         parts.push({ text: item.text });
       } else if (item.type === OPENAI_BLOCK.IMAGE_URL && item.image_url?.url?.startsWith("data:")) {
         const url = item.image_url.url;
@@ -138,13 +141,13 @@ export function convertOpenAIContentToParts(content) {
 // Native Google pivots must not join separately signed text Parts. Final Chat
 // lowering still applies its ordinary string-safe content policy afterward.
 export function collapseGeminiParts(parts) {
-  return parts.some(part => typeof part.extra_content?.google?.thought_signature === "string") ? parts : collapseTextParts(parts);
+  return parts.some(part => googleInlineTextBlob(part) || typeof part.extra_content?.google?.thought_signature === "string") ? parts : collapseTextParts(parts);
 }
 
 // Proto JSON can encode int64 values as strings, including exponent notation.
 // Check the decimal digits before converting to Number: rounding can otherwise
 // turn a fractional or unsafe value into an apparently safe integer.
-function schemaArrayBound(value) {
+function protobufSchemaBound(value) {
   if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : null;
   if (typeof value !== "string") return null;
   const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
@@ -171,7 +174,7 @@ function schemaArrayBound(value) {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function invalidSchemaArrayBound(message, param) {
+function invalidSchemaBound(message, param) {
   return Object.assign(new Error(message), {
     code: "unsupported_parameter", type: "invalid_request_error", status: 400, param,
   });
@@ -183,14 +186,14 @@ export function geminiSchemaToJSONSchema(schema, preservePropertyOrdering = fals
   const { nullable, enumDescriptions, propertyOrdering, ...result } = schema;
   if (preservePropertyOrdering && propertyOrdering !== undefined) result.propertyOrdering = structuredClone(propertyOrdering);
   if (typeof result.type === "string") result.type = result.type.toLowerCase();
-  for (const key of ["minItems", "maxItems"]) {
+  for (const key of ["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"]) {
     if (!Object.hasOwn(result, key)) continue;
-    const bound = schemaArrayBound(result[key]);
-    if (bound === null) throw invalidSchemaArrayBound(`Schema ${key} must be a safe nonnegative integer.`, param);
+    const bound = protobufSchemaBound(result[key]);
+    if (bound === null) throw invalidSchemaBound(`Schema ${key} must be a safe nonnegative integer.`, param);
     result[key] = bound;
   }
   if (result.minItems !== undefined && result.maxItems !== undefined && result.minItems > result.maxItems) {
-    throw invalidSchemaArrayBound("Schema minItems must not exceed maxItems.", param);
+    throw invalidSchemaBound("Schema minItems must not exceed maxItems.", param);
   }
   const convert = child => geminiSchemaToJSONSchema(child, preservePropertyOrdering, param);
   // Schema maps have arbitrary property names, which must never be interpreted
@@ -408,9 +411,9 @@ function convertConstToEnum(obj) {
   forEachChildSchema(obj, convertConstToEnum);
 }
 
-// Google's legacy tool Schema only carries nonempty string enum members.
+// Google's legacy tool Schema only carries nonblank string enum members.
 // This compatibility path is already lossy: numeric/boolean literals become
-// strings and explicit types are retained. Omit null/undefined/empty members
+// strings and explicit types are retained. Omit null/undefined/blank members
 // rather than inventing literals ("null", "undefined"); never trim valid values.
 // Filtering narrows a mixed enum; omitting an exhausted/invalid enum broadens it
 // (including const:""/null after conversion). This is NOT strict JSON Schema
@@ -420,7 +423,7 @@ function convertEnumValuesToStrings(obj) {
 
   if (obj.enum !== undefined) {
     const values = Array.isArray(obj.enum)
-      ? obj.enum.filter(v => v !== null && v !== undefined).map(v => String(v)).filter(v => v.length > 0)
+      ? obj.enum.filter(v => v !== null && v !== undefined).map(v => String(v)).filter(v => v.trim().length > 0)
       : [];
     if (values.length > 0) obj.enum = values;
     else delete obj.enum;

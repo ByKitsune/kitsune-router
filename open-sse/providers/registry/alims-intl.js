@@ -21,6 +21,8 @@ export default {
     quirks: { preserveCacheControl: true },
   },
   models: [
+    { id: "qwen4-max", name: "Qwen4 Max" },
+    { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
     { id: "qwen3.8-max", name: "Qwen3.8 max" },
     { id: "qwen3.8-flash", name: "Qwen3.8 flash" },
     { id: "qwen3.7-plus", name: "Qwen3.7 plus" },

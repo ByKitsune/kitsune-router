@@ -82,7 +82,9 @@ function sseResponse(wire) {
 async function consumeJson(transport, client, target, payload, wire) {
   const result = transport === "native JSON"
     ? await handleNonStreamingResponse(context(Response.json(payload), client, target))
-    : await handleForcedSSEToJson(context(sseResponse(wire), client, target));
+    : transport === "SSE via JSON handler"
+      ? await handleNonStreamingResponse(context(sseResponse(wire), client, target))
+      : await handleForcedSSEToJson(context(sseResponse(wire), client, target));
   expect(result.success).toBe(true);
   expect(result.response.status).toBe(200);
   return result.response.json();
@@ -478,6 +480,68 @@ describe("native Gemini client reasoning output", () => {
     const terminal = result.events.find((event) => event.response?.candidates?.[0]?.finishReason);
     expect(terminal.response.usageMetadata).toEqual(geminiUsage);
   });
+
+  describe.each([FORMATS.GEMINI, FORMATS.ANTIGRAVITY])("ordered Chat content returned as %s", (client) => {
+    const fields = {
+      reasoning_content: "Canonical.", reasoning: "Alias must not be repeated.",
+      content: [
+        { type: "text", text: "Before." },
+        { type: "thinking", thinking: [{ type: "text", text: "Thinking." }] },
+        { type: "reasoning.encrypted", text: "Opaque must not be emitted.", data: "synthetic" },
+        { type: "output_text", text: "After." },
+      ],
+    };
+    const expected = [
+      { thought: true, text: "Canonical." }, { text: "Before." }, { thought: true, text: "Thinking." },
+      { text: "After." }, { text: "Answer" }, parts.at(-1),
+    ];
+    const unwrap = event => client === FORMATS.ANTIGRAVITY ? event.response : event;
+
+    it.each(["native JSON", "forced Chat SSE", "SSE via JSON handler"])("preserves ordered text and thought parts in %s", async (transport) => {
+      const payload = chatBody({ ...fields, content: [...fields.content, { type: "text", text: "Answer" }] });
+      const result = await consumeJson(transport, client, FORMATS.OPENAI, payload, chatWire([fields]));
+      expect(unwrap(result)).toMatchObject({
+        candidates: [{ content: { role: "model", parts: expected }, finishReason: "STOP" }], usageMetadata: geminiUsage,
+      });
+      assertStoredUsage();
+    });
+
+    it("streams ordered native parts once and retains the late usage trailer", async () => {
+      const result = await consumeStream(chatWire([fields]), FORMATS.OPENAI, client, "translate", true);
+      const events = result.events.map(unwrap);
+      expect(events.flatMap(event => event.candidates?.[0]?.content?.parts || [])).toEqual(expected);
+      expect(events.filter(event => event.candidates?.[0]?.finishReason)).toEqual([
+        expect.objectContaining({ usageMetadata: geminiUsage }),
+      ]);
+      expect(result.text).not.toContain("[DONE]");
+      assertStoredUsage();
+    });
+
+    it.each(["native JSON", "forced Chat SSE"])("returns visible partial output on length limit in %s", async (transport) => {
+      const content = [{ type: "output_text", text: "Partial answer." }];
+      const payload = chatBody({ content });
+      delete payload.choices[0].message.tool_calls;
+      payload.choices[0].finish_reason = "length";
+      const wire = [chatChunk({ content }), { ...chatChunk({}, "length"), usage }].map(frame).join("") + "data: [DONE]\n\n";
+      const json = unwrap(await consumeJson(transport, client, FORMATS.OPENAI, payload, wire));
+      expect(json.candidates).toMatchObject([{ content: { parts: [{ text: "Partial answer." }] }, finishReason: "MAX_TOKENS" }]);
+      assertStoredUsage();
+    });
+
+    it("combines consecutive scalar chunks without collapsing typed boundaries in forced JSON", async () => {
+      const wire = [
+        chatChunk({ content: "Scalar" }), chatChunk({ content: " text." }),
+        chatChunk({ content: [{ type: "text", text: "Typed one." }, { type: "text", text: "Typed two." }] }),
+        chatChunk({ content: "Scalar" }), chatChunk({ content: " tail." }),
+        { ...chatChunk({}, "stop"), usage },
+      ].map(frame).join("") + "data: [DONE]\n\n";
+      const json = unwrap(await consumeJson("forced Chat SSE", client, FORMATS.OPENAI, null, wire));
+      expect(json.candidates).toMatchObject([{ content: { parts: [
+        { text: "Scalar text." }, { text: "Typed one." }, { text: "Typed two." }, { text: "Scalar tail." },
+      ] } }]);
+      assertStoredUsage();
+    });
+  });
 });
 
 describe("reasoning stream terminal usage trailers", () => {
@@ -573,15 +637,16 @@ describe("native SSE JSON continuity fidelity", () => {
 
 describe("Claude initial tool input fallback", () => {
   it.each(["forced JSON", "translated SSE"].flatMap((transport) => [
+    [transport, "no-input tool with no deltas", [], "{}", {}],
     [transport, "snapshot without deltas", [], '{"key":"snapshot"}'],
     [transport, "snapshot with empty delta metadata", [""], '{"key":"snapshot"}'],
     [transport, "matching incremental deltas", ['{"key":', '"snapshot"}'], '{"key":"snapshot"}'],
     [transport, "different arbitrary incremental deltas", ['{"key":"different",', '"literal":"{}{}"}'], '{"key":"different","literal":"{}{}"}'],
-  ]))("%s uses %s exactly once, preserving call identity and name timing", async (transport, _name, deltas, wantedArguments) => {
+  ]))("%s uses %s exactly once, preserving call identity and name timing", async (transport, _name, deltas, wantedArguments, input = { key: "snapshot" }) => {
     const events = [];
     for (const event of claudeEvents) {
       if (event.content_block?.type === "tool_use") {
-        events.push({ ...event, content_block: { ...event.content_block, input: { key: "snapshot" } } });
+        events.push({ ...event, content_block: { ...event.content_block, input } });
       } else if (event.delta?.type === "input_json_delta") {
         for (const partial_json of deltas) events.push({ ...event, delta: { type: "input_json_delta", partial_json } });
       } else events.push(event);

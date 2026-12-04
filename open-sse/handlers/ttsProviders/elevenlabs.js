@@ -2,6 +2,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { discardTtsBody, getTtsTransport, readTtsBuffer, readTtsJson, streamingTtsAudio } from "./_base.js";
+import { createErrorResult } from "../../utils/error.js";
 
 const VOICES_TTL = 24 * 60 * 60 * 1000;
 const _voicesCache = new Map(); // by API key
@@ -36,8 +37,12 @@ export default {
     let modelId = "eleven_flash_v2_5";
     let voiceId = model;
     if (model && model.includes("/")) [modelId, voiceId] = model.split("/");
+    else if (/^eleven_/.test(model || "") && typeof options.voice === "string" && options.voice.trim()) {
+      modelId = model;
+      voiceId = options.voice.trim();
+    }
 
-    const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+    const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
       signal,
       method: "POST",
       headers: { "xi-api-key": credentials.apiKey, "Content-Type": "application/json" },
@@ -48,6 +53,10 @@ export default {
       }),
     });
     if (!res.ok) {
+      if ([400, 404, 422].includes(res.status)) {
+        discardTtsBody(res);
+        return { ...createErrorResult(400, "ElevenLabs rejected the requested speech parameters"), localFailure: true };
+      }
       const err = await readTtsJson(res, signal).catch(() => { signal?.throwIfAborted(); return {}; });
       throw new Error(err?.detail?.message || `ElevenLabs TTS failed: ${res.status}`);
     }

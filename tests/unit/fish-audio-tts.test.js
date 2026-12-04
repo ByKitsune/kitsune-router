@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import REGISTRY from "../../open-sse/providers/registry/index.js";
 import { PROVIDER_MEDIA } from "../../open-sse/providers/index.js";
@@ -8,12 +8,9 @@ import { AI_PROVIDERS } from "@/shared/constants/providers";
 const AUDIO = new Uint8Array(256).fill(7);
 
 function okResponse() {
-  return {
-    ok: true,
-    status: 200,
+  return new Response(AUDIO, {
     headers: new Headers({ "content-type": "audio/mpeg" }),
-    arrayBuffer: async () => AUDIO.buffer,
-  };
+  });
 }
 
 describe("Fish Audio TTS provider", () => {
@@ -51,8 +48,10 @@ describe("Fish Audio TTS request shape", () => {
 
   beforeEach(() => {
     fetchMock = vi.fn(async () => okResponse());
-    global.fetch = fetchMock;
+    vi.stubGlobal("fetch", fetchMock);
   });
+
+  afterEach(() => vi.unstubAllGlobals());
 
   const callArgs = () => {
     const [url, init] = fetchMock.mock.calls.at(-1);
@@ -91,16 +90,11 @@ describe("Fish Audio TTS request shape", () => {
   it("returns base64 audio with its format", async () => {
     const out = await handler({ baseUrl: "u", apiKey: "k", text: "t", modelId: "s1", voiceId: "" });
     expect(out.format).toBe("mp3");
-    expect(typeof out.base64).toBe("string");
-    expect(out.base64.length).toBeGreaterThan(0);
+    expect(Buffer.from(out.base64, "base64")).toEqual(Buffer.from(AUDIO));
   });
 
   it("surfaces the upstream error message", async () => {
-    global.fetch = vi.fn(async () => ({
-      ok: false,
-      status: 402,
-      text: async () => JSON.stringify({ message: "Insufficient credit" }),
-    }));
+    fetchMock.mockResolvedValueOnce(Response.json({ message: "Insufficient credit" }, { status: 402 }));
 
     await expect(
       handler({ baseUrl: "u", apiKey: "k", text: "t", modelId: "s1", voiceId: "" }),

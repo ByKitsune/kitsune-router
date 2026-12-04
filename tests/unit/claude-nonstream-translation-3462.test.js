@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
-import { addBufferToUsage, filterUsageForFormat } from "../../open-sse/utils/usageTracking.js";
+import { filterUsageForFormat } from "../../open-sse/utils/usageTracking.js";
 
 describe("Claude `/v1/messages` Non-Streaming Response Contract (#3462)", () => {
   it("translates OpenAI chat.completion into Anthropic type: 'message' when sourceFormat is claude", () => {
@@ -105,10 +105,10 @@ describe("Native provider JSON usage for OpenAI clients", () => {
       total_tokens: 5407,
       prompt_tokens_details: { cached_tokens: 5000, cache_creation_tokens: 300 },
     });
-    const client = filterUsageForFormat(addBufferToUsage(translated.usage), FORMATS.OPENAI);
-    expect(client.prompt_tokens).toBe(7400);
+    const client = filterUsageForFormat(translated.usage, FORMATS.OPENAI);
+    expect(client.prompt_tokens).toBe(5400);
     expect(client.completion_tokens).toBe(7);
-    expect(client.total_tokens).toBe(7407);
+    expect(client.total_tokens).toBe(5407);
     expect(client.prompt_tokens_details).toEqual({ cached_tokens: 5000, cache_creation_tokens: 300 });
   });
 

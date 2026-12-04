@@ -12,6 +12,18 @@ import * as log from "../utils/logger.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { MAX_AUDIO_UPLOAD_BYTES } from "open-sse/config/mediaConfig.js";
+import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
+import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
+
+async function readAudioForm(request) {
+  if (!("body" in request)) return request.formData();
+  const contentType = request.headers.get("content-type");
+  const bytes = await readMediaBody(request, {
+    signal: request.signal, maxBytes: MAX_AUDIO_UPLOAD_BYTES, timeoutMs: REQUEST_BODY_LIMITS.timeoutMs,
+  });
+  return new Response(bytes, { headers: contentType ? { "Content-Type": contentType } : undefined }).formData();
+}
 
 // Providers requiring credentials for STT
 const CREDENTIALED_PROVIDERS = new Set(
@@ -23,18 +35,6 @@ const CREDENTIALED_PROVIDERS = new Set(
 export async function handleStt(request) {
   const cancelledResponse = () => errorResponse(499, "Client closed request");
   if (request.signal?.aborted) return cancelledResponse();
-  let formData;
-  try {
-    formData = await request.formData();
-  } catch {
-    if (request.signal?.aborted) return cancelledResponse();
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid multipart form data");
-  }
-  if (request.signal?.aborted) return cancelledResponse();
-
-  const modelStr = formData.get("model");
-  log.request("POST", `/v1/audio/transcriptions | ${modelStr}`);
-
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
   if (request.signal?.aborted) return cancelledResponse();
@@ -47,8 +47,21 @@ export async function handleStt(request) {
 
   return withInferenceLimit(request, apiKey, async () => {
     if (request.signal?.aborted) return cancelledResponse();
-    if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
-    if (!formData.get("file")) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
+    let formData;
+    try { formData = await readAudioForm(request); }
+    catch (error) {
+      if (request.signal?.aborted) return cancelledResponse();
+      if (error instanceof MediaBodyError) {
+        const status = error.code === "media_body_timeout" ? 408 : error.code === "media_body_too_large" ? 413 : 400;
+        return errorResponse(status, error.message);
+      }
+      return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid multipart form data");
+    }
+    if (request.signal?.aborted) return cancelledResponse();
+    const modelStr = formData.get("model");
+    if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+    if (typeof formData.get("file")?.arrayBuffer !== "function") return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
+    log.request("POST", `/v1/audio/transcriptions | ${modelStr}`);
 
     const modelInfo = await getModelInfo(modelStr);
     if (request.signal?.aborted) return cancelledResponse();

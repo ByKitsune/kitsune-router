@@ -51,7 +51,7 @@ function outcome(promise) { return promise.then(value => value, error => error);
 function promptly(promise, timeout = 250) {
   return Promise.race([promise, new Promise(resolve => setTimeout(() => resolve("still waiting"), timeout))]);
 }
-const discovery = suffix => ({ authorization_endpoint: `https://auth.x.ai/authorize-${suffix}`, token_endpoint: `https://auth.x.ai/token-${suffix}` });
+const discovery = suffix => ({ issuer: "https://auth.x.ai", authorization_endpoint: `https://auth.x.ai/authorize-${suffix}`, token_endpoint: `https://auth.x.ai/token-${suffix}` });
 async function relay(handler) {
   const server = createServer(handler);
   servers.push(server);
@@ -128,8 +128,17 @@ describe("delegated xAI discovery and refresh", () => {
       paths.push(url);
       if (paths.length > 1) return Response.json({ access_token: "must-not-dispatch" });
       const response = Response.json(discovery("seam"));
-      const json = response.json.bind(response);
-      response.json = async () => { const value = await json(); caller.abort(reason); return value; };
+      const getReader = response.body.getReader.bind(response.body);
+      response.body.getReader = () => {
+        const reader = getReader();
+        const read = reader.read.bind(reader);
+        reader.read = async () => {
+          const chunk = await read();
+          if (chunk.done) caller.abort(reason);
+          return chunk;
+        };
+        return reader;
+      };
       return response;
     };
     expect(await outcome(new xai.XaiService().refreshAccessToken("synthetic-refresh", { strictProxy: true }, caller.signal))).toBe(reason);

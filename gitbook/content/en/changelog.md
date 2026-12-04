@@ -1,9 +1,20 @@
 # Changelog
 
-## Unreleased source — 2026-11-17
+## Kitsune Router 1.1.1
 
-The application remains version **1.0.8**. These source changes do not replace
-published archives, tags or their historical verification below.
+New Cloudflare, Deno and Vercel relays can use Kitsune’s provider catalog for API and OAuth refresh requests. The gateway authorizes each catalog request for its HTTP method, origin and path. Relay diagnostics distinguish local policy errors from upstream responses.
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
+## Kitsune Router 1.1.0
+
+Use Bun for source deployments and native SQLite storage. The gateway streams uploads and responses through the managed relays and preserves provider rate limits. OpenCode V1 and V2 can select Kitsune as their gateway. The application and documentation now use Next.js 16.5.
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+
+## Source snapshot on November 17, 2026
+
+The November 17 checkout used version **1.0.8**. The entries below describe that checkout.
 
 - Refresh stable dependencies and explicit direct imports; bound SQLite statements,
   OAuth refreshes and login tracking; preserve cancellation and complete responses.

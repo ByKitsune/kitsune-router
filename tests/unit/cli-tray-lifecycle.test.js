@@ -118,7 +118,9 @@ async function runLauncher({ tray, crash, shutdown = false }) {
       return originalLoad.call(this, request, parent, isMain);
     };
   `);
-  const child = spawn(process.execPath, ["--require", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
+  // The fixture isolates system calls through Node's CommonJS loader.
+  const node = process.versions.bun ? "node" : process.execPath;
+  const child = spawn(node, ["--require", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
     env: {
       PATH: process.env.PATH, HOME: dir, APPDATA: dir, DATA_DIR: dir, SystemRoot: dir,
       NODE_ENV: "test", RUN_REAL: "0", RUN_E2E: "0", RUN_LIVE_TESTS: "0", AG_CACHE_TEST: "0",

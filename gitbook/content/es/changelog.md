@@ -1,9 +1,20 @@
 # Registro de cambios
 
-## Código fuente sin publicar — 2026-11-17
+## Kitsune Router 1.1.1
 
-La aplicación conserva la versión **1.0.8**. Estos cambios no sustituyen los
-archivos publicados, las etiquetas ni sus verificaciones históricas.
+Los nuevos relés de Cloudflare, Deno y Vercel pueden usar el catálogo de Kitsune para las llamadas a la API y la renovación de tokens OAuth. El gateway autoriza cada solicitud del catálogo según su método HTTP, origen y ruta. Los diagnósticos distinguen los errores de la política del relé de las respuestas del proveedor.
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
+## Kitsune Router 1.1.0
+
+Bun ejecuta el servidor desde el código fuente y proporciona SQLite nativo. Los relés transmiten las cargas y respuestas en streaming y respetan los límites del proveedor. OpenCode V1 y V2 pueden usar Kitsune como gateway. La aplicación y la documentación usan Next.js 16.5.
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+
+## Estado del código el 17 de noviembre de 2026
+
+El código del 17 de noviembre llevaba la versión **1.0.8**. Estas notas corresponden a ese momento.
 
 - Actualiza dependencias estables y declaraciones de imports directos; limita
   cachés SQLite, renovaciones OAuth y registros de acceso, conservando cancelación

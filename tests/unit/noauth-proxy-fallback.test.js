@@ -97,11 +97,11 @@ async function configure(override) {
   await db.updateSettings({ providerStrategies: { [provider]: override } });
 }
 
-function request(signal, modelId = model) {
+function request(signal, modelId = model, providerId = provider) {
   return new Request("http://localhost/v1/chat/completions", {
     method: "POST", signal,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: `${provider}/${modelId}`, stream: false, messages: [{ role: "user", content: "offline fixture" }] }),
+    body: JSON.stringify({ model: providerId ? `${providerId}/${modelId}` : modelId, stream: false, messages: [{ role: "user", content: "offline fixture" }] }),
   });
 }
 
@@ -398,6 +398,65 @@ describe("real no-auth proxy transport", () => {
     expect(hits).toHaveLength(1);
     expect(hits[0]).toMatchObject({ target: "https://opencode.ai", body: { model, messages: [{ role: "user", content: "offline fixture" }] } });
     expect(await db.getProviderConnections()).toEqual([]);
+  });
+
+  it.each([
+    ["opencode-go", { error: { message: "Upstream rate limit exceeded." } }, "rate_limit_exceeded"],
+    ["opencode-zen", { error: { type: "BudgetLimitError" }, metadata: { coverage: "models" } }, "model_budget_limit"],
+  ])("returns the first %s throttle without sending the request to a second key or relay", async (paid, payload, code) => {
+    const hits = [];
+    await relayPools((id, _req, res) => {
+      hits.push(id);
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "60" });
+      res.end(JSON.stringify(payload));
+    });
+    const connections = [];
+    try {
+      for (const id of ["alpha", "beta"]) {
+        connections.push(await db.createProviderConnection({
+          provider: paid, authType: "apikey", apiKey: `synthetic-${id}`, name: id,
+          providerSpecificData: { proxyPoolId: id },
+        }));
+      }
+      const response = await handleChat(request(AbortSignal.timeout(2000), "deepseek-v4.1-flash", paid));
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toBe("60");
+      expect((await response.json()).error.code).toBe(code);
+      expect(hits).toHaveLength(1);
+    } finally {
+      for (const connection of connections) await db.deleteProviderConnection(connection.id);
+    }
+  });
+
+  it("skips a second Go model in the same request after a plan throttle and still allows an independent provider", async () => {
+    const hits = [];
+    await relayPools((_id, _req, res, body) => {
+      hits.push(body.model);
+      if (body.model === "deepseek-v4.1-flash") {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "60" });
+        res.end(JSON.stringify({ error: { type: "GoUsageLimitError" } }));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "ok", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+      }
+    });
+    const combo = await db.createCombo({ name: "throttle-scope", models: ["ocg/deepseek-v4.1-flash", "opencode-go/glm-5.3", "oc/big-pickle"] });
+    const connections = [];
+    try {
+      for (const id of ["alpha", "beta"]) {
+        connections.push(await db.createProviderConnection({
+          provider: "opencode-go", authType: "apikey", apiKey: `synthetic-${id}`, name: id,
+          providerSpecificData: { proxyPoolId: id },
+        }));
+      }
+      const response = await handleChat(request(AbortSignal.timeout(2000), combo.name, null));
+      expect(response.status).toBe(200);
+      expect((await response.json()).choices[0].message.content).toBe("ok");
+      expect(hits).toEqual(["deepseek-v4.1-flash", "big-pickle"]);
+    } finally {
+      for (const connection of connections) await db.deleteProviderConnection(connection.id);
+      await db.deleteCombo(combo.id);
+    }
   });
 
   it("pauses Free requests across models and relays until the upstream allowance resets", async () => {

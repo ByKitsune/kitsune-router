@@ -8,69 +8,21 @@
 
 Kitsune Router connects coding tools, agents and SDKs to the providers **you choose** through a local dashboard and compatible APIs. Configure accounts, model combos, fallback, translation and usage tracking without a required ByKitsune account or a prescribed provider order. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
-## Current source development
+## Version 1.1.1
 
-The [November 17 dependency and runtime audit](docs/audit/2026-11-17-dependency-runtime-audit.md)
-covers the current dependency refresh, SQLite/OAuth resource bounds, video
-cancellation, streamed tool consistency and Codex cache-lifetime support.
-Client release metadata is reviewed separately from SDK/API/signature contracts;
-a version header cannot establish provider entitlement or prevent an account ban.
-
-The [upstream reconciliation](docs/audit/2026-11-17-upstream-reconciliation.md)
-records selective fixes from the diverged 9Router history and actual issue
-reports, including STT multipart, model selection/catalogs and tray readiness.
-
-The source dashboard now uses locally bundled DM Sans, a responsive workspace
-layout, smoother Usage interactions and the official ByKitsune artwork. Mobile
-quick navigation and a searchable language picker refine small-screen access.
-The [agent skills](skills/README.md) cover setup and eight API capabilities with
-model discovery and authenticated request guidance. See the
-[source change history](CHANGELOG.md) and [UI design guide](docs/UI-DESIGN.md).
-
-The [current pricing and capability audit](docs/audit/22-pricing-capability-localization-2026-10.md)
-distinguishes exact catalog facts, route limits, operator overrides and unknown
-charges. A model name shared with another provider is not a compatible tariff,
-and a local usage estimate is not a provider invoice.
-
-These source changes are separate from the published-artifact record below.
-They do not imply that a newer npm package, container or hosted documentation
-has been released.
-
-## Version 1.0.8
-
-Immutable `v1.0.8` identifies source `1314af7b228e91226be4e8bbc3beff962dd5ae60`.
-Both exact-source CI runs pass 11,042 tests with 99 gated skips, zero failures and
-32 browser cases without retries each. Fresh normal global-install candidates
-pass on Node 22.19 and Node 24.19/npm 11.17; candidate verification remains
-separate from the actual public-package verification below.
-
-**1.0.8 is published on npm, GitHub Release and canonical GHCR.** Public npm
-bytes match the original release archive, and an actual public-registry install
-with two offline CLI starts passes. The published image passes authenticated
-default/custom-data runtime checks. An anonymous GHCR pull grant returned HTTP
-401; that observation does not establish its visibility setting. The
-[publication receipt](docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
-records integrity, provenance, exact runtime and access boundaries. This patch
-retains managed SQLite/tray dependencies and uses bounded read-only readbacks. Use `@bykitsune/router@1.0.8` for the launcher and
-`ghcr.io/bykitsune/kitsune-router:1.0.8` for the linux/amd64 image; container download
-access is verified separately from authenticated publication. See
-[installation](docs/INSTALLATION.md), [Docker](DOCKER.md),
-[1.0.8 notes](releases/RELEASE_NOTES_v1.0.8.md) and [migration](docs/MIGRATION.md).
-
-The receipt and [changelog](CHANGELOG.md) preserve the published 1.0.7 installer
-issue, earlier attempts and immutable tags/assets. Historical source checks and
-registry failures do not establish current availability or production deployment.
+Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provider endpoint catalog. Leave additional origins empty for built-in endpoints or add an exact HTTPS origin for a custom host. To enable automatic routing on an existing installation, deploy a new relay and move its provider connections. [Release notes](releases/RELEASE_NOTES_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ## Quick start
 
-From source, use **Bun >=1.4.4**. The published 1.0.8 npm launcher supports **Node.js >=22.19.0**.
+From source, use **Bun >=1.4.4**. The npm launcher supports **Node.js >=22.19.0**.
+The source container and CI pin Bun **1.4.5**. The CLI prefers Bun when it is installed.
 
 ```bash
-# Published 1.0.8; see the receipt for integrity and npm 11.17 review:
-npx @bykitsune/router@1.0.8
+# Run the versioned CLI:
+npx @bykitsune/router@1.1.1
 
 # Or install the launcher globally:
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -78,7 +30,7 @@ npm 11.17 requires an explicit review of the exact CLI lifecycle. After reviewin
 its `postinstall`, use this one-time approval for the global installation:
 
 ```bash
-npm install -g --allow-scripts=@bykitsune/router@1.0.8 @bykitsune/router@1.0.8
+npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
 ```
 
 The selector approves only this exact CLI version in this global transaction.
@@ -123,7 +75,7 @@ For a production build, run `bun run build` and start it with `bun --env-file="$
 
 Application and documentation fonts are included in their locked dependency trees; their builds do not fetch Google Fonts. Install dependencies before building.
 
-Review `kitsune-router.source.env` before startup: use a writable **absolute** state path and fresh private API/identity secrets rather than published example values on a new install; keep all existing values on upgrades. Never commit `kitsune-router.source.env` or print its secrets in logs/issues.
+Keep the external configuration file private. Use a writable absolute data directory and retain the existing secrets and state path on upgrade. The environment reference describes optional settings for logging, routing, storage and deployment. [Environment reference](.env.example)
 
 The example file sits outside the checkout so production tracing cannot embed
 it. The development parent parses it as data and starts Next without copying
@@ -150,10 +102,7 @@ the authenticated deployment rather than a bundled seed list.
 
 ### Containers
 
-Use the **1.0.8, linux/amd64** image only after confirming its publication,
-digest and access mode in the [publication receipt](docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md).
-See [Docker](DOCKER.md) for versioned-image inspection and digest pinning; earlier
-versions' access observations do not determine this version's availability.
+Use the **linux/amd64** image from GHCR. Inspect its version digest before deployment. [Docker guide](DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ```bash
 docker run -d --name kitsune-router \
@@ -163,7 +112,7 @@ docker run -d --name kitsune-router \
   -e DATA_DIR=/app/data \
   -e INITIAL_PASSWORD \
   --restart unless-stopped \
-  ghcr.io/bykitsune/kitsune-router:1.0.8
+  ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
 
 Set `INITIAL_PASSWORD` securely in the invoking environment first. The example uses default `/app/data`; for a supported custom absolute `DATA_DIR`, keep the same existing volume mounted at that exact effective path. Do not substitute an empty volume just to rename the service. See [Docker](DOCKER.md).
@@ -189,10 +138,12 @@ Preserve `secrets.json`, `machine-id`, `auth/`, and `mitm/` as well as the datab
 - [Tests and verification boundaries](tests/README.md) · [UI design and responsive review](docs/UI-DESIGN.md)
 - [Deep stability audit](docs/audit/2026-11-17-deep-stability-audit.md): old-state database upgrades, native Codex Images, logging and cross-format repairs.
 - [Agent skills and API workflows](skills/README.md) · [Contributor/agent guidance](CLAUDE.md)
-- [Historical audits](docs/audit/README.md) · [Release history](CHANGELOG.md)
+- [Environment settings](.env.example) · [Dependency compatibility](docs/audit/2026-12-04-dependency-refresh.md) · [Native SQLite capacity and queue tuning](docs/audit/2026-12-04-native-sqlite-capacity.md)
+- [Model inventory and pricing](docs/audit/2026-12-03-model-inventory.md) · [Network workspace](docs/audit/2026-12-03-network-workspace.md)
+- [Upstream issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) · [Production roadmap](docs/audit/2026-12-02-production-roadmap.md) · [Audit index](docs/audit/README.md) · [Release history](CHANGELOG.md)
 
 The [historical 1.0.2 evidence](docs/CHANGELOG_v1.0.2.md) separates its runtime,
-recovery tooling, npm tarballs and published image. Current 1.0.8 publication and
+recovery tooling, npm tarballs and published image. Historical 1.0.8 publication and
 access results belong to the [publication follow-up](docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md).
 
 **Languages:** [简体中文](README.zh-CN.md) · [Español](i18n/README.es.md) · [فارسی](i18n/README.fa_IR.md) · [Français](i18n/README.fr.md) · [Indonesia](i18n/README.id-ID.md) · [日本語](i18n/README.ja-JP.md) · [Português](i18n/README.pt-BR.md) · [Русский](i18n/README.ru.md) · [ไทย](i18n/README.th.md) · [Tiếng Việt](i18n/README.vi.md)

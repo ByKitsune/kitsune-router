@@ -8,6 +8,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 }));
 
 const { BaseExecutor } = await import("../../open-sse/executors/base.js");
+const { AntigravityExecutor } = await import("../../open-sse/executors/antigravity.js");
 
 function res(status) {
   return { status, headers: { get: () => "" } };
@@ -55,6 +56,25 @@ describe("BaseExecutor.execute — retry by status (config-driven)", () => {
 });
 
 describe("BaseExecutor.execute — baseUrls fallback", () => {
+  it.each([
+    { name: "long deadline", deadlines: ["37s"] },
+    { name: "new short deadline after consuming the retry budget", deadlines: ["0.000001s", "1s"] },
+  ])("defers Antigravity $name before dialing another origin with the same account", async ({ deadlines }) => {
+    const ex = new AntigravityExecutor();
+    ex.config = { ...ex.config, baseUrls: ["https://a.example.test", "https://b.example.test"], retry: { 429: { attempts: 1 } } };
+    for (const retry_delay of deadlines) {
+      fetchMock.mockResolvedValueOnce(Response.json({ error: { code: 429, status: "RESOURCE_EXHAUSTED", details: [
+        { "@type": "type.googleapis.com/google.rpc.RetryInfo", retry_delay },
+      ] } }, { status: 429 }));
+    }
+    const out = await ex.execute({ model: "gemini-3.1-pro", body: { request: { contents: [{ role: "user", parts: [{ text: "fixture" }] }] } },
+      stream: false, credentials: { projectId: "synthetic-project", accessToken: "synthetic-token" } });
+    expect(out.response.status).toBe(429);
+    expect((await out.response.json()).error.details[0].retry_delay).toBe(deadlines.at(-1));
+    expect(fetchMock).toHaveBeenCalledTimes(deadlines.length);
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).origin)).toEqual(deadlines.map(() => "https://a.example.test"));
+  });
+
   it("falls over to the next url on 429 (shouldRetry)", async () => {
     const ex = makeExec({ baseUrls: ["https://a/api", "https://b/api"], retry: { 429: { attempts: 0 } } });
     fetchMock

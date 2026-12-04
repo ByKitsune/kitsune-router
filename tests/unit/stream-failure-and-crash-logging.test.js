@@ -109,6 +109,13 @@ describe("mid-stream failure marks the account unavailable (P10-B)", () => {
     await expect(acceptance).resolves.toBeUndefined();
   });
 
+  it("handles a rejected asynchronous account health write without failing accounting", async () => {
+    diagnostics.expectError("[ChatCore] onStreamFailed failed:", "handler rejected");
+    const onStreamFailed = vi.fn(async () => { throw new Error("handler rejected"); });
+    const { onStreamComplete } = makeComplete({ onStreamFailed });
+    await expect(onStreamComplete({ content: "x" }, null, Date.now(), { failed: true })).resolves.toBeUndefined();
+  });
+
   it("tolerates a missing onStreamFailed callback", async () => {
     const callbacks = buildOnStreamComplete({
       provider: "codex", model: "m", connectionId: "c", apiKey: "k",

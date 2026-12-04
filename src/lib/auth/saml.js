@@ -1,6 +1,7 @@
 import { SAML } from "@node-saml/node-saml";
 import { createHash, randomBytes } from "node:crypto";
 import { getSettings } from "../db/repos/settingsRepo.js";
+import { resolveDashboardAuthMode } from "../../shared/utils/dashboardAuthMode.js";
 
 export const SAML_STATE_MAX_AGE_SECONDS = 10 * 60;
 const REQUEST_EXPIRATION_MS = SAML_STATE_MAX_AGE_SECONDS * 1000;
@@ -90,6 +91,15 @@ export function formatX509Certificate(certStr) {
  */
 export function isSamlConfigured(settings) {
   return Boolean(settings?.samlEntryPoint && settings?.samlCert);
+}
+
+export function isSamlLoginEnabled(settings) {
+  return resolveDashboardAuthMode(settings).activeSsoType === "saml" && isSamlConfigured(settings);
+}
+
+export function matchesSamlLoginSettings(request, previous, current) {
+  const scope = settings => scopedRequestKey(settings, getSamlBaseUrl(request, settings), "");
+  return isSamlLoginEnabled(current) && scope(previous) === scope(current);
 }
 
 /**

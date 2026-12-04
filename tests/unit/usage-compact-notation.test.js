@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { fmt, fmtCompact, fmtCost } from "@/shared/utils/format.js";
 
+it("formats chart labels at thousands and promotes rounded values through trillions", () => {
+  expect([999, 1_000, 999_999, 2_400_000_000, 999_999_999_999, 2_500_000_000_000]
+    .map(value => fmtCompact(value, 1_000))).toEqual(["999", "1K", "1M", "2.4B", "1T", "2.5T"]);
+});
+
 describe("compact notation for token counts (#3747)", () => {
   it("formats counts under 100k with standard locale formatting", () => {
     expect(fmtCompact(0)).toBe("0");

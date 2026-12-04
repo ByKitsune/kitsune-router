@@ -4,13 +4,15 @@ import { getSettings } from "@/lib/localDb";
 import {
   discardSamlRequest,
   getSamlBaseUrl,
-  isSamlConfigured,
+  isSamlLoginEnabled,
+  matchesSamlLoginSettings,
   pickSamlDisplayName,
   pickSamlEmail,
   validateSamlResponse,
 } from "@/lib/auth/saml.js";
 import { setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
 import { checkLock, recordFail, recordSuccess, getClientIp } from "@/lib/auth/loginLimiter";
+import { isDashboardTunnelBlocked } from "@/dashboardGuard";
 
 export async function POST(request) {
   const settings = await getSettings();
@@ -33,6 +35,9 @@ export async function POST(request) {
   }
 
   try {
+    if (!isSamlLoginEnabled(settings) || isDashboardTunnelBlocked(request, settings)) {
+      return NextResponse.redirect(new URL("/login?error=saml_not_configured", origin));
+    }
     if (!storedRequestId) {
       recordFail(ip);
       return NextResponse.redirect(new URL("/login?error=saml_missing_state", origin));
@@ -45,15 +50,14 @@ export async function POST(request) {
       return NextResponse.redirect(new URL("/login?error=saml_missing_response", origin));
     }
 
-    if (!isSamlConfigured(settings)) {
-      recordFail(ip);
+    const profile = await validateSamlResponse(request, { SAMLResponse }, storedRequestId, settings);
+    const latest = await getSettings();
+    if (!matchesSamlLoginSettings(request, settings, latest) || isDashboardTunnelBlocked(request, latest)) {
       return NextResponse.redirect(new URL("/login?error=saml_not_configured", origin));
     }
 
-    const profile = await validateSamlResponse(request, { SAMLResponse }, storedRequestId, settings);
-
-    const samlEmail = pickSamlEmail(profile, settings) || null;
-    const samlName = pickSamlDisplayName(profile, settings) || "SAML user";
+    const samlEmail = pickSamlEmail(profile, latest) || null;
+    const samlName = pickSamlDisplayName(profile, latest) || "SAML user";
 
     recordSuccess(ip);
 

@@ -124,13 +124,20 @@ describe("bounded npm publication readback", () => {
     expect(readFileSync(fixture.artifact)).toEqual(bytes);
   });
 
-  it("exhausts the default read-only budget while retaining the original artifact for reconciliation", async () => {
-    const fixture = publication(Array.from({ length: 25 }, missing));
-    await expect(publishNpm(version, fixture.artifact, fixture)).rejects.toThrow(/not confirmed after 24 attempts.*original CI tarball/);
-    expect(fixture.calls.filter(call => call[1] === "view")).toHaveLength(25);
+  it("confirms a version that becomes visible more than an hour after the upload", async () => {
+    const fixture = publication([...Array.from({ length: 55 }, missing), published]);
+    await expect(publishNpm(version, fixture.artifact, fixture)).resolves.toEqual(published);
+    expect(fixture.waits.reduce((sum, delay) => sum + delay, 0)).toBeGreaterThan(3600000);
     expect(fixture.calls.filter(call => call[1] === "publish")).toHaveLength(1);
-    expect(fixture.waits.reduce((sum, delay) => sum + delay, 0)).toBe(571000);
-    expect(Math.max(...fixture.waits)).toBe(30000);
+  });
+
+  it("exhausts the default read-only budget while retaining the original artifact for reconciliation", async () => {
+    const fixture = publication(Array.from({ length: 81 }, missing));
+    await expect(publishNpm(version, fixture.artifact, fixture)).rejects.toThrow(/not confirmed after 80 attempts.*original CI tarball/);
+    expect(fixture.calls.filter(call => call[1] === "view")).toHaveLength(81);
+    expect(fixture.calls.filter(call => call[1] === "publish")).toHaveLength(1);
+    expect(fixture.waits.reduce((sum, delay) => sum + delay, 0)).toBe(7291000);
+    expect(Math.max(...fixture.waits)).toBe(120000);
     expect(readFileSync(fixture.artifact)).toEqual(bytes);
   });
 

@@ -42,7 +42,7 @@ Split the combined form at the first slash only. Preserve nested upstream namesp
 
 Search is a separate grounding request, not a call through the chat executor. Antigravity chat normalization currently retains function declarations and would remove `googleSearch`.
 
-The dedicated search configuration retains `gemini-2.5-flash` and uses `daily-cloudcode-pa.sandbox.googleapis.com/v1internal:generateContent`, matching the pinned public dedicated-search client. The search model need not appear in the IDE chat registry. This is protocol alignment, **not proof of account entitlement or current upstream search availability**.[1][2]
+The dedicated search configuration selects `gemini-2.5-flash` and uses `daily-cloudcode-pa.sandbox.googleapis.com/v1internal:generateContent`, matching the pinned public search client. The search model can differ from the IDE chat registry. Availability depends on the account and endpoint. [Kitsune search configuration](../open-sse/providers/registry/antigravity.js) · [Upstream sources](#sources)
 
 Explicit registered Antigravity model aliases use the existing upstream-ID and thinking helpers. For example, `gemini-3.8-flash` resolves to wire model `gemini-3.8-flash-medium` with native `thinkingLevel: "medium"`. Parenthesized effort presets never appear in the final wire model.
 
@@ -64,5 +64,5 @@ Regression tests exercise serialized requests and citation responses on actual l
 
 ## Sources
 
-[1] https://github.com/NoeFabris/opencode-antigravity-auth/blob/16e0056431d0a1291ee66e5938c732720b13a851/src/plugin/search.ts
-[2] https://github.com/NoeFabris/opencode-antigravity-auth/issues/384
+- [Antigravity search client implementation](https://github.com/NoeFabris/opencode-antigravity-auth/blob/16e0056431d0a1291ee66e5938c732720b13a851/src/plugin/search.ts)
+- [Upstream search discussion, issue #384](https://github.com/NoeFabris/opencode-antigravity-auth/issues/384)

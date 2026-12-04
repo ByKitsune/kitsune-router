@@ -140,7 +140,7 @@ function fixturePackage(area, name, version, { unsupported = false } = {}) {
 
 async function fixtureRegistry(area, options = {}) {
   const packages = [fixturePackage(area, "better-sqlite3", "13.2.0", { unsupported: options.unsupportedNative }),
-    fixturePackage(area, "systray2", "2.1.4"), fixturePackage(area, "sql.js", "1.16.0"),
+    fixturePackage(area, "systray2", "2.1.4"), fixturePackage(area, "sql.js", "1.17.0"),
     fixturePackage(area, "better-sqlite3", "12.11.1"), fixturePackage(area, "systray2", "2.1.3")];
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -202,7 +202,7 @@ describe("managed runtime dependencies survive real npm sibling installs", () =>
     for (const call of result.calls) {
       expect(call.status, call.stderr).toBe(0);
       expect(call.stderr).toBe("");
-      if (call.args.some(arg => arg === "better-sqlite3@13.2.0" || arg === "sql.js@1.16.0")) {
+      if (call.args.some(arg => arg === "better-sqlite3@13.2.0" || arg === "sql.js@1.17.0")) {
         expect(call.args).toContain("--ignore-scripts");
       }
     }
@@ -212,7 +212,7 @@ describe("managed runtime dependencies survive real npm sibling installs", () =>
     const manifest = JSON.parse(fs.readFileSync(path.join(fixture.runtime, "package.json"), "utf8"));
     expect(manifest.optionalDependencies).toEqual({ "better-sqlite3": "13.2.0", systray2: "2.1.4" });
     expect(manifest.allowScripts["better-sqlite3@13.2.0"]).toBe(false);
-    if (bundledSqlJs === false) expect(manifest.dependencies["sql.js"]).toBe("1.16.0");
+    if (bundledSqlJs === false) expect(manifest.dependencies["sql.js"]).toBe("1.17.0");
     expect(manifest.fixtureMetadata).toEqual({ keep: ["existing", "metadata"] });
     expect(fs.readFileSync(path.join(fixture.data, "existing-state"), "utf8")).toBe("existing state stays byte identical");
     expect(fs.existsSync(path.join(fixture.area, "unused global prefix"))).toBe(false);

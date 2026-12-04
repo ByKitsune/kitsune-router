@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { LEGACY_THOUGHT_SIGNATURE_SHA256, GOOGLE_MIGRATED_HISTORY_MARKER } from "../../config/thoughtSignatures.js";
+import { GEMINI_ROLE } from "../schema/index.js";
 
 const TOOL_SIGNATURE_SEPARATOR = "_TSIG_";
 const MAX_SIGNATURE_CACHE = 4000;
@@ -53,18 +54,53 @@ export function validateThoughtSignature(signature, param = "thoughtSignature") 
   return signature;
 }
 
-// Older gateway clients placed signatures inside functionCall or used snake_case.
-// Canonicalize those fields without changing signed content or inventing a value.
+// ProtoJSON uses null to represent an unset field and accepts the original
+// protobuf spelling. A null alias must not shadow a real tool call or result.
+function normalizeToolPartField(part, key, alias, param) {
+  const canonical = part[key];
+  const alternative = part[alias];
+  const value = canonical ?? alternative;
+  const invalid = value != null && (typeof value !== "object" || Array.isArray(value));
+  if (invalid || (canonical != null && alternative != null)) {
+    throw Object.assign(new Error(`Supply a single ${key} or ${alias} object on a Gemini part.`), {
+      code: "unsupported_parameter", param: `${param}.${key}`,
+    });
+  }
+  if (alternative === undefined && canonical !== null) return part;
+  const result = { ...part };
+  delete result[alias];
+  if (value == null) delete result[key];
+  else result[key] = value;
+  return result;
+}
+
+// Keep the original signature on its own Part. Unset aliases are absent;
+// supplied nonempty fields must be valid and agree byte-for-byte.
 export function normalizeThoughtSignaturePart(part, param = "part") {
-  const signatures = [part.thoughtSignature, part.thought_signature, part.functionCall?.thoughtSignature].filter(value => value !== undefined);
-  for (const signature of signatures) validateThoughtSignature(signature, `${param}.thoughtSignature`);
-  if (signatures.some(signature => signature !== signatures[0])) throw thoughtSignatureError(`${param}.thoughtSignature`);
-  if (!signatures.length || (part.thought_signature === undefined && part.functionCall?.thoughtSignature === undefined)) return part;
-  const result = { ...part, thoughtSignature: signatures[0] };
+  if (!part || typeof part !== "object") return part;
+  if (part.functionCall === undefined && part.function_call === undefined &&
+      part.functionResponse === undefined && part.function_response === undefined &&
+      part.thoughtSignature === undefined && part.thought_signature === undefined) return part;
+  let result = normalizeToolPartField(part, "functionCall", "function_call", param);
+  result = normalizeToolPartField(result, "functionResponse", "function_response", param);
+  const { thoughtSignature, thought_signature, functionCall } = result;
+  const nestedCamel = functionCall?.thoughtSignature;
+  const nestedSnake = functionCall?.thought_signature;
+  if (thoughtSignature === undefined && thought_signature === undefined && nestedCamel === undefined && nestedSnake === undefined) return result;
+  const signatures = [thoughtSignature, thought_signature, nestedCamel, nestedSnake]
+    .filter(value => value != null && !(typeof value === "string" && value.trim() === ""));
+  const signatureParam = `${param}.thoughtSignature`;
+  for (const signature of signatures) validateThoughtSignature(signature, signatureParam);
+  if (signatures.some(signature => signature !== signatures[0])) throw thoughtSignatureError(signatureParam);
+  if (thoughtSignature === signatures[0] && thought_signature === undefined && nestedCamel === undefined && nestedSnake === undefined) return result;
+  result = { ...result };
+  if (signatures.length) result.thoughtSignature = signatures[0];
+  else delete result.thoughtSignature;
   delete result.thought_signature;
-  if (part.functionCall?.thoughtSignature !== undefined) {
-    result.functionCall = { ...part.functionCall };
+  if (nestedCamel !== undefined || nestedSnake !== undefined) {
+    result.functionCall = { ...functionCall };
     delete result.functionCall.thoughtSignature;
+    delete result.functionCall.thought_signature;
   }
   return result;
 }
@@ -78,7 +114,6 @@ export function validateGoogleThoughtSignatures(contents, model, param = "conten
   let normalizedContents = contents;
   for (let i = 0; i < (contents || []).length; i++) {
     const turn = contents[i];
-    if (turn.role === "user" && !(turn.parts || []).some(part => part.functionResponse)) currentTurn = i;
     let normalizedParts = turn.parts;
     for (let j = 0; j < (turn.parts || []).length; j++) {
       const part = turn.parts[j];
@@ -92,12 +127,13 @@ export function validateGoogleThoughtSignatures(contents, model, param = "conten
       if (normalizedContents === contents) normalizedContents = [...contents];
       normalizedContents[i] = { ...turn, parts: normalizedParts };
     }
+    if (turn.role === GEMINI_ROLE.USER && !(normalizedParts || []).some(part => part?.functionResponse)) currentTurn = i;
   }
   if (!/(?:^|\/)gemini-3(?:$|[-.])/i.test(String(model || "")) || /image/i.test(model)) return normalizedContents;
   for (let i = currentTurn; i < (normalizedContents || []).length; i++) {
     const turn = normalizedContents[i];
-    if (turn.role !== "model") continue;
-    const j = (turn.parts || []).findIndex(part => part.functionCall);
+    if (turn.role !== GEMINI_ROLE.MODEL) continue;
+    const j = (turn.parts || []).findIndex(part => part?.functionCall);
     if (j < 0) continue;
     if (!turn.parts[j].thoughtSignature) throw thoughtSignatureError(`${param}[${i}].parts[${j}].thoughtSignature`, true);
   }

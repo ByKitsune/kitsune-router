@@ -36,6 +36,7 @@ vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: state.enqueueRequestUs
 vi.mock("@/sse/utils/logger.js", () => ({ request() {}, debug() {}, info() {}, warn() {}, error() {} }));
 
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
+import { CODEX_IMAGE_MAX_REFERENCES } from "open-sse/config/codexImage.js";
 import { handleImageGeneration } from "@/sse/handlers/imageGeneration.js";
 
 const servers = [];
@@ -192,7 +193,7 @@ describe("Codex native Images API rather than a guessed text-model Responses req
   it("uses JSON image references for edits without losing order or silently generating instead", async () => {
     const route = await relay();
     const first = `data:image/png;base64,${image}`;
-    const second = `data:image/png;base64,${Buffer.from("synthetic-second-reference").toString("base64")}`;
+    const second = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const result = await invoke("gpt-5.5-image", {
       body: { prompt: "Keep the first image and use the second as a palette", images: [first, second], n: 1, output_format: "png" },
     });
@@ -220,6 +221,57 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests[0].body).not.toHaveProperty("stream");
   });
 
+  it("detects the actual raster type of bare references", async () => {
+    const route = await relay();
+    const jpeg = Buffer.from("ffd8ffe000104a46494600010101", "hex").toString("base64");
+    const result = await invoke("gpt-image-2", { body: { prompt: "Change the color", image: jpeg } });
+    expect(result.success).toBe(true);
+    expect(route.requests[0].body.images).toEqual([{ image_url: `data:image/jpeg;base64,${jpeg}` }]);
+  });
+
+  it.each([
+    "data:image/png;base64,bm90IGFuIGltYWdl",
+    `data:image/jpeg;base64,${image}`,
+    "data:image/png;base64,====",
+  ])("rejects invalid inline bytes before dispatch", async reference => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", { body: { prompt: "Edit this", image: reference } });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
+  });
+
+  it("preserves an array under image after the plural references on the public route", async () => {
+    const route = await relay();
+    const inline = `data:image/png;base64,${image}`;
+    const first = { file_id: "fixture-first" };
+    const last = { file_id: "fixture-last" };
+    const response = await handleImageGeneration(new Request("http://localhost/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "codex/gpt-image-2", prompt: "Combine the references", images: [first], image: [inline, last] }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(responseBody);
+    expect(route.requests).toHaveLength(1);
+    expect(route.requests[0].path).toBe("/backend-api/codex/images/edits");
+    expect(route.requests[0].body.images).toEqual([first, { image_url: inline }, last]);
+    expect(unexpectedEgress).toEqual([]);
+  });
+
+  it.each([
+    { image: [], message: "Invalid reference image" },
+    { image: [[{ file_id: "fixture-nested" }]], message: "Invalid reference image" },
+    { image: [{ file_id: "fixture-over-limit" }], images: Array(CODEX_IMAGE_MAX_REFERENCES).fill({ file_id: "fixture-existing" }), message: "Too many reference images" },
+  ])("rejects malformed or over-limit array references before dispatch (%s)", async ({ image, images, message }) => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", { body: { prompt: "Edit the references", image, images } });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect((await result.response.json()).error.message).toContain(message);
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
+  });
+
   it("retains every native result and generation ID instead of returning only the first image", async () => {
     const payload = { ...responseBody, data: [...responseBody.data, { b64_json: image, generation_id: "synthetic-native-generation-2" }] };
     const route = await relay((_request, response) => response.end(JSON.stringify(payload)));
@@ -228,6 +280,17 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(await result.response.json()).toEqual(payload);
     expect(route.requests[0].body.n).toBe(2);
     expect(route.requests).toHaveLength(1);
+  });
+
+  it("rejects an unsupported reference field before submitting a text-only image job", async () => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", {
+      body: { prompt: "Apply this reference", reference_images: [{ file_id: "fixture-reference" }] },
+    });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect((await result.response.json()).error.message).toContain("Use image or images");
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
   });
 
   it("wraps a native JSON result in a client SSE done event without putting stream on the upstream wire", async () => {

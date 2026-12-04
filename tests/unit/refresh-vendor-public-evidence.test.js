@@ -21,19 +21,22 @@ describe("vendor billing provenance in the public dashboard catalog", () => {
     expect(response.status).toBe(200);
     const { models } = await response.json();
     const cases = [
-      ["deepseek", "deepseek-flash", "quote-verified"],
+      ["deepseek", "deepseek-flash", "quote-verified", "2026-12-02"],
       ["alicode", "qwen3.7-plus", "subscription-unknown"],
       ["alicode-intl", "qwen3.7-plus", "subscription-unknown"],
       ["alitp-intl", "qwen3.8-max", "subscription-unknown"],
+      ["alitp-intl", "qwen4-max", "subscription-unknown", "2026-12-02"],
       ["alims-intl", "qwen3.8-max", "quote-verified"],
+      ["alims-intl", "qwen4-max", "quote-verified", "2026-12-02"],
       ["glm", "glm-5.3", "subscription-unknown"],
       ["glm-cn", "glm-5.3", "subscription-unknown"],
       ["minimax", "MiniMax-M3", "quote-verified"],
       ["minimax-cn", "MiniMax-M3", "quote-verified"],
       ["kimi", "k3", "subscription-unknown"],
+      ["kimi", "k3.1-pro", "subscription-unknown", "2026-12-02"],
       ["xiaomi-mimo", "mimo-v2.6-pro", "quote-verified"],
       ["xiaomi-tokenplan", "mimo-v2.6-pro", "subscription-unknown"],
-      ["cohere", "command-a-plus-05-2026", "quote-verified", "2026-11-17"],
+      ["cohere", "command-a-plus-05-2026", "quote-required", "2026-12-03"],
       ["qianfan", "ernie-5.1", "quote-verified"],
       ["mistral", "mistral-large-latest", "quote-verified", "2026-11-17"],
       ["ps", "poolside/laguna-s-2.1", "unpublished"],
@@ -46,6 +49,20 @@ describe("vendor billing provenance in the public dashboard catalog", () => {
       const row = models.find(item => item.model === model && (item.provider === provider || item.routedModel === `${provider}/${model}`));
       expect(row, `${provider}/${model} must retain billing provenance`).toBeDefined();
       expect(row.metadata.billing).toMatchObject({ quoteStatus: status, reviewedAt, authenticatedRouteVerified: false });
+    }
+  });
+
+  it("preserves Cohere trial eligibility without publishing a production token quote", async () => {
+    const { models } = await (await GET()).json();
+    for (const model of ["command-a-plus-05-2026", "command-a-vision-07-2025", "command-a-reasoning-08-2025", "command-a-translate-08-2025"]) {
+      const row = models.find(item => item.model === model && (item.provider === "cohere" || item.routedModel === `cohere/${model}`));
+      expect(row?.metadata.billing, model).toMatchObject({
+        quoteStatus: "quote-required", reviewedAt: "2026-12-03", authenticatedRouteVerified: false,
+        evaluation: { free: true, requestsPerMinute: 20, monthlyRequests: 1000 },
+      });
+      expect(row.metadata.pricing).toMatchObject({
+        input: null, output: null, cached: null, cache_creation: null, cache_creation_1h: null,
+      });
     }
   });
 

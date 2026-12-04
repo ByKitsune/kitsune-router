@@ -7,22 +7,100 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Require native `bun:sqlite` for the Bun gateway and local SQLite credential imports. The Bun container excludes `better-sqlite3` and SQL.js. [Installation](docs/INSTALLATION.md)
+- Group durable usage writes into bounded SQLite transactions. Requests receive their accounting receipt after commit. Metrics show batch sizes and failures. Preserve output-only Chat usage with an unknown tariff when the upstream reports no input count.
+- Create a verified snapshot before repairing a compatible older SQLite layout, including databases whose recorded schema version is already current. Legacy JSON import accepts a UTF-8 byte order mark and preserves disabled records and zero counters. [Migration](docs/MIGRATION.md#sqlite-schema-upgrades)
+- Keep assertions and unfamiliar diagnostics in compressed build logs, validate additional Gemini schema counts, and honor provider quota deadlines. Bound HTTP error reads and preserve provider-reported usage and confirmed policy denials. [December 5 upstream audit](docs/audit/39-upstream-runtime-and-storage-2026-12-05.md)
+- Close finished SSE streams and release their readers even when an upstream cancellation acknowledgment stalls. Bound Copilot error inspection to 8 KiB and cancel abandoned responses before switching routes.
+- Release completed Claude tool state, emit valid JSON arguments for tools with omitted input, and accept Gemini's camel-case and snake-case wire fields. Preserve provider-issued thought signatures on their original parts and lower legacy Claude reasoning fields to native Messages controls.
+- Preserve provider-reported chat costs separately from Kitsune tariff calculations. Record measured usage on failed and cancelled requests with the corresponding terminal status. Return measured Codex image usage in JSON, SSE and binary response headers. [Upstream audit](docs/audit/38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md)
+- Allow up to two hours for npm to expose an accepted upload. The release recovery workflow can publish the original GitHub assets while npm propagates and promote the verified package once the public registry serves matching bytes. [Publication recovery](docs/OPERATIONS.md#recover-an-accepted-npm-upload)
+
+## [1.1.1] — 2026-12-04
+
+- Deploy managed Cloudflare, Deno and Vercel relays that follow the gateway's built-in provider endpoints, including inference and OAuth refresh hosts. Add up to 32 exact HTTPS origins for custom services or select **Custom origins only**. Existing 1.1.0 deployments can move to automatic routing by deploying a new relay and reassigning their connections. [Relay setup and troubleshooting](docs/OPERATIONS.md#network-workspace-and-managed-relays)
+- Report confirmed relay authentication and destination rejections separately from provider responses. An unmarked HTTP 403 can still come from the hosting platform or provider. Keep relay credentials and request signatures out of console logs, request diagnostics and dashboard metadata. [Technical changelog](docs/CHANGELOG_v1.1.1.md) · [Release notes](releases/RELEASE_NOTES_v1.1.1.md)
+
+## [1.1.0] — 2026-12-04
+
 ### Changed
 
+- Upgrade the dashboard and documentation to Next.js 16.5.0 and Lucide React 1.87.0. Refresh transitive dependencies and CI tooling. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md)
+- Use ordered, indexed reads to drain the durable usage queue on native Bun SQLite. Add the indexes automatically when opening older databases. [Technical changelog](docs/CHANGELOG_v1.1.0.md)
+- Apply console redaction to terminal output and dashboard streams. Respect the configured log level on the request path and prevent duplicate entries when reconnecting.
+- Document operator environment variables, their defaults and deployment scope. Refresh the installation, Docker and configuration guides. [Environment reference](.env.example)
+- Fix managed relays that returned 502 from Cloudflare for ordinary requests.
+  Stream uploads and provider responses across Cloudflare Workers, Deno Deploy
+  and Vercel Edge. Carry the request method, headers, body and cancellation
+  through the gateway. Preserve provider rate-limit responses. [Network review](docs/audit/2026-12-03-network-workspace.md)
+- Check deployment status and hostname before activating a hosted relay pool.
+  A dashboard health check records round-trip time, preserves the operator's
+  routing setting and discards cancelled or stale observations. [Operator guide](docs/OPERATIONS.md#network-workspace-and-managed-relays)
+- Configure Kitsune in OpenCode V1 and V2 with the correct gateway path and
+  register both the primary model and the explorer model. The OpenCode Free
+  executor forwards the caller's actual tool list. OpenCode throttles stop
+  retries across keys for the same request. [Client setup](docs/INTEGRATIONS.md#opencode)
+- Refresh OpenCode's published Zen and Go chat catalogs. Zen lists nine models
+  with zero text input and output rates. Go adds MiniMax M4 with a one-million-token
+  context window. Go's reference rates measure plan allowance. [Catalog observation](docs/audit/2026-12-03-model-inventory.md)
+
+- Refresh the bundled models.dev observation on December 3. Publish an
+  inventory by provider and model with independent input/output limits, cache
+  rates, native billing units and lifecycle evidence. Preserve the December 2
+  prices for historical requests. [Model inventory](docs/audit/2026-12-03-model-inventory.md)
+- Register the documented Healthcare models on OpenAI Responses, additional
+  Vertex and Claude routes, regional MiniMax M4, OpenCode routes, Jina dense
+  embeddings and additional hosted gateway models. Update published tariffs,
+  account requirements and retirements for the corresponding products.
+- Use built-in SQLite first on Bun. The CLI checks the interpreter selected for
+  the server and skips SQLite dependency provisioning when Bun's built-in
+  driver works. Native adapters use passive checkpoints. Node and opt-in,
+  single-process SQL.js remain supported. [Shared SQLite deployment](docs/INSTALLATION.md#shared-sqlite-state-on-one-host)
+- Project durable usage in bounded batches with per-event savepoints. Commit
+  history, daily and lifetime totals, and outbox removal in the same write
+  transaction. Active dashboard streams refresh when another worker commits.
+- Rebuild bundled catalog and pricing references from the December 2 models.dev
+  observation. Retain the November price observation for historical lookups.
+  Reconcile current provider model IDs, pricing tiers, capability limits, and
+  retirement dates with publisher evidence.
+- Publish a production roadmap with 274 linked reports spanning routing,
+  protocol, identity, signatures, media, persistence, and model catalogs.
+  [Production roadmap](docs/audit/2026-12-02-production-roadmap.md)
+
+- Pin Bun 1.4.5 for the source container, installer provisioning and current CI.
+  Verify the h2c compatibility path in Bun and keep the Node compatibility check.
+- Refresh locked dependencies for the app, tests and docs, including React Flow
+  13.0.3, Undici 8.14.0, better-sqlite3 13.2.0, SQL.js
+  1.17.0, ESLint 10.16.0, Vitest 5.1.2 and Vite 8.4.1. Declare directly
+  imported tooling and keep the managed CLI SQLite versions aligned.
+- Record the November 1–December 2 review of 9Router and CLIProxyAPI releases,
+  commits and issues in the [upstream reconciliation](docs/audit/2026-12-02-upstream-reconciliation.md).
+  Cross-check the 6,971-issue inventory snapshot by state. The subsequent issue
+  check counted 6,972 visible issues and updated the relevant dispositions.
+  [Issue inventory](docs/audit/2026-12-02-upstream-issue-inventory.md) ·
+  [Issue delta](docs/audit/2026-12-02-production-roadmap.md#source-refresh)
+- Index and triage all 1,168 November issues and link the publisher notes for every
+  November release. [Issue triage](docs/audit/2026-11-upstream-issue-triage.md) ·
+  [Release artifacts](docs/audit/2026-11-upstream-release-artifacts.md)
+- Record publisher releases for Codex CLI 0.173.0, Claude Code 2.1.334,
+  Antigravity IDE 2.9.0 and CLI 1.5.22, and Gemini CLI 0.72.0. Refresh public
+  model and plan metadata using the [provider contract review](docs/audit/2026-12-02-provider-contracts.md).
+- Add Claude Fable 5.2 to the Anthropic API-key catalog and Gemini 4 Neon
+  to the Gemini Developer API catalog with documented capabilities and rates.
+- Accept the published `2026-10-21` Anthropic Messages API version as an
+  explicit request option on the first-party API-key endpoint.
+- Identify verified first-party API-key requests and catalog probes with the
+  installed Kitsune version. Pair the documented Anthropic Fast preview flag
+  with the explicit Opus 5 Fast request and scope beta handling to the official
+  HTTPS Messages endpoint.
 - Upgrade existing state through additive synchronization to declarative schema/backup target 4, including an
   indexed provider/auth/name lookup, while retaining existing credentials,
-  usage history and backup/integrity safeguards. Schema backup attempts retain
-  their existing best-effort failure policy; unsafe backup permissions fail closed.
+  usage history and backup/integrity safeguards. The schema upgrade requires
+  a verified rollback snapshot for established state.
 - Use the native Codex Images generation/edit JSON endpoints with `gpt-image-2`.
   Explicitly retain old text-image gateway aliases as compatibility routes to
   that image model, without rewriting saved configurations or granting entitlement.
 
-- Refresh the application, test and documentation dependency trees from current
-  stable publisher metadata, including Next.js 16.4.6, React Flow 13.0.1,
-  better-sqlite3 13.2.0 and sql.js 1.16.0. Declare directly imported tooling
-  instead of relying on incidental transitive installs, and retain matching
-  managed CLI SQLite pins. Application release version remains 1.0.8; this is
-  unreleased source work, not a new registry artifact.
 - Migrate routing-map fit padding to React Flow 13 percentage units while
   preserving the previous graph margin.
 - Keep source runtime secrets outside the checkout and standalone build in
@@ -37,6 +115,123 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Synchronize Token Saver adapters with the latest stable upstream releases reviewed on 2026-11-22: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. RTK TOML filters now follow the stable replace, guarded `match_output`, head/tail, and truncation stages; style prompts retain the gateway's supported levels and fail-open wire handling.
 
 ### Fixed
+
+- Skip tray setup for explicit headless Linux CLI startup so a healthy server starts without a tray warning.
+- Preserve Google’s location error and request ID, and direct operators to check account eligibility and the official client using the same host and model. [Antigravity diagnostics](docs/antigravity-location-error.md)
+- Use current exact-product metadata after a catalog refresh. Align model lists,
+  detailed embedding lookups and dashboard defaults. Publish the minimum known
+  input limit for a combo when every selectable member declares one.
+- Preserve the caller's native Claude cache lifetimes and keep numbered file
+  content intact during tool-output compression. [Upstream issue evidence](docs/audit/2026-12-03-upstream-tracker-evening.md)
+- Remove the extra 2,000 input tokens from fallback usage estimates. Responses
+  still mark these counts as estimates when the provider omits usage.
+- Prevent repeated text and refusals when a Codex Responses stream sends an
+  unkeyed delta followed by a full snapshot of its only open message.
+- Keep parallel Gemini tool calls distinct when the provider reuses a call ID.
+  Each result can be matched to its call even when results arrive out of order.
+- Preserve documented Anthropic API rate-limit counters and reset times on
+  the final native Messages API-key 429 response.
+- Honor Ollama Cloud and Local HTTP 503 retry deadlines. A healthy account can
+  serve the request immediately while the rejected account cools down.
+  [Upstream issues, source commits and regression tests](docs/audit/2026-12-03-upstream-followup.md#kitsune-changes)
+- Preserve `allowed_tools` and valid Chat controls when translating to Claude.
+  Reject tool policies and explicit output caps the destination cannot represent.
+- Reject saved-state references on the stateless Codex HTTP route and guide
+  clients to resend the complete conversation.
+- Preserve ordered Chat text, thought, and media parts on Gemini and
+  Antigravity responses, including when aggregating SSE into JSON.
+- Honor typed Google retry deadlines across both field spellings. Keep
+  Antigravity on the provider's deadline after the same-account retry budget
+  runs out, and skip credential refresh for a verified Google quota response.
+  [Provider reconciliation](docs/audit/2026-12-03-provider-ports.md)
+- Verify a complete SQLite rollback snapshot before upgrading established
+  state. Include committed WAL changes and import the same staged legacy JSON
+  generation that was saved for rollback.
+- Allow several Bun processes to initialize the same local SQLite database.
+  Recheck the migration under the write lock, recognize a peer's completed
+  upgrade, and retry transient contention during Bun WAL initialization.
+  Coordinate native ownership and the SQL.js fallback before opening files.
+  [Migration and recovery](docs/MIGRATION.md#sqlite-engine-ownership-and-recovery)
+- Show distinct committed usage attempts in the dashboard, including reported
+  zero-token failures and available timing, cache, and endpoint details.
+  Read each usage summary from one SQLite snapshot and count newly reported
+  nested cache tokens in usage totals and quotes. Preserve historical quotes
+  and imported daily totals.
+- Wait for terminal stream evidence before clearing account cooldowns. Preserve
+  a newer lock written during the stream and retain measured usage when an
+  accepted Chat result has fewer choices than requested.
+- Honor operator-declared Claude output limits across Responses translation.
+  Return a request error for malformed Antigravity instruction parts before
+  dispatch.
+- Validate Codex inline image references and label binary responses using their
+  detected MIME type. Record unsuccessful binary delivery with the observed
+  usage and error status.
+- Authenticate and rate-limit audio uploads before parsing, bound buffered
+  audio and transcription responses, and join independently encoded OpenRouter
+  audio chunks without losing bytes. Stop account fallback after an accepted
+  transcription when its response body fails.
+
+- Require dashboard authentication on remote connections even when local login
+  is optional. Apply the configured tunnel policy to the dashboard and its
+  management and SSO routes. Treat the published initial password as a default
+  even when configured explicitly.
+- Bound h2c compatibility body reads by bytes and elapsed time. Use the
+  request-body stream delivered by Bun when downgrading the request to HTTP/1.1.
+- Authenticate newly deployed managed relays and restrict them to configured
+  HTTPS origins. Keep relay credentials private and enforce upload and time
+  limits. Existing external relays require redeployment to use this protection.
+- Share disabled-model matching across discovery and execution, including
+  legacy alias records. Apply Claude and Codex quota windows to the relevant
+  model. Bound advisory quota reads outside the account rotation lock and
+  recheck the original account before its immediate transient retry. Reuse
+  current account and proxy lookups on cache hits and release cancelled
+  queue waiters promptly.
+- Forward complete Codex Responses SSE startup frames as they arrive.
+  Classify startup overloads before committing a response and send failures
+  after startup on the same stream.
+- Serialize native Gemini SSE failures with numeric codes and canonical
+  Google RPC statuses. Preserve observed usage and sanitize client messages.
+  Parse combo startup frames once and trim per-token stream processing.
+- Carry bounded UTF-8 inline text from Gemini and Antigravity across
+  request formats. Keep MIME type, bytes and signatures on Google-shaped
+  targets and return a validation error for invalid encodings.
+- Route native Gemini requests by the final operation suffix while preserving
+  the complete model alias. Default role-less prompts to user input and
+  filter blank enum members from the legacy Google tool schema.
+- Send official Gemini media credentials in the Google API-key header.
+  Strip caller credential parameters from native audio URLs while forwarding
+  permitted request options such as response field selection.
+- Preserve ordered Codex Images references from both `images` and `image`
+  arrays and validate the combined reference limit before dispatch.
+- Recover verified Codex quota cooldowns for the same active account and
+  model after a provider quota check. Guard the write against a newer lock.
+- Preserve definitive Codex billing errors before stream commitment. Keep
+  usage-bearing events and failures after accepted output on the existing stream.
+- Apply saved dashboard OIDC and SAML choices consistently to login and
+  callback routes. Authenticate changes to the selected sign-in settings and
+  test the OIDC draft without persisting it.
+- Bind xAI discovery and exchange endpoints to the official issuer. Bound
+  saved model catalog fetches and reject redirects during catalog discovery.
+- Validate compatible base URLs consistently across connection settings,
+  discovery, tests and inference. Serialize Cloudflare Worker upload
+  multipart explicitly and start using the relay only after enablement succeeds.
+- Use the server-side voice catalog from the public TTS route, support a
+  separate ElevenLabs voice with its model ID, and accept the Web Fetch
+  selector advertised by model discovery.
+- Preserve input instruction positions when bridging Chat to public GPT-6.2
+  Responses. Keep signed Gemini tool history attached to its originating call.
+  Derive Claude Fast billing from the speed actually reported by the provider.
+- Retain complete SQLite backups, verify schema synchronization before
+  recording the upgrade, and keep the previous Docker container available
+  until the replacement passes health. Run container publication probes on
+  Bun for current images and make the pinned Headroom sidecar opt-in.
+- Keep GitBook content links under its deployment prefix, disambiguate
+  repeated heading anchors, and use Node-compatible commands in the Node
+  installation examples.
+- Resolve the Windows development-tool advisory by locking ESLint's
+  `cross-spawn` dependency to a patched 7.x release. Pin times in the
+  Gemini Argon pricing fixtures to exercise introductory and standard rates.
+
 - **fix(token-saver): keep the Claude Code identity block at `system[0]` when Caveman or Ponytail injects into a single cached Claude system block.** OAuth-backed Opus/Sonnet routes otherwise receive a bare 429. Regression covers issue #5756 from 9Router.
 
 - **fix(codex): strip `uniqueItems` from tool schemas on the Codex dispatch path.** Codex GPT 6.2 rejects this valid JSON Schema keyword with HTTP 400; the original caller schema remains unchanged for other providers. Regression covers 9Router issue #5750.

@@ -34,7 +34,7 @@ vi.mock("child_process", () => ({
   execFile: (...args) => execFileMock(...args),
 }));
 
-// Shared mock better-sqlite3 instance — prepare().get(key) mirrors the real
+// Shared SQLite fixture — prepare().get(key) mirrors the real
 // single-row query contract used by the route.
 const mockDbInstance = {
   prepare: vi.fn(),
@@ -42,14 +42,12 @@ const mockDbInstance = {
   __throwOnConstruct: false,
 };
 
-vi.mock("../../src/lib/db/helpers/optionalNativeSqlite.js", () => ({
-  loadBetterSqlite: () => class MockDatabase {
-    constructor() {
-      if (mockDbInstance.__throwOnConstruct) {
-        throw new Error("SQLITE_CANTOPEN");
-      }
-      return mockDbInstance;
+vi.mock("../../src/lib/db/helpers/readOnlySqlite.js", () => ({
+  openReadOnlySqlite: async () => {
+    if (mockDbInstance.__throwOnConstruct) {
+      throw new Error("SQLITE_CANTOPEN");
     }
+    return mockDbInstance;
   },
 }));
 
@@ -99,7 +97,7 @@ describe("GET /api/oauth/cursor/auto-import", () => {
 
   it("reports manual-import payload when the db exists but every strategy fails", async () => {
     vi.mocked(fsPromises.access).mockResolvedValue();
-    mockDbInstance.__throwOnConstruct = true; // better-sqlite3 strategy fails
+    mockDbInstance.__throwOnConstruct = true; // native SQLite strategy fails
     // execFileMock already rejects → sqlite3 CLI strategy fails
 
     const response = await GET();
@@ -109,7 +107,7 @@ describe("GET /api/oauth/cursor/auto-import", () => {
     expect(response.body.dbPath).toContain("state.vscdb");
   });
 
-  // ── Token extraction (better-sqlite3 strategy) ────────────────────────
+  // Token extraction through native SQLite.
 
   it("extracts tokens using exact keys", async () => {
     vi.mocked(fsPromises.access).mockResolvedValue();
@@ -154,7 +152,7 @@ describe("GET /api/oauth/cursor/auto-import", () => {
     expect(response.body.machineId).toBe("alt-machine");
   });
 
-  it("falls through to the CLI strategy when better-sqlite3 yields nothing", async () => {
+  it("falls through to the CLI strategy when native SQLite yields nothing", async () => {
     vi.mocked(fsPromises.access).mockResolvedValue();
     mockDbInstance.prepare.mockImplementation(() => ({
       get: vi.fn(() => undefined),

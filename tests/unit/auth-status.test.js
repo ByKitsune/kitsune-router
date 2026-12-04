@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
   isOidcConfigured: vi.fn(),
   getDashboardAuthSession: vi.fn(),
+  setDashboardAuthCookie: vi.fn(),
 }));
 
 vi.mock("next/server", () => ({
@@ -31,9 +32,11 @@ vi.mock("@/lib/auth/oidc", () => ({
 vi.mock("@/lib/auth/dashboardSession", async (importOriginal) => ({
   ...(await importOriginal()),
   getDashboardAuthSession: mocks.getDashboardAuthSession,
+  setDashboardAuthCookie: mocks.setDashboardAuthCookie,
 }));
 
 const { GET } = await import("../../src/app/api/auth/status/route.js");
+const { POST: login } = await import("../../src/app/api/auth/login/route.js");
 
 describe("GET /api/auth/status", () => {
   beforeEach(() => {
@@ -89,6 +92,41 @@ describe("GET /api/auth/status", () => {
 
     expect(response.body.hasPassword).toBe(true);
     expect(response.body.usesDefaultPassword).toBe(false);
+  });
+
+  it("reports effective login policy and public password consistently", async () => {
+    mocks.getSettings.mockResolvedValue({ requireLogin: false });
+    mocks.getDashboardAuthSession.mockResolvedValue(null);
+    vi.stubEnv("INITIAL_PASSWORD", " 12345678 ");
+    vi.stubEnv("KITSUNE_ROUTER_PEER_TOKEN", "local-fixture");
+    try {
+      const remote = new Request("https://router.example/api/auth/status", { headers: { host: "router.example" } });
+      const local = new Request("http://localhost:20128/api/auth/status", { headers: {
+        host: "localhost:20128", "x-kitsune-router-peer-token": "local-fixture", "x-kitsune-router-real-ip": "127.0.0.1",
+      } });
+      expect((await GET(remote)).body).toMatchObject({ requireLogin: true, usesDefaultPassword: true });
+      expect((await GET(local)).body).toMatchObject({ requireLogin: false, usesDefaultPassword: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("POST /api/auth/login", () => {
+  it("withholds remote sessions when INITIAL_PASSWORD is set to the public default", async () => {
+    vi.clearAllMocks();
+    vi.stubEnv("INITIAL_PASSWORD", "12345678");
+    mocks.getSettings.mockResolvedValue({ requireLogin: true });
+    try {
+      const response = await login(new Request("https://router.example/api/auth/login", {
+        method: "POST", headers: { host: "router.example" }, body: JSON.stringify({ password: "12345678" }),
+      }));
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ success: false, mustChangePassword: true });
+      expect(mocks.setDashboardAuthCookie).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -117,6 +117,8 @@ describe("October media native billing reaches public consumers without token co
   it.each([
     ["jina-embeddings-v4", 32768, 2048], ["jina-embeddings-v3", 8192, 1024],
     ["jina-embeddings-v2-base-en", 8192, 768], ["jina-embeddings-v2-base-code", 8192, 768],
+    ["jina-embeddings-v2-base-es", 8192, 768], ["jina-embeddings-v5-omni-small", 32768, 1024],
+    ["jina-code-embeddings-0.5b", 32768, 896],
   ])("does not bill Jina's %s raw public-catalog numbers as verified USD/token", (id, maxInput, dimensions) => {
     expect(getReviewedModelMetadata("jina", id)).toMatchObject({
       billing: { currency: null, unit: "unverified", tokenPricingSupported: false },

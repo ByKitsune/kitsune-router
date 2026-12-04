@@ -6,7 +6,7 @@ import { resolveTransport } from "../../open-sse/services/provider.js";
 // Models configured on the Chat Completions lane; other lanes are not inferred.
 const CHAT_ONLY = ["glm-5.3", "glm-5.2", "glm-5.1", "kimi-k2.7-code", "kimi-k2.6", "kimi-k3.1-pro", "mimo-v2.5", "mimo-v2.5-pro"];
 // Models that also expose the Anthropic /messages endpoint
-const CLAUDE_CAPABLE = ["minimax-m3", "minimax-m2.7", "minimax-m2.5", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus"];
+const CLAUDE_CAPABLE = ["minimax-m4", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus"];
 // Models that also expose the OpenAI /responses endpoint
 const RESPONSES_CAPABLE = ["deepseek-v4-pro", "deepseek-v4-flash"];
 
@@ -35,8 +35,9 @@ describe("OpenCode Go model catalog", () => {
       "step-5-preview-free", "muse-spark-1.3-contributor", "muse-spark-1.2-contributor",
       "hy4-preview", "hy3", "space-bunny",
       // First-party Go catalog rows not already covered by a legacy declaration.
-      "minimax-m3.1-flash", "step-5-preview", "beam-free", "iceman-contributor-free",
-      "gemini-4-argon", "hy4", "longcat-2.5-free", "hy4-flash-free", "qwen4-max",
+      "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
+      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4",
+      "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
 });
@@ -63,7 +64,7 @@ describe("OpenCode Go per-model supportedFormats", () => {
 
 describe("OpenCode Go multi-endpoint transports", () => {
   it("declares Chat, Messages, Responses and Gemini transports", () => {
-    const formats = (PROVIDERS["opencode-go"].transports || []).map((t) => t.format);
+    const formats = PROVIDERS["opencode-go"].transports.filter(t => !t.modelIds).map(t => t.format);
     expect(formats).toEqual(["openai", "claude", "openai-responses", "gemini"]);
   });
 

@@ -1,6 +1,6 @@
 import { FORMATS } from "./formats.js";
 import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
-import { prepareClaudeRequest, ensureTrailingUserTurn } from "./formats/claude.js";
+import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn, usesCallerClaudeCache } from "./formats/claude.js";
 import { cloakClaudeTools, decloakStreamChunk } from "../utils/claudeCloaking.js";
 import { compressToolNames, decloakOpenAIChunk } from "../utils/toolCompressor.js";
 import { filterToOpenAIFormat } from "./formats/openai.js";
@@ -20,6 +20,7 @@ import { unsupportedResponseMedia } from "./concerns/responseMedia.js";
 import { compressGeminiToolNames } from "./concerns/geminiToolNames.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import { canonicalizeProviderId } from "../providers/identity.js";
+import { assertClaudeAllowlist, hasClaudeToolAllowlist, narrowClaudeToolAllowlist } from "./concerns/claudeToolAllowlist.js";
 
 // Registry for translators. Lazy-init guards against circular-import order:
 // translator modules call register() (side-effect) before this module's body runs.
@@ -120,8 +121,11 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   ensureInitialized();
   rejectGoKimiDeferredTools(sourceFormat, targetFormat, provider, model, body);
   body = ownRequestBody(body, requestContext);
+  const preserveCallerCache = requestContext?.preserveCallerCache ?? usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
   rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat);
+  const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
+    ? narrowClaudeToolAllowlist(body, sourceFormat, provider) : null;
   const responsesSource = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX;
   const responsesTarget = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
   if (responsesSource && !responsesTarget) {
@@ -237,6 +241,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Kiro's GenerateAssistantResponse request does not accept the generic top-level
   // `thinking` field; its translators map thinking intent to KAS-compatible
   // systemPrompt/additionalModelRequestFields instead.
+  if (targetFormat === FORMATS.CLAUDE) clampClaudeOutputTokens(result, capabilities?.maxOutput);
   const kiroThinkingMappedByTranslator = targetFormat === FORMATS.KIRO;
   if (sourceThinkingContext) setThinkingContext(result, sourceThinkingContext);
   if (gatewayReasoning) {
@@ -267,7 +272,8 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   if (targetFormat === FORMATS.CLAUDE) {
     ensureToolCallIds(result, { sanitizeIds: true });
     const apiKey = credentials?.apiKey || credentials?.accessToken || null;
-    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, clientSessionId);
+    result = prepareClaudeRequest(result, provider, apiKey, connectionId, credentials?.rawHeaders, preserveCallerCache, model);
+    assertClaudeAllowlist(result, claudeAllowlist);
     if (Array.isArray(result?.messages)) result.messages = ensureTrailingUserTurn(result.messages, clientLastRole);
   }
 

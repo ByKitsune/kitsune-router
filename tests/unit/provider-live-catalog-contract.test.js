@@ -6,6 +6,8 @@ vi.mock("open-sse/config/modelCatalog.js", async importOriginal => ({
   ...await importOriginal(), MODEL_CATALOG_MAX_CACHE_ENTRIES: 2, MODEL_CATALOG_MAX_CACHE_BYTES: 1024,
 }));
 import { clearProviderLiveModelsCache, fetchProviderLiveModels } from "@/shared/utils/providerLiveModels.js";
+import { BRAND } from "../../branding/identity.mjs";
+import appPackage from "../../package.json" with { type: "json" };
 
 beforeEach(() => { io.fetch.mockReset(); clearProviderLiveModelsCache(); });
 afterEach(() => { vi.useRealTimers(); clearProviderLiveModelsCache(); });
@@ -26,7 +28,10 @@ describe("provider-owned live catalog contracts", () => {
     expect(options.headers["anthropic-version"]).toBe("2023-06-01");
     expect(options.headers.Authorization).toBeUndefined();
     expect(options.redirect).toBe("error");
-    expect(Object.keys(options.headers).some(key => key.toLowerCase() === "user-agent")).toBe(false);
+    const headers = new Headers(options.headers);
+    expect(headers.get("user-agent")).toBe(`${BRAND.binary}/${appPackage.version}`);
+    expect(headers.has("anthropic-beta")).toBe(false);
+    expect(headers.has("x-stainless-package-version")).toBe(false);
     expect(models[0]).toMatchObject({ id: "new-native-model", name: "Native new-native-model",
       capabilities: { maxInput: 900000, maxOutput: 64000, vision: false, pdf: true, reasoning: true, structuredOutput: false } });
     expect(models[0]).not.toHaveProperty("context_length");

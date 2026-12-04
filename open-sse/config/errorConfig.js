@@ -47,7 +47,9 @@ export const REQUEST_SAFETY_ERROR_MESSAGES = {
   provider_project_required: "The selected connection is missing a required project binding. Reconnect the account or complete project setup before retrying.",
 };
 export const REQUEST_SAFETY_ERROR_CODES = new Set(Object.keys(REQUEST_SAFETY_ERROR_MESSAGES));
-export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", ...REQUEST_SAFETY_ERROR_CODES]);
+export const UPSTREAM_ACCOUNT_POLICY_DENIED = "upstream_account_policy_denied";
+export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices", UPSTREAM_ACCOUNT_POLICY_DENIED, ...REQUEST_SAFETY_ERROR_CODES]);
+export const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 10_000;
 export const NONFINAL_CHAT_FINISH_REASONS = new Set([null, undefined, "in_progress", "incomplete"]);
 
 // Exponential backoff config for rate limits
@@ -66,12 +68,19 @@ export const MAX_RATE_LIMIT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 // New Google structured reset hints remain untrusted/bounded. This does not
 // change separately authenticated quota windows or provider-specific resets.
 export const GOOGLE_QUOTA_RESET_HINTS = {
+  providers: new Set(["antigravity", "gemini", "gemini-cli", "vertex"]),
   statuses: new Set([403, 409, 429]),
   errorInfoType: "type.googleapis.com/google.rpc.ErrorInfo",
   retryInfoType: "type.googleapis.com/google.rpc.RetryInfo",
-  domains: new Set(["cloudcode-pa.googleapis.com", "googleapis.com"]),
+  domains: new Set(["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "googleapis.com"]),
   reasons: new Set(["QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"]),
   maxDetails: 32,
+};
+
+export const ANTIGRAVITY_TOS_DENIAL = {
+  domains: new Set([...GOOGLE_QUOTA_RESET_HINTS.domains, "aicode.googleapis.com"]),
+  reasons: new Set(["TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"]),
+  message: "The upstream service denied access under its usage policy. Check the account with the service administrator or support.",
 };
 
 // Cooldown durations (ms)

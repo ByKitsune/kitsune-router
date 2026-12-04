@@ -131,6 +131,33 @@ describe("Firecrawl v2 native scrape contract", () => {
 });
 
 describe("Firecrawl migration retains request safety", () => {
+  it.each([
+    [{ provider: "firecrawl" }, []],
+    [{ model: "firecrawl/fetch" }, []],
+    [{ provider: "firecrawl/fetch" }, []],
+    [{ model: "firecrawl" }, [{ name: "firecrawl", models: ["firecrawl/fetch"] }]],
+  ])("accepts discovered fetch identifiers and keeps combo precedence for %j", async (selector, combos) => {
+    state.getCombos.mockResolvedValueOnce(combos);
+    pinnedFetch.mockResolvedValueOnce(Response.json({ success: true, data: { markdown: "# Routed" } }));
+    const response = await handleFetch(new Request("http://localhost/v1/web/fetch", {
+      method: "POST", body: JSON.stringify({ ...selector, url: target }),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ provider: "firecrawl", content: { text: "# Routed" } });
+    expect(state.getProviderCredentials).toHaveBeenCalledTimes(1);
+    expect(pinnedFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives an exact configured fetch combo precedence over the plain provider alias", async () => {
+    state.getCombos.mockResolvedValueOnce([{ name: "firecrawl", models: ["not-a-provider/fetch"] }]);
+    const response = await handleFetch(new Request("http://localhost/v1/web/fetch", {
+      method: "POST", body: JSON.stringify({ provider: "firecrawl", url: target }),
+    }));
+    expect(response.status).toBe(400);
+    expect(state.getProviderCredentials).not.toHaveBeenCalled();
+    expect(pinnedFetch).not.toHaveBeenCalled();
+  });
+
   it.each(["text", "json", "rawHtml", "screenshot", null, "Markdown"])("rejects unsupported format %j before credential selection or refresh", async format => {
     const response = await handleFetch(new Request("http://localhost/v1/web/fetch", {
       method: "POST", body: JSON.stringify({ provider: "firecrawl", url: target, format }),

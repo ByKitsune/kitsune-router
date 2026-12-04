@@ -1,23 +1,25 @@
 // Read side of the model catalog synced from models.dev.
 //
-// The file is the source of truth; the only thing held in memory is a parsed
-// copy dropped as soon as the file's mtime changes. getCapabilitiesForModel is
-// synchronous and runs per request, so the hot path is one stat (~1us) and the
-// parse (~0.1ms on a ~18KB file) only reruns after a sync.
+// Requests share a parsed copy of the saved catalog. A file timestamp change
+// invalidates both that copy and its resolved reference cache.
 
 import fs from "node:fs";
 import path from "node:path";
 import { DATA_DIR } from "@/lib/dataDir.mjs";
+import { MODELS_DEV_CAPABILITY_SOURCE } from "./metadata/modelsDevCapabilities.js";
+import { getModelsDevProviderId } from "./catalogProviders.js";
+import { getDeclaredUpstreamModelId } from "./identity.js";
 
 export const CATALOG_FILE = path.join(DATA_DIR, "model-catalog.json");
 // Trimmed upstream catalog, read by the add-models skill (not by the router).
 export const CATALOG_RAW_FILE = path.join(DATA_DIR, "model-catalog-raw.json");
 
-// v4 keeps explicit negative capabilities and independent exact token ceilings.
-// Older inferred aliases/positive-only facts must be rebuilt, not reused.
-export const CATALOG_VERSION = 4;
+// v5 stores complete literal numeric facts alongside modalities and rebuilds
+// older captures whose provider mappings and numeric deltas may be stale.
+export const CATALOG_VERSION = 5;
 
 const EMPTY = { models: {}, providers: {} };
+const bundledAt = Date.parse(MODELS_DEV_CAPABILITY_SOURCE.retrievedAtUtc);
 let cache = EMPTY;
 let cachedMtime = -1;
 
@@ -35,13 +37,30 @@ function load() {
   cachedMtime = mtime;
   try {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
-    cache = parsed?.v === CATALOG_VERSION
-      ? { models: parsed.models || {}, providers: parsed.providers || {} }
+    cache = parsed?.v === CATALOG_VERSION && Number.isSafeInteger(parsed.syncedAt)
+      && parsed.syncedAt >= bundledAt && parsed.syncedAt <= 8640000000000000
+      ? { models: parsed.models || {}, providers: parsed.providers || {}, syncedAt: parsed.syncedAt, references: new WeakMap() }
       : EMPTY;
   } catch {
     cache = EMPTY;
   }
   return cache;
+}
+
+function getLiveReference(provider, model, saved = load()) {
+  if (!saved.syncedAt) return null;
+  const product = getModelsDevProviderId(provider);
+  if (!product) return null;
+  const sourceModel = getDeclaredUpstreamModelId(provider, model);
+  const capabilities = saved.models[`${provider}:${sourceModel}`];
+  if (!capabilities) return null;
+  return {
+    provider, model, product, sourceModel, capabilities, synced: true,
+    source: {
+      sourceUrl: MODELS_DEV_CAPABILITY_SOURCE.sourceUrl, repository: MODELS_DEV_CAPABILITY_SOURCE.repository,
+      retrievedAtUtc: new Date(saved.syncedAt).toISOString(),
+    },
+  };
 }
 
 // Modalities are recorded per gateway upstream, and gateways disagree about the
@@ -58,9 +77,30 @@ export function getCatalogModalities(provider, model) {
 // Context and output limits are a property of the gateway too: each one
 // truncates differently, so these stay keyed by provider + model.
 export function getCatalogLimits(provider, model) {
-  const byProvider = provider && load().providers[provider];
-  if (!byProvider) return null;
-  return byProvider[model] || null;
+  if (!provider) return null;
+  const catalog = load();
+  return catalog.providers[provider]?.[model] || catalog.models[`${provider}:${model}`] || null;
+}
+
+// A delta alone cannot distinguish an omitted upstream limit from a confirmed
+// equal value. Use the complete exact row to advance an older bundled record.
+function getNewerReference(bundled) {
+  const saved = load();
+  if (!saved.references) return null;
+  if (saved.references.has(bundled)) return saved.references.get(bundled);
+  if (saved.syncedAt <= Date.parse(bundled.source.retrievedAtUtc)) return null;
+  const reference = getLiveReference(bundled.provider, bundled.model, saved);
+  if (reference && reference.product === bundled.product && reference.sourceModel === bundled.sourceModel) {
+    const capabilities = { ...reference.capabilities };
+    for (const field of ["contextWindow", "maxInput", "maxOutput"]) {
+      if (Object.hasOwn(bundled.capabilities, field) && !Object.hasOwn(capabilities, field)) capabilities[field] = null;
+    }
+    reference.capabilities = capabilities;
+    saved.references.set(bundled, reference);
+    return reference;
+  }
+  saved.references.set(bundled, null);
+  return null;
 }
 
 // Force a re-read on the next lookup (called right after a sync writes the file).
@@ -72,5 +112,5 @@ export function invalidateCatalog() {
 // too, so it cannot import this file directly — the server pushes it in.
 export async function installCatalogSource() {
   const { setCatalogSource } = await import("./capabilities.js");
-  setCatalogSource({ getModalities: getCatalogModalities, getLimits: getCatalogLimits });
+  setCatalogSource({ getModalities: getCatalogModalities, getLimits: getCatalogLimits, getNewerReference, getLiveReference });
 }

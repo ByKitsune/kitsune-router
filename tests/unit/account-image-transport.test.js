@@ -488,7 +488,7 @@ describe("remote image assets retain the guarded download boundary", () => {
     const onUsage = vi.fn(), onRequestSuccess = vi.fn();
     expect(await invoke("openai", { binaryOutput: true, onUsage, onRequestSuccess })).toMatchObject({ success: false, status: 502, localFailure: true });
     expect(route.requests).toHaveLength(1);
-    expect(onUsage).toHaveBeenCalledOnce();
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(tokens), { status: "error" });
     expect(onRequestSuccess).not.toHaveBeenCalled();
     expect(state.imageFetch).not.toHaveBeenCalled();
     expect(direct).toEqual([]);

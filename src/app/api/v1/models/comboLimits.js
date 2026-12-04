@@ -30,26 +30,26 @@ export function getComboTokenLimits(combo, context, visiting = new Set()) {
   const key = `combo:${combo.name}`;
   if (visiting.has(key)) return {};
   visiting.add(key);
-  let minContext = Infinity;
-  let minOutput = Infinity;
-  let unknownContext = false;
-  let unknownOutput = false;
+  const minimum = { contextWindow: Infinity, maxInput: Infinity, maxOutput: Infinity };
   try {
     for (const member of combo.models || []) {
       const limits = memberLimits(member, context, visiting);
       if (!limits) continue;
-      if (Number.isFinite(limits.contextWindow) && limits.contextWindow > 0) minContext = Math.min(minContext, limits.contextWindow);
-      else unknownContext = true;
-      if (Number.isFinite(limits.maxOutput) && limits.maxOutput > 0) minOutput = Math.min(minOutput, limits.maxOutput);
-      else unknownOutput = true;
+      for (const field of Object.keys(minimum)) {
+        if (minimum[field] === undefined) continue;
+        const value = limits[field];
+        minimum[field] = Number.isFinite(value) && value > 0 ? Math.min(minimum[field], value) : undefined;
+      }
     }
   } finally {
     visiting.delete(key);
   }
   return {
     contextWindow: declaredLimit(combo.contextWindow || combo.context_length)
-      ?? (!unknownContext && Number.isFinite(minContext) ? minContext : undefined),
+      ?? declaredLimit(minimum.contextWindow),
+    maxInput: declaredLimit(combo.maxInput || combo.max_input_tokens)
+      ?? declaredLimit(minimum.maxInput),
     maxOutput: declaredLimit(combo.maxOutput || combo.max_completion_tokens)
-      ?? (!unknownOutput && Number.isFinite(minOutput) ? minOutput : undefined),
+      ?? declaredLimit(minimum.maxOutput),
   };
 }

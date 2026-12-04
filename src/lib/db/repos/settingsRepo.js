@@ -205,17 +205,17 @@ export function isApiKeyRequired(settings) {
 export async function updateSettings(updates) {
   const db = await getAdapter();
   let next;
-  // Whitelist filter: only ALLOWED_SETTINGS_KEYS may be written via this path.
-  // This blocks mass-assignment of protected/secrets and prototype pollution.
-  const filtered = {};
-  for (const [key, value] of Object.entries(updates || {})) {
-    if (!ALLOWED_SETTINGS_KEYS.has(key)) continue;
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    filtered[key] = value;
-  }
   db.transaction(function () {
     const row = db.get(`SELECT data FROM settings WHERE id = 1`);
     const current = row ? parseJson(row.data, {}) : {};
+    const proposed = typeof updates === "function" ? updates(mergeWithDefaults(current)) : updates;
+    // Filter a typed update after reading the same snapshot it will replace.
+    const filtered = {};
+    for (const [key, value] of Object.entries(proposed || {})) {
+      if (!ALLOWED_SETTINGS_KEYS.has(key)) continue;
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      filtered[key] = value;
+    }
     next = { ...current, ...filtered };
     db.run(
       `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,

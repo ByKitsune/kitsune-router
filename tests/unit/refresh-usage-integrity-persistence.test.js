@@ -94,8 +94,7 @@ describe("canonical zero precedence is shared by cost, history, daily and recent
     const stats = await usage.getUsageStats("all");
     expect(stats).toMatchObject({ totalPromptTokens: promptTokens, totalCompletionTokens: completionTokens, totalCost: cost });
     for (const recent of [active.recentRequests, stats.recentRequests]) {
-      if (promptTokens === 0 && completionTokens === 0) expect(recent).toEqual([]);
-      else expect(recent).toMatchObject([{ promptTokens, completionTokens }]);
+      expect(recent).toMatchObject([{ promptTokens, completionTokens }]);
     }
   });
 

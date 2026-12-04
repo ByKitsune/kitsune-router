@@ -4,6 +4,7 @@
 // `kitsune-router` start doesn't need network. Failure here is non-fatal —
 // cli.js will retry at runtime if anything is missing.
 const { ensureSqliteRuntime } = require("./sqliteRuntime");
+const { resolveServerInterpreter } = require("./serverRuntime");
 const { ensureTrayRuntime } = require("./trayRuntime");
 
 // Auto-setup on install: create the data directory and generate the runtime
@@ -37,7 +38,7 @@ try {
 }
 
 try {
-  ensureSqliteRuntime({ silent: false });
+  ensureSqliteRuntime({ silent: false, runtime: resolveServerInterpreter() });
   console.log("[kitsune-router] runtime SQLite deps ready");
 } catch (e) {
   console.warn(`[kitsune-router] runtime warm-up skipped: ${e.message}`);

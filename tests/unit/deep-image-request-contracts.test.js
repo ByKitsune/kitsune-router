@@ -30,6 +30,23 @@ describe("image output request and result integrity", () => {
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ n: 1, size: "auto" });
   });
 
+  it("labels binary output using its bytes and records failures distinctly", async () => {
+    const tokens = { input_tokens: 3, output_tokens: 5 };
+    const jpeg = Buffer.from("ffd8ffe000104a46494600010101", "hex");
+    const fetch = vi.spyOn(proxyFetch, "proxyAwareFetch")
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: jpeg.toString("base64") }], usage: tokens }))
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: "bm90IGFuIGltYWdl" }], usage: tokens }));
+    const onUsage = vi.fn(), onRequestSuccess = vi.fn();
+    const good = await invoke({ binaryOutput: true, onUsage, onRequestSuccess });
+    expect(good.response.headers.get("content-type")).toBe("image/jpeg");
+    expect(Buffer.from(await good.response.arrayBuffer())).toEqual(jpeg);
+    const bad = await invoke({ binaryOutput: true, onUsage, onRequestSuccess });
+    expect(bad).toMatchObject({ success: false, status: 502, allowAccountFallback: false });
+    expect(onUsage.mock.calls.map(([, terminal]) => terminal.status)).toEqual(["success", "error"]);
+    expect(onRequestSuccess).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects unimplemented progressive image streaming explicitly before dispatch", async () => {
     const fetch = vi.spyOn(proxyFetch, "proxyAwareFetch").mockResolvedValue(Response.json({ created: 1, data: [{ b64_json: image }] }));
     expect(await invoke({ body: { prompt: "A square", stream: true, partial_images: 1 } })).toMatchObject({ success: false, status: 400 });

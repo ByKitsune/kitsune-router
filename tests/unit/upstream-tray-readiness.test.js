@@ -165,7 +165,7 @@ describe("Windows tray native IPC", () => {
 // The real public launcher runs with an actual owned HTTP child. Only machine
 // discovery, private installation setup, and platform tray/UI integration are
 // replaced. A tray failure must not stop that child or hide the terminal.
-async function publicLauncherFixture({ handshake, hide = false }) {
+async function publicLauncherFixture({ handshake, hide = false, headless = false }) {
   vi.useRealTimers();
   const listener = net.createServer();
   await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
@@ -195,14 +195,14 @@ async function publicLauncherFixture({ handshake, hide = false }) {
     require('os').homedir = () => ${JSON.stringify(directory)};
     const exists = fs.existsSync;
     fs.existsSync = name => String(name).endsWith('hosts') ? false : exists(name);
-    Object.defineProperty(process.stdin, 'isTTY', { value: true });
+    Object.defineProperty(process.stdin, 'isTTY', { value: ${!headless} });
     let selected = false;
     Module._load = function(request, parent, isMain) {
       if (request === './hooks/dataDirectory') return { resolveDataDirectory: () => process.env.DATA_DIR };
       if (request === './hooks/sqliteRuntime') return { ensureSqliteRuntime() {}, buildEnvWithRuntime: value => value };
       if (request === './hooks/runtimeSecrets') return { buildSecretsEnv: () => ({}), getSecretsPath: () => '' };
       if (request === './hooks/nodeFlags') return { resolveHeapFlags: () => [] };
-      if (request === './hooks/trayRuntime') return { ensureTrayRuntime() {} };
+      if (request === './hooks/trayRuntime') return { ensureTrayRuntime() { console.log('Tray setup requested'); } };
       if (request === './src/cli/tray/tray') return {
         initTray(options) { setTimeout(() => {
           ${handshake === "ready" ? "options.onReady?.();" : "options.onError?.(new Error('synthetic native tray failed'));"}
@@ -218,7 +218,9 @@ async function publicLauncherFixture({ handshake, hide = false }) {
       return originalLoad.call(this, request, parent, isMain);
     };
   `);
-  const child = spawn(process.execPath, ["--require", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide ? [] : ["--tray"])], {
+  // The fixture isolates system calls through Node's CommonJS loader.
+  const node = process.versions.bun ? "node" : process.execPath;
+  const child = spawn(node, ["--require", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide || headless ? [] : ["--tray"])], {
     env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory, APPDATA: directory,
       KITSUNE_ROUTER_MIGRATION: "skip", KITSUNE_ROUTER_DISABLE_MITM: "1", KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: "1000" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -228,6 +230,12 @@ async function publicLauncherFixture({ handshake, hide = false }) {
   child.stderr.on("data", chunk => { output += chunk; });
   const closed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
   try {
+    if (headless) {
+      await expect.poll(async () => {
+        try { return await (await fetch(`http://127.0.0.1:${port}/`)).text(); } catch { return null; }
+      }, { timeout: 4000 }).toBe("gateway still serving");
+      return output;
+    }
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
       if (hide ? existsSync(paused) : output.includes(handshake === "ready" ? "running in system tray" : "No tray icon")) break;
@@ -246,6 +254,12 @@ async function publicLauncherFixture({ handshake, hide = false }) {
 }
 
 describe("public launcher tray reporting", () => {
+  it.skipIf(process.platform !== "linux")("serves an explicit noninteractive no-browser launch without setting up a tray", async () => {
+    const output = await publicLauncherFixture({ handshake: "failed", headless: true });
+    expect(output).not.toContain("Tray setup requested");
+    expect(output).not.toContain("No tray icon");
+  });
+
   it("announces its tray only after a successful readiness callback", async () => {
     expect(await publicLauncherFixture({ handshake: "ready" })).toContain("running in system tray");
   });

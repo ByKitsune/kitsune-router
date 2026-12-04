@@ -1,17 +1,18 @@
 import { AI_PROVIDERS } from "@/shared/constants/providers";
+import { listGenericTtsVoices, listStoredTtsVoices } from "@/sse/services/ttsVoices.js";
+import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 
-// Provider → internal voices API. Edge/local-device share the generic endpoint.
-const PROVIDER_API = {
-  elevenlabs: (origin) => `${origin}/api/media-providers/tts/elevenlabs/voices`,
-  deepgram: (origin) => `${origin}/api/media-providers/tts/deepgram/voices`,
-  inworld: (origin) => `${origin}/api/media-providers/tts/inworld/voices`,
-  "edge-tts": (origin) => `${origin}/api/media-providers/tts/voices?provider=edge-tts`,
-  "local-device": (origin) => `${origin}/api/media-providers/tts/voices?provider=local-device`,
+const VOICE_LOADERS = {
+  elevenlabs: listStoredTtsVoices,
+  deepgram: listStoredTtsVoices,
+  inworld: listStoredTtsVoices,
+  "edge-tts": listGenericTtsVoices,
+  "local-device": listGenericTtsVoices,
 };
 
 export async function OPTIONS() {
   return new Response(null, {
-    headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, OPTIONS" },
+    headers: { ...API_CORS_HEADERS, "Access-Control-Allow-Methods": "GET, OPTIONS" },
   });
 }
 
@@ -19,29 +20,26 @@ export async function OPTIONS() {
 // Returns OpenAI-style list with each voice's full model id ready for /v1/audio/speech
 export async function GET(request) {
   try {
-    const { searchParams, origin } = new URL(request.url);
+    const { searchParams } = new URL(request.url);
     const provider = searchParams.get("provider");
     const lang = searchParams.get("lang");
 
-    if (!provider || !PROVIDER_API[provider]) {
+    if (!Object.hasOwn(VOICE_LOADERS, provider)) {
       return Response.json(
-        { error: { message: `provider must be one of: ${Object.keys(PROVIDER_API).join(", ")}`, type: "invalid_request_error" } },
+        { error: { message: `provider must be one of: ${Object.keys(VOICE_LOADERS).join(", ")}`, type: "invalid_request_error" } },
         { status: 400, headers: { "Access-Control-Allow-Origin": "*" } },
       );
     }
 
-    const baseUrl = PROVIDER_API[provider](origin);
-    const url = lang ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}lang=${encodeURIComponent(lang)}` : baseUrl;
-    const res = await fetch(url, { cache: "no-store" });
-    const data = await res.json();
-    if (!res.ok || data.error) {
+    const { data, status, error } = await VOICE_LOADERS[provider](provider, { lang, signal: request.signal });
+    if (error) {
       return Response.json(
-        { error: { message: data.error || `Upstream ${res.status}`, type: "server_error" } },
-        { status: res.status, headers: { "Access-Control-Allow-Origin": "*" } },
+        { error: { message: error, type: "server_error" } },
+        { status, headers: { "Access-Control-Allow-Origin": "*" } },
       );
     }
 
-    // Internal API shape: { voices } when lang filter, else { byLang, languages }
+    // Voice service shape: { voices } when lang filter, else { byLang, languages }.
     const rawVoices = lang
       ? (data.voices || [])
       : Object.values(data.byLang || {}).flatMap((l) => l.voices || []);
@@ -59,9 +57,9 @@ export async function GET(request) {
     return Response.json({ object: "list", data: data_out }, {
       headers: { "Access-Control-Allow-Origin": "*" },
     });
-  } catch (err) {
+  } catch {
     return Response.json(
-      { error: { message: err.message || "Failed", type: "server_error" } },
+      { error: { message: "Failed to fetch voices", type: "server_error" } },
       { status: 502, headers: { "Access-Control-Allow-Origin": "*" } },
     );
   }

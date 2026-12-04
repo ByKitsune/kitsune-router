@@ -63,7 +63,7 @@ understand the new migration lock. Ownership and content are checked repeatedly,
 but the source lock cannot stop an unmodified old binary from being restarted.
 Windows requires a clean shutdown with no leftover WAL; macOS fails closed if
 open-file ownership cannot be established. Linux tests and synthetic platform
-fixtures are not claims of native Windows/macOS/Bun execution.
+fixtures do not establish behavior on native Windows or macOS.
 On restricted Linux systems, an unreadable same-user/root process descriptor
 also prevents automatic relocation: permissions are not evidence of a stopped
 database. After stopping the old gateway and taking a verified full backup,
@@ -117,9 +117,96 @@ signing/API/identity secrets rather than following fresh-install generation step
 - ByKitsune sponsors the project but no ByKitsune account or hosted API purchase
   is required. Provider choice and existing connection ordering are preserved.
 
+## SQLite schema upgrades
+
+An existing SQLite installation upgrades in place even when `DATA_DIR` opts out
+of directory relocation. Stop all gateway processes and other writers during the
+upgrade. When the stored schema target or migration ledger is older than the
+running release, startup creates a private
+`db/backups/schema-*-to-*/data.sqlite` snapshot and verifies it with SQLite
+`PRAGMA integrity_check`. The snapshot includes committed WAL changes, settings,
+credentials, usage, queued accounting, request details, indexes and triggers.
+Allow disk space for a full database copy during the upgrade. Automatic rotation
+keeps the three most recent completed generations. Retain your separate full
+data-directory backup for recovery beyond this window.
+
+Schema target 5 adds `idx_uo_fifo` on the acceptance timestamp and
+`idx_uo_failed` on rows with a positive attempt count. Startup installs them
+on the existing usage outbox and recomputes its depth and byte counters from
+stored rows. Queued payloads retain their original tokens, frozen prices,
+retry times and leases. The versioned migration ledger stays at 3. A verified
+pre-upgrade snapshot provides the rollback database for a version 4 install.
+
+The schema and its version stamps commit in one transaction. Startup checks
+the prepared schema again while holding the SQLite write lock. It can accept
+a completed upgrade by a peer running the same release. An unreadable snapshot,
+an unsupported newer schema or an unexpected change during preparation stops
+startup. Resolve the reported storage or writer issue and restart. Existing
+SQLite data takes precedence over old JSON files. A first JSON import uses the
+verified snapshot copies of the original files and keeps those originals in
+place.
+
+Keep the same persistent volume and effective `DATA_DIR` when upgrading a
+supported older installation. Startup checks the SQLite layout even when the
+migration ledger is already current. Clear additive repairs receive a verified
+snapshot before startup creates missing tables, optional columns or indexes.
+It creates columns before running migrations that depend on them. The legacy
+JSON importer also accepts a UTF-8 byte order mark and preserves explicit zero
+token counters and disabled records encoded as zero.
+
+Startup stops when a schema is corrupt, uses an incompatible primary key, or
+contains active legacy API-key restrictions that the current authorization layer
+cannot enforce. Keep the original volume for recovery. Look for the migration
+error in the server log before making any changes to the database.
+
+## SQLite engine ownership and recovery
+
+Stop all users of the database before changing engines or rolling back. For
+ordinary same-host access by several native processes, use a local volume with
+working SQLite file locks and shared memory. Check each loaded engine for the
+WAL-reset fix before enabling shared writes. [Shared deployment requirements](INSTALLATION.md#shared-sqlite-state-on-one-host)
+
+Participating native adapters reserve a unique empty `handle-*` directory under
+`db/data.sqlite.native-owners/` for each open handle. Clean close removes that
+handle's reservation. Other native handles can coexist under SQLite locking.
+The single-process SQL.js fallback requires
+`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and creates
+`db/data.sqlite.sqljs-owner`. SQL.js refuses any native reservation, including
+one left by a crash. Participating native adapters refuse an existing SQL.js
+owner. Old releases and external SQLite tools require separate operator
+coordination.
+
+Automatic data-directory relocation refuses a nonempty native ownership
+directory. An empty ownership directory stays at the source.
+
+If a marker remains, stop all processes and containers using the volume and
+confirm that no owner is running. Remove only confirmed stale, empty
+`handle-*` entries or a confirmed stale, empty `data.sqlite.sqljs-owner`
+directory. Leave the native owner parent directory in place. Keep the state
+directory and backups private. Use owner-only access controls on Windows as
+well.
+
+SQL.js stops with `SQLJS_WAL_RECOVERY_REQUIRED` when a native WAL is nonempty.
+Preserve the database and its sidecars together. Let a compatible native SQLite
+engine recover the committed WAL and run `PRAGMA wal_checkpoint(TRUNCATE)` while
+it has exclusive access. Confirm the checkpoint completed, then close the
+connection cleanly and verify the WAL is absent or empty before opening SQL.js.
+Bun on macOS uses Apple's system SQLite, which can retain sidecar files after
+close. [Bun WAL sidecar cleanup](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
+
 ## Rollback
 
 Stop Kitsune Router before restarting the original application with its original
 data directory. New activity written after migration is not automatically merged
 back. Keep both directories and your verified backup until the new installation
 has been checked; do not run concurrent writers or delete either copy blindly.
+
+For a schema rollback within the same installation, stop all writers and
+preserve the current data directory. Copy your full pre-upgrade data directory
+to a private rollback location, or use a private copy of the matching state
+files and the pre-schema SQLite snapshot. Verify the snapshot with
+`PRAGMA integrity_check` before putting it at `db/data.sqlite` in that copy.
+Use a fresh database directory in the rollback copy so WAL and SHM sidecars
+from the newer database cannot be paired with the older snapshot. Start the
+previous release with `DATA_DIR` pointing to the rollback copy and check that
+the saved credentials, settings and usage are readable there.

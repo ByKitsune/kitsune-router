@@ -15,6 +15,7 @@ vi.mock("@/lib/usageDb.js", () => ({
 }));
 
 import { BRAND } from "../../branding/identity.mjs";
+import appPackage from "../../package.json" with { type: "json" };
 import goRegistry from "../../open-sse/providers/registry/opencode-go.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
@@ -119,6 +120,19 @@ describe("Go transport identity and subscription notice", () => {
     expect(wire.headers.get("user-agent")).toBe(ua);
   });
 
+  it("sends the native caller's actual Go session without leaking other client headers", async () => {
+    const rawHeaders = new Headers({
+      "User-Agent": "opencode/2.1.3", "X-OpenCode-Session-Id": "child-session",
+      "x-opencode-session": "legacy-session", "x-opencode-project": "private-project",
+      Authorization: "Bearer incoming-secret", Cookie: "private=true",
+    });
+    const wire = await dispatch({ rawHeaders });
+    expect(wire.headers.get("x-opencode-session")).toBe("child-session");
+    expect(wire.headers.get("authorization")).toBe("Bearer synthetic-provider-key");
+    for (const name of ["x-opencode-session-id", "x-opencode-project", "cookie"]) expect(wire.headers.has(name)).toBe(false);
+    expect(resolveTransport("opencode-go", "openai").headers).not.toHaveProperty("x-opencode-session");
+  });
+
   it("does not replace a more specific transport identity", async () => {
     const transport = resolveTransport("opencode-go", "openai");
     const previous = transport.headers;
@@ -138,8 +152,11 @@ describe("Go transport identity and subscription notice", () => {
     expect(resolveTransport("opencode-go", "openai").headers["User-Agent"]).toBe(BRAND.binary);
   });
 
-  it("does not change a different provider's outgoing identity", async () => {
+  it("keeps Go caller forwarding separate from OpenAI's gateway identity", async () => {
     const wire = await dispatch({ provider: "openai", model: "gpt-4o", ua: "real-coding-client/2.4" });
-    expect(wire.headers.get("user-agent") || "").not.toContain(BRAND.binary);
+    expect(wire.url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(wire.headers.get("user-agent")).toBe(`${BRAND.binary}/${appPackage.version}`);
+    expect(wire.headers.get("authorization")).toBe("Bearer synthetic-provider-key");
+    expect(wire.headers.has("x-opencode-session")).toBe(false);
   });
 });

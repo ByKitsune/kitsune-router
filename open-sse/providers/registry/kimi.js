@@ -54,6 +54,8 @@ export default {
     },
   ],
   models: [
+    { id: "k3.1-pro", name: "Kimi K3.1 Pro (Code)" },
+    { id: "k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed (Code)" },
     { id: "k3-256k", name: "Kimi K3 256K (Code)" },
     // Flagship K3 — platform.kimi.ai id `kimi-k3`, Kimi Code OAuth id `k3` (up to 1M)
     { id: "kimi-k3", name: "Kimi K3" },

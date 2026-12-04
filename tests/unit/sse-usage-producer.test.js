@@ -44,13 +44,18 @@ describe("chat producers await durable acceptance only", () => {
   it("withholds native terminal success until acceptance, without waiting for projection", async () => {
     let accept;
     db.enqueueRequestUsage.mockImplementation(() => new Promise(resolve => { accept = resolve; }));
-    const context = ctx();
+    const onRequestSuccess = vi.fn();
+    const context = { ...ctx(), onRequestSuccess };
     const native = { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [], usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } };
     const result = await handleStreamingResponse({ ...context, ...buildOnStreamComplete(context), streamController: createStreamController(), providerResponse: new Response(frame(native), { headers: { "content-type": "text/event-stream" } }) });
     let delivered = false;
     const text = result.response.text().then(value => { delivered = true; return value; });
     await vi.waitFor(() => expect(accept).toBeTypeOf("function")); expect(delivered).toBe(false);
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming"]);
     accept({ accepted: true }); expect(await text).toContain("response.completed"); expect(db.saveRequestUsage).not.toHaveBeenCalled();
+    expect(onRequestSuccess).toHaveBeenCalledOnce();
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "success"]);
   });
   it.each([false, true])("gates Chat finish on trailing usage acceptance (reject=%s)", async rejectAcceptance => {
     if (rejectAcceptance) diagnostics.expectError("[USAGE] Persistence failed:", "Error");
@@ -71,11 +76,26 @@ describe("chat producers await durable acceptance only", () => {
   it("fails the native terminal stream when durable acceptance rejects without poisoning the account", async () => {
     diagnostics.expectError("[USAGE] Persistence failed:", "Error");
     db.enqueueRequestUsage.mockRejectedValue(new Error("private storage details"));
-    const context = ctx(); const onStreamFailed = vi.fn();
+    const onRequestSuccess = vi.fn();
+    const context = { ...ctx(), onRequestSuccess }; const onStreamFailed = vi.fn();
     const input = new Response(frame({ type: "response.completed", response: { id: "resp_failed_accept", status: "completed", output: [], usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } }), { headers: { "content-type": "text/event-stream" } });
     const result = await handleStreamingResponse({ ...context, ...buildOnStreamComplete({ ...context, onStreamFailed }), streamController: createStreamController(), providerResponse: input });
     await expect(result.response.text()).rejects.toMatchObject({ code: "usage_acceptance_failed", message: "Usage accounting could not be accepted" });
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1); expect(onStreamFailed).not.toHaveBeenCalled(); expect(input.body.locked).toBe(false);
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "failed"]);
+  });
+  it("retains partial native Responses output at EOF without marking the stream successful", async () => {
+    const onRequestSuccess = vi.fn(), onStreamFailed = vi.fn();
+    const context = { ...ctx(), onRequestSuccess, onStreamFailed };
+    const input = new Response(frame({ type: "response.output_text.delta", delta: "kept" }), { headers: { "content-type": "text/event-stream" } });
+    const result = await handleStreamingResponse({ ...context, ...buildOnStreamComplete(context), streamController: createStreamController(), providerResponse: input });
+    const wire = await result.response.text();
+    expect(wire).toContain("kept");
+    expect(wire).toContain("stream_disconnected");
+    expect(onStreamFailed).toHaveBeenCalledOnce();
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+    expect(db.saveRequestDetail.mock.calls.map(([detail]) => detail.status)).toEqual(["streaming", "failed"]);
   });
   it("caller signal cancellation releases upstream before rejecting failed acceptance", async () => {
     diagnostics.expectError("[USAGE] Persistence failed:", "Error");

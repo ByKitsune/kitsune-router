@@ -11,10 +11,12 @@ import opencodeRefreshModels from "./opencodeRefreshModels.js";
 import loginCatalogRefreshModels from "./loginCatalogRefreshModels.js";
 import { applyOpenCodeCatalog } from "./opencodeCatalog.js";
 import { applyHostedModelTariffs } from "./hostedModelTariffs.js";
-import { applyGeminiDeveloperCatalog } from "./geminiDeveloperCatalog.js";
+import { applyGeminiDeveloperCatalog, applyVertexCatalog } from "./geminiDeveloperCatalog.js";
 import { canonicalizeProviderId, getDeclaredUpstreamModelId } from "../identity.js";
-import { applyExactCatalogCapabilities, getCapabilityVerification, getPublicCapabilityCatalogReference } from "./modelsDevCapabilityResolution.js";
+import { applyExactCatalogCapabilities, getCapabilityVerification, getModelsDevCapabilityReference, getPublicCapabilityCatalogReference, hasPrimaryCapabilityAuthority } from "./modelsDevCapabilityResolution.js";
 import { getOpenAIPublishedTokenPricing } from "../../config/processingSpeedPricing.js";
+import { OPENAI_HEALTHCARE_MODELS } from "../../config/serviceTierConfig.js";
+import { getVertexGemini4Pricing } from "../../config/vertexGemini4.js";
 import { getGeminiApiCacheStorage, getGeminiApiPriceSchedule, getGeminiApiTokenPricing } from "../../config/geminiApiPricing.js";
 
 export const REVIEWED_MODEL_METADATA = {};
@@ -31,6 +33,7 @@ for (const shard of [vendorModels, coreModels, gatewayModels, mediaModels, antig
 applyOpenCodeCatalog(REVIEWED_MODEL_METADATA);
 applyHostedModelTariffs(REVIEWED_MODEL_METADATA);
 applyGeminiDeveloperCatalog(REVIEWED_MODEL_METADATA);
+applyVertexCatalog(REVIEWED_MODEL_METADATA);
 
 // A later tariff review may add pricing URLs to `sources` without revisiting
 // the capability facts. Refresh records explicitly tagged as catalog imports
@@ -46,7 +49,7 @@ for (const [provider, models] of Object.entries(REVIEWED_MODEL_METADATA)) {
   }
 }
 
-export function getReviewedModelMetadata(provider, model) {
+function findReviewedRecord(provider, model) {
   if (!provider || typeof model !== "string" || !model) return null;
   const table = REVIEWED_MODEL_METADATA[canonicalizeProviderId(provider)];
   if (!table) return null;
@@ -59,6 +62,21 @@ export function getReviewedModelMetadata(provider, model) {
   const key = spelling(model);
   const matches = Object.keys(table).filter(id => spelling(id) === key);
   return matches.length === 1 ? table[matches[0]] : null;
+}
+
+export function getReviewedModelMetadata(provider, model) {
+  const record = findReviewedRecord(provider, model);
+  if (!record?.capabilities || !globalThis.__kitsuneRouterCatalogSource?.getNewerReference) return record;
+  const reference = getModelsDevCapabilityReference(provider, model);
+  if (!reference?.synced) return record;
+  let updated;
+  for (const [field, value] of Object.entries(record.capabilities)) {
+    if (!Object.hasOwn(reference.capabilities, field) || reference.capabilities[field] === value
+      || hasPrimaryCapabilityAuthority(record, field) || record.limits?.unverifiedCapabilityFields?.includes(field)) continue;
+    updated ??= { ...record.capabilities };
+    updated[field] = reference.capabilities[field];
+  }
+  return updated ? { ...record, capabilities: updated } : record;
 }
 
 // Ordinary discovery is not an audit export. Full records remain available to
@@ -97,11 +115,19 @@ function openAIProcessingTiers(provider, model, record) {
   return tiers;
 }
 
-export function getPublicModelMetadata(provider, model, capabilities, declaredCapabilities) {
+export function getPublicModelMetadata(provider, model, capabilities, declaredCapabilities, pricingCatalog) {
   const record = getReviewedModelMetadata(provider, model);
   const capabilityCatalog = getPublicCapabilityCatalogReference(provider, model);
-  if (!record && !capabilityCatalog && !capabilities) return null;
+  if (!record && !capabilityCatalog && !capabilities && !pricingCatalog) return null;
   const result = publicMetadataValue(record || {});
+  if (canonicalizeProviderId(provider) === "openai" && OPENAI_HEALTHCARE_MODELS.includes(model)) {
+    result.pricing = publicMetadataValue(getOpenAIPublishedTokenPricing(model));
+  }
+  if (canonicalizeProviderId(provider) === "vertex") {
+    const quote = getVertexGemini4Pricing(model);
+    if (quote) result.pricing = publicMetadataValue(quote);
+  }
+  if (pricingCatalog) result.pricingCatalog = publicMetadataValue(pricingCatalog);
   if (canonicalizeProviderId(provider) === "gemini" && getGeminiApiPriceSchedule(model)) {
     const timestamp = Date.now();
     const quote = getGeminiApiTokenPricing(model, { timestamp });

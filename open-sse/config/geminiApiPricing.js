@@ -40,6 +40,10 @@ const flashLiteSchedule = { initial: flashLite, storage: { default: 1, batch: 1,
 const proPreviewSchedule = { initial: proPreview, storage: { default: 4.5, batch: 4.5, flex: 4.5, priority: 8.1 } };
 
 const schedules = {
+  "gemini-4-neon": {
+    initial: conventional([3, 15, 0.15], [1.5, 7.5, 0.075], [5.4, 27, 0.27]),
+    effectiveFrom: "2026-11-19T00:00:00Z",
+  },
   "gemini-4-argon": { ...gemini4Promotion, effectiveFrom: "2026-10-14T00:00:00Z" },
   "gemini-4-carbon": { ...gemini4Promotion, effectiveFrom: "2026-11-11T00:00:00Z" },
   "gemini-4-hydrogen": {

@@ -1,4 +1,4 @@
-import { getConsoleLogs, getConsoleEmitter, initConsoleLogCapture } from "@/lib/consoleLogBuffer";
+import { getConsoleSnapshot, getConsoleEmitter, initConsoleLogCapture } from "@/lib/consoleLogBuffer";
 
 export const dynamic = "force-dynamic";
 
@@ -39,10 +39,8 @@ export async function GET(request) {
       // Next disconnects can signal abort without cancelling the response body.
       request.signal.addEventListener("abort", onAbort, { once: true });
       // Send all buffered logs immediately on connect
-      const buffered = getConsoleLogs();
-      if (buffered.length > 0) {
-        sendFrame(`data: ${JSON.stringify({ type: "init", logs: buffered })}\n\n`);
-      }
+      const { logs, sequence } = getConsoleSnapshot();
+      sendFrame(`data: ${JSON.stringify({ type: "init", logs })}\n\n`);
       if (state.closed) return;
 
       // Push new lines as they arrive
@@ -50,9 +48,11 @@ export async function GET(request) {
         sendFrame(`data: ${JSON.stringify({ type: "line", line })}\n\n`);
       };
 
-      state.sendLines = (lines) => {
+      state.sendLines = (lines, lastSequence) => {
         if (state.closed || !Array.isArray(lines) || lines.length === 0) return;
-        sendFrame(`data: ${JSON.stringify({ type: "lines", lines })}\n\n`);
+        // A batch started before this subscriber connected can overlap the snapshot.
+        const offset = Math.max(0, sequence - (lastSequence - lines.length));
+        if (offset < lines.length) sendFrame(`data: ${JSON.stringify({ type: "lines", lines: offset ? lines.slice(offset) : lines })}\n\n`);
       };
 
       // Notify client when cleared

@@ -18,7 +18,7 @@ import { jsonFilter } from "./filters/jsonCompact.js";
 import { envFilter } from "./filters/env.js";
 import { loadTomlFilters, applyTomlFilter } from "./tomlEngine.js";
 import { gitDiff } from "./filters/gitDiff.js";
-import { gitStatus } from "./filters/gitStatus.js";
+import { gitStatus, PORCELAIN_ROW } from "./filters/gitStatus.js";
 import { gitLog } from "./filters/gitLog.js";
 import { buildOutput } from "./filters/buildOutput.js";
 import { grep } from "./filters/grep.js";
@@ -34,7 +34,6 @@ const RE_GIT_DIFF = /^diff --git /m;
 const RE_GIT_DIFF_HUNK = /^@@ /m;
 const RE_GIT_STATUS = /^On branch |^nothing to commit|^Changes (not |to be )|^Untracked files:/m;
 const RE_GIT_LOG = /^[*|/\\ ]*commit [0-9a-f]{7,40}$/m;
-const RE_PORCELAIN = /^[ MADRCU?!][ MADRCU?!] \S/m;
 const RE_BUILD_OUTPUT = /^(npm (warn|error|ERR!)|yarn (warn|error)|\s*Compiling\s+\S+|\s*Downloading\s+\S+|added \d+ package|\[ERROR\]|BUILD (SUCCESS|FAILED)|\s*Finished\s+|Successfully (installed|built)|ERROR:)/im;
 const RE_TREE_GLYPH = /[├└]──|│  /;
 const RE_LS_ROW = /^[-dlbcps][rwx-]{9}/m;
@@ -44,6 +43,10 @@ export function autoDetectFilter(text) {
   // Rust: floor_char_boundary to avoid UTF-8 split — JS .slice() by char is safe
   const head = text.length > DETECT_WINDOW ? text.slice(0, DETECT_WINDOW) : text;
   const firstTrimmed = head.trimStart();
+  const lines = head.split("\n");
+  // Inspect the numbered gutter before interpreting source code as command
+  // output. The filter itself applies the line-count limit to the complete text.
+  if (READ_NUMBERED_LINE_RE.test(firstTrimmed) && isLineNumbered(lines)) return readNumbered;
 
   // ── Upstream pipe_cmd.rs chain (order-sensitive, synced v0.45.x) ──
 
@@ -69,7 +72,6 @@ export function autoDetectFilter(text) {
   if (RE_BUILD_OUTPUT.test(head)) return buildOutput;
 
   // grep/rg: lines matching file:number:content
-  const lines = head.split("\n");
   const nonEmpty = lines.filter((l) => l.trim().length > 0);
 
   // Rust grep rule: first 5 non-empty lines, ANY matches "file:number:content"
@@ -106,11 +108,6 @@ export function autoDetectFilter(text) {
 
   // Cursor Glob search list header
   if (SEARCH_LIST_HEADER_RE.test(head)) return searchList;
-
-  // Line-numbered file dump ("  N|content") — fire only if many lines match
-  if (lines.length >= SMART_TRUNCATE_MIN_LINES && isLineNumbered(lines)) {
-    return readNumbered;
-  }
 
   // kitsunerouter extras: structured payloads before generic fallbacks.
   // Large JSON → structural compact view; env dumps → redacted/truncated list.
@@ -157,7 +154,7 @@ function isGrepLine(line) {
 function isMostlyPorcelain(head) {
   const lines = head.split("\n").filter(l => l.trim());
   if (lines.length < 3) return false;
-  const hits = lines.filter(l => RE_PORCELAIN.test(l)).length;
+  const hits = lines.filter(l => PORCELAIN_ROW.test(l)).length;
   return hits / lines.length >= 0.6;
 }
 

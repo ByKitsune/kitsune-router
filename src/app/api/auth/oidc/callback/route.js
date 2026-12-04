@@ -5,6 +5,7 @@ import {
   fetchOidcDiscovery,
   getOidcRuntimeConfig,
   getPublicOrigin,
+  matchesOidcStateScope,
   pickOidcDisplayName,
   pickOidcEmail,
   verifyOidcIdToken,
@@ -41,15 +42,19 @@ export async function GET(request) {
   }
 
   try {
-    const config = await getOidcRuntimeConfig();
+    const config = await getOidcRuntimeConfig(request);
     if (!config) {
       clearOidcCookies(cookieStore);
       return NextResponse.redirect(new URL("/login?error=oidc_not_configured", getPublicOrigin(request)));
     }
 
+    const redirectUri = `${getPublicOrigin(request)}/api/auth/oidc/callback`;
+    if (!matchesOidcStateScope(state, config, redirectUri)) {
+      clearOidcCookies(cookieStore);
+      return NextResponse.redirect(new URL("/login?error=oidc_invalid_state", getPublicOrigin(request)));
+    }
     const discovery = await fetchOidcDiscovery(config.issuerUrl);
     const discoveredIssuer = discovery.issuer || config.issuerUrl;
-    const redirectUri = `${getPublicOrigin(request)}/api/auth/oidc/callback`;
     const tokenData = await exchangeOidcCode({
       tokenEndpoint: discovery.token_endpoint,
       clientId: config.clientId,
@@ -72,6 +77,11 @@ export async function GET(request) {
     });
 
     clearOidcCookies(cookieStore);
+    const latest = await getOidcRuntimeConfig(request);
+    if (!latest || latest.issuerUrl !== config.issuerUrl || latest.clientId !== config.clientId
+        || latest.clientSecret !== config.clientSecret) {
+      return NextResponse.redirect(new URL("/login?error=oidc_not_configured", getPublicOrigin(request)));
+    }
     await setDashboardAuthCookie(cookieStore, request, {
       oidc: true,
       oidcSub: payload.sub || null,

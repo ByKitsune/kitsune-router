@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
+import { MAX_AUDIO_UPLOAD_BYTES, MAX_TRANSCRIPTION_RESPONSE_BYTES } from "open-sse/config/mediaConfig.js";
 
 const auth = vi.hoisted(() => ({
   getProviderCredentials: vi.fn(), markAccountUnavailable: vi.fn(),
-  sleepStarted: null,
+  getSettings: vi.fn(), sleepStarted: null,
 }));
 vi.mock("node:timers/promises", async importOriginal => {
   const timers = await importOriginal();
@@ -12,7 +13,7 @@ vi.mock("node:timers/promises", async importOriginal => {
 vi.mock("@/sse/services/auth.js", () => ({
   ...auth, extractApiKey: () => null, isValidApiKey: async () => true,
 }));
-vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
+vi.mock("@/lib/localDb", () => ({ getSettings: auth.getSettings, isApiKeyRequired: settings => settings.requireApiKey === true }));
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: "openai", model: "whisper-1" }) }));
 vi.mock("@/lib/rateLimit/inferenceLimit.js", () => ({ withInferenceLimit: (_request, _key, run) => run() }));
 vi.mock("@/sse/utils/logger.js", () => ({ request() {}, info() {}, warn() {}, error() {} }));
@@ -53,6 +54,7 @@ beforeEach(async () => {
   ({ handleStt } = await import("../../src/sse/handlers/stt.js"));
   proxyModule = await import("../../open-sse/utils/proxyFetch.js");
   auth.getProviderCredentials.mockReset();
+  auth.getSettings.mockReset().mockResolvedValue({});
   auth.markAccountUnavailable.mockReset().mockResolvedValue({ shouldFallback: true });
   auth.sleepStarted = null;
 });
@@ -119,17 +121,21 @@ describe("account STT routing policy", () => {
     expect(request.headers["x-relay-target"]).toBe(direct);
     if (format === "openai" || format === "nvidia-asr") {
       expect(request.headers["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+      expect(request.bytes.toString("latin1")).toMatch(/\r\ncontent-disposition: form-data; name="file"; filename="speech\.wav"\r\ncontent-type: audio\/wav\r\n\r\n/i);
       const multipart = await new NativeResponse(request.bytes, { headers: { "content-type": request.headers["content-type"] } }).formData();
       const file = multipart.get("file");
       expect(new Uint8Array(await file.arrayBuffer())).toEqual(audio);
       expect(file.name).toBe("speech.wav");
-      expect(file.type).toBe("audio/wav");
+      // Bun's native multipart reader normalizes the wire MIME to audio/x-wav.
+      expect(["audio/wav", "audio/x-wav"]).toContain(file.type);
       expect(multipart.get("model")).toBe("fixture-transcriber");
       expect(request.headers.authorization).toBe("Bearer synthetic-stt-credential");
     } else if (format === "gemini-stt") {
       const content = JSON.parse(request.bytes).contents[0].parts;
       expect(content[1]).toEqual({ inline_data: { mime_type: "audio/wav", data: Buffer.from(audio).toString("base64") } });
-      expect(request.headers["x-relay-path"]).toContain("/fixture-transcriber:generateContent?key=synthetic-stt-credential");
+      expect(request.headers["x-relay-path"]).toBe("/transcribe/fixture-transcriber:generateContent");
+      expect(request.headers["x-goog-api-key"]).toBe("synthetic-stt-credential");
+      expect(request.headers["user-agent"]).toMatch(/^kitsune-router\//);
     } else {
       expect(new Uint8Array(request.bytes)).toEqual(audio);
       expect(request.headers["content-type"]).toBe("audio/wav");
@@ -207,6 +213,60 @@ describe("account STT routing policy", () => {
 
 describe("STT application cancellation and account health", () => {
   const request = signal => new NativeRequest("http://localhost/v1/audio/transcriptions", { method: "POST", body: inputForm(), signal });
+
+  it("authenticates before reading and rejects an oversized multipart upload before account selection", async () => {
+    let read = false;
+    const body = new ReadableStream({ pull(controller) { read = true; controller.close(); } }, { highWaterMark: 0 });
+    const unauthorized = new NativeRequest("http://localhost/v1/audio/transcriptions", { method: "POST", body, duplex: "half" });
+    auth.getSettings.mockResolvedValueOnce({ requireApiKey: true });
+    expect((await handleStt(unauthorized)).status).toBe(401);
+    expect(read).toBe(false);
+
+    // Model a socket upload whose size is rejected before any body bytes arrive.
+    const oversizedPull = vi.fn(controller => controller.close());
+    const oversizedCancel = vi.fn();
+    const oversizedBody = new ReadableStream({ pull: oversizedPull, cancel: oversizedCancel }, { highWaterMark: 0 });
+    const oversized = new NativeRequest("http://localhost/v1/audio/transcriptions", {
+      method: "POST", body: oversizedBody, duplex: "half",
+      headers: { "content-type": "multipart/form-data; boundary=fixture", "content-length": String(MAX_AUDIO_UPLOAD_BYTES + 1) },
+    });
+    expect((await handleStt(oversized)).status).toBe(413);
+    expect(oversizedPull).not.toHaveBeenCalled();
+    expect(oversizedCancel).toHaveBeenCalledOnce();
+    expect(oversized.body.locked).toBe(false);
+    expect(auth.getProviderCredentials).not.toHaveBeenCalled();
+  });
+
+  it("does not submit a second transcription when an accepted provider body exceeds its limit", async () => {
+    let submitted = 0;
+    const relay = await listen(async (incoming, response) => {
+      await body(incoming);
+      submitted++;
+      response.writeHead(200, { "content-type": "application/json", "content-length": MAX_TRANSCRIPTION_RESPONSE_BYTES + 1 });
+      response.end("{}");
+    });
+    auth.getProviderCredentials.mockResolvedValue(credentials({ vercelRelayUrl: relay, strictProxy: true, baseUrl: `${direct}/transcribe` }));
+    expect((await handleStt(request())).status).toBe(502);
+    expect(submitted).toBe(1);
+    expect(auth.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(auth.getProviderCredentials).toHaveBeenCalledOnce();
+  });
+
+  it("does not resubmit transcription after successful headers and a broken body", async () => {
+    let submitted = 0;
+    const relay = await listen(async (incoming, response) => {
+      await body(incoming);
+      submitted++;
+      response.writeHead(200, { "content-type": "application/json", "content-length": 1024 });
+      response.write('{"text":');
+      setTimeout(() => response.destroy(), 10);
+    });
+    auth.getProviderCredentials.mockResolvedValueOnce(credentials({ vercelRelayUrl: relay, strictProxy: true, baseUrl: `${direct}/transcribe` }));
+    expect((await handleStt(request())).status).toBe(502);
+    expect(submitted).toBe(1);
+    expect(auth.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(auth.getProviderCredentials).toHaveBeenCalledOnce();
+  });
 
   it("does not mark accounts unavailable or select a fallback for a local routing failure", async () => {
     auth.getProviderCredentials.mockResolvedValue(credentials({ strictProxy: true, baseUrl: `${direct}/transcribe` }));

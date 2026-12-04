@@ -28,6 +28,14 @@ suite. An inspected query plan or deterministic work-bound assertion is not a
 provider/network latency benchmark. Native Images fixtures use synthetic account
 proofs and local HTTP servers; they do not spend credits or prove entitlement.
 
+## Native Bun SQLite capacity
+
+Run the [capacity benchmark](../docs/audit/2026-12-04-native-sqlite-capacity.md#reproduction)
+to measure usage admissions and loopback chat requests separately. Each run uses
+a private temporary database and checks durable event IDs, token totals and the
+outbox after reopening. The [outbox recovery tests](unit/usage-outbox-recovery.test.js)
+exercise bounded admission, retries and recovery as deterministic regressions.
+
 ## Local translator latency benchmark
 
 `node scripts/benchmark-translator.mjs --output /tmp/translator-after.json` measures
@@ -50,22 +58,22 @@ opt-in diagnostics; deterministic work-bound regressions belong in the test suit
 
 ## Install and run
 
-Use Node.js 22.19 or newer. Install both packages because tests import application dependencies:
+Use Bun to install the locked application and test packages. The test script invokes
+Vitest under Node.js. CI pins both tools in the [CI workflow](../.github/workflows/ci.yml).
 
 ```bash
-npm ci
-npm --prefix tests ci
-npm test
+bun install --frozen-lockfile
+bun install --cwd=tests --frozen-lockfile
+bun run test
 ```
 
-The root `npm test` command selects `tests/vitest.config.js`. You can also run a focused file:
+The root test script selects `tests/vitest.config.js` and accepts a file or directory:
 
 ```bash
-npm test -- tests/unit/vision-capability-routing.test.js
+bun run test tests/unit/vision-capability-routing.test.js
 ```
 
-`npm --prefix tests test` also works; both entrypoints use the repository-root
-Vitest configuration. Use the installed runner rather than an unpinned download.
+The independent test package uses the same configuration via `bun --cwd=tests run test`.
 
 Root, `tests/`, `cli/` and `gitbook/` have independent lockfiles. The small
 `package.json` files inside source directories declare module type rather than
@@ -162,8 +170,10 @@ node tests/__baseline__/verify-no-regression.mjs /tmp/opencode/kitsune-router-vi
 Run the independent documentation and HTTP/2 compatibility checks:
 
 ```bash
-npm --prefix gitbook test
+bun install --cwd=gitbook --frozen-lockfile
+bun --cwd=gitbook run test
 npm run test:compat
+bun run test:compat:bun
 ```
 
 Verify the provider, alias and OAuth baselines without replacing snapshots to hide a mismatch:
@@ -174,7 +184,7 @@ node tests/__baseline__/verify-alias.mjs
 node tests/__baseline__/verify-oauth-urls.mjs
 node scripts/generate-provider-identity.mjs --check
 npm run lint -- --max-warnings=0
-npm run build
+bun run build
 ```
 
 Use a separate `NEXT_DIST_DIR` inside the checkout so an existing standalone
@@ -183,17 +193,18 @@ fixture uses the same selected build directory, including workspace-traced
 standalone output:
 
 ```bash
-NEXT_DIST_DIR=.next-cli-build npm run build
-NEXT_DIST_DIR=.next-cli-build npm run test:ui
+NEXT_DIST_DIR=.next-cli-build bun run build
+NEXT_DIST_DIR=.next-cli-build bun run test:ui
 ```
 
 The fixture refuses an output outside the checkout or an embedded `.env` file,
 and starts with temporary state and synthetic credentials.
 
-Normal CI also runs the CJS compatibility test, identity/baseline checks and the
-strict report gate, with isolated HOME/DATA_DIR and live/background work disabled.
-Its Vitest JSON is uploaded under an artifact named for the exact commit SHA.
-CLI packaging and browser/live-provider behavior require their separate checks.
+CI runs the full suite, compatibility and identity checks with isolated state
+and live-provider calls disabled. The test job also installs Chromium, runs the
+Usage browser regressions and exercises the production dashboard. It uploads
+the Vitest report and browser evidence in separate artifacts named for the
+commit SHA. The CLI installation smoke check runs on the built application.
 
 CI, npm publication and Docker publication share the executable `verify-source`
 gate in `scripts/release-publication-helpers.mjs`; it binds the report hash to the

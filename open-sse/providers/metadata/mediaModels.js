@@ -2243,14 +2243,21 @@ for (const [id, maxInput, dimensions, rawPrompt] of [
   ["jina-embeddings-v5-text-small", 32768, 1024, "0.00000005"], ["jina-embeddings-v5-text-nano", 8192, 768, "0.00000002"],
   ["jina-embeddings-v4", 32768, 2048, "0.00000005"], ["jina-embeddings-v3", 8192, 1024, "0.00000005"],
   ["jina-embeddings-v2-base-en", 8192, 768, "0.00000005"], ["jina-embeddings-v2-base-code", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-es", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-de", 8192, 768, "0.00000005"],
+  ["jina-embeddings-v2-base-zh", 8192, 768, "0.00000005"],
+  ["jina-code-embeddings-0.5b", 32768, 896, "0.00000005"],
+  ["jina-code-embeddings-1.5b", 32768, 1536, "0.00000005"],
+  ["jina-embeddings-v5-omni-small", 32768, 1024, "0.00000005"],
+  ["jina-embeddings-v5-omni-nano", 8192, 768, "0.00000002"],
 ]) {
-  mediaFact("jina-ai", id, "embedding", ["https://jina.ai/embeddings", "https://docs.jina.ai/api.md", "https://api.jina.ai/v1/models"], {
+  mediaFact("jina-ai", id, "embedding", ["https://jina.ai/embeddings", "https://api.jina.ai/openapi.json", "https://api.jina.ai/v1/models"], {
     currency: null, unit: "unverified", kind: "api", rates: {},
     catalogReference: { modelId: `jina-ai/${id}`, prompt: rawPrompt, currency: null, unit: "unverified" },
     note: "Public model catalog exposes raw prompt prices but no independent currency/unit provenance. Checkout currencies vary (USD/EUR/others), purchased-token plans and grandfathered recharge prices differ. Neither catalog completion/cache zeros nor vector dimensions establish free tokens; no USD conversion is applied.",
   }, {
     maxInput, dimensions, route: "POST https://api.jina.ai/v1/embeddings",
-    routeLimitations: ["Registry nested models are not automatically public model registrations. Gateway passes ordinary input/encoding_format/dimensions only, not task, typed multimodal inputs or late chunking. No new omni/reranker IDs or native input fields are advertised."],
+    routeLimitations: ["The gateway supports plain text input on these dense-vector routes. The native API also defines model-specific options and typed inputs."],
   });
 }
 
@@ -2418,6 +2425,21 @@ for (const [id, rates] of [
     },
     note: "Text/image input and image output are different native token meters. Size/quality per-image examples are not fixed token rates. GPT Image 2/2.5 cache discounts apply only to Responses API, not this gateway's images/generations endpoint; do not charge a generic cache quote.",
   }, { route: "POST https://api.openai.com/v1/images/generations", routeLimitations: ["Existing prompt/size/quality JSON generation adapter only. No image editing or native token-usage preservation was added; no generic combined input/output token tariff can represent all modalities."] });
+}
+for (const id of ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]) {
+  mediaFact("openai", id, "image", [openaiPricingSource,
+    `https://developers.openai.com/api/docs/models/${id}`,
+    "https://developers.openai.com/api/docs/guides/image-generation#gpt-image-26"], {
+    asOf: "2026-12-02", currency: "USD", unit: "million_tokens_by_modality", kind: "api",
+    rates: { text_input: 5, cached_text_input: 1.25, image_input: 8, cached_image_input: 2, image_output: 30 },
+    qualifiers: { cachedInputAppliesToGatewayRoute: null, complexityHasSeparateFee: false },
+    note: "The publisher's modality rate card does not supply a generic text-token quote or verify cache accounting on this generation route.",
+  }, {
+    route: "POST https://api.openai.com/v1/images/generations",
+    supportedComplexities: ["low", "medium", "high"], defaultComplexity: "high",
+    svg: { imageCount: 1 }, gif: { minFrames: 2, maxFrames: 16, defaultFrames: 9, frameDurationMs: [20, 2000], defaultFrameDurationMs: 200 },
+    routeLimitations: ["Prompt-to-image JSON generation; native edits, progressive output and Batch use separate routes."],
+  });
 }
 for (const [id, rate] of [["tts-1", 15], ["tts-1-hd", 30]]) mediaFact("openai", id, "tts", [openaiPricingSource], {
   currency: "USD", unit: "million_characters", kind: "api", rates: { rate },

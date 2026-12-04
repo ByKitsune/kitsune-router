@@ -11,6 +11,8 @@ import {
   setModelsDevPricingObservationSource, validateModelsDevPricingObservation,
 } from "../../open-sse/providers/metadata/modelsDevPricing.js";
 import current from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
+import december2 from "../../open-sse/providers/metadata/modelsDevPricing20261202.js";
+import november17 from "../../open-sse/providers/metadata/modelsDevPricing20261117.js";
 import october29 from "../../open-sse/providers/metadata/modelsDevPricing20261029.js";
 import october30 from "../../open-sse/providers/metadata/modelsDevPricing20261030.js";
 
@@ -42,7 +44,12 @@ describe("versioned models.dev pricing observations", () => {
     });
     expect(getModelsDevPricingReference("openrouter", model, october30At).retrieval).toMatch(/not an HTTP API (?:response )?capture/);
     expect(getModelsDevPricingReference("openrouter", model)).toMatchObject({
-      retrieval: "validated-https-response", sha256: "152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0",
+      retrieval: "validated-https-response", sha256: "a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a",
+    });
+    expect(getModelsDevPricingReference("openrouter", model, { timestamp: december2.source.verifiedAtUtc })?.sha256)
+      .toBe("7198d3f3ef68ce9ae148c35278e60c250b32651dfa8ca6e1bac8b9221b8cb5bd");
+    expect(getModelsDevPricingReference("openrouter", model, { timestamp: november17.source.verifiedAtUtc })).toMatchObject({
+      sha256: "152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0",
     });
     expect(getModelsDevPricingReference("openrouter", model, before).sha256).toBe(old.provenance.sha256);
   });
@@ -50,8 +57,12 @@ describe("versioned models.dev pricing observations", () => {
   it("covers dynamic exact-product IDs without borrowing another host's quote", () => {
     expect(Object.values(october30.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(1410);
     expect(Object.values(october30.estimates).flat()).toHaveLength(357);
-    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2296);
-    expect(Object.values(current.estimates).flat()).toHaveLength(508);
+    expect(Object.values(november17.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2296);
+    expect(Object.values(november17.estimates).flat()).toHaveLength(508);
+    expect(Object.values(december2.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2184);
+    expect(Object.values(december2.estimates).flat()).toHaveLength(456);
+    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2212);
+    expect(Object.values(current.estimates).flat()).toHaveLength(453);
     expect(getPricingForModel("mistral", "devstral-2512", after)).toMatchObject({ input: 0.4, output: 2 });
     expect(getPricingForModel("unknown-host", "devstral-2512", after)).toBeNull();
     expect(getPricingForModel("openrouter", model, after).input).toBe(0.3);
@@ -66,6 +77,13 @@ describe("versioned models.dev pricing observations", () => {
     expect(getPricingForModel("kilocode", "aion-labs/aion-2.0", currentAt)).toBeNull();
     expect(getModelsDevPricingStatus("opencode-go", "gpt-6-luna", currentAt).status).toBe("reference-only");
     expect(getModelsDevPricingEstimate("opencode-go", "gpt-6-luna", currentAt)).toBeNull();
+    expect(getModelsDevPricingStatus("volcengine-ark", "glm-5.4", currentAt)).toMatchObject({
+      status: "reference-only", reference: { product: "volcengine-coding-plan", cost: { input: 0, output: 0 } },
+    });
+    expect(getModelsDevPricingStatus("kimchi", "minimax-m3", currentAt)).toMatchObject({
+      status: "reference-only", reference: { product: "kimchi" },
+    });
+    expect(getModelsDevPricingStatus("byteplus", "seed-2-0-pro-260328", currentAt).reference).toBeNull();
     expect(getModelsDevPricingReference("codex", "gpt-6.2-sol", currentAt)).toBeNull();
     expect(getPricingForModel("openai", "gpt-6.2-sol", currentAt)).toMatchObject({ input: 2, output: 10 });
   });

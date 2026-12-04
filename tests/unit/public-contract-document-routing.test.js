@@ -54,6 +54,18 @@ beforeEach(() => { fixture.sent = []; fixture.declared = undefined; setCatalogSo
 afterEach(() => { setCatalogSource(null); });
 
 describe("document admission before billable dispatch", () => {
+  it("rejects malformed Antigravity text attachments as a local 400 without dispatch", async () => {
+    const body = { request: { contents: [{ role: "user", parts: [
+      { inlineData: { mimeType: "text/plain", data: Buffer.from([0xff]).toString("base64") } },
+    ] }] } };
+    const original = structuredClone(body);
+    const result = await dispatch(body, FORMATS.ANTIGRAVITY);
+    expect(result.response.status).toBe(400);
+    expect((await result.response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "request.contents.0.parts.0" });
+    expect(fixture.sent).toEqual([]);
+    expect(body).toEqual(original);
+  });
+
   it("keeps document warmup requests on the normal app-side admission path", () => {
     const body = { messages: [{ role: "user", content: [{ type: "text", text: "Warmup" }, file()] }] };
     expect(handleBypassRequest(body, "cx/gpt-6-astra", "claude-cli/fixture")).toBeNull();

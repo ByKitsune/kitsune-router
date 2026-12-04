@@ -124,4 +124,75 @@ describe("Claude remaining-first routing", () => {
     mocks.getClaudeUsage.mockResolvedValue({ quotas: { "weekly (7d)": { remaining: 0, total: 100, remainingPercentage: 0 } } });
     await expect(getProviderCredentials("claude")).resolves.toMatchObject({ allRateLimited: true, lastErrorCode: 429, retryAfter: null });
   });
+
+  it("shares one probe across models but evaluates matching quota windows per selection", async () => {
+    mocks.getProviderConnections.mockResolvedValue([{ id: "cl-fable", isActive: true, accessToken: "synthetic-scoped" }]);
+    mocks.getClaudeUsage.mockResolvedValue({ quotas: {
+      "session (5h)": { remaining: 80, total: 100 },
+      "weekly fable (7d)": { remaining: 0 },
+    } });
+    await expect(getProviderCredentials("claude", null, "claude-fable-5")).resolves.toMatchObject({ allRateLimited: true });
+    await expect(getProviderCredentials("claude", null, "claude-sonnet-4-6")).resolves.toMatchObject({ connectionId: "cl-fable" });
+    expect(mocks.getClaudeUsage).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits another selection while an advisory probe is still in flight", async () => {
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    const caller = new AbortController();
+    mocks.getProviderConnections.mockResolvedValue([{ id: "cl-slow", isActive: true, accessToken: "synthetic-slow" }]);
+    mocks.getClaudeUsage.mockImplementation(async (_token, _transport, { signal }) => {
+      started.resolve(signal);
+      return response.promise;
+    });
+    const first = getProviderCredentials("claude", null, "claude-sonnet-4-6", { signal: caller.signal });
+    const probeSignal = await started.promise;
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: false });
+    try {
+      await expect(getProviderCredentials("claude")).resolves.toMatchObject({ connectionId: "cl-slow" });
+      caller.abort();
+      await expect(first).resolves.toBeNull();
+      expect(probeSignal.aborted).toBe(false);
+    } finally {
+      response.resolve({ quotas: {} });
+    }
+  });
+
+  it("routes with unknown quota when the advisory selection budget expires", async () => {
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    const selectionBudget = new AbortController();
+    const probeDeadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(selectionBudget.signal)
+      .mockReturnValueOnce(probeDeadline.signal);
+    mocks.getProviderConnections.mockResolvedValue([{ id: "cl-budget", isActive: true, accessToken: "synthetic-budget" }]);
+    mocks.getClaudeUsage.mockImplementation(async (_token, _transport, { signal }) => {
+      started.resolve(signal);
+      return response.promise;
+    });
+    const selection = getProviderCredentials("claude");
+    try {
+      expect(await started.promise).toBe(probeDeadline.signal);
+      selectionBudget.abort();
+      await expect(selection).resolves.toMatchObject({ connectionId: "cl-budget" });
+    } finally {
+      selectionBudget.abort();
+      probeDeadline.abort();
+      response.resolve({ quotas: {} });
+      timeout.mockRestore();
+    }
+  });
+
+  it("pins an immediate retry without incrementing round-robin rotation", async () => {
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: false, fallbackStrategy: "round-robin", stickyRoundRobinLimit: 1 });
+    mocks.getProviderConnections.mockResolvedValue([
+      { id: "cl-last", isActive: true, lastUsedAt: new Date().toISOString(), consecutiveUseCount: 1 },
+      { id: "cl-next", isActive: true },
+    ]);
+    await expect(getProviderCredentials("claude", null, "fixture", { retryConnectionId: "cl-last" })).resolves.toMatchObject({ connectionId: "cl-last" });
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+    await expect(getProviderCredentials("claude", new Set(["cl-last"]), "fixture", { retryConnectionId: "cl-last" })).resolves.toMatchObject({ connectionId: "cl-next" });
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("cl-next", expect.objectContaining({ consecutiveUseCount: 1 }));
+  });
 });

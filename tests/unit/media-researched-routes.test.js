@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROVIDER_MODELS, PROVIDER_MEDIA } from "../../open-sse/providers/index.js";
 import { TTS_MODELS_CONFIG, getTtsVoicesForModel } from "../../open-sse/config/ttsModels.js";
 import { handleImageGenerationCore } from "../../open-sse/handlers/imageGenerationCore.js";
+import { getPricingForModel } from "../../open-sse/providers/pricing.js";
+import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { handleEmbeddingsCore } from "../../open-sse/handlers/embeddingsCore.js";
 import { getTtsAdapter, synthesizeViaConfig } from "../../open-sse/handlers/ttsProviders/index.js";
 
@@ -47,7 +49,8 @@ describe("researched media: exact IDs through existing text embedding routes", (
     const result = await handleEmbeddingsCore({ modelInfo: { provider: "gemini", model }, credentials, body: { input, dimensions: 768 } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${batch ? "batchEmbedContents" : "embedContent"}?key=offline-fixture`);
+    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${batch ? "batchEmbedContents" : "embedContent"}`);
+    expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     const request = { model: `models/${model}`, content: { parts: [{ text: "sample" }] }, outputDimensionality: 768 };
     expect(JSON.parse(init.body)).toEqual(batch ? { requests: [request] } : request);
     expect((await result.response.json()).data).toEqual([{ object: "embedding", index: 0, embedding: [0.1] }]);
@@ -56,6 +59,8 @@ describe("researched media: exact IDs through existing text embedding routes", (
 const images = [
   ["openai", "gpt-image-2.5-flare", "https://api.openai.com/v1/images/generations"],
   ["openai", "gpt-image-2.5-sunburst", "https://api.openai.com/v1/images/generations"],
+  ["openai", "gpt-image-2.6-flare", "https://api.openai.com/v1/images/generations"],
+  ["openai", "gpt-image-2.6-sunburst", "https://api.openai.com/v1/images/generations"],
   ...["recraftv4_1_flash", "recraftv4_1", "recraftv4_1_vector", "recraftv4_1_pro", "recraftv4_1_pro_vector"].map(id => ["recraft", id, "https://external.api.recraft.ai/v1/images/generations"]),
 ];
 describe("researched media: basic image JSON generation", () => {
@@ -80,9 +85,48 @@ describe("researched media: basic image JSON generation", () => {
     const result = await handleImageGenerationCore({ modelInfo: { provider: "gemini", model }, credentials, body: { prompt: "sample" } });
     expect(result.success).toBe(true);
     const [url, init] = fetch.mock.calls[0];
-    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=offline-fixture`);
+    expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+    expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
     expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "sample" }] }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } });
     expect((await result.response.json()).data).toEqual([{ b64_json: "fixture" }]);
+  });
+});
+
+describe("GPT Image 2.6 direct JSON generation", () => {
+  const model = "gpt-image-2.6-sunburst";
+  const generate = options => handleImageGenerationCore({ modelInfo: { provider: "openai", model }, credentials,
+    body: { prompt: "fixture", ...options } });
+
+  it.each([
+    [{ output_format: "svg", complexity: "low" }, "PHN2Zy8+"],
+    [{ output_format: "gif", complexity: "medium", frame_count: 5, frame_duration_ms: 150 }, "R0lGODlh"],
+  ])("forwards model-specific settings and returns the base64 output unchanged: %j", async (fields, b64_json) => {
+    const upstream = { created: 1, data: [{ b64_json }] };
+    fetch.mockResolvedValueOnce(jsonResponse(upstream));
+    const result = await generate(fields);
+    expect(result.success).toBe(true);
+    expect(fetch.mock.calls[0][1].headers["User-Agent"]).toMatch(/^kitsune-router\//);
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ model, ...fields });
+    expect(await result.response.json()).toEqual(upstream);
+  });
+
+  it.each([
+    { output_format: "svg", n: 2 },
+    { output_format: "gif", output_compression: 70 },
+    { output_format: "gif", frame_count: 17 },
+    { output_format: "gif", frame_duration_ms: 10 },
+    { output_format: "png", frame_count: 4 },
+    { complexity: "max" },
+  ])("rejects an incompatible request before dispatch: %j", async fields => {
+    expect((await generate(fields)).response.status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("records modality-specific prices without inventing token limits or a generic cash quote", () => {
+    const record = getReviewedModelMetadata("openai", model);
+    expect(record.billing).toMatchObject({ rates: { text_input: 5, cached_text_input: 1.25, image_input: 8, cached_image_input: 2, image_output: 30 } });
+    expect(record.limits.unverifiedCapabilityFields).toEqual(["contextWindow", "maxOutput", "maxInput"]);
+    expect(getPricingForModel("openai", model)).toMatchObject({ input: null, output: null, cached: null });
   });
 });
 describe("researched media: TTS IDs, known-model parsing and voice tables", () => {
@@ -94,7 +138,8 @@ describe("researched media: TTS IDs, known-model parsing and voice tables", () =
       fetch.mockResolvedValueOnce(jsonResponse({ candidates: [{ content: { parts: [{ inlineData: { data: "AAECAw==" } }] } }] }));
       const audio = await getTtsAdapter("gemini").synthesize("sample", model + suffix, credentials);
       const [url, init] = fetch.mock.calls.at(-1);
-      expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=offline-fixture`);
+      expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`);
+      expect(init.headers).toMatchObject({ "x-goog-api-key": "offline-fixture", "User-Agent": expect.stringMatching(/^kitsune-router\//) });
       expect(JSON.parse(init.body)).toEqual({ contents: [{ parts: [{ text: "Say: sample" }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: suffix ? "Puck" : "Kore" } } } } });
       expect(audio.format).toBe("wav");
       expect(Buffer.from(audio.base64, "base64").subarray(0, 4).toString()).toBe("RIFF");

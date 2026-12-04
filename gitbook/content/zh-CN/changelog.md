@@ -1,8 +1,20 @@
 # 更新日志
 
-## 未发布源码 — 2026-11-17
+## Kitsune Router 1.1.1
 
-应用版本仍为 **1.0.8**。以下源码改动不替换已发布归档、标签或下方历史验证记录。
+新部署到 Cloudflare、Deno 或 Vercel 的中继可以使用 Kitsune 的提供商目录来发送 API 请求和刷新 OAuth 令牌。网关按 HTTP 方法、源和路径为每个目录请求授权。诊断信息会区分中继策略错误和上游响应。
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
+## Kitsune Router 1.1.0
+
+从源码运行时使用 Bun 及其内置 SQLite。托管中继以流式方式转发上传和响应，并保留提供商的限流信息。OpenCode V1 和 V2 均可选择 Kitsune 作为网关。应用和文档使用 Next.js 16.5。
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+
+## 2026 年 11 月 17 日的源码快照
+
+11 月 17 日的源码版本为 **1.0.8**。以下记录对应当时的代码。
 
 - 更新稳定依赖和直接导入声明，为 SQLite 语句缓存、OAuth 刷新与登录记录设置边界，
   保留取消语义并校验完整响应。

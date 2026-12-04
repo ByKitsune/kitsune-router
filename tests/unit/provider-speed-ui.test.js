@@ -7,6 +7,7 @@ import * as providers from "../../src/shared/constants/providers.js";
 import * as modelConstants from "../../src/shared/constants/models.js";
 import * as providerIcon from "../../src/shared/utils/providerIcon.js";
 import * as providerCustomModels from "../../src/shared/utils/providerCustomModels.js";
+import * as disabledModels from "../../src/shared/utils/disabledModels.js";
 import * as thinkingLevels from "../../open-sse/providers/thinkingLevels.js";
 import { compileHydratedPageWrapper, renderHydratedPage } from "../helpers/hydrated-page-harness.js";
 
@@ -156,6 +157,7 @@ function fixture({ provider = "openai", settings = {}, customModels = [], catalo
         if (id === "@/shared/constants/providers") return providers;
         if (id === "@/shared/utils/providerIcon") return providerIcon;
         if (id === "@/shared/utils/providerCustomModels") return providerCustomModels;
+        if (id === "@/shared/utils/disabledModels.js") return disabledModels;
         if (id === "@/shared/utils/providerModelsFetcher") return { fetchSuggestedModels: async () => [] };
         if (id === "@/i18n/runtime") return { translate: (value) => value };
         if (id === "@/i18n/withRuntimeI18nPage") return compileHydratedPageWrapper(jsx);

@@ -23,6 +23,9 @@ let authToken;
 
 function providerData() {
   return {
+    providerSeed: "synthetic-secret-relay-seed",
+    relayToken: "synthetic-secret-relay-token",
+    "x-kitsune-router-relay-grant": "synthetic-secret-relay-grant",
     copilotToken: "synthetic-secret-copilot",
     copilotTokenExpiresAt: 1900000000,
     copilotTokenInfo: {

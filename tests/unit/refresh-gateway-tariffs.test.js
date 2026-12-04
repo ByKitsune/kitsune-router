@@ -26,7 +26,7 @@ describe("2026-10-21 hosted route token estimates", () => {
     ["venice", "deepseek-v4-1-flash-1017", 0.3, 1.2, 0.0075, 0.27375],
     ["cloudflare-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", 0.300003, 1.200001, 0.005995, 0.2729991],
   ])("bills %s/%s from its literal hosted quote", (provider, model, input, output, cached, total, scale = 1) => {
-    const pricing = getPricingForModel(provider, model);
+    const pricing = getPricingForModel(provider, model, { timestamp: "2026-12-02T12:00:00Z" });
     expect(pricing?.input).toBeCloseTo(input, 12);
     expect(pricing.output).toBeCloseTo(output, 12);
     expect(pricing.cached).toBeCloseTo(cached, 12);

@@ -15,6 +15,7 @@ const OPTIONAL_FIELDS = [
 ];
 
 const MODEL_LOCK_PREFIX = "modelLock_";
+const CODEX_QUOTA_EVIDENCE_PREFIX = "codexQuotaLock_";
 
 // Exported for unit tests (pure function, no DB access).
 export function resetHealthStateOnActivation(existing, patch) {
@@ -324,7 +325,7 @@ export async function createProviderConnection(data) {
   return result;
 }
 
-export async function updateProviderConnection(id, data, { expected } = {}) {
+export async function updateProviderConnection(id, data, { expected, expectedValues, expectedModelLocks } = {}) {
   const db = await getAdapter();
   const runtimeOnly = Object.keys(data).length > 0 && Object.keys(data).every(key => RUNTIME_FIELDS.has(key));
   let result = null;
@@ -341,8 +342,23 @@ export async function updateProviderConnection(id, data, { expected } = {}) {
         throw error;
       }
     }
+    const modelLocks = expectedModelLocks && Object.entries(existing).filter(([field]) => field.startsWith(MODEL_LOCK_PREFIX));
+    if ((expectedValues && Object.entries(expectedValues).some(([field, value]) =>
+      JSON.stringify(value) !== JSON.stringify(existing[field])))
+      || (modelLocks && (modelLocks.length !== Object.keys(expectedModelLocks).length
+        || modelLocks.some(([field, value]) => value !== expectedModelLocks[field])))) {
+      const error = new Error("Provider connection state changed before write");
+      error.code = "STALE_CONNECTION_WRITE";
+      throw error;
+    }
     const normalized = resetHealthStateOnActivation(existing, data);
     const merged = { ...existing, ...normalized, id, updatedAt: new Date().toISOString() };
+    if (Object.keys(normalized).some(key => key.startsWith(MODEL_LOCK_PREFIX))) {
+      for (const [key, evidence] of Object.entries(existing)) {
+        if (key.startsWith(CODEX_QUOTA_EVIDENCE_PREFIX) && evidence?.key
+          && Object.hasOwn(normalized, evidence.key) && !Object.hasOwn(normalized, key)) merged[key] = null;
+      }
+    }
     providers = [existing.provider, merged.provider];
     if (runtimeOnly) {
       const runtime = Object.fromEntries([...RUNTIME_FIELDS].filter(field => merged[field] !== undefined).map(field => [field, merged[field]]));

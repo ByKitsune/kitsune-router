@@ -9,6 +9,12 @@ const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_stats
 let directory, previous, db, adapter, usage;
 const provider = "outbox-fixture", model = "measured";
 const request = overrides => ({ eventId: "event-one", timestamp: "2026-10-26T12:00:00Z", provider, model, tokens: { prompt_tokens: 1000, completion_tokens: 500, cached_tokens: 100 }, ...overrides });
+const frozenRequest = eventId => ({
+  ...request({ eventId }), dateKey: "2026-10-26",
+  connectionId: null, apiKey: null, endpoint: null, status: "ok",
+  cost: 0.0039, inputCost: 0.0018, cachedCost: 0.0001, outputCost: 0.002,
+  quote: { timestamp: "2026-10-26T12:00:00Z", pricing: { input: 2, output: 4, cached: 1 } },
+});
 
 beforeEach(async () => {
   previous = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -39,18 +45,14 @@ async function crashAfterAccept({ project = false } = {}) {
   const driver = pathToFileURL(join(process.cwd(), "src/lib/db/driver.js")).href;
   const repo = pathToFileURL(join(process.cwd(), "src/lib/db/repos/usageRepo.js")).href;
   const outbox = pathToFileURL(join(process.cwd(), "src/lib/db/helpers/usageOutbox.js")).href;
-  const payload = {
-    ...request({ eventId: project ? "crash-projected" : "crash-accepted" }), dateKey: "2026-10-26",
-    connectionId: null, apiKey: null, endpoint: null, status: "ok", cost: 0.0039, inputCost: 0.0018, cachedCost: 0.0001, outputCost: 0.002,
-    quote: { timestamp: "2026-10-26T12:00:00Z", pricing: { input: 2, output: 4, cached: 1 } },
-  };
+  const payload = frozenRequest(project ? "crash-projected" : "crash-accepted");
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     const { getAdapter } = await import(${JSON.stringify(driver)});
     const { initializeUsagePersistence } = await import(${JSON.stringify(repo)});
-    const { acceptOutbox, projectOutboxBatch } = await import(${JSON.stringify(outbox)});
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import(${JSON.stringify(outbox)});
     const db = await getAdapter();
     const state = initializeUsagePersistence(db); state.stopped = true; clearTimeout(state.timer);
-    acceptOutbox(db, ${JSON.stringify(payload)});
+    await queueOutboxAcceptance(db, ${JSON.stringify(payload)});
     ${project ? "projectOutboxBatch(db, { force: true });" : ""}
     process.stdout.write("READY\\n"); setInterval(() => {}, 1000);
   `], { env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory }, stdio: ["ignore", "pipe", "pipe"] });
@@ -66,6 +68,52 @@ async function crashAfterAccept({ project = false } = {}) {
   child.kill("SIGKILL");
   expect((await exited).signal).toBe("SIGKILL");
   return payload;
+}
+
+function startUsageWriter(worker, eventCount) {
+  const moduleUrl = path => pathToFileURL(join(process.cwd(), "src/lib/db", path)).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    const { getAdapter } = await import(${JSON.stringify(moduleUrl("driver.js"))});
+    const { initializeUsagePersistence } = await import(${JSON.stringify(moduleUrl("repos/usageRepo.js"))});
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import(${JSON.stringify(moduleUrl("helpers/usageOutbox.js"))});
+    const db = await getAdapter();
+    const state = initializeUsagePersistence(db);
+    state.stopped = true;
+    clearTimeout(state.timer);
+    const begin = new Promise(resolve => process.stdin.once("data", resolve));
+    process.stdout.write("READY\\n");
+    await begin;
+    process.stdin.pause();
+    try {
+      const entry = ${JSON.stringify(frozenRequest("shared-event"))};
+      await queueOutboxAcceptance(db, entry);
+      for (let offset = 0; offset < ${eventCount}; offset += 5) {
+        const writes = Array.from({ length: Math.min(5, ${eventCount} - offset) }, (_, index) =>
+          queueOutboxAcceptance(db, { ...entry, eventId: \`worker-${worker}-\${offset + index}\` }));
+        await Promise.all(writes);
+        projectOutboxBatch(db);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      projectOutboxBatch(db);
+    } finally {
+      await db.close();
+    }
+  `], { env: { PATH: process.env.PATH, DATA_DIR: directory }, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  const done = new Promise(resolve => {
+    child.once("error", error => resolve({ error: error.message }));
+    child.once("close", (code, signal) => resolve({ code, signal, stderr }));
+  });
+  const ready = new Promise((resolve, reject) => {
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+      if (stdout.includes("READY\n")) resolve();
+    });
+    done.then(result => reject(new Error(`Writer ${worker} failed to start: ${JSON.stringify(result)}`)));
+  });
+  return { child, done, ready };
 }
 
 describe("durable usage acceptance and exactly-once projection", () => {
@@ -95,6 +143,44 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");
   });
 
+  it("reports each committed attempt with its own identity and measured details in both recent views", async () => {
+    await usage.getActiveRequests();
+    const first = request({
+      eventId: "recent-first", apiKey: "synthetic-not-for-export", endpoint: "/v1/responses",
+      latency: { ttft: 18.4, total: 230.7 },
+    });
+    const { id: firstId } = await usage.saveRequestUsage(first);
+    const { id: secondId } = await usage.saveRequestUsage(request({ ...first, eventId: "recent-second", latency: { ttft: 21, total: 280 } }));
+    await usage.saveRequestUsage(first);
+    const { id: thirdId } = await usage.saveRequestUsage(request({
+      eventId: "recent-unmeasured", status: "error", tokens: { usage_invalid: true },
+    }));
+
+    const stats = await usage.getUsageStats("all");
+    const active = await usage.getActiveRequests();
+    expect(active.recentRequests).toEqual(stats.recentRequests);
+    expect(stats.recentRequests).toMatchObject([
+      { id: thirdId, status: "error", promptTokens: 0, completionTokens: 0, cost: null, ttftMs: null, totalMs: null },
+      { id: secondId, endpoint: "/v1/responses", promptTokens: 1000, completionTokens: 500, cachedTokens: 100, ttftMs: 21, totalMs: 280 },
+      { id: firstId, endpoint: "/v1/responses", promptTokens: 1000, completionTokens: 500, cachedTokens: 100, ttftMs: 18, totalMs: 231 },
+    ]);
+    expect(JSON.stringify(stats.recentRequests)).not.toContain(first.apiKey);
+  });
+
+  it("limits the live view to 20 attempts and reads legacy rows with no token JSON", async () => {
+    await usage.getActiveRequests();
+    let lastId;
+    for (let i = 0; i < 21; i++) {
+      const result = adapter.run("INSERT INTO usageHistory(timestamp, provider, model, promptTokens, completionTokens) VALUES(?, ?, ?, ?, ?)",
+        [new Date().toISOString(), provider, model, i, 1]);
+      lastId = Number(result.lastInsertRowid);
+    }
+    const { recentRequests } = await usage.getActiveRequests();
+    expect(recentRequests).toHaveLength(20);
+    expect(recentRequests[0]).toMatchObject({ id: lastId, promptTokens: 20, completionTokens: 1 });
+    expect(recentRequests.at(-1).id).toBe(lastId - 19);
+  });
+
   it("rolls history/daily/lifetime back together and retries without premature JS markers or repricing", async () => {
     const entry = request();
     const run = adapter.run.bind(adapter);
@@ -116,6 +202,221 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(adapter.get("SELECT COUNT(*) AS n FROM usageOutbox").n).toBe(0);
     expect((await usage.getUsageStats("all")).totalRequests).toBe(1);
   });
+
+  it("commits successful siblings in a batch while a failing event remains queued", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    for (const eventId of ["first-in-batch", "blocked-in-batch", "last-in-batch"]) {
+      await usage.enqueueRequestUsage(request({ eventId }));
+    }
+    adapter.exec(`CREATE TRIGGER block_one_usage BEFORE INSERT ON usageHistory
+      WHEN NEW.eventId = 'blocked-in-batch' BEGIN SELECT RAISE(ABORT, 'fixture rejected one event'); END`);
+
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(2);
+    expect(adapter.all("SELECT eventId FROM usageHistory ORDER BY id").map(row => row.eventId)).toEqual(["first-in-batch", "last-in-batch"]);
+    expect(adapter.get("SELECT eventId, attempts, leaseOwner FROM usageOutbox")).toEqual({ eventId: "blocked-in-batch", attempts: 1, leaseOwner: null });
+    expect(JSON.parse(adapter.get("SELECT data FROM usageDaily").data).requests).toBe(2);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");
+
+    adapter.exec("DROP TRIGGER block_one_usage");
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(1);
+    expect((await usage.getUsageStats("all")).totalRequests).toBe(3);
+    expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
+  });
+
+  it("durably admits concurrent pricing waves and coalesces a waiting duplicate", async () => {
+    vi.useRealTimers();
+    const state = usage.initializeUsagePersistence(adapter);
+    state.stopped = true;
+    const entries = Array.from({ length: 1024 }, (_, i) => request({ eventId: `burst-${i}` }));
+    const receipts = await Promise.all([...entries, entries.at(-1)].map(entry => usage.enqueueRequestUsage(entry)));
+    expect(receipts.every(receipt => receipt.accepted)).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: entries.length, rejected: 0, accepted: entries.length,
+      accepting: 0, activeAdmissions: 0, admissionBytes: 0 });
+    expect(await usage.flushUsageQueue({ deadline: Date.now() + 20000 })).toMatchObject({ drained: true, depth: 0 });
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(entries.length);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe(String(entries.length));
+  });
+
+  it.each([
+    { length: 130, padding: 0, batches: 3, groupMax: 64, grouped: 130 },
+    { length: 5, padding: 224 * 1024, batches: 3, groupMax: 2, grouped: 4 },
+  ])("acknowledges grouped writes only after their count/byte-bounded SQLite transactions ($length events)", async ({ length, padding, batches, groupMax, grouped }) => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const transactions = vi.spyOn(adapter, "transaction");
+    const receipts = Array.from({ length }, (_, index) => queueOutboxAcceptance(adapter, {
+      ...frozenRequest(`grouped-${index}`), padding: "x".repeat(padding),
+    }));
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageOutbox").n).toBe(0);
+    const accepted = await Promise.all(receipts);
+    expect(accepted.every(receipt => receipt.accepted && !receipt.duplicate)).toBe(true);
+    expect(transactions).toHaveBeenCalledTimes(batches);
+    const count = adapter.get("SELECT COUNT(*) AS n, SUM(bytes) AS bytes FROM usageOutbox");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: count.n, bytes: count.bytes, accepted: length,
+      commitBatches: batches, groupedReceipts: grouped, commitBatchMax: groupMax, commitFailures: 0 });
+  });
+
+  it("admits duplicates while enforcing the shared capacity within one writer group", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    adapter.run("UPDATE _meta SET value = '99999' WHERE key = 'usageOutboxDepth'");
+    const lastSlot = frozenRequest("last-slot");
+    const [accepted, crowded, duplicate] = await Promise.allSettled([
+      queueOutboxAcceptance(adapter, lastSlot),
+      queueOutboxAcceptance(adapter, frozenRequest("too-late")),
+      queueOutboxAcceptance(adapter, lastSlot),
+    ]);
+    expect(accepted).toMatchObject({ status: "fulfilled", value: { accepted: true, duplicate: false } });
+    expect(crowded).toMatchObject({ status: "rejected", reason: { code: "USAGE_OUTBOX_FULL", eventId: "too-late" } });
+    expect(duplicate).toMatchObject({ status: "fulfilled", value: { accepted: true, duplicate: true } });
+    expect(adapter.all("SELECT eventId FROM usageOutbox")).toEqual([{ eventId: "last-slot" }]);
+  });
+
+  it("rejects every receipt from a rolled-back acceptance group, then allows the same IDs to retry", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const entries = [frozenRequest("first-in-commit"), frozenRequest("rollback-commit"), frozenRequest("last-in-commit")];
+    adapter.exec(`CREATE TRIGGER rollback_acceptance BEFORE INSERT ON usageOutbox
+      WHEN NEW.eventId = 'rollback-commit' BEGIN SELECT RAISE(ROLLBACK, 'fixture rolled back acceptance'); END`);
+    const results = await Promise.allSettled(entries.map(entry => queueOutboxAcceptance(adapter, entry)));
+    expect(results.every(result => result.status === "rejected")).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ accepted: 0, depth: 0, bytes: 0, commitFailures: 1 });
+
+    adapter.exec("DROP TRIGGER rollback_acceptance");
+    const retried = await Promise.all(entries.map(entry => queueOutboxAcceptance(adapter, entry)));
+    expect(retried.every(receipt => receipt.accepted && !receipt.duplicate)).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ accepted: 3, depth: 3 });
+  });
+
+  it("rejects a priced event if the database closes before its writer group runs", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const expected = expect(queueOutboxAcceptance(adapter, frozenRequest("closed-before-commit")))
+      .rejects.toMatchObject({ code: "USAGE_DB_CLOSED", eventId: "closed-before-commit" });
+    await adapter.close();
+    await expected;
+    adapter = null;
+  });
+
+  it("honors per-process count limits while coalescing an id already at capacity", async () => {
+    vi.stubEnv("USAGE_ADMISSION_MAX_EVENTS", "1");
+    vi.stubEnv("USAGE_ADMISSION_MAX_BYTES", "4096");
+    await db.closeDb();
+    adapter = await (await import("@/lib/db/driver.js")).getAdapter();
+    const state = usage.initializeUsagePersistence(adapter);
+    expect([state.maxAdmissions, state.maxAdmissionBytes]).toEqual([1, 4096]);
+    const { admitUsage } = await import("@/lib/db/helpers/usageOutbox.js");
+    let release;
+    const waiting = admitUsage(state, "one", 1, () => new Promise(resolve => { release = resolve; }));
+    expect(admitUsage(state, "one", 1, vi.fn())).toBe(waiting);
+    expect(() => admitUsage(state, "two", 1, vi.fn())).toThrow(expect.objectContaining({ code: "USAGE_ACCEPT_BUSY" }));
+    release(1);
+    await waiting;
+    await expect(admitUsage(state, "two", 1, async () => 2)).resolves.toBe(2);
+  });
+
+  it("bounds waiting input bytes, preserves duplicate reservations, and settles work at close", async () => {
+    const { admitUsage, acceptOutbox } = await import("@/lib/db/helpers/usageOutbox.js");
+    const handle = adapter;
+    const state = usage.initializeUsagePersistence(handle);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    // Reservations account for serialized snapshots. Synthetic sizes exercise
+    // the configured byte ceiling without large fixture allocations.
+    const jobs = Array.from({ length: 256 }, (_, i) => admitUsage(state, `active-${i}`, 1,
+      async () => { await gate; return acceptOutbox(handle, frozenRequest(`active-${i}`)); }));
+    const waiting = vi.fn();
+    jobs.push(admitUsage(state, "queued", state.maxAdmissionBytes - 256, waiting));
+    expect(admitUsage(state, "queued", 1, waiting)).toBe(jobs.at(-1));
+    expect(() => admitUsage(state, "overflow", 1, waiting)).toThrow(expect.objectContaining({
+      code: "USAGE_ACCEPT_BUSY", eventId: "overflow",
+    }));
+    const settled = Promise.allSettled(jobs);
+    await db.closeDb();
+    adapter = null;
+    release();
+    expect((await settled).every(result => result.status === "rejected" && result.reason.code === "USAGE_DB_CLOSED")).toBe(true);
+    expect(waiting).not.toHaveBeenCalled();
+    expect(state.admissions.size).toBe(0);
+    expect(state.admissionBytes).toBe(0);
+  });
+
+  it("projects ready entries in FIFO order without sorting the backlog under the writer lock", async () => {
+    const { acceptOutbox, projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    const now = Date.now();
+    // Identical acceptance times verify the rowid tie-breaker. A backed-off
+    // attempt and an outstanding lease precede the eligible batch.
+    for (let i = 0; i < 25; i++) acceptOutbox(adapter, frozenRequest(`queued-${i}`));
+    adapter.run("UPDATE usageOutbox SET nextAttemptAt = ?, attempts = 1 WHERE eventId = 'queued-0'", [now + 60000]);
+    adapter.run("UPDATE usageOutbox SET leaseUntil = ? WHERE eventId = 'queued-1'", [now + 60000]);
+    const selection = vi.spyOn(adapter, "all");
+    const projected = projectOutboxBatch(adapter);
+    const [query, params] = selection.mock.calls.find(([sql]) => sql.includes("ORDER BY acceptedAt"));
+    const plan = adapter.all("EXPLAIN QUERY PLAN " + query, params).map(row => row.detail).join(" ");
+    expect(plan).toContain("idx_uo_fifo");
+    expect(plan).not.toContain("TEMP B-TREE");
+    expect(projected).toBeGreaterThan(0);
+    expect(projected).toBeLessThanOrEqual(20);
+    expect(adapter.all("SELECT eventId FROM usageHistory ORDER BY id").map(row => row.eventId))
+      .toEqual(Array.from({ length: projected }, (_, i) => `queued-${i + 2}`));
+    const totals = adapter.get("SELECT COUNT(*) AS depth, SUM(bytes) AS bytes FROM usageOutbox");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ ...totals, failedEvents: 1, oldestAgeMs: 0 });
+  });
+
+  it("wakes the projector before the next idle poll when new usage is accepted", async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    await usage.enqueueRequestUsage(request());
+    expect(await usage.getUsageHistory()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(await usage.getUsageHistory()).toHaveLength(1);
+  });
+
+  it("retries every queued event after SQLite rolls back the whole writer transaction", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    for (const eventId of ["first", "rollback", "last"]) {
+      await usage.enqueueRequestUsage(request({ eventId }));
+    }
+    adapter.exec(`CREATE TRIGGER abort_usage_batch BEFORE INSERT ON usageHistory
+      WHEN NEW.eventId = 'rollback' BEGIN SELECT RAISE(ROLLBACK, 'fixture rolled back the transaction'); END`);
+
+    expect(() => projectOutboxBatch(adapter, { force: true })).toThrow();
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(0);
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageDaily").n).toBe(0);
+    expect(adapter.get("SELECT COUNT(*) AS n, SUM(attempts) AS attempts FROM usageOutbox")).toEqual({ n: 3, attempts: 0 });
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'")).toBeUndefined();
+
+    adapter.exec("DROP TRIGGER abort_usage_batch");
+    await usage.flushUsageQueue();
+    expect((await usage.getUsageStats("all")).totalRequests).toBe(3);
+    expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
+  });
+
+  it("keeps usage history, tokens and lifetime in sync across four concurrent writer processes", async () => {
+    expect(adapter.driver).not.toBe("sql.js");
+    const eventsPerWorker = 35;
+    const workers = Array.from({ length: 4 }, (_, worker) => startUsageWriter(worker, eventsPerWorker));
+    try {
+      await Promise.all(workers.map(writer => writer.ready));
+      for (const writer of workers) writer.child.stdin.end("start");
+      const outcomes = await Promise.all(workers.map(writer => writer.done));
+      for (const outcome of outcomes) expect(outcome, outcome.stderr).toMatchObject({ code: 0, signal: null });
+    } finally {
+      for (const { child } of workers) {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+      await Promise.all(workers.map(writer => writer.done));
+    }
+    await usage.flushUsageQueue();
+
+    const expected = eventsPerWorker * workers.length + 1;
+    expect(adapter.get("SELECT COUNT(*) AS n, COUNT(DISTINCT eventId) AS uniqueEvents FROM usageHistory")).toEqual({
+      n: expected, uniqueEvents: expected,
+    });
+    const totals = JSON.parse(adapter.get("SELECT data FROM usageDaily").data);
+    expect(totals).toMatchObject({
+      requests: expected, promptTokens: expected * 1000, completionTokens: expected * 500, cachedTokens: expected * 100,
+    });
+    expect(totals.cost).toBeCloseTo(expected * 0.0039, 10);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe(String(expected));
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 0, bytes: 0, failedEvents: 0 });
+    expect(adapter.get("PRAGMA integrity_check").integrity_check).toBe("ok");
+  }, 20_000);
 
   it("surfaces failed acceptance and leaves no accepted marker", async () => {
     const entry = request();
@@ -145,8 +446,10 @@ describe("durable usage acceptance and exactly-once projection", () => {
     adapter = await (await import("@/lib/db/driver.js")).getAdapter();
     await usage.flushUsageQueue();
     expect(await usage.getUsageHistory()).toHaveLength(1);
+    expect((await usage.getActiveRequests()).recentRequests).toHaveLength(1);
     const projected = await crashAfterAccept({ project: true });
     expect(await usage.getUsageHistory()).toHaveLength(2);
+    expect((await usage.getActiveRequests()).recentRequests).toHaveLength(2);
     await usage.saveRequestUsage(projected);
     expect(await usage.getUsageHistory()).toHaveLength(2);
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("2");

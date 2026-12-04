@@ -992,7 +992,7 @@ export default function APIPageClient({ machineId }) {
               <SecurityWarning
                 message={
                   !requireLogin
-                    ? "Require login is disabled — anyone can access your dashboard via tunnel."
+                    ? "Require login is disabled for local access. Tunnel access still requires login."
                     : "Dashboard uses the default password — change it in Profile settings."
                 }
                 action={{

@@ -8,15 +8,17 @@ Tests for `open-sse/translator/`. Goals: data-driven protocol coverage and regre
 
 ## 1. Translation layer structure (`open-sse/translator/`)
 
-Pipeline uses **OpenAI as the intermediate format**:
+The pipeline uses **OpenAI as the intermediate format**.
+
 - Request: `source → openai → target` (`translateRequest`)
 - Response (SSE chunk): `target → openai → source` (`translateResponse`)
 - A registered direct request route bypasses the intermediate format.
 - If `source === target`, conversion is skipped, but shared request preparation, capability policy and thinking normalization can still run.
 
-Components:
+### Components
+
 - `index.js` — `translateRequest` / `translateResponse` / `register(from, to, requestFn, responseFn)` / registry.
-- `formats.js` — `FORMATS` enum (openai, claude, gemini, gemini-cli, openai-responses, antigravity, kiro, cursor, commandcode, ollama, vertex).
+- `formats.js` — `FORMATS` identifiers for request and response formats.
 - `request/<from>-to-<to>.js` — one-way request translation.
 - `response/<from>-to-<to>.js` — one-way SSE response translation.
 - `schema/` — pure data enums (no logic): `roles.js` (ROLE, GEMINI_ROLE), `blocks.js` (OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, valid-type lists), `finishReasons.js` (OPENAI_FINISH, CLAUDE_STOP, GEMINI_FINISH), `defaults.js` (MODEL_FALLBACK, DEFAULT_IMAGE_MIME). Import via `schema/index.js`.
@@ -30,33 +32,34 @@ Components:
 | File | Role |
 |---|---|
 | `matrix.js` | Reads `PROVIDER_MODELS` → builds matrix (alias, model, targetFormat, strip, upstreamId). DRY core. |
-| `registerAll.js` | Explicit registration helper retained by existing tests; production also uses static imports (see §5). |
+| `registerAll.js` | Explicit registration helper retained by existing tests; see [Translator registration](#5-translator-registration). |
 | `coverage-all-models.test.js` | Covers registry entries explicitly declaring image stripping, not every model. |
 | `format-roundtrip.test.js` | Tier 2: tool id/system/parallel survive the bridge. |
 | `bugs-openai-bridge.test.js` | Exposes concrete bugs (with source file:line). |
 
 ## 3. Running
 
-Always pass `--config tests/vitest.config.js` (the alias config lives there; without it vitest may not resolve `@/...` subpaths).
+Run the root test script to load `tests/vitest.config.js` and its `@/...` import aliases. When invoking Vitest directly, pass `--config tests/vitest.config.js`.
 
 ```bash
 # no-cred (default, offline): translator-only files
-npm test -- tests/translator/
-npm test -- tests/translator/bugs-openai-bridge.test.js
+bun run test tests/translator/
+bun run test tests/translator/bugs-openai-bridge.test.js
 
 # real (calls live providers using credentials from the local DB)
-RUN_REAL=1 npm test -- tests/translator/real/
+RUN_REAL=1 bun run test tests/translator/real/
 ```
+
 Run from the repository root with isolated HOME/DATA_DIR and no production `.env`.
 Default tests need no live credentials, but can use loopback sockets, subprocesses
 and temporary files. Live suites read configured accounts and can incur usage.
 Some surveys accept unavailable models or account errors without failing; inspect
 their logs and do not report these outcomes as working vision or live acceptance.
-See `tests/README.md` for complete gates and opt-in flags.
+See the [test guide](../README.md) for complete gates and opt-in flags.
 
 ## 4. Adding a new provider
 
-Follow `open-sse/AGENTS.md` and the provider registry's current structure. The
+Follow the [engine guide](../../open-sse/AGENTS.md) and the provider registry's current structure. The
 matrix reads `PROVIDER_MODELS`, but its consumers select subsets. Add a behavioral
 case for each new transport contract; a no-throw assertion is not proof that the
 image, tool result, reasoning control or output cap reached the correct wire field.

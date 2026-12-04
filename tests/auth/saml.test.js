@@ -35,6 +35,8 @@ beforeAll(async () => {
   const idp = await authority({ name: "CN=idp.example.com" });
   pems = { cert: idp.cert, private: idp.privateKey.export({ type: "pkcs8", format: "pem" }) };
   settings = {
+    authMode: "sso",
+    ssoType: "saml",
     baseUrl: origin,
     samlEntryPoint: "https://idp.example.com/sso",
     samlIssuer: "urn:kitsunerouter:sp",
@@ -258,6 +260,20 @@ test("ACS without state never mints an authentication cookie", async () => {
   const result = await samlAcs(callbackRequest(signedResponse(requestId), "192.0.2.3"));
   assert.equal(new URL(result.headers.get("location")).pathname, "/login");
   assert.equal(routeState.cookies.has("auth_token"), false);
+});
+
+test("SAML settings remain dormant when Password or OIDC is selected, even for a valid pending assertion", async () => {
+  vi.stubEnv("JWT_SECRET", "saml-test-secret-with-at-least-32-characters");
+  routeState.settings = { ...settings, authMode: "saml", ssoType: "oidc" };
+  assert.equal(new URL((await startSaml(startRequest())).headers.get("location")).origin, "https://idp.example.com");
+  const requestId = routeState.cookies.get("saml_state").value;
+  routeState.settings = { ...settings, authMode: "both", ssoType: "oidc" };
+  const response = await samlAcs(callbackRequest(signedResponse(requestId)));
+  assert.equal(new URL(response.headers.get("location")).searchParams.get("error"), "saml_not_configured");
+  assert.equal(routeState.cookies.has("saml_state"), false);
+  assert.equal(routeState.cookies.has("auth_token"), false);
+  routeState.settings.authMode = "password";
+  assert.equal(new URL((await startSaml(startRequest())).headers.get("location")).searchParams.get("error"), "saml_not_configured");
 });
 
 test("failed ACS parsing consumes state and cannot authenticate on retry", async () => {

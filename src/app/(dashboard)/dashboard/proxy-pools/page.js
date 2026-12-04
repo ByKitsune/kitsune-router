@@ -1,11 +1,12 @@
 "use client";
 
+import { translate } from "@/i18n/runtime";
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import "../profile/operations.css";
 
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { Badge, Button, Card, CardSkeleton, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
+import { Badge, Button, Card, CardSkeleton, Input, Modal, Select, Toggle, ConfirmModal } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
 
 function getStatusVariant(status) {
@@ -31,6 +32,47 @@ function normalizeFormData(data = {}) {
   };
 }
 
+const relayDefaults = {
+  vercel: { vercelToken: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+  cloudflare: { accountId: "", apiToken: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+  deno: { denoToken: "", orgDomain: "", projectName: "", originMode: "providers", allowedOrigins: "" },
+};
+
+const relayOriginModes = [
+  { value: "providers", label: "Provider catalog (automatic)" },
+  { value: "manual", label: "Custom origins only" },
+];
+
+function hasRelayDestinations(form) {
+  return form.originMode === "providers" || Boolean(form.allowedOrigins.trim());
+}
+
+function RelayDestinations({ form, setForm, disabled }) {
+  const automatic = form.originMode === "providers";
+  return (
+    <>
+      <Select
+        label="Relay destinations"
+        options={relayOriginModes}
+        value={form.originMode}
+        onChange={(event) => setForm((previous) => ({ ...previous, originMode: event.target.value }))}
+        disabled={disabled}
+      />
+      <Input
+        label={automatic ? "Additional HTTPS origins (optional)" : "Allowed HTTPS Origins"}
+        value={form.allowedOrigins}
+        onChange={(event) => setForm((previous) => ({ ...previous, allowedOrigins: event.target.value }))}
+        required={!automatic}
+        disabled={disabled}
+        placeholder={automatic ? "https://api.example.com" : "https://api.openai.com, https://api.anthropic.com"}
+        hint={automatic
+          ? "Kitsune includes known provider API and token refresh hosts. Add up to 32 extra HTTPS origins, separated by commas."
+          : "Enter up to 32 HTTPS origins separated by commas, including token refresh hosts. Omit paths."}
+      />
+    </>
+  );
+}
+
 function ProxyPoolsPage() {
   const [proxyPools, setProxyPools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -43,9 +85,9 @@ function ProxyPoolsPage() {
   const [editingProxyPool, setEditingProxyPool] = useState(null);
   const [formData, setFormData] = useState(normalizeFormData());
   const [batchImportText, setBatchImportText] = useState("");
-  const [vercelForm, setVercelForm] = useState({ vercelToken: "", projectName: "vercel-relay" });
-  const [cloudflareForm, setCloudflareForm] = useState({ accountId: "", apiToken: "", projectName: "cloudflare-relay" });
-  const [denoForm, setDenoForm] = useState({ denoToken: "", orgDomain: "", projectName: "" });
+  const [vercelForm, setVercelForm] = useState(relayDefaults.vercel);
+  const [cloudflareForm, setCloudflareForm] = useState(relayDefaults.cloudflare);
+  const [denoForm, setDenoForm] = useState(relayDefaults.deno);
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [deploying, setDeploying] = useState(false);
@@ -189,7 +231,8 @@ function ProxyPoolsPage() {
       }
 
       await fetchProxyPools();
-      notify.success(data.ok ? "Proxy test passed" : "Proxy test failed");
+      if (data.ok) notify.success("Proxy test passed");
+      else notify.error(data.error || translate("Proxy test returned HTTP {status}", { status: data.status }));
     } catch (error) {
       console.log("Error testing proxy pool:", error);
       notify.error("Failed to test proxy");
@@ -280,7 +323,10 @@ function ProxyPoolsPage() {
     if (targets.length === 0) return;
     setHealthChecking(true);
     setHealthProgress({ current: 0, total: targets.length });
-    let alive = 0; const deadIds = [];
+    let alive = 0;
+    let failed = 0;
+    let unchecked = 0;
+    const disableIds = [];
     let done = 0;
     const CONCURRENCY = 10;
     const queue = [...targets];
@@ -292,9 +338,14 @@ function ProxyPoolsPage() {
         try {
           const res = await fetch(`/api/proxy-pools/${pool.id}/test`, { method: "POST" });
           const data = await res.json();
-          if (res.ok && data.ok) alive += 1; else deadIds.push(pool.id);
+          if (!res.ok) unchecked += 1;
+          else if (data.ok) alive += 1;
+          else {
+            failed += 1;
+            if (pool.isActive) disableIds.push(pool.id);
+          }
         } catch {
-          deadIds.push(pool.id);
+          unchecked += 1;
         } finally {
           done += 1;
           setHealthProgress({ current: done, total: targets.length });
@@ -307,32 +358,39 @@ function ProxyPoolsPage() {
     setHealthChecking(false);
     setHealthProgress({ current: 0, total: 0 });
 
-    if (deadIds.length > 0) {
+    const summary = translate("Health checks: {passed} passed, {failed} failed, {unchecked} unavailable.", { passed: alive, failed, unchecked });
+    if (disableIds.length > 0) {
       setConfirmState({
-        title: "Disable Dead Proxies",
-        message: `Alive: ${alive}, Dead: ${deadIds.length}.\n\nDisable ${deadIds.length} dead proxies?`,
+        title: "Disable proxies that failed the check?",
+        message: `${summary} ${disableIds.length === 1 ? translate("Disable 1 enabled proxy?") : translate("Disable {count} enabled proxies?", { count: disableIds.length })}`,
         onConfirm: async () => {
           setConfirmState(null);
           setBulkBusy(true);
           try {
-            for (const id of deadIds) {
+            let disabled = 0;
+            for (const id of disableIds) {
               try {
-                await fetch(`/api/proxy-pools/${id}`, {
+                const res = await fetch(`/api/proxy-pools/${id}`, {
                   method: "PUT",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ isActive: false }),
                 });
-              } catch {}
+                if (res.ok) disabled += 1;
+              } catch { /* Count only confirmed updates. */ }
             }
             await fetchProxyPools();
-            notify.success(`Disabled ${deadIds.length} dead proxies`);
+            const message = translate("Disabled {disabled} of {total} proxies", { disabled, total: disableIds.length });
+            if (disabled === disableIds.length) notify.success(message);
+            else notify.error(message);
           } finally {
             setBulkBusy(false);
           }
         }
       });
+    } else if (unchecked || failed) {
+      notify.error(summary);
     } else {
-      notify.success(`Health check done. Alive: ${alive}, Dead: ${deadIds.length}`);
+      notify.success(summary);
     }
   };
 
@@ -356,7 +414,7 @@ function ProxyPoolsPage() {
   };
 
   const openVercelModal = () => {
-    setVercelForm({ vercelToken: "", projectName: "vercel-relay" });
+    setVercelForm(relayDefaults.vercel);
     setShowVercelModal(true);
   };
 
@@ -366,7 +424,7 @@ function ProxyPoolsPage() {
   };
 
   const openCloudflareModal = () => {
-    setCloudflareForm({ accountId: "", apiToken: "", projectName: "cloudflare-relay" });
+    setCloudflareForm(relayDefaults.cloudflare);
     setShowCloudflareModal(true);
   };
 
@@ -376,7 +434,7 @@ function ProxyPoolsPage() {
   };
 
   const openDenoModal = () => {
-    setDenoForm({ denoToken: "", orgDomain: "", projectName: "" });
+    setDenoForm(relayDefaults.deno);
     setShowDenoModal(true);
   };
 
@@ -386,7 +444,7 @@ function ProxyPoolsPage() {
   };
 
   const handleVercelDeploy = async () => {
-    if (!vercelForm.vercelToken.trim()) return;
+    if (!vercelForm.vercelToken.trim() || !hasRelayDestinations(vercelForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/vercel-deploy", {
@@ -411,7 +469,7 @@ function ProxyPoolsPage() {
   };
 
   const handleCloudflareDeploy = async () => {
-    if (!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim()) return;
+    if (!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !hasRelayDestinations(cloudflareForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/cloudflare-deploy", {
@@ -436,7 +494,7 @@ function ProxyPoolsPage() {
   };
 
   const handleDenoDeploy = async () => {
-    if (!denoForm.denoToken.trim()) return;
+    if (!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !hasRelayDestinations(denoForm)) return;
     setDeploying(true);
     try {
       const res = await fetch("/api/proxy-pools/deno-deploy", {
@@ -730,16 +788,13 @@ function ProxyPoolsPage() {
                   <div className="flex items-center gap-2 flex-wrap">
                     <p className="min-w-0 max-w-full truncate text-sm font-medium sm:max-w-[18rem]">{pool.name}</p>
                     <Badge variant={getStatusVariant(pool.testStatus)} size="sm" dot>
-                      {pool.testStatus || "unknown"}
+                      {pool.testStatus === "active" ? "check passed" : pool.testStatus || "unknown"}
                     </Badge>
                     <Badge variant={pool.isActive ? "success" : "default"} size="sm">
                       {pool.isActive ? "active" : "inactive"}
                     </Badge>
-                    {pool.type === "vercel" && (
-                      <Badge variant="default" size="sm">vercel relay</Badge>
-                    )}
-                    {pool.type === "cloudflare" && (
-                      <Badge variant="default" size="sm">cloudflare relay</Badge>
+                    {["vercel", "cloudflare", "deno"].includes(pool.type) && (
+                      <Badge variant="default" size="sm">{pool.type} relay</Badge>
                     )}
                     <Badge variant="default" size="sm">
                       {pool.boundConnectionCount || 0} bound
@@ -751,6 +806,7 @@ function ProxyPoolsPage() {
                   ) : null}
                   <p className="mt-1 break-words text-[11px] leading-5 text-text-muted">
                     Last tested: {formatDateTime(pool.lastTestedAt)}
+                    {Number.isFinite(pool.lastTestElapsedMs) ? ` · ${pool.lastTestElapsedMs} ms` : ""}
                     {pool.lastError ? ` · ${pool.lastError}` : ""}
                   </p>
                   </div>
@@ -836,14 +892,8 @@ function ProxyPoolsPage() {
           <div className="rounded-lg bg-blue-500/5 border border-blue-500/10 p-3 flex flex-col gap-1.5">
             <p className="text-sm text-text-main font-medium">What is Vercel Relay?</p>
             <p className="text-xs text-text-muted">
-              Deploys an edge relay function to Vercel. All AI provider requests will be forwarded through Vercel&apos;s edge network, masking your real IP from providers.
+              Deploys an authenticated relay for the provider origins you allow.
             </p>
-            <ul className="text-xs text-text-muted list-disc pl-4 space-y-0.5">
-              <li>Your IP is replaced by Vercel&apos;s dynamic edge IPs (hundreds of IPs across 20+ global regions)</li>
-              <li>Vercel serves millions of apps — providers can&apos;t block Vercel IPs without affecting legitimate traffic</li>
-              <li>Free tier: 100GB bandwidth/month, 500K edge invocations</li>
-              <li>Deploy multiple relays on different accounts for more IP diversity</li>
-            </ul>
           </div>
           <Input
             label="Vercel API Token"
@@ -860,11 +910,12 @@ function ProxyPoolsPage() {
             placeholder="my-relay"
             hint="Unique name for your Vercel project. Leave empty for auto-generated name."
           />
+          <RelayDestinations form={vercelForm} setForm={setVercelForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleVercelDeploy}
-              disabled={!vercelForm.vercelToken.trim() || deploying}
+              disabled={!vercelForm.vercelToken.trim() || !hasRelayDestinations(vercelForm) || deploying}
             >
               {deploying ? "Deploying... (may take ~1 min)" : "Deploy"}
             </Button>
@@ -884,13 +935,8 @@ function ProxyPoolsPage() {
           <div className="rounded-lg bg-orange-500/5 border border-orange-500/10 p-3 flex flex-col gap-1.5">
             <p className="text-sm text-text-main font-medium">What is Cloudflare Relay?</p>
             <p className="text-xs text-text-muted">
-              Deploys a Cloudflare Worker as a proxy relay. All AI provider requests will be forwarded through Cloudflare&apos;s global edge network.
+              Deploys an authenticated relay for the provider origins you allow.
             </p>
-            <ul className="text-xs text-text-muted list-disc pl-4 space-y-0.5">
-              <li>High performance global routing and IP masking via Cloudflare Workers</li>
-              <li>Free tier: 100,000 requests per day</li>
-              <li>Requires Cloudflare Account ID and a Workers API Token (Edit Workers permission)</li>
-            </ul>
             <div className="mt-2 pt-2 border-t border-orange-500/10 text-xs text-text-muted">
               <p className="font-medium text-text-main mb-1">How to generate your API Token:</p>
               <ol className="list-decimal pl-4 space-y-0.5">
@@ -924,11 +970,12 @@ function ProxyPoolsPage() {
             placeholder="my-relay"
             hint="Unique name for your Cloudflare Worker. Leave empty for auto-generated name."
           />
+          <RelayDestinations form={cloudflareForm} setForm={setCloudflareForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleCloudflareDeploy}
-              disabled={!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || deploying}
+              disabled={!cloudflareForm.accountId.trim() || !cloudflareForm.apiToken.trim() || !hasRelayDestinations(cloudflareForm) || deploying}
             >
               {deploying ? "Deploying..." : "Deploy Worker"}
             </Button>
@@ -948,15 +995,8 @@ function ProxyPoolsPage() {
           <div className="rounded-lg bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 p-3 flex flex-col gap-1.5">
             <p className="text-sm text-text-main font-medium">What is Deno Relay?</p>
             <p className="text-xs text-text-muted">
-              Deploys a relay worker to Deno Deploy&apos;s global edge network. All AI provider requests are forwarded through Deno&apos;s edge, masking your real IP.
+              Deploys an authenticated relay for the provider origins you allow.
             </p>
-            <ul className="text-xs text-text-muted list-disc pl-4 space-y-0.5">
-              <li>Deno Deploy v2 runs on a high-performance global edge network</li>
-              <li>Free tier: 1M requests & 100GiB outbound traffic per month</li>
-              <li>No per-request CPU time limits (unlike Vercel/Cloudflare)</li>
-              <li>Support up to 20 active apps & 50 custom domains</li>
-              <li>Deploy multiple relays for maximum IP diversity</li>
-            </ul>
             <div className="mt-2 pt-2 border-t border-black/10 dark:border-white/10 text-xs text-text-muted">
               <p className="font-medium text-text-main mb-1">How to generate API token:</p>
               <ol className="list-decimal pl-4 space-y-0.5">
@@ -979,7 +1019,7 @@ function ProxyPoolsPage() {
             value={denoForm.orgDomain}
             onChange={(e) => setDenoForm((prev) => ({ ...prev, orgDomain: e.target.value }))}
             placeholder="your-org.deno.net"
-            hint="Organization's default domain. Your relay URL will be in the format: https://my-relay.your-org.deno.net"
+            hint="Use the organization domain listed in Deno Deploy. Kitsune verifies the production hostname before saving the relay."
           />
           <Input
             label="App Name"
@@ -988,11 +1028,12 @@ function ProxyPoolsPage() {
             placeholder="deno-relay"
             hint="Unique app name. Leave empty for auto-generated name."
           />
+          <RelayDestinations form={denoForm} setForm={setDenoForm} disabled={deploying} />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Button
               fullWidth
               onClick={handleDenoDeploy}
-              disabled={!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || deploying}
+              disabled={!denoForm.denoToken.trim() || !denoForm.orgDomain.trim() || !hasRelayDestinations(denoForm) || deploying}
             >
               {deploying ? "Deploying..." : "Deploy Relay"}
             </Button>
@@ -1018,6 +1059,7 @@ function ProxyPoolsPage() {
           <Input
             label="Proxy URL"
             value={formData.proxyUrl}
+            disabled={editingProxyPool?.managedRelay === true}
             onChange={(e) => setFormData((prev) => ({ ...prev, proxyUrl: e.target.value }))}
             placeholder="http://127.0.0.1:7897"
           />

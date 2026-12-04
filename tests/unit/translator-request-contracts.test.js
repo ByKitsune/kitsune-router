@@ -55,6 +55,19 @@ const instructionTexts = (body) => [
   ...(body.input || []).filter((item) => item.role === "system" || item.role === "developer").flatMap((item) => contentText(item.content)),
 ].filter((value) => value !== "");
 
+it("keeps the GPT-6.2 public API developer prompt ahead of the user input", () => {
+  const request = chat({ messages: [
+    { role: "system", content: "Cacheable prefix" },
+    { role: "user", content: "Question" },
+    { role: "developer", content: "Later instruction" },
+  ] });
+  const wire = translate(FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, request, { provider: "openai", model: "gpt-6.2-sol" });
+  expect(wire).not.toHaveProperty("instructions");
+  expect(wire.input.map(item => [item.role, ...contentText(item.content)])).toEqual([
+    ["developer", "Cacheable prefix"], ["user", "Question"], ["developer", "Later instruction"],
+  ]);
+});
+
 // Expectations are native wire contracts, not equivalence claims for vendor-only
 // controls: e.g. Gemini has no disable_parallel_tool_use or tool-level strict.
 describe.each(googleSources)("$name -> OpenAI request contracts", (source) => {

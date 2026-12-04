@@ -1,9 +1,31 @@
 // OpenAI-compatible adapter (used by openai, minimax, openrouter, recraft)
 import { PROVIDER_MEDIA } from "../../providers/index.js";
+import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../../config/clientVersions.js";
 import { MAX_OPENAI_IMAGE_COUNT } from "../../config/mediaConfig.js";
 
 const imageCfg = (id) => PROVIDER_MEDIA[id]?.imageConfig || {};
 const imageUrl = (id) => imageCfg(id).baseUrl;
+
+function applyGptImage26Options(request, body) {
+  const { complexity, output_format: format, output_compression: compression,
+    frame_count: frames, frame_duration_ms: duration } = body;
+  if (complexity !== undefined) {
+    if (!["low", "medium", "high"].includes(complexity)) throw new Error("complexity must be low, medium, or high");
+    request.complexity = complexity;
+  }
+  if (format === "svg" && request.n !== 1) throw new Error("SVG output requires n=1");
+  if (["svg", "gif"].includes(format) && compression !== undefined) throw new Error("SVG and GIF output do not support output_compression");
+  if (frames === undefined && duration === undefined) return;
+  if (format !== "gif") throw new Error("frame_count and frame_duration_ms require GIF output");
+  if (frames !== undefined) {
+    if (!Number.isInteger(frames) || frames < 2 || frames > 16) throw new Error("frame_count must be an integer between 2 and 16");
+    request.frame_count = frames;
+  }
+  if (duration !== undefined) {
+    if (!Number.isInteger(duration) || duration < 20 || duration > 2000) throw new Error("frame_duration_ms must be an integer between 20 and 2000");
+    request.frame_duration_ms = duration;
+  }
+}
 
 export default function createOpenAIAdapter(providerId) {
   const cfg = imageCfg(providerId);
@@ -13,6 +35,9 @@ export default function createOpenAIAdapter(providerId) {
       const headers = { "Content-Type": "application/json", ...(cfg.headers || {}) };
       const key = creds?.apiKey || creds?.accessToken;
       if (key) headers["Authorization"] = `Bearer ${key}`;
+      if (providerId === "openai" && creds?.apiKey && cfg.baseUrl === `${PUBLIC_API_ORIGINS.openai}/v1/images/generations`) {
+        headers["User-Agent"] = KITSUNE_API_USER_AGENT;
+      }
       return headers;
     },
     buildBody: (model, body) => {
@@ -31,6 +56,7 @@ export default function createOpenAIAdapter(providerId) {
           if (body[key] !== undefined) full[key] = body[key];
         }
       }
+      if (gptImage && /^gpt-image-2\.6-(?:flare|sunburst)$/.test(model)) applyGptImage26Options(full, body);
       // bodyFields whitelist (e.g. xAI accepts only model/prompt/n/response_format)
       const bodyFields = cfg.modelBodyFields?.[model] || cfg.bodyFields;
       if (Array.isArray(bodyFields)) {

@@ -99,7 +99,7 @@ async function withRelay(handler, run) {
 const networkBranches = ["codex", "gemini-cli", "openai", "kiro", "cursor", "zed", "openai-compatible-catalog", "anthropic-compatible-catalog"];
 
 const catalogProxyFailure = ["log", "Error fetching provider models:", "Configured account proxy unavailable (strictProxy=true)"];
-const codexProxyFailure = ["log", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] ❌ \[TOKEN_REFRESH\] Network error refreshing Codex token \{"error":"Error"\}$/)];
+const codexProxyFailure = ["error", expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] ❌ \[TOKEN_REFRESH\] Network error refreshing Codex token \{"error":"Error"\}$/)];
 const diagnosticExpectations = {
   ...Object.fromEntries(networkBranches.map(provider => [
     `does not dispatch ${provider} credentials when the strict pool is missing`, [catalogProxyFailure],
@@ -167,7 +167,7 @@ describe("provider catalog account egress", () => {
       expect(response.status).toBe(200);
       expect((await response.json()).models).toContainEqual(expect.objectContaining({ id: "relay-model", name: "Relay model" }));
       expect(requests).toHaveLength(1);
-      expect(requests[0].authorization).toBe(`Bearer ${provider === "openai" ? "expired-access" : "synthetic-key"}`);
+      expect(requests[0].authorization).toBe("Bearer synthetic-key");
       expect(requests[0].target).toBe(provider === "openai" ? "https://api.openai.com" : "https://catalog.example");
       expect(state.directRequests).toEqual([]);
     });

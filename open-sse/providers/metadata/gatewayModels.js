@@ -3603,7 +3603,8 @@ const gatewayModels = {
     },
     "MiniMaxAI/MiniMax-M3": {
       "sources": [
-        "https://models.dev/api.json"
+        "https://models.dev/api.json",
+        "https://docs.together.ai/docs/deprecations"
       ],
       "billing": {
         "kind": "catalog-metadata-only",
@@ -3614,11 +3615,28 @@ const gatewayModels = {
         "authenticatedRouteVerified": false,
         "catalogProvider": "togetherai",
         "catalogModelId": "MiniMaxAI/MiniMax-M3",
-        "catalogAsOf": "2026-10-17"
+        "catalogAsOf": "2026-10-17",
+        "routeAvailable": false,
+        "routeUnavailableReason": "removed-from-together-serverless-inference",
+        "unverifiedCapabilityFields": ["contextWindow", "maxInput", "maxOutput"],
+        "lifecycle": {
+          "status": "retired",
+          "scope": "serverless-inference",
+          "retirementDate": "2026-11-07",
+          "dedicatedEndpointSupported": true,
+          "source": "https://docs.together.ai/docs/deprecations"
+        },
+        "historicalServerlessLimits": {
+          "contextWindow": 524288,
+          "maxOutput": 524288,
+          "asOf": "2026-10-29",
+          "source": "https://models.dev/api.json"
+        }
       },
       "capabilities": {
-        "contextWindow": 524288,
-        "maxOutput": 250000,
+        "contextWindow": null,
+        "maxInput": null,
+        "maxOutput": null,
         "reasoning": true,
         "tools": true,
         "structuredOutput": true,
@@ -6747,7 +6765,7 @@ const gatewayQuotaReview = {
     kind: "subscription-reference",
     sources: ["https://opencode.ai/v2/docs/console/go/", "https://opencode.ai/docs/go/", "https://opencode.ai/zen/go/v1/models"],
     referenceUnit: "USD_quota_reference_per_1000000_tokens",
-    note: "Go USD 10/month and Go Plus USD 40/month publish model-specific USD-per-million token reference prices that can estimate 5-hour/weekly/monthly quota consumption. They are not marginal cash invoices or separate per-token API charges. Unknown references remain null; an anonymous model listing is not entitlement. Account tier, remaining allowance and client eligibility are unverified. Free model exceptions require a primary quote, not a name or models.dev zero.",
+    note: "Go (USD 10/month), Go Plus (USD 40/month) and Go Teams (USD 20/member/month, two-member minimum) use model-specific reference prices to estimate five-hour, weekly and monthly quota consumption. They are not marginal cash invoices or separate per-token API charges. Unknown references remain null; an anonymous model listing is not entitlement. Account tier, remaining allowance and client eligibility are unverified. Free model exceptions require a primary quote, not a name or models.dev zero.",
     models: ["glm-5.3-flash", "glm-5.2", "glm-5.1", "kimi-k2.7-code", "kimi-k2.6", "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "mimo-v2.5", "mimo-v2.5-pro", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "grok-4.7", "gpt-6-luna", "qwen3.8-max", "qwen3.8-flash", "mimo-v2.6-pro", "mimo-v2.6-flash", "longcat-2.5-preview-free", "space-bunny-free", "kimi-k3", "deepseek-v4.1-flash"],
     references: {
       "glm-5.3-flash": { input: 0.15, output: 0.5, cached: 0.03 },

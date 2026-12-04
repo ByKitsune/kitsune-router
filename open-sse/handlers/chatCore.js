@@ -1,10 +1,14 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
+import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens, usesCallerClaudeCache } from "../translator/formats/claude.js";
+import { hasClaudeToolAllowlist } from "../translator/concerns/claudeToolAllowlist.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { discardAccountResponse, getAccountRoutingPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
+import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
+import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { isPermanentAuthDenial } from "../services/accountFallback.js";
@@ -12,6 +16,7 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -46,12 +51,21 @@ import { getGeminiServiceTierSelection, getServiceTierAccounting, prepareService
 import { rejectUnsupportedDocuments } from "../translator/concerns/requestMedia.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { startRequestPhase } from "../utils/requestTiming.js";
-import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES } from "../config/errorConfig.js";
+import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
 
-// A local account routing failure is an operator configuration problem. It
-// cannot be healed by replaying the request with another URL/account/model.
-export function createChatRoutingFailure() {
-  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Account routing configuration failed; contact the administrator", undefined, { code: "routing_configuration_error" });
+function routingFailureMessage(error) {
+  if (error instanceof ManagedRelayConfigurationError) return error.publicMessage;
+  return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED
+    ? "The upstream may have accepted this request. Delivery could not be confirmed."
+    : "Account routing configuration failed";
+}
+
+export function createChatRoutingFailure(error) {
+  const uncertain = error?.code === UPSTREAM_DELIVERY_UNCONFIRMED;
+  const message = routingFailureMessage(error);
+  const result = createErrorResult(HTTP_STATUS.BAD_GATEWAY, uncertain || error instanceof ManagedRelayConfigurationError ? message : `${message}; contact the administrator`, undefined, {
+    code: uncertain ? "upstream_delivery_unconfirmed" : "routing_configuration_error",
+  });
   result.response.headers.set("x-should-retry", "false");
   return { ...result, localRoutingFailure: true };
 }
@@ -94,7 +108,7 @@ function requestParameterError(error) {
 
 // Go asks clients to identify themselves. Keep a specific caller identity
 // unchanged; generic SDK/default agents fall back to the registry's truthful
-// router identity. This carries no session ID or other client headers.
+// router identity. Go can route native calls by their caller-supplied session.
 function goCallerUserAgent(clientRawRequest, userAgent) {
   const headers = clientRawRequest?.headers;
   const key = headers && typeof headers.get !== "function"
@@ -119,6 +133,11 @@ function goTransportWithCaller(provider, targetTransport, targetFormat, clientRa
   const headers = { ...transport.headers };
   if (headerKey) delete headers[headerKey];
   headers["User-Agent"] = caller;
+  const native = readNativeOpenCodeHeaders(clientRawRequest?.headers);
+  if (native && native["user-agent"] === caller) {
+    const session = native["x-opencode-session-id"] || native["x-opencode-session"];
+    if (session) headers["x-opencode-session"] = session;
+  }
   return { ...transport, headers };
 }
 
@@ -180,12 +199,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // /chat/completions), so without this guard a claude-format request would wrongly
   // route kimi to /messages.
   const modelSupportedFormats = getModelSupportedFormats(alias, model);
-  const runtimeTransport = resolveTransport(provider, sourceFormat);
+  const runtimeTransport = resolveTransport(provider, sourceFormat, model);
   // Per-model guard: when a model declares supportedFormats, only use the
   // sourceFormat-matched transport if that format is declared (opencode-go models
   // differ — kimi/glm only do /chat/completions). Undeclared models keep the
   // upstream default (use the transport), preserving behavior for glm/deepseek/...
-  const useTransport = serviceTier?.requiresResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES)
+  const useTransport = serviceTier?.requiresResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
     : (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat)) ? runtimeTransport : null;
   // A source-format-matched endpoint keeps the request lossless. Prefer it
   // over a model-level targetFormat, which is only the fallback for clients
@@ -196,7 +215,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // A model-level translation target needs its matching endpoint as well.
   // Provider-default targets already use the executor's default transport.
   const targetTransport = goTransportWithCaller(provider,
-    useTransport || (modelTargetFormat ? resolveTransport(provider, targetFormat) : null),
+    useTransport || (modelTargetFormat ? resolveTransport(provider, targetFormat, model) : null),
     targetFormat, clientRawRequest, userAgent);
   if (credentials) {
     if (targetTransport) credentials.runtimeTransport = targetTransport;
@@ -210,7 +229,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (useProviderThinking) {
     const mode = providerThinking.mode;
     if (mode === "on" && !body.thinking) {
-      console.log("Injecting provider-level thinking config override: on");
+      log?.debug?.("THINK", "Applying provider thinking configuration");
       body = { ...body, thinking: { type: "enabled", budget_tokens: 10000 } };
     } else if (mode === "off" && !body.thinking) {
       body = { ...body, thinking: { type: "disabled" } };
@@ -303,7 +322,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
   // CLI warmup/title bypasses are text optimizations, not permission to return
   // synthetic success after silently ignoring unsupported attachments.
-  const bypassResponse = hasDocuments ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
+  const preserveToolPolicy = hasClaudeToolAllowlist(sourceFormat, targetFormat, body);
+  const bypassResponse = hasDocuments || preserveToolPolicy ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
   if (bypassResponse) return bypassResponse;
   // Other legacy media downgrade policies remain translation-only.
   if (!passthrough) {
@@ -332,29 +352,38 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let translatedBody;
   let toolNameMap;
   let customToolNames;
+  const preserveCallerCache = usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   if (passthrough) {
     log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
     translatedBody = { ...body, model: stripThinkingSuffix(upstreamModel) };
+    if (targetFormat === FORMATS.CLAUDE) clampClaudeOutputTokens(translatedBody, capabilities.maxOutput);
     const thinkingContext = getThinkingContext(body);
     if (thinkingContext) setThinkingContext(translatedBody, thinkingContext);
-    // Gateway suffixes and injected defaults need native wire fields even when
-    // translation is bypassed. Retain the client's display/summary options.
-    if (parseSuffix(upstreamModel).override || useProviderThinking) {
-      applyThinking(targetFormat, upstreamModel, translatedBody, provider);
-    }
-    // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-    if (clientTool === "claude") {
-      try {
-        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider);
-      } catch (error) {
-        const invalidRequest = requestParameterError(error);
-        if (invalidRequest) return invalidRequest;
-        throw error;
+    // Gateway defaults, suffixes and compatibility controls still need the
+    // destination's native schema when the caller uses Messages passthrough.
+    const claudeReasoningAlias = targetFormat === FORMATS.CLAUDE && (provider === "claude" || provider === "anthropic") &&
+      (body.reasoning_effort !== undefined || body.reasoning !== undefined);
+    try {
+      if (parseSuffix(upstreamModel).override || useProviderThinking || claudeReasoningAlias) {
+        applyThinking(targetFormat, upstreamModel, translatedBody, provider);
       }
+      if (claudeReasoningAlias) {
+        // Native manual/disabled modes can retain independent output_config.
+        // The legacy OpenAI aliases are never valid on the Messages wire.
+        delete translatedBody.reasoning_effort;
+        delete translatedBody.reasoning;
+      }
+      if (clientTool === "claude") {
+        normalizeClaudePassthrough(translatedBody, translatedBody.model, clientRawRequest?.headers || null, provider);
+      }
+    } catch (error) {
+      const invalidRequest = requestParameterError(error);
+      if (invalidRequest) return invalidRequest;
+      throw error;
     }
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned" });
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, capabilities, { ownership: "owned", preserveCallerCache });
     } catch (error) {
       const invalidRequest = requestParameterError(error);
       if (invalidRequest) return invalidRequest;
@@ -448,7 +477,6 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // RTK: compress tool_result content
   const rtkStats = compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
   const rtkLine = formatRtkLog(rtkStats);
-  if (rtkLine) console.log(rtkLine);
 
   // Headroom: optional external proxy compression; fail open if proxy is absent.
   const headroomDiagnostics = {};
@@ -463,7 +491,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   } else if (tokenSaverEnabled && headroomEnabled) log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
 
   // Token-saver flags accumulator for the single "⚙" log line below.
-  const xf = [];
+  const xf = rtkLine ? [rtkLine] : [];
 
   // Caveman: inject terse-style system prompt
   if (tokenSaverEnabled && cavemanEnabled && cavemanLevel) {
@@ -496,7 +524,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   // Applies whenever the final wire format is Claude / Anthropic-compatible.
   if (finalFormat === FORMATS.CLAUDE || (passthrough && clientTool === "claude")) {
-    anchorClaudeCache(translatedBody);
+    anchorClaudeCache(translatedBody, preserveCallerCache);
   }
 
   preparationDone();
@@ -537,29 +565,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     ? selectedProxyOptions : getAccountRoutingPolicy(credentials, selectedProxyOptions);
 
   if (proxyOptions.vercelRelayUrl) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | vercel-relay=${proxyOptions.vercelRelayUrl}`);
+    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | relay configured`);
   } else if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionProxyUrl) {
-    let maskedProxyUrl = proxyOptions.connectionProxyUrl;
-    try {
-      const parsed = new URL(proxyOptions.connectionProxyUrl);
-      const host = parsed.hostname || "";
-      const port = parsed.port ? `:${parsed.port}` : "";
-      const protocol = parsed.protocol || "http:";
-      maskedProxyUrl = `${protocol}//${host}${port}`;
-    } catch {
-      // Keep raw if URL parsing fails
-    }
-
-    const poolId = credentials?.providerSpecificData?.connectionProxyPoolId || "none";
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | pool=${poolId} | url=${maskedProxyUrl}`);
+    log?.info?.("PROXY", `${provider.toUpperCase()} | ${model} | forward proxy configured`);
   }
 
   if (proxyOptions.connectionProxyEnabled && proxyOptions.connectionNoProxy) {
-    const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
-    log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
+    log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | proxy exclusions configured`);
   }
 
   // Execute request
@@ -569,7 +581,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let providerResponseFormat = targetFormat;
   const upstreamHeadersDone = startRequestPhase("upstream_headers");
   try {
-    const result = await executor.execute({ model, body: translatedBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
+    const result = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+      credentials, signal: streamController.signal, log, proxyOptions });
     providerResponse = result.response;
     providerUrl = result.url;
     providerHeaders = result.headers;
@@ -590,7 +603,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
-      response: { error: routingFailure ? "Account routing configuration failed" : error.message || String(error), status, thinking: null },
+      response: { error: routingFailure ? routingFailureMessage(error) : error.message || String(error), status, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
     })).catch(() => { });
@@ -601,8 +614,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     streamController.handleComplete();
     if (routingFailure) {
-      log?.warn?.("PROXY", "Account routing configuration failed");
-      return createChatRoutingFailure();
+      log?.warn?.("PROXY", routingFailureMessage(error));
+      return createChatRoutingFailure(error);
     }
     if (invalidRequest) return invalidRequest;
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
@@ -623,9 +636,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let errorServiceTier = serviceTier;
   let permanentDenial = false;
   let accountingUncertain = false;
-  const responseServiceTier = () => provider === "gemini"
-    ? getGeminiServiceTierSelection(finalBody?.service_tier ?? body?.service_tier, providerResponse.headers)
-    : serviceTier;
+  const responseServiceTier = () => {
+    if (provider === "gemini") return getGeminiServiceTierSelection(finalBody?.service_tier ?? body?.service_tier, providerResponse.headers);
+    if (provider === "anthropic") {
+      const speed = (finalBody ?? translatedBody)?.speed;
+      return { requestedServiceTier: speed === "standard" ? "default" : speed ?? null };
+    }
+    return serviceTier;
+  };
   const readProviderError = () => parseUpstreamError(providerResponse, executor, (responseBody, capture) => {
     accountingUncertain = capture.uncertain;
     incurredUsage = extractUsageFromResponse(responseBody);
@@ -634,10 +652,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }, { signal: streamController.signal });
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     providerErrorDiagnostics = await readProviderError();
-    permanentDenial ||= permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
-    const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
-    if (permanentDenial || alreadyIncurred || accountingUncertain) {
-      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
+    permanentDenial ||= providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
+      permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
+    const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
+    const knownQuota = providerErrorDiagnostics.googleQuota === true;
+    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {
+      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
@@ -669,7 +689,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         try {
           usageEventId = crypto.randomUUID();
           usageTimestamp = new Date().toISOString();
-          const retryResult = await executor.execute({ model, body: translatedBody, stream, credentials, signal: streamController.signal, log, proxyOptions });
+          const retryResult = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+            credentials, signal: streamController.signal, log, proxyOptions });
           providerResponse = retryResult.response;
           providerErrorDiagnostics = null;
           incurredUsage = null;
@@ -698,8 +719,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         discardAccountResponse(providerResponse);
         trackPendingRequest(model, provider, connectionId, false);
         streamController.handleComplete();
-        log?.warn?.("PROXY", "Account routing configuration failed");
-        return createChatRoutingFailure();
+        log?.warn?.("PROXY", routingFailureMessage(e));
+        return createChatRoutingFailure(e);
       }
       if (e?.code === "STALE_CONNECTION_WRITE") {
         discardAccountResponse(providerResponse);
@@ -726,7 +747,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     trackPendingRequest(model, provider, connectionId, false, true);
     const diagnostics = providerErrorDiagnostics || await readProviderError();
     try {
-      await acceptUsageRecord({ provider, model, tokens: incurredUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: errorServiceTier });
+      const status = clientSignal?.aborted || streamController.signal?.aborted ? "aborted" : "error";
+      await acceptUsageRecord({ provider, model, tokens: incurredUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: errorServiceTier });
     } catch (error) {
       streamController.handleComplete();
       return createErrorResult(503, error.message, null, { code: error.code });
@@ -739,11 +761,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       streamController.handleComplete();
       return createErrorResult(503, "Usage accounting could not be determined; do not retry this request", null, { code: "usage_accounting_uncertain" });
     }
-    const { statusCode, message, resetsAtMs } = diagnostics;
+    const { statusCode, message } = diagnostics;
+    const anthropicResetAtMs = (provider === "anthropic" || provider === "claude") && !proxyOptions.vercelRelayUrl
+      ? exhaustedAnthropicRateLimitReset(providerResponse, providerUrl)
+      : null;
+    const resetsAtMs = anthropicResetAtMs === null ? diagnostics.resetsAtMs
+      : Math.max(anthropicResetAtMs, Number.isFinite(diagnostics.resetsAtMs) ? diagnostics.resetsAtMs : 0);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
-      ...(provider === "gemini" && { serviceTier: errorServiceTier }),
+      ...(["gemini", "anthropic"].includes(provider) && { serviceTier: errorServiceTier }),
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: incurredUsage || { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
@@ -755,12 +782,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     if (log?.errorLine) {
-      const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+      let detail = providerUrl ? `\n    URL: ${providerUrl}` : "";
+      if (statusCode === 403 && message === "HTTP 403" && unmarkedManagedRelayDenials.has(providerResponse)) {
+        detail = "\n    The managed relay returned HTTP 403 with no local rejection marker. Check relay deployment access and provider model access.";
+      }
+      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${detail}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message));
     streamController.handleComplete();
-    return createErrorResult(statusCode, errMsg, resetsAtMs, diagnostics);
+    const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
+      ? diagnostics : { ...diagnostics, anthropicResetAtMs });
+    if (provider === "anthropic" && credentials?.apiKey && !proxyOptions.vercelRelayUrl &&
+        sourceFormat === FORMATS.CLAUDE && providerResponseFormat === FORMATS.CLAUDE) {
+      preserveAnthropicRateLimitHeaders(result.response, providerResponse, providerUrl);
+    }
+    return result;
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };

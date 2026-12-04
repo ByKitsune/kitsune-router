@@ -1,0 +1,93 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+vi.mock("@/models", () => ({ getProviderNodeById: vi.fn() }));
+vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn() }));
+
+import appPackage from "../../package.json" with { type: "json" };
+import { BRAND } from "../../branding/identity.mjs";
+import { DefaultExecutor } from "../../open-sse/executors/default.js";
+import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+import { POST } from "../../src/app/api/providers/validate/route.js";
+import { testApiKeyConnection } from "../../src/app/api/providers/[id]/test/testUtils.js";
+
+const apiKey = "public-api-fixture";
+const clientHeaders = { "user-agent": "some-sdk/1.2.3", "x-goog-api-client": "other-sdk/3.2.1", "x-stainless-package-version": "7.3.1" };
+
+beforeEach(() => {
+  proxyAwareFetch.mockReset();
+  proxyAwareFetch.mockResolvedValue(new Response("{}"));
+  vi.stubGlobal("fetch", proxyAwareFetch);
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe.each(["initial", "saved"])("%s public API-key credential probes", mode => {
+  async function probe(provider, key) {
+    if (mode === "saved") return testApiKeyConnection({ provider, apiKey: key });
+    const response = await POST(new Request("http://localhost/api/providers/validate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider, apiKey: key }),
+    }));
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  it.each([
+    ["openai", "https://api.openai.com/v1/models", "authorization", "Bearer "],
+    ["anthropic", "https://api.anthropic.com/v1/messages", "x-api-key", ""],
+    ["gemini", "https://generativelanguage.googleapis.com/v1beta/models", "x-goog-api-key", ""],
+    ["xai", "https://api.x.ai/v1/models", "authorization", "Bearer "],
+  ])("puts %s credentials in the documented field and identifies the gateway", async (provider, endpoint, authHeader, prefix) => {
+    const key = "synthetic-key?not-for-urls&";
+    expect((await probe(provider, key)).valid).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = proxyAwareFetch.mock.calls[0];
+    expect(url).toBe(endpoint);
+    expect(init.redirect).toBe("error");
+    const headers = new Headers(init.headers);
+    expect(headers.get(authHeader)).toBe(`${prefix}${key}`);
+    expect(headers.get("user-agent")).toBe(`${BRAND.binary}/${appPackage.version}`);
+    expect(headers.has("x-stainless-package-version")).toBe(false);
+    expect(headers.has("x-goog-api-client")).toBe(false);
+  });
+
+  it("retains the existing xAI forbidden-response policy", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(new Response("{}", { status: 403 }));
+    expect((await probe("xai", apiKey)).valid).toBe(mode === "initial");
+  });
+});
+
+describe("public API executor product identity", () => {
+  it.each([
+    ["openai", "gpt-6.2-sol", "openai", "https://api.openai.com/v1/chat/completions", "authorization", `Bearer ${apiKey}`],
+    ["openai", "gpt-6.2-sol", "openai-responses", "https://api.openai.com/v1/responses", "authorization", `Bearer ${apiKey}`],
+    ["gemini", "gemini-4-neon", "gemini", "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent", "x-goog-api-key", apiKey],
+    ["xai", "grok-4.7", "openai", "https://api.x.ai/v1/chat/completions", "authorization", `Bearer ${apiKey}`],
+  ])("identifies Kitsune on %s %s (%s)", async (provider, model, format, endpoint, authHeader, authValue) => {
+    const runtimeTransport = format === "openai-responses" ? { format, baseUrl: endpoint, headers: { "user-agent": "previous-sdk/1.2.3" } } : undefined;
+    const credentials = { apiKey, rawHeaders: clientHeaders, runtimeTransport };
+    await new DefaultExecutor(provider).execute({ model, body: { model }, stream: false, credentials });
+    const [url, init] = proxyAwareFetch.mock.calls[0];
+    expect(url).toBe(endpoint);
+    const headers = new Headers(init.headers);
+    expect(headers.get("user-agent")).toBe(`${BRAND.binary}/${appPackage.version}`);
+    expect(headers.get(authHeader)).toBe(authValue);
+    expect(headers.has("x-stainless-package-version")).toBe(false);
+    expect(headers.has("x-goog-api-client")).toBe(false);
+  });
+
+  it.each([
+    ["openai", "https://api.openai.com.other.example/v1/responses", { apiKey }],
+    ["openai", "http://api.openai.com/v1/responses", { apiKey }],
+    ["openai", "https://api.openai.com:8443/v1/responses", { apiKey }],
+    ["openai", "https://api.openai.com/v1/responses", { accessToken: "private-fixture" }],
+    ["xai", "https://api.x.ai/v1/responses", { accessToken: "private-fixture" }],
+    ["openai-compatible-node", "https://api.openai.com/v1/responses", { apiKey }],
+    ["codex", "https://chatgpt.com/backend-api/codex/responses", { accessToken: "private-fixture" }],
+  ])("does not add the public API identity to %s at %s", (provider, endpoint, authorization) => {
+    const headers = new Headers(new DefaultExecutor(provider).buildHeaders({
+      ...authorization, rawHeaders: clientHeaders, runtimeTransport: { headers: {} },
+    }, false, endpoint, "gpt-6.2-sol"));
+    expect(headers.has("user-agent")).toBe(false);
+  });
+});

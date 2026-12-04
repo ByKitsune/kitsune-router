@@ -447,66 +447,59 @@ function waitForComboDelay(ms, signal) {
   });
 }
 
-function frameCarriesContent(event) {
+function classifyPeekFrame(event) {
   const payload = event.data.trim();
-  if (event.event === "error") return true;
-  if (!payload || payload === "[DONE]") return false;
+  if (event.event === "error") return "content";
+  if (payload === "[DONE]") return "empty-terminal";
+  if (!payload) return event.event === "message_stop" ? "empty-terminal" : null;
 
   let parsed;
   try {
     parsed = JSON.parse(payload);
   } catch {
-    return true; // Unknown data must reach the client, not trigger a retry.
+    return "content"; // Unknown data must reach the client, not trigger a retry.
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "content";
 
   const type = event.event || parsed.type;
-  if (parsed.error || isOpenAIResponsesTerminalEvent(type, parsed)) return true;
+  if (parsed.error || isOpenAIResponsesTerminalEvent(type, parsed)) return "content";
   if (hasIncurredUsage(parsed.usage) || hasIncurredUsage(parsed.response?.usage) ||
       hasIncurredUsage(parsed.message?.usage) || hasIncurredUsage(parsed.usageMetadata) ||
-      hasIncurredUsage(parsed.response?.usageMetadata)) return true;
+      hasIncurredUsage(parsed.response?.usageMetadata)) return "content";
 
+  let emptyTerminal = event.event === "message_stop" || parsed.type === "message_stop";
   for (const choice of Array.isArray(parsed.choices) ? parsed.choices : []) {
+    if (choice?.finish_reason === "stop") emptyTerminal = true;
     const delta = choice?.delta;
-    if (nonEmptyString(delta?.content) || extractReasoningText(delta) || nonEmptyString(delta?.refusal)) return true;
-    if (delta?.reasoning_details?.length || delta?.provider_specific_fields?.reasoning_details?.length) return true;
-    if (delta?.tool_calls?.length || delta?.function_call || delta?.images?.length || delta?.audio) return true;
-    if (["network_error", "error", "server_error", "timeout"].includes(choice?.native_finish_reason || choice?.finish_reason)) return true;
+    if (nonEmptyString(delta?.content) || extractReasoningText(delta) || nonEmptyString(delta?.refusal)) return "content";
+    if (delta?.reasoning_details?.length || delta?.provider_specific_fields?.reasoning_details?.length) return "content";
+    if (delta?.tool_calls?.length || delta?.function_call || delta?.images?.length || delta?.audio) return "content";
+    if (["network_error", "error", "server_error", "timeout"].includes(choice?.native_finish_reason || choice?.finish_reason)) return "content";
   }
 
   if (type === "content_block_delta") {
     const d = parsed.delta;
-    if (nonEmptyString(d?.text) || nonEmptyString(d?.partial_json) || nonEmptyString(d?.thinking) || nonEmptyString(d?.signature)) return true;
+    if (nonEmptyString(d?.text) || nonEmptyString(d?.partial_json) || nonEmptyString(d?.thinking) || nonEmptyString(d?.signature)) return "content";
   }
   if (type === "content_block_start") {
     const block = parsed.content_block;
-    if (block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) return true;
-    if (block?.type === CLAUDE_BLOCK.REDACTED_THINKING && nonEmptyString(block.data)) return true;
-    if (block?.type === CLAUDE_BLOCK.THINKING && (nonEmptyString(block.thinking) || nonEmptyString(block.signature))) return true;
+    if (block?.type === CLAUDE_BLOCK.TOOL_USE || block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE) return "content";
+    if (block?.type === CLAUDE_BLOCK.REDACTED_THINKING && nonEmptyString(block.data)) return "content";
+    if (block?.type === CLAUDE_BLOCK.THINKING && (nonEmptyString(block.thinking) || nonEmptyString(block.signature))) return "content";
   }
 
-  if (type === "response.output_item.added" && [RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL].includes(parsed.item?.type)) return true;
-  if (type === "response.output_item.added" && parsed.item?.type === RESPONSES_ITEM.REASONING && nonEmptyString(parsed.item.encrypted_content)) return true;
-  if (typeof type === "string" && type.endsWith(".delta") && nonEmptyString(parsed.delta)) return true;
+  if (type === "response.output_item.added" && [RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL].includes(parsed.item?.type)) return "content";
+  if (type === "response.output_item.added" && parsed.item?.type === RESPONSES_ITEM.REASONING && nonEmptyString(parsed.item.encrypted_content)) return "content";
+  if (typeof type === "string" && type.endsWith(".delta") && nonEmptyString(parsed.delta)) return "content";
 
   const candidates = parsed.candidates || parsed.response?.candidates;
   if (Array.isArray(candidates) && candidates.some(candidate =>
-    Array.isArray(candidate?.content?.parts) && candidate.content.parts.some(part => nonEmptyString(part?.text) || part?.functionCall || part?.inlineData))) return true;
+    Array.isArray(candidate?.content?.parts) && candidate.content.parts.some(part => nonEmptyString(part?.text) || part?.functionCall || part?.inlineData))) return "content";
 
-  if (nonEmptyString(parsed.message?.content) || nonEmptyString(parsed.response)) return true;
-  if (parsed.message?.tool_calls?.length) return true;
+  if (nonEmptyString(parsed.message?.content) || nonEmptyString(parsed.response)) return "content";
+  if (parsed.message?.tool_calls?.length) return "content";
 
-  return false;
-}
-
-function frameProvesEmptyTermination(event) {
-  if (event.data.trim() === "[DONE]") return true;
-  if (event.event === "message_stop") return true;
-  try {
-    const parsed = JSON.parse(event.data);
-    return parsed?.type === "message_stop" || (Array.isArray(parsed?.choices) &&
-      parsed.choices.some(choice => choice?.finish_reason === "stop"));
-  } catch { return false; }
+  return emptyTerminal ? "empty-terminal" : null;
 }
 
 function nonEmptyString(v) {
@@ -563,8 +556,9 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
   const deadline = new Promise(resolve => { timerId = setTimeout(() => resolve(expired), timeoutMs); });
   const inspect = events => {
     for (const event of events) {
-      if (frameCarriesContent(event)) { hasContent = true; break; }
-      if (frameProvesEmptyTermination(event)) emptyTerminal = true;
+      const frame = classifyPeekFrame(event);
+      if (frame === "content") { hasContent = true; break; }
+      if (frame === "empty-terminal") emptyTerminal = true;
     }
   };
 
@@ -711,7 +705,9 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
           return cancelledResponse();
         }
         if (peek.hasContent || noRetry) {
-          if (peek.hasContent) log.info("COMBO", `Model ${modelStr} succeeded`);
+          if (peek.hasContent && result.headers?.get("content-type")?.toLowerCase().includes(SSE_CONTENT_TYPE)) {
+            log.info("COMBO", `Model ${modelStr} stream selected`);
+          } else if (peek.hasContent) log.info("COMBO", `Model ${modelStr} succeeded`);
           else log.warn("COMBO", `Model ${modelStr} returned a terminal empty stream`);
           const response = new Response(peek.body, {
             status: result.status,
@@ -791,7 +787,7 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
       // For transient errors (503/502/504), wait for cooldown before falling through
       // so a briefly-overloaded provider gets a chance to recover rather than being
       // skipped immediately (fixes: combo falls through on transient 503)
-      if (!availability.kind && !reset && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      if (i + 1 < rotatedModels.length && !availability.kind && !reset && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         if (!await waitForComboDelay(cooldownMs, signal)) return cancelledResponse();

@@ -26,7 +26,7 @@ curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 60 \
   jq '.data[] | select(.kind == "webFetch") | {id, owned_by}'
 ```
 
-**Select the current fetch handler's provider, not its catalog service ID.** For a non-combo row advertised as `provider/fetch`, set `KITSUNE_ROUTER_FETCH_SELECTOR` to that row's `owned_by` provider alias (equivalently, its provider prefix), **without `/fetch`**. The handler currently resolves a provider alias directly. For a configured row with `owned_by: "combo"`, use its exact fetch-combo `id`; do not send the literal word `combo`. Do not assume a chat or search combo also handles fetch.
+Set `KITSUNE_ROUTER_FETCH_SELECTOR` to the full `id` from discovery. For a non-combo row advertised as `provider/fetch`, the provider alias in `owned_by` remains supported. For a row with `owned_by: "combo"`, use its exact fetch-combo `id`. Chat and search combos use separate capabilities.
 
 Metadata still uses the full discovered ID: with the same bounded authenticated curl, use `--get "${KITSUNE_ROUTER_URL}/v1/models/info" --data-urlencode "id=${KITSUNE_ROUTER_FETCH_ID}" --data-urlencode "kind=webFetch"`. Inspect advertised params and provider configuration; discovery is not a guarantee that a target site is accessible or that the account has quota.
 
@@ -36,7 +36,7 @@ Metadata still uses the full discovered ID: with the same bounded authenticated 
 
 | Field | Requirement |
 |---|---|
-| `model` or `provider` | Provider alias or configured fetch-combo ID selected above. Send one selector. |
+| `model` or `provider` | Discovered fetch ID, provider alias, or configured fetch-combo ID. Send one selector. |
 | `url` | An absolute public HTTP(S) URL within the user's request. |
 | `format` | `markdown` by default; `text`/`html` behavior depends on provider. |
 | `max_characters` | Positive bounded output limit. Use 5000 initially; 0/nonpositive means no truncation in current adapters, not zero output. |
@@ -44,7 +44,7 @@ Metadata still uses the full discovered ID: with the same bounded authenticated 
 The limit bounds returned text, not necessarily upstream retrieval/processing cost. The gateway's URL/DNS checks block private/internal/metadata targets. Do not bypass those checks, change DNS, add alternate encodings or supply credentials to evade site authentication. For a genuine internal-source task, use an appropriately authorized tool rather than treating the public fetch route as an internal network proxy.
 
 ```bash
-: "${KITSUNE_ROUTER_FETCH_SELECTOR:?Choose a discovered provider alias or fetch-combo ID}"
+: "${KITSUNE_ROUTER_FETCH_SELECTOR:?Choose a discovered fetch ID, provider alias or fetch-combo ID}"
 : "${KITSUNE_ROUTER_TARGET_URL:?Set the public URL the user asked to read}"
 jq -n --arg model "$KITSUNE_ROUTER_FETCH_SELECTOR" --arg url "$KITSUNE_ROUTER_TARGET_URL" \
   '{model:$model,url:$url,format:"markdown",max_characters:5000}' | \

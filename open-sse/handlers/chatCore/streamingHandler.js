@@ -87,15 +87,24 @@ async function inspectJsonStream(response, signal) {
   const chunks = [];
   let prefix = "";
   let timer;
-  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  let cancelled = false;
+  const cancelReader = reason => {
+    if (cancelled) return;
+    cancelled = true;
+    // A cancelled read settles independently of the upstream's asynchronous
+    // cleanup acknowledgment. Neither the deadline nor client abort awaits it.
+    void reader.cancel(reason).catch(() => {});
+    reader.releaseLock();
+  };
+  const onAbort = () => cancelReader(signal.reason);
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Upstream stream prefix timeout")), STREAM_FIRST_CHUNK_TIMEOUT_MS); });
     while (prefix.length < 65536) {
-      if (signal?.aborted) throw signal.reason || new Error("aborted");
+      signal?.throwIfAborted();
       const { done, value } = await Promise.race([reader.read(), deadline]);
+      signal?.throwIfAborted();
       if (done) break;
-      if (signal?.aborted) throw signal.reason || new Error("aborted");
       chunks.push(value);
       prefix += decoder.decode(value.subarray(0, 65536 - prefix.length), { stream: true });
       const text = prefix.trimStart();
@@ -110,40 +119,53 @@ async function inspectJsonStream(response, signal) {
               else controller.enqueue(result.value);
             } catch (error) { try { reader.releaseLock(); } catch {} controller.error(error); }
           },
-          async cancel(reason) { try { await reader.cancel(reason); } finally { reader.releaseLock(); } },
+          cancel: cancelReader,
         });
       }
       if (text && !["data:", "event:"].some(field => field.startsWith(text))) break;
     }
-    await reader.cancel().catch(() => {}); reader.releaseLock(); return null;
+    cancelReader();
+    return null;
   } catch (error) {
-    await reader.cancel(error).catch(() => {}); reader.releaseLock(); throw error;
+    cancelReader(error);
+    throw error;
   } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
 }
 
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe, reqTag, log }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId, pxpipe, reqTag, log }) {
+  const signal = streamController?.signal;
+  if (signal?.aborted) {
+    void providerResponse.body?.cancel(signal.reason).catch(() => {});
+    return createErrorResult(499, "Client closed request");
+  }
   const upstreamContentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   if (upstreamContentType && !isStreamableUpstreamContentType(upstreamContentType, targetFormat)) {
-    await providerResponse.body?.cancel().catch(() => {});
+    void providerResponse.body?.cancel().catch(() => {});
     const status = providerResponse.status >= 400 ? providerResponse.status : 502;
     streamController?.handleError?.(new Error("Upstream returned a non-streaming response"));
     return createErrorResult(status, "Upstream returned an unsupported streaming content type");
   }
   if (upstreamContentType.includes("application/json")) {
     let streamBody;
-    try { streamBody = await inspectJsonStream(providerResponse, streamController?.signal); }
-    catch { streamController?.handleError?.(new Error("Invalid upstream streaming response")); return createErrorResult(502, "Invalid upstream streaming response"); }
+    try { streamBody = await inspectJsonStream(providerResponse, signal); }
+    catch {
+      if (signal?.aborted) return createErrorResult(499, "Client closed request");
+      streamController?.handleError?.(new Error("Invalid upstream streaming response"));
+      return createErrorResult(502, "Invalid upstream streaming response");
+    }
+    if (signal?.aborted) {
+      void streamBody?.cancel(signal.reason).catch(() => {});
+      return createErrorResult(499, "Client closed request");
+    }
     if (!streamBody) {
       streamController?.handleError?.(new Error("Upstream returned JSON for a streaming request"));
       return createErrorResult(502, "Upstream returned JSON instead of a streaming response");
     }
     providerResponse = new Response(streamBody, { status: providerResponse.status, headers: providerResponse.headers });
   }
-  if (onRequestSuccess) Promise.resolve().then(onRequestSuccess).catch(() => console.error("[ChatCore] onRequestSuccess failed"));
-
   const wireBody = finalBody || translatedBody || body;
   const wireToolNames = toolNameMap?.size > 0
     ? new Set((wireBody?.tools || []).flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) || [tool.function?.name || tool.name]).filter(Boolean))
@@ -155,6 +177,21 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const recordingController = onStreamAborted
     ? withAbortRecording(streamController, (reason) => onStreamAborted(transformStream.getStreamSnapshot?.({ includeBufferedUsage: true }) || null, reason))
     : streamController;
+
+  saveRequestDetail(buildRequestDetail({
+    provider, model, connectionId,
+    latency: { ttft: 0, total: Date.now() - requestStartTime },
+    tokens: { prompt_tokens: 0, completion_tokens: 0 },
+    request: extractRequestConfig(body, stream),
+    providerRequest: finalBody || translatedBody || null,
+    providerResponse: "[Streaming - raw response not captured]",
+    response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
+    pxpipe,
+    status: "streaming"
+  }, { id: streamDetailId })).catch(err => {
+    console.error("[RequestDetail] Failed to save streaming request:", err.message);
+  });
+
   const transformedBody = pipeWithDisconnect(
     providerResponse,
     transformStream,
@@ -166,20 +203,6 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     sourceFormat
   );
 
-  saveRequestDetail(buildRequestDetail({
-    provider, model, connectionId,
-    latency: { ttft: 0, total: Date.now() - requestStartTime },
-    tokens: { prompt_tokens: 0, completion_tokens: 0 },
-    request: extractRequestConfig(body, stream),
-    providerRequest: finalBody || translatedBody || null,
-    providerResponse: "[Streaming - raw response not captured]",
-    response: { content: "[Streaming in progress...]", thinking: null, type: "streaming" },
-    pxpipe,
-    status: "success"
-  }, { id: streamDetailId })).catch(err => {
-    console.error("[RequestDetail] Failed to save streaming request:", err.message);
-  });
-
   return {
     success: true,
     response: new Response(transformedBody, { headers: SSE_HEADERS })
@@ -189,7 +212,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onStreamFailed, serviceTier, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, onStreamFailed, onRequestSuccess, serviceTier, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   let persistenceClaimed = false;
   let persistencePromise;
@@ -232,13 +255,26 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     // never recorded as an account fault.
     // Request-scoped failures are recorded without altering account health.
     if (failed && streamMeta?.status !== 400 && typeof onStreamFailed === "function") {
+      const logFailure = err => console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
       try {
-        onStreamFailed({ error: streamError, status: streamMeta?.status || 502 });
+        Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502 })).catch(logFailure);
       } catch (err) {
-        console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
+        logFailure(err);
       }
     }
 
+    // Keep first-byte detail/log timings separate from measured semantic TTFT.
+    const usageLatency = {
+      ...latency,
+      ttft: Number.isFinite(firstTokenAt) ? firstTokenAt - requestStartTime : null,
+    };
+    let accountingError;
+    try {
+      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: failed ? "error" : "ok", latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
+    } catch (error) {
+      accountingError = error;
+    }
+    const detailError = streamError || accountingError?.message;
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, serviceTier: tierAccounting,
       latency,
@@ -250,21 +286,18 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
         content: safeContent,
         thinking: safeThinking,
         type: "streaming",
-        ...(failed ? { error: streamError } : {}),
+        ...(detailError ? { error: detailError } : {}),
       },
       pxpipe,
-      status: failed ? "failed" : "success"
+      status: detailError ? "failed" : "success"
     }, { id: streamDetailId })).catch(err => {
       console.error("[RequestDetail] Failed to update streaming content:", err.message);
     });
 
-    // Keep first-byte detail/log timings separate from measured semantic TTFT.
-    const usageLatency = {
-      ...latency,
-      ttft: Number.isFinite(firstTokenAt) ? firstTokenAt - requestStartTime : null,
-    };
-    // Persist measured usage before the terminal summary.
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
+    if (accountingError) throw accountingError;
+    if (!failed && onRequestSuccess) {
+      Promise.resolve().then(() => onRequestSuccess({ completedStream: true })).catch(() => console.error("[ChatCore] onRequestSuccess failed"));
+    }
     if (log?.line) {
       const summary = formatDoneLine({ usage, latency });
       log.line(reqTag, failed ? "!" : "📊", failed ? summary.replace(/^DONE/, `FAILED ${streamMeta?.status || 502}`) : summary);
@@ -299,7 +332,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       console.error("[RequestDetail] Failed to update aborted stream:", err.message);
     });
 
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
+    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
   });
 

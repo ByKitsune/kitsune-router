@@ -35,10 +35,10 @@ export async function handleTts(request) {
   }
 
   const url = new URL(request.url);
-  const modelStr = body.model;
+  const modelStr = body?.model;
   const responseFormat = url.searchParams.get("response_format");
-  const language = body.language || ""; // Optional language hint (currently used by Gemini)
-  const style = body.style || ""; // Optional style/voice instructions (e.g. Xiaomi MiMo)
+  const language = body?.language || ""; // Optional language hint (currently used by Gemini)
+  const style = body?.style || ""; // Optional style/voice instructions (e.g. Xiaomi MiMo)
   log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
 
   const apiKey = extractApiKey(request);
@@ -53,7 +53,7 @@ export async function handleTts(request) {
 
   return withInferenceLimit(request, apiKey, async () => {
     if (request.signal?.aborted) return cancelled();
-    if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+    if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
     if (!body.input) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
 
     // Combo expansion: model may be a combo name → run fallback/round-robin across models
@@ -99,6 +99,10 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  const voice = provider === "elevenlabs" ? body.voice : undefined;
+  if (voice !== undefined && /^eleven_[^/]+$/.test(model) && (typeof voice !== "string" || !voice.trim())) {
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
+  }
   // Preserve existing providers' format behavior. Ollama accepts only wav/pcm;
   // its body format is honored instead of silently relabeling wav as mp3.
   const format = provider === "ollama-local"
@@ -142,7 +146,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
       ? await getTtsAdapter(provider).synthesize(body.input, model, credentials, format, {
           signal, voice: body.voice, speed: body.speed, instructions: body.instructions,
         })
-      : await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat: format, language, style, signal });
+      : await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat: format, language, style, signal, voice });
 
     if (signal?.aborted || result.status === 499) { discardTtsBody(result.response); return cancelled(); }
     if (result.success || result.localFailure) return result.response;

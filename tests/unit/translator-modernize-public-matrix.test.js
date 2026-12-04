@@ -1,13 +1,15 @@
 import http from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const network = vi.hoisted(() => ({ origin: "", requests: [], reply: null }));
+const network = vi.hoisted(() => ({ origin: "", requests: [], reply: null, declared: null }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}),
   saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
   enqueueRequestUsage: vi.fn(async entry => ({ accepted: true, eventId: entry.eventId })),
 }));
-vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
+vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async (provider, model) =>
+  network.declared?.provider === provider && network.declared?.model === model ? network.declared.caps : undefined,
+}));
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
   logClientRawRequest() {}, logRawRequest() {}, logTargetRequest() {}, logOpenAIRequest() {},
   logProviderResponse() {}, logConvertedResponse() {}, logError() {},
@@ -28,6 +30,7 @@ vi.mock("../../open-sse/executors/index.js", async () => {
 
 import { handleChatCore } from "../../open-sse/handlers/chatCore.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { enqueueRequestUsage } from "@/lib/usageDb.js";
 
 const formats = [F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES, F.GEMINI];
 const targets = [
@@ -248,9 +251,9 @@ beforeAll(async () => {
     const bytes = [];
     for await (const chunk of request) bytes.push(chunk);
     network.requests.push({ path: request.url, body: JSON.parse(Buffer.concat(bytes).toString("utf8")) });
-    const { target, stream } = network.reply;
+    const { target, stream, payload } = network.reply;
     response.writeHead(200, { "content-type": stream ? "text/event-stream" : "application/json" });
-    const bytesOut = Buffer.from(stream ? sseBody(target) : JSON.stringify(jsonBody(target)));
+    const bytesOut = Buffer.from(stream ? sseBody(target) : JSON.stringify(payload ?? jsonBody(target)));
     for (let offset = 0; offset < bytesOut.length; offset += 17) response.write(bytesOut.subarray(offset, offset + 17));
     response.end();
   });
@@ -258,7 +261,187 @@ beforeAll(async () => {
   network.origin = `http://127.0.0.1:${server.address().port}`;
 });
 afterAll(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-beforeEach(() => { vi.clearAllMocks(); network.requests = []; network.reply = null; });
+beforeEach(() => { vi.clearAllMocks(); network.requests = []; network.reply = null; network.declared = null; });
+
+it.each([1, 2])("enforces explicitly forwarded Chat choice counts with %s returned choices", async (returnedChoices) => {
+  const target = targets[0];
+  const payload = jsonBody(F.OPENAI);
+  payload.choices = Array.from({ length: returnedChoices }, (_, index) => ({ ...payload.choices[0], index }));
+  network.reply = { target: F.OPENAI, stream: false, payload };
+  const body = { model: target.model, n: 2, stream: false, messages: [{ role: "user", content: "Give two choices" }] };
+  const onRequestSuccess = vi.fn();
+  const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
+    sourceFormatOverride: F.OPENAI, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    clientRawRequest: { endpoint: "/v1/chat/completions", body, headers: {} }, onRequestSuccess });
+  expect(network.requests).toHaveLength(1);
+  expect(network.requests[0].body.n).toBe(2);
+  expect(enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tokens: expect.objectContaining(chatUsage) }));
+  const json = await result.response.json();
+  if (returnedChoices < 2) {
+    expect(result).toMatchObject({ success: false, status: 502 });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(json.error).toMatchObject({ code: "upstream_incomplete_choices", message: "Upstream returned 1 of 2 requested choices." });
+    expect(onRequestSuccess).not.toHaveBeenCalled();
+  } else {
+    expect(result.success).toBe(true);
+    expect(json.choices).toHaveLength(2);
+    expect(onRequestSuccess).toHaveBeenCalledOnce();
+  }
+});
+
+it.each([[4096, 1000], [700, 700], [undefined, 1000]])("enforces the declared Claude cap for a Responses request of %s", async (maxTokens, expected) => {
+  const target = targets[1];
+  network.declared = { provider: target.provider, model: target.model, caps: { maxOutput: 1000 } };
+  network.reply = { target: F.CLAUDE, stream: false };
+  const body = { model: target.model, input: "A bounded response", stream: false,
+    ...(maxTokens === undefined ? {} : { max_output_tokens: maxTokens }) };
+  const result = await handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model },
+    sourceFormatOverride: F.OPENAI_RESPONSES, credentials: { apiKey: "synthetic-offline-matrix" }, connectionId: "modernize-matrix",
+    clientRawRequest: { endpoint: "/v1/responses", body, headers: {} } });
+  expect(result.success).toBe(true);
+  expect(network.requests).toHaveLength(1);
+  expect(network.requests[0].body.max_tokens).toBe(expected);
+  expect(body.max_output_tokens).toBe(maxTokens);
+});
+
+describe("explicit allowed_tools on Claude routes", () => {
+  const fn = name => ({ type: "function", name, parameters: { type: "object", properties: {} } });
+  const selector = name => ({ type: "function", name });
+  const allowed = (mode, tools) => ({ type: "allowed_tools", mode, tools });
+
+  async function call(source, request, provider = targets[1].provider, model = targets[1].model) {
+    const native = jsonBody(F.CLAUDE);
+    native.content = [{ type: "text", text: "Only allowed tools are available." }];
+    native.stop_reason = "end_turn";
+    network.reply = { target: F.CLAUDE, stream: false, payload: native };
+    const body = { ...request, model, stream: false };
+    const original = structuredClone(body);
+    const result = await handleChatCore({ body, modelInfo: { provider, model }, sourceFormatOverride: source,
+      credentials: { apiKey: "synthetic-allowlist-fixture" }, connectionId: "modernize-matrix",
+      clientRawRequest: { endpoint: source === F.OPENAI_RESPONSES ? "/v1/responses" : "/v1/chat/completions", body, headers: {} } });
+    expect(body).toEqual(original);
+    return result;
+  }
+
+  it("narrows Responses definitions, including additional_tools, without deleting earlier tool results", async () => {
+    const result = await call(F.OPENAI_RESPONSES, { max_output_tokens: 512, parallel_tool_calls: false,
+      tools: [fn("lookup"), fn("modify")], tool_choice: allowed("required", [selector("lookup")]),
+      input: [{ role: "user", content: "Read only" }, { type: "additional_tools", tools: [fn("send")] },
+        { type: "function_call", call_id: "call_in_history", name: "modify", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_in_history", output: "Earlier result" }],
+    });
+    expect(result.success).toBe(true);
+    expect(network.requests).toHaveLength(1);
+    const wire = network.requests[0].body;
+    expect(wire.tools.map(t => t.name)).toEqual(["lookup"]);
+    expect(wire.tool_choice).toEqual({ type: "any", disable_parallel_tool_use: true });
+    expect(wire.messages.flatMap(message => message.content)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "tool_use", name: "modify", id: "call_in_history" }),
+      expect.objectContaining({ type: "tool_result", tool_use_id: "call_in_history", content: "Earlier result" }),
+    ]));
+  });
+
+  it("allows a selected built-in to remain native on the existing Claude Chat bridge", async () => {
+    const web = { type: "web_search_20250305", name: "web_search", max_uses: 1 };
+    const result = await call(F.OPENAI, { max_tokens: 512, messages: [{ role: "user", content: "Read only" }],
+      tools: [web, { type: "function", function: fn("modify") }],
+      tool_choice: allowed("auto", [{ type: web.type, name: web.name }]),
+    }, "claude");
+    expect(result.success).toBe(true);
+    expect(network.requests).toHaveLength(1);
+    expect(network.requests[0].body.tools).toEqual([expect.objectContaining(web)]);
+    expect(network.requests[0].body.tool_choice).toEqual({ type: "auto" });
+  });
+
+  it("keeps an explicitly empty optional set empty", async () => {
+    const result = await call(F.OPENAI_RESPONSES, { max_output_tokens: 512, input: "Text only",
+      tools: [fn("modify")], tool_choice: allowed("auto", []), parallel_tool_calls: false,
+    });
+    expect(result.success).toBe(true);
+    expect(network.requests).toHaveLength(1);
+    expect(network.requests[0].body).not.toHaveProperty("tools");
+    expect(network.requests[0].body).not.toHaveProperty("tool_choice");
+  });
+
+  it("preserves a selected Responses custom declaration and the disabled tool mode", async () => {
+    const result = await call(F.OPENAI_RESPONSES, { max_output_tokens: 512, input: "Text only",
+      tools: [fn("modify"), { type: "custom", name: "lookup_text", description: "Find a record" }],
+      tool_choice: { type: "allowed_tools", allowed_tools: { mode: "none", tools: [{ type: "custom", name: "lookup_text" }] } },
+      parallel_tool_calls: false,
+    });
+    expect(result.success).toBe(true);
+    expect(network.requests[0].body.tools).toEqual([expect.objectContaining({ name: "lookup_text", input_schema: expect.objectContaining({ required: ["input"] }) })]);
+    expect(network.requests[0].body.tool_choice).toEqual({ type: "none" });
+  });
+
+  it("refuses to relax required mode for a Claude model without forced tool choice", async () => {
+    const result = await call(F.OPENAI_RESPONSES, { max_output_tokens: 512, input: "Find a record",
+      tools: [fn("lookup")], tool_choice: allowed("required", [selector("lookup")]),
+    }, "claude", "claude-sonnet-5-5");
+    expect(result.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { code: "unsupported_parameter", param: "tool_choice" } });
+    expect(network.requests).toEqual([]);
+  });
+
+  it.each([
+    ["empty required set", allowed("required", [])],
+    ["unknown mode", allowed("prompt", [selector("lookup")])],
+    ["undeclared name", allowed("auto", [selector("not_declared")])],
+    ["mismatched type", allowed("auto", [{ type: "custom", name: "lookup" }])],
+    ["untranslatable built-in", allowed("auto", [{ type: "web_search" }])],
+    ["conflicting group forms", { ...allowed("auto", [selector("lookup")]), allowed_tools: { mode: "none", tools: [] } }],
+  ])("rejects %s before upstream dispatch", async (_label, tool_choice) => {
+    const result = await call(F.OPENAI_RESPONSES, { max_output_tokens: 512, input: "Text only",
+      tools: [fn("lookup"), { type: "web_search" }], tool_choice,
+    });
+    expect(result.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { code: "unsupported_parameter", param: "tool_choice" } });
+    expect(network.requests).toEqual([]);
+  });
+});
+
+describe("optional OpenAI sampling and output caps translated to Claude", () => {
+  async function invoke(params, source = F.OPENAI) {
+    const target = targets[1];
+    network.reply = { target: F.CLAUDE, stream: false };
+    const body = { model: target.model, stream: false, messages: [{ role: "user", content: "Fixture" }], ...params };
+    return handleChatCore({ body, modelInfo: { provider: target.provider, model: target.model }, sourceFormatOverride: source,
+      credentials: { apiKey: "synthetic-output-cap-fixture" }, connectionId: "modernize-matrix",
+      clientRawRequest: { endpoint: source === F.CLAUDE ? "/v1/messages" : "/v1/chat/completions", body, headers: {} } });
+  }
+
+  it("omits nullable controls without losing a valid JSON cap or stop sequence", async () => {
+    const result = await invoke({ max_completion_tokens: null, max_tokens: 700, top_p: null, stop: ["", null, "END"] });
+    expect(result.success).toBe(true);
+    expect(network.requests[0].body).toMatchObject({ max_tokens: 700, stop_sequences: ["END"] });
+    expect(network.requests[0].body).not.toHaveProperty("top_p");
+  });
+
+  it("retains numeric zero top_p and the precedence of the modern cap", async () => {
+    const result = await invoke({ max_completion_tokens: 812, max_tokens: 700, top_p: 0, stop: null });
+    expect(result.success).toBe(true);
+    expect(network.requests[0].body).toMatchObject({ max_tokens: 812, top_p: 0 });
+    expect(network.requests[0].body).not.toHaveProperty("stop_sequences");
+  });
+
+  it.each([
+    [{ max_tokens: "1024" }, "max_tokens"],
+    [{ max_tokens: 0 }, "max_tokens"],
+    [{ max_completion_tokens: -1, max_tokens: 700 }, "max_completion_tokens"],
+    [{ max_completion_tokens: 10.5 }, "max_completion_tokens"],
+  ])("rejects invalid cap %j before dispatch", async (params, param) => {
+    const result = await invoke(params);
+    expect(result.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { code: "invalid_output_budget", param } });
+    expect(network.requests).toEqual([]);
+  });
+
+  it("retains a native Claude zero cap for cache prewarming", async () => {
+    const result = await invoke({ max_tokens: 0 }, F.CLAUDE);
+    expect(result.success).toBe(true);
+    expect(network.requests[0].body.max_tokens).toBe(0);
+  });
+});
 
 for (const target of targets) describe(`${target.format} actual upstream protocol`, () => {
   for (const source of formats) it.each([true, false])(`${source} client stream=%s retains outbound history and client wire contract`, async stream => {

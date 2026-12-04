@@ -114,7 +114,9 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     store: false
   };
 
-  // Extract system message as instructions
+  // GPT-6.2 public Responses appends top-level instructions after input. Keep
+  // a Chat instruction's original position, including the cacheable prefix.
+  const usePositionedInstructions = provider === "openai" && isGpt62Model(stripThinkingSuffix(model));
   let hasSystemMessage = false;
   const messages = body.messages || [];
   const clampCallId = callIdMapper(messages);
@@ -131,10 +133,11 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     if (msg.role === ROLE.SYSTEM || msg.role === ROLE.DEVELOPER) {
       // A leading scalar system prompt can use instructions. Preserve every
       // later/native structured instruction at its original input position.
-      if (!hasSystemMessage && result.input.length === 0 && typeof msg.content === "string") {
+      if (!usePositionedInstructions && !hasSystemMessage && result.input.length === 0 && typeof msg.content === "string") {
         result.instructions = msg.content;
       } else {
-        result.input.push({ type: RESPONSES_ITEM.MESSAGE, role: msg.role, content: typeof msg.content === "string"
+        const role = usePositionedInstructions ? ROLE.DEVELOPER : msg.role;
+        result.input.push({ type: RESPONSES_ITEM.MESSAGE, role, content: typeof msg.content === "string"
           ? [{ type: RESPONSES_ITEM.INPUT_TEXT, text: msg.content }]
           : (msg.content || []).map(part => ({ type: RESPONSES_ITEM.INPUT_TEXT, text: part.text })) });
       }

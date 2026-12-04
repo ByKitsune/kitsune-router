@@ -68,7 +68,7 @@ export {
 
 // Usage
 export {
-  statsEmitter, trackPendingRequest, getActiveRequests,
+  statsEmitter, watchCommittedUsage, trackPendingRequest, getActiveRequests,
   saveRequestUsage, enqueueRequestUsage, flushUsageQueue, getUsageQueueMetrics,
   getUsageHistory, getUsageStats, getChartData,
   appendRequestLog, getRecentLogs,

@@ -5,12 +5,9 @@ import { useReducedMotion } from "motion/react";
 import PropTypes from "prop-types";
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
 import Card from "@/shared/components/Card";
+import { fmtCompact } from "@/shared/utils/format.js";
 
-const fmtTokens = (n) => {
-  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-  return String(n || 0);
-};
+const fmtTokens = (n) => fmtCompact(n, 1_000);
 const fmtCost = (n) => Number.isFinite(n) && n >= 0 ? `$${n.toFixed(4)}` : "Not specified";
 
 function UsageChart({ period, periodLabel, snapshot, snapshotPeriodLabel, error, fetching, onRetry }) {

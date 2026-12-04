@@ -167,7 +167,12 @@ export function sanitizeClientError(value, options = {}) {
     code: diagnostic("code") || defaults.code,
     request_id: publicRequestId(options.requestId || source.request_id),
   };
-  if (typeof source.param === "string" && /^[A-Za-z_][A-Za-z0-9_.\[\]-]{0,127}$/.test(source.param) && !leaksInternalDetail(source.param, options.providerIds)) error.param = source.param;
+  // This is a public request header, also used for compatible routes. Its
+  // literal name identifies the client input, independently of upstream routing.
+  if (source.param === "anthropic-version" || (typeof source.param === "string"
+      && /^[A-Za-z_][A-Za-z0-9_.\[\]-]{0,127}$/.test(source.param) && !leaksInternalDetail(source.param, options.providerIds))) {
+    error.param = source.param;
+  }
   return error;
 }
 

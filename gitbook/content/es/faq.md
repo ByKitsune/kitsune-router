@@ -1,18 +1,14 @@
 # Preguntas frecuentes
 
-**1.0.8 publicado en npm, GitHub Release y el GHCR canónico.** El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) reúne las lecturas de verificación y los límites de cada canal. El acceso anónimo a GHCR se comprueba por separado: el grant anónimo observado devolvió HTTP 401, lo que por sí solo no determina la visibilidad del paquete.
-
-**Antecedente de 1.0.7:** npm, GHCR y GitHub Release se publicaron desde `b7f77d07`; su instalador podía eliminar dependencias entre las operaciones secuenciales `--no-save` de SQLite y bandeja. El código 1.0.8 corrige la retención de esos pins. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva el problema observado y el estado de cada distribución.
+**Kitsune Router 1.1.1**. Consulta la etiqueta de la versión, el paquete npm exacto y la imagen etiquetada antes de instalar. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
 ## ¿Qué es?
 
 Gateway neutral y local-first mantenido/patrocinado por [ByKitsune](https://bykitsune.com), continuación de ZenRouter/9Router. **Your models. Your routes.** Usa tus upstreams, no envía automáticamente al patrocinador.
 
-## ¿Está disponible 1.0.8?
+## ¿Está disponible 1.1.1?
 
-El objetivo actual es **1.0.8**. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) distingue los resultados reales de GitHub Release, npm y GHCR. No des por publicada una distribución ni por público un contenedor hasta confirmar su lectura; si un canal sigue pendiente o denegado, usa las [fuentes](/es/getting-started/installation/) o el acceso autorizado que indique el registro.
-
-**Registro histórico de 1.0.2; no determina el estado de 1.0.6:** **Contenedor publicado pero privado; npm sigue bloqueado.** Recovery `40485038668` publicó runtime inmutable `65c8b97d`, con lectura autenticada digest/proveniencia/SPDX y smoke independiente pasados. Public seleccionado por el propietario no está confirmado; grants anónimos aún HTTP 401. Usa acceso privado autorizado o fuentes, no asumas pull anónimo. npm sigue E403/readback público HTTP 404 y cambio de token no confirmado. Sin GitHub Release 1.0.2 ni producción; causa npm 1.0.1 aún desconocida. [Instalación](/es/getting-started/installation/) · [Evidencia](/es/changelog/).
+Ejecuta `npm view @bykitsune/router@1.1.1 dist.integrity` para consultar el paquete en tu registro. Ejecuta `docker buildx imagetools inspect ghcr.io/bykitsune/kitsune-router:1.1.1` para comprobar el digest y la plataforma con tu acceso al registro.
 
 ## ¿Cuenta u orden obligatorio?
 

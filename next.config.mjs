@@ -6,11 +6,16 @@ import dataDirectory from "./cli/hooks/dataDirectory.js";
 dataDirectory.migrateLegacyEnvironment(process.env);
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
+// Monaco ships an embedded DOMPurify module. Route its exact ESM import to the
+// independently updatable sanitizer used by this application.
+const monacoSanitizerImport = "./dompurify/dompurify.js";
 // CLI bundling needs workspace root so tracing includes hoisted node_modules (slim ~50MB).
 // Docker / default uses projectRoot so server.js lands at /app/server.js (not nested).
 const tracingRoot = process.env.NEXT_TRACING_ROOT_MODE === "workspace"
   ? join(projectRoot, "..")
   : projectRoot;
+const nodeAddonTrace = "./node_modules/better-sqlite3/**/*";
+const bunContainerBuild = process.env.KITSUNE_CONTAINER_BUILD === "1";
 // NINEROUTER_* is a migration-only alias; new configurations use KITSUNE_ROUTER_*.
 const proxyClientMaxBodySize = process.env.KITSUNE_ROUTER_PROXY_CLIENT_MAX_BODY_SIZE || process.env.NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE || "128mb";
 
@@ -29,21 +34,26 @@ const nextConfig = {
   // closure for the raw MITM child, not just Next's bundled certificate code.
   serverExternalPackages: ["better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "@peculiar/x509", "reflect-metadata"],
   turbopack: {
-    root: tracingRoot
+    root: tracingRoot,
+    resolveAlias: { [monacoSanitizerImport]: "dompurify" },
   },
   outputFileTracingRoot: tracingRoot,
   outputFileTracingIncludes: {
     // Optional native SQLite is loaded through Node's runtime require so an
     // omitted optional dependency cannot fail webpack resolution. Retain its
     // complete native asset closure when it is installed; an absent glob is OK.
-    "/*": ["./src/mitm/**/*", "./cli/hooks/*.js", "./branding/identity.mjs", "./src/shared/constants/mitmToolHosts.js", "./open-sse/config/clientVersions.js", "./node_modules/next/dist/lib/metadata/**/*", "./node_modules/better-sqlite3/**/*"]
+    "/*": ["./src/mitm/**/*", "./cli/hooks/*.js", "./branding/identity.mjs", "./src/shared/constants/mitmToolHosts.js", "./open-sse/config/clientVersions.js", "./node_modules/next/dist/lib/metadata/**/*", ...(bunContainerBuild ? [] : [nodeAddonTrace])]
   },
   outputFileTracingExcludes: {
     "*": [
+      ...(bunContainerBuild ? [nodeAddonTrace, "./node_modules/sql.js/**/*"] : []),
       "./gitbook/**/*", "./.verification/**/*", "./verification/**/*",
       "./cli/.build-home/**/*", "./cli/app/**/*", "./data/**/*", "./.data/**/*",
       "./.kitsune-router/**/*", "./.zenrouter/**/*", "./.9router/**/*", // Never trace legacy private state.
       "./.env", "./.env.*", "./**/*.sqlite", "./**/*.sqlite-wal", "./**/*.sqlite-shm",
+      "./**/.sqljs-owner", "./**/.sqljs-owner/**/*",
+      "./**/data.sqlite.sqljs-owner", "./**/data.sqlite.sqljs-owner/**/*",
+      "./**/data.sqlite.native-owners", "./**/data.sqlite.native-owners/**/*",
       "./**/secrets.json", "./**/secrets.env", "./**/machine-id", "./**/.npmrc",
     ]
   },
@@ -60,6 +70,7 @@ const nextConfig = {
     optimizePackageImports: ["@xyflow/react", "@dnd-kit/core", "@dnd-kit/sortable", "material-symbols"],
   },
   webpack: (config, { isServer }) => {
+    config.resolve.alias = { ...config.resolve.alias, [`${monacoSanitizerImport}$`]: "dompurify" };
     // Ignore fs/path modules in browser bundle
     if (!isServer) {
       config.resolve.fallback = {

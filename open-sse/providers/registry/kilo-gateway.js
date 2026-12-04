@@ -25,6 +25,14 @@ export default {
   },
   models: [
     { id: "kilo-auto/free", name: "Kilo Auto Free", contextLength: 256000 },
+    { id: "deepseek/deepseek-v4.1-flash-1017:tee", name: "DeepSeek: DeepSeek V4.1 Flash 1017 (TEE)", supportedFormats: ["openai"] },
+    { id: "particle-ai/particle-1:free", name: "Particle AI: Particle-1 (free)", supportedFormats: ["openai"] },
+    { id: "recursive/flint-v1.1", name: "Recursive: Flint v1.1", supportedFormats: ["openai"] },
+    { id: "recursive/flint-v1.1:free", name: "Recursive: Flint 1.1 (free)", supportedFormats: ["openai"] },
+    { id: "subquadratic/subq-savant-1.4", name: "SubQ Savant 1.4", supportedFormats: ["openai"] },
+    { id: "z-ai/glm-5.3-flash:tee", name: "Z.ai: GLM 5.3 Flash (TEE)", supportedFormats: ["openai"] },
+    { id: "~deepseek/deepseek-flash-latest:tee", name: "DeepSeek: DeepSeek Flash Latest (TEE)", supportedFormats: ["openai"] },
+    { id: "~z-ai/glm-flash-latest:tee", name: "Z.ai: GLM Flash Latest (TEE)", supportedFormats: ["openai"] },
     // The public catalog's -1 auto price is dynamic/unknown, not negative or free.
     { id: "kilo-auto/efficient", name: "Kilo Auto Efficient", supportedFormats: ["openai"] },
     { id: "minimax/minimax-m3.1-flash:free", name: "MiniMax M3.1 Flash (Free)", supportedFormats: ["openai"] },

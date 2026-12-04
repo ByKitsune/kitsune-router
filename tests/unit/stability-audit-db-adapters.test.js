@@ -29,12 +29,13 @@ async function open(factory) {
   }
 }
 
-describe.each([
+const nativeAdapters = [
   ["node:sqlite", createNodeSqliteAdapter],
   ["better-sqlite3", createBetterSqliteAdapter],
-  ["sql.js", createSqlJsAdapter],
   ...(process.versions.bun ? [["bun:sqlite", createBunSqliteAdapter]] : []),
-])("%s synchronous transaction contract", (_name, factory) => {
+];
+
+describe.each([...nativeAdapters, ["sql.js", createSqlJsAdapter]])("%s synchronous transaction contract", (_name, factory) => {
   it("rolls back writes when a transaction callback returns a promise", async () => {
     const adapter = await open(factory);
     expect(() => adapter.transaction(() => {
@@ -66,11 +67,52 @@ describe.each([
       { value: "before" }, { value: "after" },
     ]);
   });
+
+  it("keeps a nested read in the enclosing transaction and rejects thenables", async () => {
+    const adapter = await open(factory);
+    const count = () => adapter.get("SELECT COUNT(*) AS n FROM ledger").n;
+    const then = vi.fn();
+    expect(adapter.transaction(() => {
+      adapter.run("INSERT INTO ledger(value) VALUES (?)", ["uncommitted"]);
+      expect(() => adapter.readTransaction(() => ({ then }))).toThrow(/transaction function cannot return a promise/i);
+      return adapter.readTransaction(count);
+    })).toBe(1);
+    expect(then).not.toHaveBeenCalled();
+    expect(adapter.readTransaction(count)).toBe(1);
+  });
+});
+
+describe.each(nativeAdapters)("%s deferred read snapshots", (_name, factory) => {
+  it("allows a peer to commit between reads while retaining the first read's view", async () => {
+    const reader = await open(factory);
+    const file = join(fixtures.at(-1).directory, "data.sqlite");
+    const writer = await factory(file);
+    try {
+      const count = () => reader.get("SELECT COUNT(*) AS n FROM ledger").n;
+      const result = reader.readTransaction(() => {
+        const initial = count();
+        writer.run("INSERT INTO ledger(value) VALUES (?)", ["peer commit"]);
+        return [initial, count(), reader.readTransaction(count)];
+      });
+      expect(result).toEqual([0, 0, 0]);
+      expect(count()).toBe(1);
+    } finally { writer.close(); }
+  }, 10000);
+});
+
+it("does not schedule SQL.js database export for a read snapshot", async () => {
+  const adapter = await open(createSqlJsAdapter);
+  adapter.flushDurable();
+  const exported = vi.spyOn(adapter.raw, "export");
+  expect(adapter.readTransaction(() => adapter.all("SELECT value FROM ledger"))).toEqual([]);
+  adapter.flushDurable();
+  expect(exported).not.toHaveBeenCalled();
 });
 
 describe.each([
   ["node:sqlite", createNodeSqliteAdapter],
   ["better-sqlite3", createBetterSqliteAdapter],
+  ...(process.versions.bun ? [["bun:sqlite", createBunSqliteAdapter]] : []),
 ])("%s prepared statement retention", (_name, factory) => {
   it("reuses hot queries and evicts old templates during a long-running workload", async () => {
     const adapter = await open(factory);
@@ -80,6 +122,7 @@ describe.each([
     expect(adapter.get(cold, ["original"])).toEqual({ value: "original" });
     for (let index = 0; index < 512; index++) {
       expect(adapter.get(hot, [index])).toEqual({ value: index });
+      expect(adapter.get(hot, [-index - 1])).toEqual({ value: -index - 1 });
       expect(adapter.get(`SELECT ? AS value /* variable template ${index} */`, [index])).toEqual({ value: index });
     }
     expect(adapter.get(cold, ["reloaded"])).toEqual({ value: "reloaded" });

@@ -1,20 +1,15 @@
-// DB safety backups — taken ONLY before a schema change (see migrate.js).
-//
-// ⚠️ AGENT/DEV NOTES:
-// - Backups are a best-effort safety net before schema migrations. There is NO
-//   automated restore path; recovery is manual (copy a backup file back).
-// - Backups intentionally EXCLUDE the `requestDetails` table (observability log,
-//   auto-pruned, non-critical) so a multi-hundred-MB DB backs up as a few MB.
-// - Only the newest KEEP_BACKUPS are kept; older ones are pruned automatically.
+// Verified safety snapshots before JSON import and schema changes. Recovery is
+// manual and retention applies only to completed backup generations.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BACKUPS_DIR, ensureDirs } from "./paths.js";
+import { BACKUPS_DIR, LEGACY_FILES, ensureBackupDirs } from "./paths.js";
 import { timestampSlug, getAppVersion } from "./version.js";
 
 const KEEP_BACKUPS = 3;
-
-// Tables excluded from safety backups (large, non-critical, reproducible).
-const BACKUP_EXCLUDE_TABLES = ["requestDetails"];
+const COMPLETION_FILE = ".complete.json";
+const MAX_COMPLETION_BYTES = 1024;
+const BACKUP_FILES = new Set(["data.sqlite", ...Object.values(LEGACY_FILES).map(file => path.basename(file))]);
 
 function backupName(name) {
   if (typeof name !== "string" || !name || name === "." || name === ".." || /[\\/:\0]/.test(name)) {
@@ -49,6 +44,12 @@ function validateBackupDir(dir) {
   try { privateMode(fd, 0o700, true); } finally { fs.closeSync(fd); }
 }
 
+function syncBackupDir(dir) {
+  if (process.platform === "win32") return;
+  const fd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_DIRECTORY || 0));
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
 function removeCreatedBackup(file, stat) {
   try {
     const current = fs.lstatSync(file);
@@ -71,14 +72,85 @@ function createPrivateBackup(file) {
   }
 }
 
+function backupPath(label) {
+  return path.join(BACKUPS_DIR, backupName(`${label}-${getAppVersion()}-${timestampSlug()}`));
+}
+
 export function makeBackupDir(label) {
-  ensureDirs();
-  const ver = getAppVersion();
-  const slug = backupName(`${label}-${ver}-${timestampSlug()}`);
-  const dir = path.join(BACKUPS_DIR, slug);
+  ensureBackupDirs();
+  const dir = backupPath(label);
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== "EEXIST") throw error; }
   validateBackupDir(dir);
   return dir;
+}
+
+function fileSize(file) {
+  const info = fs.lstatSync(file);
+  if (!info.isFile() || info.nlink > 1 || info.size === 0) throw new Error("Backup member is missing or invalid");
+  return info.size;
+}
+
+function completedBackup(dir) {
+  try {
+    const marker = path.join(dir, COMPLETION_FILE);
+    if (!fs.lstatSync(dir).isDirectory() || fileSize(marker) > MAX_COMPLETION_BYTES) return false;
+    const content = JSON.parse(fs.readFileSync(marker, "utf8"));
+    if (!content || typeof content !== "object" || Array.isArray(content)) return false;
+    const files = Object.entries(content);
+    return files.length > 0 && files.every(([name, size]) =>
+      BACKUP_FILES.has(name) && Number.isSafeInteger(size) && size === fileSize(path.join(dir, name))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function publishBackup(label, writeFiles) {
+  // The native adapter already owns an SQLite handle. Opening and closing a
+  // second raw descriptor for its inode releases process-wide POSIX locks.
+  ensureBackupDirs();
+  let destination = backupPath(label);
+  try {
+    fs.lstatSync(destination);
+    if (!completedBackup(destination)) throw new Error("Backup already exists; refusing overwrite");
+    destination += `-${randomUUID()}`;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const stage = fs.mkdtempSync(`${destination}.pending-`);
+  try {
+    validateBackupDir(stage);
+    const files = writeFiles(stage);
+    if (!Array.isArray(files) || files.length === 0) throw new Error("Backup contains no files");
+    const sizes = {};
+    for (const file of files) {
+      const name = path.basename(file);
+      if (file !== path.join(stage, name) || !BACKUP_FILES.has(name)) throw new Error("Invalid backup member");
+      sizes[name] = fileSize(file);
+    }
+    const marker = createPrivateBackup(path.join(stage, COMPLETION_FILE));
+    try {
+      fs.writeFileSync(marker.fd, JSON.stringify(sizes));
+      fs.fsyncSync(marker.fd);
+    } finally {
+      fs.closeSync(marker.fd);
+    }
+    syncBackupDir(stage);
+    try {
+      fs.renameSync(stage, destination);
+    } catch (error) {
+      // Another worker can publish this timestamp while our private stage is
+      // being written. Keep both verified generations without taking a new copy.
+      if (!["EEXIST", "ENOTEMPTY"].includes(error.code) || !completedBackup(destination)) throw error;
+      destination += `-${randomUUID()}`;
+      fs.renameSync(stage, destination);
+    }
+    syncBackupDir(BACKUPS_DIR);
+    return destination;
+  } catch (error) {
+    try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* Preserve the original failure. */ }
+    throw error;
+  }
 }
 
 export function backupFile(srcPath, destDir, destName = null) {
@@ -99,8 +171,10 @@ export function backupFile(srcPath, destDir, destName = null) {
     // copyFile may restore the source mode. Copy via descriptors instead, using
     // bounded memory and the already-private destination, without reopening it.
     const buffer = Buffer.alloc(64 * 1024);
+    let total = 0;
     let count;
     while ((count = fs.readSync(source, buffer, 0, buffer.length, null)) > 0) {
+      total += count;
       let offset = 0;
       while (offset < count) {
         const written = fs.writeSync(created.fd, buffer, offset, count - offset, null);
@@ -109,6 +183,11 @@ export function backupFile(srcPath, destDir, destName = null) {
       }
     }
     fs.fsyncSync(created.fd);
+    const current = fs.lstatSync(srcPath);
+    if (!current.isFile() || current.nlink > 1 || current.ino !== stat.ino || current.dev !== stat.dev ||
+        current.size !== total || total !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) {
+      throw new Error("Backup source changed during copy");
+    }
     return dest;
   } catch (error) {
     if (created) {
@@ -123,48 +202,57 @@ export function backupFile(srcPath, destDir, destName = null) {
   }
 }
 
-// Lightweight DB backup via ATTACH: create an empty sqlite file, copy every
-// table EXCEPT the excluded ones into it. Avoids duplicating the huge
-// observability log, so the backup stays small regardless of DB size.
-export function backupDbLite(adapter, destDir, destName = "data.sqlite") {
-  const dest = path.join(destDir, backupName(destName));
+export function backupDatabase(adapter, destDir) {
+  const dest = path.join(destDir, "data.sqlite");
+  if (adapter.singleProcessOnly) {
+    // The SQL.js owner lock makes its flushed host image a stable snapshot.
+    adapter.flushDurable();
+    const snapshot = backupFile(adapter.persistedPath, destDir, "data.sqlite");
+    if (!snapshot) throw new Error("SQLite backup source is missing");
+    adapter.verifyBackup(snapshot);
+    return snapshot;
+  }
+
   validateBackupDir(destDir);
   const created = createPrivateBackup(dest);
-  fs.closeSync(created.fd);
   const escaped = dest.replace(/'/g, "''");
 
   try {
-    adapter.exec(`ATTACH DATABASE '${escaped}' AS bak`);
+    // SQLite includes committed WAL changes and all tables and schema objects.
+    // The private, empty destination already exists before SQLite writes it.
+    adapter.exec(`VACUUM main INTO '${escaped}'`);
+    adapter.exec(`ATTACH DATABASE '${escaped}' AS migration_backup`);
     try {
-      const excluded = new Set(BACKUP_EXCLUDE_TABLES);
-      const tables = adapter
-        .all(`SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
-        .filter((t) => !excluded.has(t.name));
-
-      adapter.transaction(() => {
-        for (const t of tables) {
-          // Recreate table structure in backup DB, then copy rows.
-          const createSql = t.sql.replace(/CREATE TABLE\s+/i, "CREATE TABLE bak.");
-          adapter.exec(createSql);
-          adapter.exec(`INSERT INTO bak.${t.name} SELECT * FROM main.${t.name}`);
-        }
-      });
+      const check = adapter.all("PRAGMA migration_backup.integrity_check");
+      if (check.length !== 1 || check[0].integrity_check !== "ok") {
+        throw new Error("SQLite backup did not pass its integrity check");
+      }
     } finally {
-      adapter.exec("DETACH DATABASE bak");
+      adapter.exec("DETACH DATABASE migration_backup");
     }
+    // VACUUM INTO does not always sync its output before returning.
+    fs.fsyncSync(created.fd);
   } catch (error) {
+    fs.closeSync(created.fd);
     removeCreatedBackup(dest, created.stat);
     throw error;
   }
+  fs.closeSync(created.fd);
   return dest;
 }
 
 export function pruneOldBackups() {
   if (!fs.existsSync(BACKUPS_DIR)) return;
-  const entries = fs.readdirSync(BACKUPS_DIR, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => ({ name: e.name, full: path.join(BACKUPS_DIR, e.name), mtime: fs.statSync(path.join(BACKUPS_DIR, e.name)).mtimeMs }))
-    .sort((a, b) => b.mtime - a.mtime);
+  const entries = [];
+  for (const entry of fs.readdirSync(BACKUPS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.includes(".pending-")) continue;
+    const full = path.join(BACKUPS_DIR, entry.name);
+    // Older installations and interrupted writes can have markerless backups.
+    // Preserve these for manual review and keep them out of automatic rotation.
+    if (!completedBackup(full)) continue;
+    try { entries.push({ full, mtime: fs.lstatSync(full).mtimeMs }); } catch { /* Another worker may prune it. */ }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime || a.full.localeCompare(b.full));
 
   for (const old of entries.slice(KEEP_BACKUPS)) {
     try { fs.rmSync(old.full, { recursive: true, force: true }); } catch {}

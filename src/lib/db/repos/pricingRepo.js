@@ -148,7 +148,7 @@ export async function createHistoricalPricingResolver() {
     return resolveModelPricing({}, provider, model, (product, id) => {
       const quote = resolveDefaults(product, id);
       if (!quote) return null;
-      if (quote.provenance?.kind === "models-dev-catalog-estimate") return quote;
+      if (["models-dev-catalog-estimate", "published-provider-tariff"].includes(quote.provenance?.kind)) return quote;
       const record = getReviewedModelMetadata(product, id);
       const billing = record?.billing;
       const effectiveFrom = billing?.effectiveFrom || record?.limits?.documentedBillingRedirect?.effectiveFrom

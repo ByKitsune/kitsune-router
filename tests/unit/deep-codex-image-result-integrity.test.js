@@ -20,8 +20,24 @@ describe("Codex native image result and terminal accounting integrity", () => {
     const result = await invoke({ binaryOutput: true, streamToClient: true });
     expect(result.success).toBe(true);
     expect(result.response.headers.get("content-type")).toBe("image/png");
+    expect(result.response.headers.get("x-usage-prompt-tokens")).toBe("3");
+    expect(result.response.headers.get("x-usage-completion-tokens")).toBe("5");
+    expect(result.response.headers.get("x-usage-total-tokens")).toBe("8");
+    expect(result.response.headers.get("access-control-expose-headers").toLowerCase()).toContain("x-usage-total-tokens");
     expect(Buffer.from(await result.response.arrayBuffer())).toEqual(Buffer.from(image, "base64"));
     expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not add binary token-count headers for absent or invalid usage", async () => {
+    const fetch = vi.spyOn(proxyFetch, "proxyAwareFetch")
+      .mockResolvedValueOnce(Response.json({ ...payload(), usage: undefined }))
+      .mockResolvedValueOnce(Response.json({ ...payload(), usage: { ...rawUsage, total_tokens: 0 } }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await invoke({ binaryOutput: true });
+      expect(result.success).toBe(true);
+      expect(result.response.headers.has("x-usage-total-tokens")).toBe(false);
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("records unexpected multi-image binary results as errors without premature success accounting", async () => {
@@ -51,6 +67,19 @@ describe("Codex native image result and terminal accounting integrity", () => {
     }
     expect(onRequestSuccess).toHaveBeenCalledOnce();
     expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 }), { status: "success" });
+  });
+
+  it("sanitizes native upstream diagnostics in a committed image stream", async () => {
+    const secret = "sk-synthetic-private-image-credential";
+    vi.spyOn(proxyFetch, "proxyAwareFetch").mockResolvedValue(Response.json({
+      error: { message: `Upstream request failed with bearer ${secret}` }, usage: rawUsage,
+    }));
+    const onUsage = vi.fn();
+    const result = await invoke({ streamToClient: true, onUsage });
+    const wire = await result.response.text();
+    expect(wire).toContain("event: error");
+    expect(wire).not.toContain(secret);
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(expect.any(Object), { status: "error" });
   });
 
   const invalid = [

@@ -3,16 +3,16 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const PRAGMA_SQL = `
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 30000000;
 PRAGMA cache_size = -64000;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 `;
 
 // Declarative current schema. Used by syncSchemaFromTables() to
@@ -128,7 +128,11 @@ export const TABLES = {
       leaseUntil: "INTEGER NOT NULL DEFAULT 0",
       lastError: "TEXT",
     },
-    indexes: ["CREATE INDEX IF NOT EXISTS idx_uo_ready ON usageOutbox(nextAttemptAt, leaseUntil, acceptedAt)"],
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_uo_ready ON usageOutbox(nextAttemptAt, leaseUntil, acceptedAt)",
+      "CREATE INDEX IF NOT EXISTS idx_uo_fifo ON usageOutbox(acceptedAt)",
+      "CREATE INDEX IF NOT EXISTS idx_uo_failed ON usageOutbox(attempts) WHERE attempts > 0",
+    ],
   },
   usageHistory: {
     columns: {

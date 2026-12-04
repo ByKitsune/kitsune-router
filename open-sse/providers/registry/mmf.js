@@ -1,3 +1,5 @@
+import mimoFree from "./mimo-free.js";
+
 export default {
   id: "mmf",
   hidden: true,
@@ -13,7 +15,5 @@ export default {
     baseUrl: "https://api.xiaomimimo.com/api/free-ai/openai/chat",
     noAuth: true,
   },
-  models: [
-    { id: "mimo-auto", name: "MiMo Auto" },
-  ],
+  models: mimoFree.models,
 };

@@ -152,6 +152,58 @@ describe("PR #1175 - adversarial: user code containing build strings", () => {
 // 5. CORRUPTION / SAFETY: NO EMPTY OUTPUT
 // ============================================================
 describe("PR #1175 - corruption safety", () => {
+  it("preserves unclassified diagnostics and their order through the RTK tool-result path", () => {
+    const start = "npm ERR! Test command completed unsuccessfully";
+    const assertion = "AssertionError: usage row disappeared after reopen";
+    const trace = "  at verifyUsage (/example/sqlite.test.js:47:90)";
+    const continuation = "Compiling findings before publishing the report";
+    const output = [
+      start,
+      ...Array.from({ length: 80 }, (_, i) => `   Compiling package-${i} v1.0.0`),
+      "Test failure: expected synthetic state to be durable",
+      assertion,
+      trace,
+      "",
+      continuation,
+      "BUILD FAILED",
+    ].join("\n");
+    const body = { messages: [{ role: "tool", content: output }] };
+    const stats = compressMessages(body, true);
+    expect(stats.hits[0]?.filter).toBe("build-output");
+    expect(body.messages[0].content).toBe([
+      start,
+      "Compiled 80 packages",
+      "Test failure: expected synthetic state to be durable",
+      assertion,
+      trace,
+      "",
+      continuation,
+      "BUILD FAILED",
+    ].join("\n"));
+  });
+
+  it("keeps diagnostics between separate progress and warning groups", () => {
+    const input = [
+      "   Downloading foo v1.0.0",
+      "   Downloading bar v1.0.0",
+      "Resolver selected a deprecated API",
+      ...Array.from({ length: 7 }, (_, index) => `npm warn first group message ${index}`),
+      "LoadError: the migration set is incomplete",
+      "npm warn this later warning names the failing migration",
+      "   Compiling foo v1.0.0",
+      "   Compiling bar v1.0.0",
+    ].join("\r\n");
+    expect(buildOutput(input)).toBe([
+      "Downloaded 2 packages",
+      "Resolver selected a deprecated API",
+      ...Array.from({ length: 5 }, (_, index) => `npm warn first group message ${index}`),
+      "... +2 more warnings",
+      "LoadError: the migration set is incomplete",
+      "npm warn this later warning names the failing migration",
+      "Compiled 2 packages",
+    ].join("\r\n"));
+  });
+
   it("input with only progress lines (no errors/warnings/summary) returns input fallback", () => {
     const input = [
       "   Compiling a v0.1.0",
@@ -392,7 +444,9 @@ describe("PR #1175 - pathological", () => {
 
   it("null/undefined safety via safeApply", () => {
     // buildOutput would throw on null.split() — safeApply must catch
-    diagnostics.expectWarn("[rtk] warning: filter 'build-output' panicked — passing through raw output: Cannot read properties of null (reading 'split')");
+    diagnostics.expectWarn(expect.stringMatching(
+      /^\[rtk\] warning: filter 'build-output' panicked — passing through raw output: (Cannot read properties of null \(reading 'split'\)|null is not an object \(evaluating 'input\.split'\))$/
+    ));
     const out = safeApply(buildOutput, null);
     expect(out).toBe(null);
   });

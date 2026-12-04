@@ -68,7 +68,7 @@ export function formatDoneLine({ usage, latency }) {
   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
 }
 
-function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, eventId, timestamp, latency = null, label = "USAGE", silent = false, serviceTier = null }, persist) {
+function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, eventId, timestamp, status = "ok", latency = null, label = "USAGE", silent = false, serviceTier = null }, persist) {
   if (!tokens || typeof tokens !== "object") return;
 
   // Canonicalize before the zero gate: malformed real usage must not disappear
@@ -78,7 +78,7 @@ function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endp
   const inTokens = normalized.prompt_tokens ?? 0;
   const outTokens = normalized.completion_tokens ?? 0;
 
-  if (inTokens === 0 && outTokens === 0 && normalized.usage_invalid !== true && normalized.cache_write_invalid !== true) return;
+  if (inTokens === 0 && outTokens === 0 && normalized.cost === undefined && normalized.usage_invalid !== true && normalized.cache_write_invalid !== true) return;
 
   if (!silent) {
     const time = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -101,6 +101,7 @@ function persistUsageStats({ provider, model, tokens, connectionId, apiKey, endp
     connectionId: connectionId || undefined,
     apiKey: apiKey || undefined,
     endpoint: endpoint || null,
+    status,
     // Optional. Persisted as ttftMs/totalMs so latency becomes queryable instead
     // of existing only as a log line. Omitted callers leave both columns NULL.
     ...(latency ? { latency } : {}),

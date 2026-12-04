@@ -1,24 +1,43 @@
-import { randomUUID } from "node:crypto";
-
 const states = globalThis[Symbol.for("kitsunerouter.db.usageOutbox")] ||= new WeakMap();
 const MAX_EVENTS = 100_000;
 const MAX_BYTES = 128 * 1024 * 1024;
+const MAX_ACTIVE_ADMISSIONS = 256;
+const ADMISSION_COMMIT_SIZE = 64;
+const ADMISSION_COMMIT_BYTES = 512 * 1024;
 const BATCH_SIZE = 20;
 const BATCH_BYTES = 256 * 1024;
-const LEASE_MS = 30_000;
+const BATCH_WRITE_MS = 8;
+
+function admissionLimit(value, fallback, maximum) {
+  const limit = Number(value);
+  return Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, maximum) : fallback;
+}
 
 export function initializeOutbox(db, project, onProjected = () => {}) {
   if (states.has(db)) return states.get(db);
   const state = {
-    owner: randomUUID(), timer: null, stopped: false, project, onProjected,
+    timer: null, timerDue: 0, stopped: false, project, onProjected,
     accepted: 0, projected: 0, duplicates: 0, retries: 0, rejected: 0, errors: 0,
-    accepting: new Set(), admissions: new Map(), identities: new WeakMap(), snapshots: new WeakMap(), closed: false,
+    commitBatches: 0, groupedReceipts: 0, commitBatchMax: 0, commitFailures: 0,
+    maxAdmissions: admissionLimit(process.env.USAGE_ADMISSION_MAX_EVENTS, 4096, MAX_EVENTS),
+    maxAdmissionBytes: admissionLimit(process.env.USAGE_ADMISSION_MAX_BYTES, 16 * 1024 * 1024, MAX_BYTES),
+    activeAdmissions: 0, admissionBytes: 0, admissionTimer: null, firstAdmission: null, lastAdmission: null,
+    admissions: new Map(), identities: new WeakMap(), snapshots: new WeakMap(), pendingCommits: [], closed: false,
   };
   states.set(db, state);
   const close = db.close.bind(db);
   db.close = () => {
     state.stopped = true;
     state.closed = true;
+    if (state.admissionTimer) clearImmediate(state.admissionTimer);
+    state.admissionTimer = null;
+    for (const record of state.pendingCommits.splice(0)) record.reject(closedUsageError(record.eventId));
+    while (state.firstAdmission) {
+      const job = shiftAdmission(state);
+      state.admissions.delete(job.id);
+      state.admissionBytes -= job.bytes;
+      job.reject(closedUsageError(job.id));
+    }
     if (state.timer) { clearTimeout(state.timer); state.timer = null; }
     return close();
   };
@@ -32,9 +51,71 @@ export function outboxState(db) {
   return state;
 }
 
+function closedUsageError(eventId) {
+  return Object.assign(new Error("Usage database is closed"), { code: "USAGE_DB_CLOSED", eventId });
+}
+
+function shiftAdmission(state) {
+  const job = state.firstAdmission;
+  state.firstAdmission = job.next;
+  if (!state.firstAdmission) state.lastAdmission = null;
+  job.next = null;
+  return job;
+}
+
+async function startAdmission(state, job) {
+  state.activeAdmissions++;
+  try {
+    job.resolve(await job.accept());
+  } catch (error) {
+    state.errors++;
+    job.reject(error);
+  } finally {
+    state.activeAdmissions--;
+    state.admissionBytes -= job.bytes;
+    state.admissions.delete(job.id);
+    if (state.firstAdmission && !state.admissionTimer) {
+      // Yield to request I/O and the projector between waves of priced writes.
+      state.admissionTimer = setImmediate(() => {
+        state.admissionTimer = null;
+        while (state.firstAdmission && state.activeAdmissions < MAX_ACTIVE_ADMISSIONS) {
+          void startAdmission(state, shiftAdmission(state));
+        }
+      });
+    }
+  }
+}
+
+export function admitUsage(state, id, bytes, accept) {
+  const previous = state.admissions.get(id);
+  if (previous) return previous;
+  if (state.closed) throw closedUsageError(id);
+  if (state.admissions.size >= state.maxAdmissions || state.admissionBytes + bytes > state.maxAdmissionBytes) {
+    state.rejected++;
+    throw Object.assign(new Error("Usage acceptance capacity exceeded; retry with the same eventId"), { code: "USAGE_ACCEPT_BUSY", eventId: id });
+  }
+
+  let job;
+  const operation = new Promise((resolve, reject) => { job = { id, bytes, accept, resolve, reject, next: null }; });
+  state.admissions.set(id, operation);
+  state.admissionBytes += bytes;
+  if (state.activeAdmissions < MAX_ACTIVE_ADMISSIONS && !state.firstAdmission) {
+    void startAdmission(state, job);
+  } else {
+    if (state.lastAdmission) state.lastAdmission.next = job;
+    else state.firstAdmission = job;
+    state.lastAdmission = job;
+  }
+  return operation;
+}
+
 export function scheduleOutbox(db, delayMs = 25) {
   const state = outboxState(db);
-  if (state.timer || state.stopped) return;
+  if (state.stopped) return;
+  const due = performance.now() + delayMs;
+  if (state.timer && state.timerDue <= due) return;
+  if (state.timer) clearTimeout(state.timer);
+  state.timerDue = due;
   state.timer = setTimeout(() => {
     state.timer = null;
     try { projectOutboxBatch(db); }
@@ -44,9 +125,13 @@ export function scheduleOutbox(db, delayMs = 25) {
   state.timer.unref?.();
 }
 
-export function acceptOutbox(db, payload) {
-  const state = outboxState(db);
-  if (state.closed) throw Object.assign(new Error("Usage database is closed"), { code: "USAGE_DB_CLOSED" });
+export function hasAcceptedUsage(db, eventId) {
+  return Boolean(db.get(`SELECT 1 FROM usageHistory WHERE eventId = ?
+    UNION ALL SELECT 1 FROM usageOutbox WHERE eventId = ? LIMIT 1`, [eventId, eventId]));
+}
+
+function encodeOutboxRecord(state, payload) {
+  if (state.closed) throw closedUsageError(payload?.eventId);
   if (typeof payload?.eventId !== "string" || !payload.eventId || payload.eventId.length > 200) throw new TypeError("Invalid usage eventId");
   const serialized = JSON.stringify(payload);
   const bytes = Buffer.byteLength(serialized);
@@ -54,76 +139,171 @@ export function acceptOutbox(db, payload) {
     state.rejected++;
     throw Object.assign(new Error("Usage event exceeds durable record limit"), { code: "USAGE_EVENT_TOO_LARGE" });
   }
-  let duplicate = false;
-  db.transaction(() => {
-    if (db.get("SELECT id FROM usageHistory WHERE eventId = ?", [payload.eventId])
-      || db.get("SELECT eventId FROM usageOutbox WHERE eventId = ?", [payload.eventId])) { duplicate = true; return; }
-    const count = Number(db.get("SELECT value FROM _meta WHERE key = 'usageOutboxDepth'")?.value || 0);
-    const storedBytes = Number(db.get("SELECT value FROM _meta WHERE key = 'usageOutboxBytes'")?.value || 0);
-    if (count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES) {
-      state.rejected++;
-      throw Object.assign(new Error("Durable usage outbox is full; retry acceptance"), { code: "USAGE_OUTBOX_FULL" });
-    }
-    db.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
-      [payload.eventId, serialized, bytes, Date.now()]);
+  return { eventId: payload.eventId, serialized, bytes, acceptedAt: Date.now() };
+}
+
+function commitOutboxRecords(db, state, records) {
+  const outcomes = db.transaction(() => {
+    let count, storedBytes;
+    return records.map(({ eventId, serialized, bytes, acceptedAt }) => {
+      if (hasAcceptedUsage(db, eventId)) return { eventId, accepted: true, duplicate: true };
+      if (count === undefined) {
+        const limits = db.get(`SELECT
+          (SELECT value FROM _meta WHERE key = 'usageOutboxDepth') AS depth,
+          (SELECT value FROM _meta WHERE key = 'usageOutboxBytes') AS bytes`);
+        count = Number(limits.depth || 0);
+        storedBytes = Number(limits.bytes || 0);
+      }
+      if (count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES) {
+        return Object.assign(new Error("Durable usage outbox is full; retry acceptance"), { code: "USAGE_OUTBOX_FULL", eventId });
+      }
+      db.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
+        [eventId, serialized, bytes, acceptedAt]);
+      count++;
+      storedBytes += bytes;
+      return { eventId, accepted: true, duplicate: false };
+    });
   });
-  db.flushDurable?.();
-  state[duplicate ? "duplicates" : "accepted"]++;
-  scheduleOutbox(db);
-  return { eventId: payload.eventId, accepted: true, duplicate };
+  if (outcomes.some(outcome => outcome.accepted)) db.flushDurable?.();
+  let accepted = 0;
+  for (const outcome of outcomes) {
+    if (outcome.accepted) {
+      accepted++;
+      state[outcome.duplicate ? "duplicates" : "accepted"]++;
+    } else state.rejected++;
+  }
+  if (accepted) {
+    state.commitBatches++;
+    state.commitBatchMax = Math.max(state.commitBatchMax, accepted);
+    if (accepted > 1) state.groupedReceipts += accepted;
+    scheduleOutbox(db);
+  }
+  return outcomes;
+}
+
+export function acceptOutbox(db, payload) {
+  const state = outboxState(db);
+  const [outcome] = commitOutboxRecords(db, state, [encodeOutboxRecord(state, payload)]);
+  if (!outcome.accepted) throw outcome;
+  return outcome;
+}
+
+function commitPendingOutbox(db, state) {
+  while (state.pendingCommits.length) {
+    let count = 0, bytes = 0;
+    for (const record of state.pendingCommits) {
+      if (count === ADMISSION_COMMIT_SIZE || bytes + record.bytes > ADMISSION_COMMIT_BYTES) break;
+      count++;
+      bytes += record.bytes;
+    }
+    const batch = state.pendingCommits.splice(0, count);
+    try {
+      const outcomes = commitOutboxRecords(db, state, batch);
+      for (const [index, record] of batch.entries()) {
+        const outcome = outcomes[index];
+        if (outcome.accepted) record.resolve(outcome);
+        else record.reject(outcome);
+      }
+    } catch (error) {
+      state.commitFailures++;
+      for (const record of batch) record.reject(error);
+    }
+  }
+}
+
+export function queueOutboxAcceptance(db, payload) {
+  const state = outboxState(db);
+  const record = encodeOutboxRecord(state, payload);
+  // Pricing is already admission-limited. Group records priced in the same
+  // turn under one writer lock, but settle receipts only after the commit and
+  // any adapter-specific durable flush complete.
+  return new Promise((resolve, reject) => {
+    state.pendingCommits.push({ ...record, resolve, reject });
+    if (state.pendingCommits.length === 1) void Promise.resolve().then(() => commitPendingOutbox(db, state));
+  });
 }
 
 export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
   const state = outboxState(db);
   const now = Date.now();
-  const ready = db.get(`SELECT eventId FROM usageOutbox WHERE leaseUntil <= ? AND ${force ? "1 = 1" : "nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""} LIMIT 1`,
-    [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : [])]);
-  if (!ready) return 0;
-  let rows;
-  db.transaction(() => {
-    rows = db.all(`SELECT * FROM usageOutbox WHERE leaseUntil <= ? AND ${force ? "1 = 1" : "nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""} ORDER BY acceptedAt LIMIT ?`,
-      [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : []), BATCH_SIZE]);
-    let bytes = 0;
-    rows = rows.filter((row, index) => { bytes += row.bytes; return index === 0 || bytes <= BATCH_BYTES; });
-    for (const row of rows) db.run("UPDATE usageOutbox SET leaseOwner = ?, leaseUntil = ? WHERE eventId = ?", [state.owner, now + LEASE_MS, row.eventId]);
-  });
-  const started = Date.now();
+  // Honor leases left by older routers during a rolling update. Current
+  // projectors select and delete under the same SQLite writer transaction.
+  const eligible = `leaseUntil <= ?${force ? "" : " AND nextAttemptAt <= ?"}${eventId ? " AND eventId = ?" : ""}`;
+  const params = [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : [])];
+  if (!db.get(`SELECT 1 AS ready FROM usageOutbox WHERE ${eligible} LIMIT 1`, params)) return 0;
+
+  const results = [];
   let processed = 0;
+  let retries = 0;
   let projectionError;
-  for (const row of rows) {
-    if (processed > 0 && Date.now() - started >= 8) break;
-    try {
-      let result;
-      db.transaction(() => {
-        const lease = db.get("SELECT leaseOwner FROM usageOutbox WHERE eventId = ?", [row.eventId]);
-        if (lease?.leaseOwner !== state.owner) return;
-        result = state.project(db, JSON.parse(row.payload));
-        db.run("DELETE FROM usageOutbox WHERE eventId = ? AND leaseOwner = ?", [row.eventId, state.owner]);
-      });
-      db.flushDurable?.();
-      if (result) { state.projected++; state.onProjected(result); }
-      processed++;
-    } catch (error) {
-      state.retries++;
-      const attempts = row.attempts + 1;
-      db.run("UPDATE usageOutbox SET attempts = ?, nextAttemptAt = ?, leaseOwner = NULL, leaseUntil = 0, lastError = ? WHERE eventId = ? AND leaseOwner = ?",
-        [attempts, Date.now() + Math.min(60_000, 250 * 2 ** Math.min(attempts, 8)), String(error.code || error.name || "Error").slice(0, 80), row.eventId, state.owner]);
-      db.flushDurable?.();
-      if (eventId) { projectionError = error; break; }
+  let moreReady = false;
+  db.transaction(() => {
+    const started = performance.now();
+    // SQLite otherwise uses the retry-time range index, sorting the entire
+    // ready backlog under the writer lock for each small FIFO batch. The
+    // event-specific path already has a unique index lookup.
+    const source = eventId ? "usageOutbox" : "usageOutbox INDEXED BY idx_uo_fifo";
+    const rows = db.all(`SELECT eventId, payload, bytes, attempts FROM ${source} WHERE ${eligible} ORDER BY acceptedAt, rowid LIMIT ?`,
+      [...params, BATCH_SIZE]);
+    moreReady = rows.length === BATCH_SIZE;
+    let bytes = 0;
+    for (const row of rows) {
+      if (bytes && (bytes + row.bytes > BATCH_BYTES || performance.now() - started >= BATCH_WRITE_MS)) {
+        moreReady = true;
+        break;
+      }
+      bytes += row.bytes;
+      try {
+        // One bad event rolls back to its savepoint without dropping the
+        // queued event or losing successfully projected siblings.
+        const result = db.transaction(() => {
+          const projected = state.project(db, JSON.parse(row.payload));
+          db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]);
+          return projected;
+        });
+        if (result) results.push(result);
+        processed++;
+      } catch (error) {
+        // SQLite may roll back the entire transaction on an engine failure.
+        // In particular, never continue writing outside the writer lock.
+        if (db.raw?.inTransaction === false || db.raw?.isTransaction === false) throw error;
+        retries++;
+        const attempts = row.attempts + 1;
+        db.run("UPDATE usageOutbox SET attempts = ?, nextAttemptAt = ?, leaseOwner = NULL, leaseUntil = 0, lastError = ? WHERE eventId = ?",
+          [attempts, Date.now() + Math.min(60_000, 250 * 2 ** Math.min(attempts, 8)), String(error.code || error.name || "Error").slice(0, 80), row.eventId]);
+        if (eventId) { projectionError = error; break; }
+      }
     }
+  });
+
+  if (processed || retries) {
+    db.flushDurable?.();
+    state.projected += results.length;
+    state.retries += retries;
+    for (const result of results) {
+      try { state.onProjected(result); } catch { state.errors++; }
+    }
+    scheduleOutbox(db, moreReady ? 0 : 25);
   }
-  if (rows.length) db.run("UPDATE usageOutbox SET leaseOwner = NULL, leaseUntil = 0 WHERE leaseOwner = ?", [state.owner]);
   if (projectionError) throw projectionError;
-  if (rows.length) scheduleOutbox(db, 25);
   return processed;
 }
 
 export function usageOutboxMetrics(db) {
   const state = outboxState(db);
-  const queue = db.get("SELECT COUNT(*) AS depth, COALESCE(SUM(bytes), 0) AS bytes, MIN(acceptedAt) AS oldest, SUM(CASE WHEN attempts > 0 THEN 1 ELSE 0 END) AS failedEvents FROM usageOutbox");
+  // One SQLite snapshot: triggers maintain the two capacity counters; the
+  // other gauges use the FIFO and sparse failed-event indexes.
+  const queue = db.get(`SELECT
+    CAST((SELECT value FROM _meta WHERE key = 'usageOutboxDepth') AS INTEGER) AS depth,
+    CAST((SELECT value FROM _meta WHERE key = 'usageOutboxBytes') AS INTEGER) AS bytes,
+    (SELECT MIN(acceptedAt) FROM usageOutbox) AS oldest,
+    (SELECT COUNT(*) FROM usageOutbox WHERE attempts > 0) AS failedEvents`);
   return {
     accepted: state.accepted, projected: state.projected, duplicates: state.duplicates, retries: state.retries,
-    errors: state.errors, rejected: state.rejected, accepting: state.accepting.size,
+    errors: state.errors, rejected: state.rejected, accepting: state.admissions.size,
+    activeAdmissions: state.activeAdmissions, admissionBytes: state.admissionBytes,
+    commitBatches: state.commitBatches, groupedReceipts: state.groupedReceipts,
+    commitBatchMax: state.commitBatchMax, commitFailures: state.commitFailures,
     depth: queue.depth, bytes: queue.bytes, failedEvents: queue.failedEvents || 0,
     oldestAgeMs: queue.oldest == null ? 0 : Math.max(0, Date.now() - queue.oldest),
   };

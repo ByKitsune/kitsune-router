@@ -56,6 +56,20 @@ describe("native passthrough suffix choices reach the provider payload", () => {
     expect(wire.max_tokens).toBe(4096);
   });
 
+  it.each([{ reasoning_effort: "low" }, { reasoning: { effort: "low" } }])(
+    "converts mixed-format effort controls %j before forwarding a native Messages request", async controls => {
+      const format = { type: "json_schema", schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"], additionalProperties: false } };
+      const wire = await dispatch("claude", "claude-opus-4.7", {
+        ...controls, messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
+        output_config: { format },
+      }, "claude-cli/fixture");
+      expect(wire.output_config).toEqual({ effort: "low", format });
+      expect(wire.thinking?.type).toBe("adaptive");
+      expect(wire).not.toHaveProperty("reasoning_effort");
+      expect(wire).not.toHaveProperty("reasoning");
+    },
+  );
+
   it("fits a generated provider-on budget inside a native Claude client's cap", async () => {
     const wire = await dispatch("claude", "claude-sonnet-4.5", {
       messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
@@ -147,5 +161,62 @@ describe("native passthrough suffix choices reach the provider payload", () => {
     expect(wire.thinking).toEqual({ type: "enabled", budget_tokens: 2048, display: "omitted" });
     expect(wire.output_config.effort).toBe("low");
     expect(wire.max_tokens).toBe(4096);
+  });
+
+  it("keeps native Claude manual thinking and effort when a legacy alias is also present", async () => {
+    const wire = await dispatch("claude", "claude-sonnet-4.6", {
+      messages: [{ role: "user", content: "Explain the result." }], max_tokens: 4096,
+      thinking: { type: "enabled", budget_tokens: 2048, display: "omitted" },
+      output_config: { effort: "low" }, reasoning_effort: "high",
+    }, "claude-cli/fixture");
+    expect(wire.thinking).toEqual({ type: "enabled", budget_tokens: 2048, display: "omitted" });
+    expect(wire.output_config.effort).toBe("low");
+    expect(wire).not.toHaveProperty("reasoning_effort");
+  });
+});
+
+describe("Kimi Code K3.1 Pro thinking admission", () => {
+  async function dispatchKimi(model, format, controls = {}, providerThinking) {
+    const content = format === "claude" ? [{ type: "text", text: "Explain the result." }] : "Explain the result.";
+    const body = { model: `kimi/${model}`, messages: [{ role: "user", content }], max_tokens: 4096, stream: false, ...controls };
+    return handleChatCore({
+      body, modelInfo: { provider: "kimi", model }, sourceFormatOverride: format, providerThinking,
+      credentials: { accessToken: "synthetic-kimi-token" },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    });
+  }
+
+  it.each([
+    ["k3.1-pro", "openai", { reasoning_effort: "off" }, "reasoning_effort"],
+    ["k3.1-pro-highspeed", "claude", { thinking: { type: "disabled" }, output_config: { effort: "high" } }, "thinking.type"],
+    ["k3.1-pro-highspeed", "openai", { reasoning: { effort: "none" } }, "reasoning.effort"],
+    ["k3.1-pro(0)", "openai", {}, "model"],
+  ])("rejects disabled thinking for %s from %s before sending an upstream request", async (model, format, controls, param) => {
+    const result = await dispatchKimi(model, format, controls, { mode: "high" });
+    expect(result.status).toBe(400);
+    expect(await result.response.json()).toMatchObject({ error: { type: "invalid_request_error", code: "unsupported_parameter", param } });
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["k3.1-pro", {}, undefined, {}],
+    ["k3.1-pro-highspeed", {}, { mode: "off" }, { reasoning_effort: "low" }],
+    ["kimi-for-coding", { thinking: { type: "disabled" } }, undefined, { thinking: { type: "disabled" } }],
+  ])("admits %s with an unset, generated, or supported thinking selection", async (model, controls, providerThinking, fields) => {
+    proxyAwareFetch.mockImplementationOnce(async () => Response.json({
+      id: "chatcmpl_kimi_fixture", object: "chat.completion", model,
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    const result = await dispatchKimi(model, "openai", controls, providerThinking);
+    expect(result.success).toBe(true);
+    await result.response.text();
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = proxyAwareFetch.mock.calls[0];
+    expect(new URL(url).pathname).toBe("/coding/v1/chat/completions");
+    const sent = JSON.parse(init.body);
+    expect(sent).toMatchObject({ model, ...fields });
+    if (!Object.hasOwn(fields, "thinking")) expect(sent).not.toHaveProperty("thinking");
+    if (!Object.hasOwn(fields, "reasoning_effort")) expect(sent).not.toHaveProperty("reasoning_effort");
   });
 });

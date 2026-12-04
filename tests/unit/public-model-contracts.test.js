@@ -15,7 +15,7 @@ vi.mock("open-sse/services/codexModels.js", async importOriginal => ({
   ...await importOriginal(), resolveCodexModels: vi.fn(),
 }));
 
-import { buildModelsList } from "@/app/api/v1/models/route.js";
+import { buildModelsList, buildStaticModelsList } from "@/app/api/v1/models/route.js";
 import { GET as getModel } from "@/app/api/v1/models/[...model]/route.js";
 import { GET as getInfo } from "@/app/api/v1/models/info/route.js";
 import { GET as getDashboardModels } from "@/app/api/models/route.js";
@@ -24,7 +24,7 @@ import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
 import { getReviewedModelMetadata, getPublicModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getModelInfoCore } from "../../open-sse/services/model.js";
 import { parseCodexModels, resolveCodexModels } from "open-sse/services/codexModels.js";
-import { getModelUpstreamId, isValidModel } from "../../open-sse/config/providerModels.js";
+import { filterAdvertisedModels, getModelUpstreamId, isValidModel } from "../../open-sse/config/providerModels.js";
 import { calculateCostFromTokens, getPricingForModel, resolveEffectivePricing } from "../../open-sse/providers/pricing.js";
 
 const rejected = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"];
@@ -65,6 +65,62 @@ describe("public route availability is separate from saved resolution", () => {
     ]);
     expect(await rowFor("cx/gpt-5.4")).toMatchObject({ context_length: 321000, capabilities: { tools: true } });
     expect(await rowFor("cx/gpt-5.4-mini")).toBeUndefined();
+  });
+
+  it("hides unavailable Codex suggestions while keeping explicit operator declarations", async () => {
+    const ids = rejected.flatMap(id => [id, `${id}-review`]);
+    const rows = ids.map(id => ({ id }));
+    expect(filterAdvertisedModels("codex", rows)).toEqual([]);
+    expect(filterAdvertisedModels("cx", [{ id: ids[0], isCustom: true }])).toHaveLength(1);
+    db.getCustomModels.mockResolvedValue([{ providerAlias: "codex", id: ids[0], type: "llm" }]);
+    const { models } = await (await getDashboardModels()).json();
+    const visible = models.filter(row => ["cx", "codex"].includes(row.provider) && ids.includes(row.model));
+    expect(visible.map(row => row.model)).toEqual([ids[0]]);
+  });
+
+  it("builds the inventory fallback without reading operator state or fetching an account catalog", async () => {
+    connect("codex", { enabledModels: ["sensitive-tenant-id"] });
+    db.getCustomModels.mockResolvedValue([{ providerAlias: "openai", id: "private/tenant-model" }]);
+    const tts = await buildStaticModelsList(["tts"]);
+    expect(tts.some(row => row.id === "edge-tts/en-US-AriaNeural")).toBe(true);
+    expect(tts.some(row => row.id === "google-tts/en")).toBe(true);
+    const chat = await buildStaticModelsList(["llm"]);
+    expect(chat.some(row => row.id.includes("tenant"))).toBe(false);
+    for (const read of [db.getProviderConnections, db.getProviderNodes, db.getCustomModels, db.getModelAliases, db.getCombos, db.getDisabledModels, resolveCodexModels]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
+  it("returns embedding info for the canonical and short provider IDs in public discovery", async () => {
+    const id = "jina-embeddings-v5-text-small";
+    for (const provider of ["jina-ai", "jina"]) {
+      const fullId = `${provider}/${id}`;
+      const response = await getInfo(new Request(`http://localhost/v1/models/info?id=${fullId}&kind=embedding`));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        id: fullId, kind: "embedding", capabilities: { maxInput: 32768, contextWindow: null, maxOutput: null },
+      });
+    }
+  });
+
+  it.each(["openai-compatible", "custom-embedding"])("lists %s node embeddings with their declared input ceiling", async type => {
+    const provider = `${type}-fixture`;
+    const prefix = "my-vectors";
+    const model = "space/edition-2";
+    const node = { id: provider, prefix, type };
+    connect(provider, { prefix });
+    db.getProviderNodes.mockImplementation(async filter => !filter?.type || filter.type === type ? [node] : []);
+    db.getCustomModels.mockResolvedValue([{ providerAlias: provider, id: model, type: "embedding", caps: { maxInput: 2000 } }]);
+    const fullId = `${prefix}/${model}`;
+    const list = await getModel(new Request("http://localhost/v1/models/embedding"), { params: { model: ["embedding"] } });
+    expect((await list.json()).data.find(row => row.id === fullId)?.capabilities).toMatchObject({ maxInput: 2000, contextWindow: null, maxOutput: null });
+    const single = await getModel(new Request(`http://localhost/v1/models/${fullId}`), { params: { model: fullId.split("/") } });
+    expect(single.status).toBe(200);
+    expect((await single.json()).capabilities.maxInput).toBe(2000);
+    const info = await getInfo(new Request(`http://localhost/v1/models/info?id=${fullId}&kind=embedding`));
+    expect(info.status).toBe(200);
+    expect(await info.json()).toMatchObject({ id: fullId, kind: "embedding", endpoint: "/v1/embeddings", capabilities: { maxInput: 2000, contextWindow: null, maxOutput: null } });
+    expect(await rowFor(fullId)).toBeUndefined();
   });
 
   it("applies the same rejection filter to single-model and info discovery", async () => {

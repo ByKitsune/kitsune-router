@@ -3,11 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sanitizeProviderResponse } from "@/shared/utils/sanitizeProviderResponse.js";
 
 // Import, connection revisions, account selection, error classification, core and
 // Codex dispatch stay real. Only unrelated persistence/logging and the HTTP edge
 // are replaced; upstream responses come from the local fixture server.
-const fixture = vi.hoisted(() => ({ origin: "", nativeFetch: null, requests: [], usageReads: [], denied: new Set(), exhausted: new Set(), hold: null }));
+const fixture = vi.hoisted(() => ({
+  origin: "", nativeFetch: null, requests: [], usageReads: [], usageAccounts: [], denied: new Set(), exhausted: new Set(),
+  quotaLimited: new Set(), recoveryUsage: null, hold: null, holdUsage: null, stream: null,
+}));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {},
   saveRequestUsage: async () => {}, enqueueRequestUsage: async entry => ({ accepted: true, eventId: entry.eventId }),
@@ -34,6 +38,7 @@ const LUNA = "gpt-6-luna";
 const A_OLD = "synthetic-old-account-a";
 const A_NEW = "synthetic-new-account-a";
 const B = "synthetic-account-b";
+const realNow = Date.now;
 const globalKeys = [
   Symbol.for("kitsunerouter.db.importState"), Symbol.for("kitsunerouter.db.lifecycle"),
   "_dbAdapter", "_pendingRequests", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitter", "_statsEmitTimers", "_lastErrorProvider",
@@ -80,6 +85,15 @@ function hold(token, status) {
   releases.push(release);
   return { reached, release };
 }
+function holdRecoveryUsage() {
+  let entered;
+  let release;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const wait = new Promise(resolve => { release = resolve; });
+  fixture.holdUsage = { entered, wait };
+  releases.push(release);
+  return { reached, release };
+}
 function call(model = ASTRA, signal) {
   const operation = handleChat(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "Content-Type": "application/json" }, signal,
@@ -91,6 +105,7 @@ function call(model = ASTRA, signal) {
 function resetRecordedTraffic() {
   fixture.requests = [];
   fixture.usageReads = [];
+  fixture.usageAccounts = [];
   writeSpy.mockClear();
 }
 function expectNoAccountWrites() {
@@ -119,17 +134,32 @@ beforeEach(async () => {
   fixture.nativeFetch = globalThis.fetch;
   fixture.requests = [];
   fixture.usageReads = [];
+  fixture.usageAccounts = [];
   fixture.denied = new Set([A_OLD]);
   fixture.exhausted = new Set();
+  fixture.quotaLimited = new Set();
+  fixture.recoveryUsage = null;
   fixture.hold = null;
+  fixture.holdUsage = null;
+  fixture.stream = null;
   server = createServer((request, response) => {
     const serve = async () => {
       const token = String(request.headers.authorization || "").replace(/^Bearer /, "");
       if (request.url.endsWith("/wham/usage")) {
         fixture.usageReads.push(token);
+        const account = request.headers["chatgpt-account-id"];
+        if (account) fixture.usageAccounts.push(account);
+        if (account && fixture.holdUsage) {
+          const held = fixture.holdUsage;
+          fixture.holdUsage = null;
+          held.entered();
+          await held.wait;
+        }
         const resetAt = Date.now() / 1000 + 3600;
         response.writeHead(200, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ rate_limit: { secondary_window: { used_percent: fixture.exhausted.has(token) ? 100 : 0, reset_at: resetAt } } }));
+        response.end(JSON.stringify(account && fixture.recoveryUsage ? fixture.recoveryUsage : {
+          rate_limit: { secondary_window: { used_percent: fixture.exhausted.has(token) ? 100 : 0, reset_at: resetAt } },
+        }));
         return;
       }
       if (!request.url.endsWith("/codex/responses")) throw new Error("Unexpected loopback request path");
@@ -137,7 +167,18 @@ beforeEach(async () => {
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
       fixture.requests.push({ token, account: request.headers["chatgpt-account-id"], model: body.model });
+      if (fixture.stream?.token === token) {
+        const frame = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+        const completion = answer(body.model);
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(frame("response.created", { response: { ...completion, status: "in_progress", output: [], usage: null } }));
+        response.write(frame("response.output_text.delta", { item_id: "msg_fixture", output_index: 0, content_index: 0, delta: "partial" }));
+        await fixture.stream.wait;
+        response.end(frame("response.completed", { response: completion }));
+        return;
+      }
       let status = fixture.denied.has(token) && body.model === ASTRA ? 400 : 200;
+      if (fixture.quotaLimited.has(token)) status = 429;
       if (fixture.hold?.token === token) {
         const held = fixture.hold;
         fixture.hold = null;
@@ -146,7 +187,8 @@ beforeEach(async () => {
         status = held.status;
       }
       response.writeHead(status, { "Content-Type": "application/json" });
-      response.end(JSON.stringify(status === 400 ? denial(body.model) : answer(body.model)));
+      const error = { error: { type: "usage_limit_reached", message: "The usage limit has been reached", resets_at: Math.floor(Date.now() / 1000) + 3600 } };
+      response.end(JSON.stringify(status === 429 ? error : status === 400 ? denial(body.model) : answer(body.model)));
     };
     serve().catch(error => response.destroy(error));
   });
@@ -163,6 +205,103 @@ beforeEach(async () => {
   auth.clearCodexEntitlementDenials();
   ({ handleChat } = await import("@/sse/handlers/chat.js"));
   writeSpy = vi.spyOn(await driver.getAdapter(), "run");
+});
+
+describe("Codex quota reset recovery (#5914)", () => {
+  const lock = `modelLock_${ASTRA}`;
+  const evidence = `codexQuotaLock_${ASTRA}`;
+
+  function quota(overrides = {}) {
+    return { allowed: true, limit_reached: false,
+      primary_window: { used_percent: 13, reset_at: Math.floor(Date.now() / 1000) + 1780 }, ...overrides };
+  }
+
+  async function recordQuotaLock(model = ASTRA) {
+    fixture.denied.clear();
+    fixture.quotaLimited.add(A_OLD);
+    await db.updateProviderConnection("account-b", { isActive: false });
+    expect((await call(model)).status).toBe(429);
+    const stored = await db.getProviderConnectionById("account-a");
+    const key = `modelLock_${model}`;
+    expect(stored[`codexQuotaLock_${model}`]).toMatchObject({ key, until: stored[key], accountId: "account-a" });
+    expect(sanitizeProviderResponse(stored)).not.toHaveProperty(`codexQuotaLock_${model}`);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    errorSpy.mockClear();
+    fixture.quotaLimited.clear();
+    await db.updateSettings({ quotaAwareSelection: true });
+    resetRecordedTraffic();
+    return stored[key];
+  }
+
+  function ageLock(offset = 31_000) {
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+  }
+
+  it("clears only the proved model after an external reset and reuses the same account", async () => {
+    await recordQuotaLock();
+    ageLock();
+    const unrelated = new Date(Date.now() + 3600_000).toISOString();
+    const manual = "2099-01-01T00:00:00.000Z";
+    await db.updateProviderConnection("account-a", { [`modelLock_${LUNA}`]: unrelated });
+    await db.updateProviderConnection("account-b", { isActive: true, [lock]: manual, testStatus: "unavailable" });
+    fixture.recoveryUsage = { rate_limit: quota() };
+
+    expect((await call()).status).toBe(200);
+    expect(fixture.usageReads).toEqual([A_OLD]);
+    expect(fixture.usageAccounts).toEqual(["account-a"]);
+    expect(fixture.requests.map(value => value.token)).toEqual([A_OLD]);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({ [lock]: null, [evidence]: null, [`modelLock_${LUNA}`]: unrelated });
+    expect(await db.getProviderConnectionById("account-b")).toMatchObject({ [lock]: manual });
+  });
+
+  it.each([
+    ["omits explicit permission", () => ({ rate_limit: quota({ allowed: undefined }) })],
+    ["exhausts a secondary window", () => ({ rate_limit: quota({ secondary_window: { used_percent: 100, reset_at: Math.floor(Date.now() / 1000) + 3600 } }) })],
+    ["identifies a different account", () => ({ account_id: "account-b", rate_limit: quota() })],
+    ["reports a spend cap", () => ({ spend_control: { reached: true }, rate_limit: quota() })],
+  ])("preserves the lock when usage %s and throttles repeated probes", async (_description, usage) => {
+    const expiry = await recordQuotaLock();
+    ageLock();
+    fixture.recoveryUsage = usage();
+    expect((await call()).status).toBe(429);
+    expect((await call()).status).toBe(429);
+    expect(fixture.usageAccounts).toEqual(["account-a"]);
+    expect(fixture.requests).toEqual([]);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({ [lock]: expiry });
+    expectNoAccountWrites();
+  });
+
+  it.each([
+    [`${ASTRA}-review`, "code_review"],
+    ["gpt-5.3-codex-spark", "gpt-5.3-codex-spark"],
+  ])("needs explicit family allowance for %s", async (model, family) => {
+    const expiry = await recordQuotaLock(model);
+    ageLock();
+    fixture.recoveryUsage = { rate_limit: quota() };
+    expect((await call(model)).status).toBe(429);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({ [`modelLock_${model}`]: expiry });
+
+    ageLock(62_000);
+    fixture.recoveryUsage.additional_rate_limits = [{ limit_name: family, rate_limit: quota() }];
+    expect((await call(model)).status).toBe(200);
+    expect(fixture.usageAccounts).toEqual(["account-a", "account-a"]);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({ [`modelLock_${model}`]: null });
+  });
+
+  it("keeps an unproved lock that replaces the proved lock during the probe", async () => {
+    const expiry = await recordQuotaLock();
+    ageLock();
+    fixture.recoveryUsage = { rate_limit: quota() };
+    const held = holdRecoveryUsage();
+    const request = call();
+    await held.reached;
+    await db.updateProviderConnection("account-a", { [lock]: expiry, lastError: "A later operator lock" });
+    held.release();
+
+    expect((await request).status).toBe(429);
+    expect(await db.getProviderConnectionById("account-a")).toMatchObject({ [lock]: expiry, [evidence]: null, lastError: "A later operator lock" });
+    expect(fixture.requests).toEqual([]);
+  });
 });
 
 afterEach(async () => {
@@ -295,6 +434,54 @@ describe("Codex entitlement hints across real import and re-authentication", () 
       accessToken: A_NEW, [lockKey]: futureLock, testStatus: "unavailable", lastError: "replacement synthetic quota", errorCode: 429,
     });
     expectNoAccountWrites();
+  });
+
+  it.each([null, ASTRA, LUNA])("conditionally resets observed health after a genuine stream completes (newer lock: %s)", async newerModel => {
+    fixture.denied.clear();
+    const oldKey = `modelLock_${ASTRA}`;
+    const expired = new Date(Date.now() - 60_000).toISOString();
+    await db.updateProviderConnection("account-a", { [oldKey]: expired, testStatus: "unavailable", lastError: "expired synthetic quota", errorCode: 429 });
+    const { promise: wait, resolve: release } = Promise.withResolvers();
+    fixture.stream = { token: A_OLD, wait };
+    releases.push(release);
+    const clear = vi.spyOn(auth, "clearAccountError");
+    const response = await handleChat(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: `codex/${ASTRA}`, stream: true, input: "Synthetic stream lifecycle" }),
+    }));
+    expect(response.status).toBe(200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let wire = "";
+    try {
+      while (!wire.includes("partial")) {
+        const next = await reader.read();
+        expect(next.done).toBe(false);
+        wire += decoder.decode(next.value);
+      }
+      expect(clear).not.toHaveBeenCalled();
+      const nextKey = `modelLock_${newerModel}`;
+      const future = new Date(Date.now() + 3600_000).toISOString();
+      if (newerModel) await db.updateProviderConnection("account-a", { [nextKey]: future });
+      resetRecordedTraffic();
+      release();
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        wire += decoder.decode(next.value);
+      }
+      expect(wire).toContain("response.completed");
+      await vi.waitFor(() => expect(clear).toHaveBeenCalledOnce());
+      expect(await clear.mock.results[0].value).toBe(!newerModel);
+      const row = await db.getProviderConnectionById("account-a");
+      if (newerModel) {
+        expect(row).toMatchObject({ [nextKey]: future, testStatus: "unavailable", lastError: "expired synthetic quota", errorCode: 429 });
+        expectNoAccountWrites();
+      } else expect(row).toMatchObject({ [oldKey]: null, testStatus: "active", lastError: null });
+    } finally {
+      release();
+      await reader.cancel().catch(() => {});
+    }
   });
 
   it("keeps cancellation terminal without learning a denied hint from the abandoned request", async () => {

@@ -21,12 +21,16 @@ function driver(_executable, command, options) {
     const phase = args.at(-1);
     const privateRedactions = [fixture.password, ...canaries];
     if (phase === "initial" && fixture.settings.probeFailure) return response("", canaries[1], 1);
-    if (phase === "-") return fixture.settings.recoverPrivate
+    if (phase === "redaction") return fixture.settings.recoverPrivate
       ? response(JSON.stringify(privateRedactions)) : response("", canaries[2], 1);
     return response(JSON.stringify({ version: "1.0.6", database: "ready", providerAccounts: 0, privateRedactions }));
   }
   if (args[0] === "inspect") return response(String(fixture.settings.exitCode ?? 0));
-  if (args[0] === "logs") return response(fixture.settings.stdout || "Ready\n", fixture.settings.stderr || "", fixture.settings.logStatus ?? 0);
+  if (args[0] === "logs") {
+    const restarted = fixture.operations.lastIndexOf("restart") > fixture.operations.lastIndexOf("run");
+    const stdout = fixture.settings.bootLogs?.[Number(restarted)] ?? fixture.settings.stdout ?? "Ready\n";
+    return response(stdout, fixture.settings.stderr || "", fixture.settings.logStatus ?? 0);
+  }
   return response("owned-synthetic-resource\n");
 }
 function run() { return runContainerChecks({ reference: "synthetic-image", version: "1.0.6", outputDir, cases }); }
@@ -110,8 +114,31 @@ describe("published container verification guards", () => {
     assertPrivateAbsent();
   });
 
+  it.each([
+    [["bun:sqlite"], ["bun:sqlite", "bun:sqlite"], true],
+    [["bun:sqlite"], ["bun:sqlite", "sql.js"], false],
+    [["better-sqlite3"], ["better-sqlite3", "better-sqlite3"], false],
+    [["bun:sqlite", "bun:sqlite"], ["bun:sqlite", "bun:sqlite"], false],
+  ])("requires native database evidence from both boots for Bun releases", (first, second, passed) => {
+    fixture.settings.bootLogs = [first, second].map(entries => entries.map(driver => `[DB] Driver: ${driver} | file: db\n`).join(""));
+    const check = () => runContainerChecks({ reference: "synthetic-image", version: "1.1.0", outputDir, cases });
+    if (passed) {
+      expect(check()).toHaveLength(2);
+      expect(cases[0].initial.databaseDriver).toBe("bun:sqlite");
+      expect(cases[0].restart.databaseDriver).toBe("bun:sqlite");
+    } else expect(check).toThrow(/Expected bun:sqlite/);
+    expect(fixture.docker.mock.calls.find(([, args]) => args[1] === "run")[1]).toContain("SMOKE_REQUIRE_NATIVE_BUN=1");
+  });
+
   it("uses a hard subprocess kill deadline without exposing private proof fields", () => {
     expect(run()).toHaveLength(2);
+    const probes = fixture.docker.mock.calls.filter(([, [, operation]]) => operation === "exec");
+    expect(probes.map(([, args]) => args.at(-1))).toEqual(["initial", "restart", "initial", "restart"]);
+    for (const [, args] of probes) {
+      const launch = args[8];
+      expect(launch.indexOf('exec bun --no-env-file - "$1"')).toBeGreaterThan(-1);
+      expect(launch.indexOf('exec node --input-type=module - "$1"')).toBeGreaterThan(launch.indexOf("exec bun"));
+    }
     expect(fixture.docker.mock.calls.every(([, , options]) => options.killSignal === "SIGKILL")).toBe(true);
     assertPrivateAbsent();
     expect(JSON.stringify(cases).includes("privateRedactions")).toBe(false);

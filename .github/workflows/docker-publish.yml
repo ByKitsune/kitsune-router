@@ -6,7 +6,6 @@ on:
       tag:
         description: "Stable release tag (must match all package versions)"
         required: true
-        default: "v1.0.8"
 
 concurrency:
   group: docker-release
@@ -27,17 +26,17 @@ jobs:
       KITSUNE_ROUTER_PEER_TOKEN: test-peer-token-for-ci-1234567890abcdef
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.19.0
-      - uses: oven-sh/setup-bun@v2
+          node-version: 24.23.0
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
 
       - name: Validate release tag and source
         id: version
@@ -70,10 +69,10 @@ jobs:
       - name: Verify exact source with shared CI gates
         run: node scripts/release-publication-helpers.mjs verify-source
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -98,7 +97,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@v6.2.0
         with:
           images: |
             ${{ env.GHCR_IMAGE }}
@@ -116,7 +115,7 @@ jobs:
       - name: Build and push verified release source
         if: steps.immutable.outputs.build == 'true'
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@v7.4.0
         with:
           # Fetch the exact verified commit, not files mutated by installs/tests.
           context: ${{ steps.immutable.outputs.context }}
@@ -157,7 +156,7 @@ jobs:
 
       - name: Preserve exact-SHA source verification evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: verification-${{ github.sha }}
           path: verification/${{ github.sha }}/

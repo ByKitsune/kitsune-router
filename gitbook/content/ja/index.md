@@ -10,11 +10,9 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 
 ## 公開状況
 
-**1.0.8 は npm・GitHub Release・正規 GHCR に公開済みです。** SQLite/tray の依存保持を修正しています。公開物の識別子、検証結果と取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。GHCR の匿名 pull-grant では HTTP 401 を観測しており、認証付き取得とは別に扱います。この応答だけでは visibility が private とも、公開ワークフローの書込権限が不足したとも判断しません。
+**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
 
-**1.0.7 の配布履歴と既知の問題:** 不変ソース `b7f77d07` から npm・GHCR・GitHub Release に配布された 1.0.7 では、逐次 `--no-save` インストールで SQLite/tray が互いに削除される問題が確認されました。修正内容と各チャネルの実結果は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。旧タグと成果物の履歴は変更しません。
-
-**1.0.2 の履歴（当時の確認）:** **1.0.2 コンテナは private で配布済み、匿名 pull 未確認、npm はブロック中です。** 不変 runtime `65c8b97d`（9,041 成功、100 skip、失敗ゼロ）。Recovery `40485038668` が GHCR `1.0.2`/`latest` を配布し、認証付き digest/provenance/SPDX 読戻しと配布イメージ独立 smoke に成功。最新確認は **private**、所有者の Public 選択は完了未確認、匿名 grant HTTP 401。npm は E403/公開読戻し HTTP 404、token 交換未確認です。ソースか許可済み private コンテナを利用し、npm コマンドは npm 配布確認後のみ使用してください。GitHub Release・production 配備なし。[証拠](/ja/changelog/)。
+[1.1.1 の変更点](/ja/changelog/)
 
 | 対象 | 識別子 |
 | --- | --- |
@@ -23,8 +21,6 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 | コマンド | `kitsune-router` |
 | ツールのプロバイダーキー | `kitsunerouter` |
 | 正規イメージ | `ghcr.io/bykitsune/kitsune-router` |
-
-旧タグは不変です。`v1.0.1` は `74583402` で SSH/CI に成功しましたが、GHCR は login/push 前のゲートで失敗し正規イメージは未公開。npm publish も失敗、原因は未確定、2026-10-27 の公開読戻しは HTTP 404、GitHub Release も未作成です。`v1.0.0` は `390a6567` で移行テスト失敗後 npm/GHCR 未公開です。1.0.2 はテスト時刻と npm 公開診断の改善で、本番の順序・fail-closed 所有権検査は不変。旧件数は新版を検証しません。[履歴](/ja/changelog/) · [1.0.2 草案](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md)。0.x 出典を保持します。
 
 ## 機能と制限
 

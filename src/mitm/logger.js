@@ -40,7 +40,7 @@ function clearDumpDir() {
   } catch { /* ignore */ }
 }
 
-const SENSITIVE_HEADER_RE = /authorization|authentication|api[-_]?key|cookie|token|credential|secret|password|passwd|session|signature|(^|[-_])auth($|[-_])/i;
+const SENSITIVE_HEADER_RE = /authorization|authentication|api[-_]?key|cookie|token|credential|secret|relay[-_]?grant|provider[-_]?seed|password|passwd|session|signature|(^|[-_])auth($|[-_])/i;
 
 function slugify(s, max = 80) {
   return String(s).replace(/[^a-zA-Z0-9]/g, "_").substring(0, max);
@@ -53,7 +53,7 @@ function isBlacklisted(url) {
 
 function safeUrl(url) {
   if (!url) return "";
-  try { return new URL(url, "https://mitm.local").pathname; } catch { return String(url).split("?")[0]; }
+  try { return new URL(url, "https://mitm.local").pathname; } catch { return String(url).split(/[?#]/, 1)[0]; }
 }
 
 function maskSensitiveHeaders(headers) {

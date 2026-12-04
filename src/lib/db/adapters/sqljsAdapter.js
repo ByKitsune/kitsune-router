@@ -3,6 +3,7 @@ import path from "node:path";
 import initSqlJs from "sql.js";
 import { PRAGMA_SQL } from "../schema.js";
 import { registerAdapterShutdown } from "../helpers/adapterLifecycle.js";
+import { claimSqlJsOwnership } from "../helpers/engineOwnership.js";
 
 let SQL = null;
 
@@ -12,19 +13,24 @@ async function loadSql() {
   return SQL;
 }
 
-export async function createSqlJsAdapter(filePath) {
+export async function createSqlJsAdapter(filePath, { prepareFile } = {}) {
   const SQLLib = await loadSql();
-  const lockPath = `${filePath}.sqljs-owner`;
-  try { fs.mkdirSync(lockPath, { mode: 0o700 }); }
-  catch (cause) {
-    throw Object.assign(new Error("[sql.js] Exclusive owner unavailable; a live or crashed sql.js owner must be resolved before opening", { cause }), { code: "SQLJS_EXCLUSIVE_OWNER" });
-  }
+  const releaseOwnership = claimSqlJsOwnership(filePath);
   let db;
   try {
+    // sql.js opens only the main image. A native WAL can contain committed
+    // transactions missing from that image, even after the last writer crashed.
+    const wal = fs.lstatSync(`${filePath}-wal`, { throwIfNoEntry: false });
+    if (wal && (!wal.isFile() || wal.size > 0)) {
+      throw Object.assign(new Error("[sql.js] Native SQLite WAL recovery required. Reopen with a native SQLite driver and cleanly close it before using SQL.js."), {
+        code: "SQLJS_WAL_RECOVERY_REQUIRED",
+      });
+    }
+    prepareFile?.();
     const buf = fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
     db = new SQLLib.Database(buf);
     db.exec(PRAGMA_SQL);
-  } catch (error) { fs.rmdirSync(lockPath); throw error; }
+  } catch (error) { db?.close(); releaseOwnership(); throw error; }
 
   let dirty = false;
   let saveTimer = null;
@@ -148,7 +154,7 @@ export async function createSqlJsAdapter(filePath) {
     scheduleSave();
   }
 
-  function transaction(fn) {
+  function runTransaction(fn, markDirty) {
     const sp = `sp_${Math.random().toString(36).slice(2)}`;
     db.exec(`SAVEPOINT ${sp}`);
     try {
@@ -157,7 +163,7 @@ export async function createSqlJsAdapter(filePath) {
         throw new TypeError("Transaction function cannot return a promise");
       }
       db.exec(`RELEASE ${sp}`);
-      scheduleSave();
+      if (markDirty) scheduleSave();
       return result;
     } catch (e) {
       try { db.exec(`ROLLBACK TO ${sp}`); db.exec(`RELEASE ${sp}`); } catch {}
@@ -165,21 +171,39 @@ export async function createSqlJsAdapter(filePath) {
     }
   }
 
+  function transaction(fn) { return runTransaction(fn, true); }
+  // An outer SAVEPOINT opens a deferred transaction. A read snapshot does
+  // not schedule a whole-image export on this single-process connection.
+  function readTransaction(fn) { return runTransaction(fn, false); }
+
   let closed = false;
   function flushDurable() {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     if (dirty) persist();
   }
 
+  function verifyBackup(snapshotPath) {
+    const snapshot = new SQLLib.Database(fs.readFileSync(snapshotPath));
+    try {
+      const rows = snapshot.exec("PRAGMA integrity_check")[0]?.values;
+      if (rows?.length !== 1 || rows[0][0] !== "ok") {
+        throw new Error("SQLite backup did not pass its integrity check");
+      }
+    } finally {
+      snapshot.close();
+    }
+  }
+
   function close() {
-    if (closed) return;
-    flushDurable();
+    if (!closed) {
+      flushDurable();
+      db.close();
+      closed = true;
+    }
+    releaseOwnership();
     releaseShutdown();
-    db.close();
-    fs.rmdirSync(lockPath);
-    closed = true;
   }
 
   const releaseShutdown = registerAdapterShutdown(close);
-  return { driver: "sql.js", singleProcessOnly: true, run, get, all, exec, transaction, flushDurable, close, raw: db };
+  return { driver: "sql.js", singleProcessOnly: true, persistedPath: filePath, verifyBackup, run, get, all, exec, transaction, readTransaction, flushDurable, close, raw: db };
 }

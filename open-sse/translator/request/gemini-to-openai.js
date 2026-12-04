@@ -1,13 +1,14 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { adjustMaxTokens, requiresMaxCompletionTokens } from "../formats/maxTokens.js";
-import { normalizeMediaPart } from "../concerns/multimodal.js";
+import { normalizeMediaPart, normalizeGoogleInlineText } from "../concerns/multimodal.js";
 import { convertGeminiFunctionResponseContent, copyGeminiRequestControls, geminiSchemaToJSONSchema, collapseGeminiParts } from "../formats/gemini.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK } from "../schema/index.js";
 import { geminiToolHistory } from "../concerns/geminiToolHistory.js";
 
 // Convert Gemini request to OpenAI format
 export function geminiToOpenAIRequest(model, body, stream) {
+  const contentsPath = body.request ? "request.contents" : "contents";
   body = body.request || body;
   const result = {
     model: model,
@@ -46,8 +47,8 @@ export function geminiToOpenAIRequest(model, body, stream) {
   // Convert contents to messages
   if (body.contents && Array.isArray(body.contents)) {
     const toolIds = geminiToolHistory(body.contents);
-    for (const content of body.contents) {
-      const converted = convertGeminiContent(content, toolIds);
+    for (const [contentIndex, content] of body.contents.entries()) {
+      const converted = convertGeminiContent(content, toolIds, `${contentsPath}.${contentIndex}.parts`);
       if (converted) {
         result.messages.push(...(Array.isArray(converted) ? converted : [converted]));
       }
@@ -77,19 +78,24 @@ export function geminiToOpenAIRequest(model, body, stream) {
 }
 
 // Convert Gemini content to OpenAI message
-function convertGeminiContent(content, toolIds) {
-  const role = content.role === GEMINI_ROLE.USER ? ROLE.USER : ROLE.ASSISTANT;
-  
-  if (!content.parts || !Array.isArray(content.parts)) {
+function convertGeminiContent(content, toolIds, partsPath) {
+  const { role: nativeRole, parts: nativeParts } = content;
+  if (!Array.isArray(nativeParts)) {
     return null;
   }
 
+  // Gemini permits an omitted role on input prompts. Thought parts and
+  // call blocks identify model output independently of that default.
+  const modelThought = !nativeRole && nativeParts.some(part => part?.thought === true);
+  const userRole = !nativeRole || nativeRole === GEMINI_ROLE.USER ||
+    nativeRole === ROLE.TOOL || nativeRole === OPENAI_BLOCK.FUNCTION;
+  const role = userRole && !modelThought ? ROLE.USER : ROLE.ASSISTANT;
   const parts = [];
   const toolCalls = [];
   const toolResults = [];
   const reasoningChunks = [];
 
-  for (const part of content.parts) {
+  for (const [partIndex, part] of nativeParts.entries()) {
     if (part.text !== undefined) {
       if (part.thought === true) {
         if (role === ROLE.ASSISTANT && typeof part.text === "string") reasoningChunks.push(part.text);
@@ -100,10 +106,13 @@ function convertGeminiContent(content, toolIds) {
       }
     }
 
-    const media = normalizeMediaPart(part);
-    if (media) {
+    const inlineText = (part.inlineData || part.inline_data) && normalizeGoogleInlineText(part, `${partsPath}.${partIndex}`);
+    if (inlineText) {
+      parts.push(inlineText);
+    } else {
+      const media = normalizeMediaPart(part);
       const signature = part.thoughtSignature ?? part.thought_signature;
-      parts.push(typeof signature === "string" ? { ...media, extra_content: { google: { thought_signature: signature } } } : media);
+      if (media) parts.push(typeof signature === "string" ? { ...media, extra_content: { google: { thought_signature: signature } } } : media);
     }
 
     if (part.functionCall) {

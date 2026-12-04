@@ -67,6 +67,21 @@ describe("bounded private request-log output", () => {
     expect(result).toEqual({ password: "[REDACTED]", "x-auth": "[REDACTED]", "x-session-id": "[REDACTED]", accept: "application/json" });
   });
 
+  it("writes redacted relay headers and fragment-free paths in request and response captures", async () => {
+    const logs = await import("open-sse/utils/requestLogger.js");
+    const logger = await logs.createRequestLogger("openai", "openai", "model");
+    const headers = [["x-kitsune-router-relay-grant", "synthetic-grant"], ["content-type", "application/json"]];
+    logger.logClientRawRequest("/endpoint#kitsune-relay-v2=synthetic-seed", null, headers);
+    logger.logTargetRequest("https://relay.example/#kitsune-relay-v1=synthetic-token", new Headers(headers), {});
+    logger.logProviderResponse(403, "Forbidden", Object.fromEntries(headers), {});
+    expect(await logs.flushRequestLogs()).toMatchObject({ drained: true });
+    for (const name of ["1_req_client.json", "4_req_target.json", "5_res_provider.json"]) {
+      const capture = await readFile(join(logger.sessionPath, name), "utf8");
+      expect(capture).not.toContain("synthetic-");
+      expect(JSON.parse(capture).headers).toEqual({ "x-kitsune-router-relay-grant": "[REDACTED]", "content-type": "application/json" });
+    }
+  });
+
   it("records UTF-8 byte sizes accurately without retaining content", async () => {
     const logs = await import("open-sse/utils/requestLogger.js");
     expect(logs.safePayloadMetadata("界😀")).toEqual({ present: true, type: "bytes", size: 7 });

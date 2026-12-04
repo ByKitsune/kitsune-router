@@ -58,6 +58,7 @@ function compile(filename) {
     if (id === "@/i18n/runtime") return { onLocaleChange() {}, translate: text => text };
     if (id === "@/i18n/withRuntimeI18nPage") return compile(new URL("../../src/i18n/withRuntimeI18nPage.js", import.meta.url));
     if (id === "@/shared/constants/locales") return { readDisplayLocale: () => "en" };
+    if (id === "@/shared/utils/dashboardAuthMode.js") return compile(new URL("../../src/shared/utils/dashboardAuthMode.js", import.meta.url));
     if (id.startsWith("./")) return compile(new URL(id.endsWith(".js") ? id : `${id}.js`, filename));
     return require(id);
   } });

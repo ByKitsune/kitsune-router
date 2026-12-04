@@ -1,8 +1,8 @@
 # Kitsune Router Architecture
 
-_Historical architecture snapshot: 2026-10-19; distribution observed then: 1.0.2 container published privately, anonymous access pending, npm blocked._
+_The original architecture review is dated October 19, 2026. The later 1.0.2 distribution record documents a private container and an October 27 npm readback. [1.0.2 release evidence](CHANGELOG_v1.0.2.md)_
 
-**Kitsune Router — Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com), without a mandatory account or provider order. Current source changes and published artifacts have separate verification scopes. See the [changelog](../CHANGELOG.md) and [publication receipt](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) for release status; historical architecture checks below retain their original numeric data and scope. See also [installation](INSTALLATION.md), [migration](MIGRATION.md) and [client integration contracts](INTEGRATIONS.md).
+**Kitsune Router — Your models. Your routes.** Maintained and sponsored by [ByKitsune](https://bykitsune.com), without a mandatory account or provider order. The [changelog](../CHANGELOG.md) tracks release status. The [November 5 publication record](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) includes the 1.0.8 registry checks. The architecture checks below retain their original measurements and scope. See also [installation](INSTALLATION.md), [migration](MIGRATION.md) and [client integration contracts](INTEGRATIONS.md).
 
 ## Executive Summary
 
@@ -197,14 +197,27 @@ The process-isolated regression harness does not relax this production boundary:
 
 Startup recognizes legacy-prefixed operator settings at the migration boundary without rewriting environment files; explicit current names win. Process-only trusted-peer proof tokens are never imported. An existing implicit legacy SAML entity ID is persisted when no custom issuer was saved; fresh installations use `urn:kitsunerouter:sp`. Do not replace an existing IdP configuration to make its name look new.
 
-Primary state is **SQLite** under `src/lib/db/`. Bun and Node prefer the optional
-N-API `better-sqlite3` driver. Bun falls back to `bun:sqlite` and Node falls back
-to `node:sqlite` (Node ≥22.5). The same SQLite file works with all three drivers.
-Pure-JS `sql.js` requires `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive
-single-process DATA_DIR ownership; native/sql.js mixed writers fail closed.
-A crash-left owner directory requires confirming the old process is gone before
-operator recovery. Repos live in `src/lib/db/repos/*`; schema/migrations in
-`src/lib/db/migrations/`.
+Primary state is **SQLite** under `src/lib/db/`. Bun prefers its built-in
+`bun:sqlite` driver and can fall back to the optional N-API `better-sqlite3`
+addon. Node prefers that addon and can fall back to `node:sqlite`. SQLite
+state retains the same schema across these engines. Pure-JS `sql.js` requires
+`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and sole access to the database.
+The ownership markers coordinate participating Kitsune adapters. SQLite's
+native locks serialize native writes. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)
+
+Native `BEGIN IMMEDIATE` transactions acquire the write lock before
+read-modify-write work. One transaction writes at a time, and WAL allows
+readers to retain consistent snapshots. Processes must share the actual database
+and sidecars on a local filesystem with SQLite locking and shared memory.
+Native adapters use passive checkpoints. A long-lived reader can delay completion
+and let the WAL grow. Statements and transactions run synchronously on the
+gateway thread and can spend up to five seconds waiting on a busy lock.
+[SQLite WAL](https://sqlite.org/wal.html) · [Shared deployment requirements](INSTALLATION.md#shared-sqlite-state-on-one-host)
+
+Native runtime writes use WAL with `synchronous=NORMAL`. That preserves
+committed transactions across an application-process crash, while abrupt system
+failure or power loss can roll back recent commits. Native schema upgrade
+transactions temporarily use `FULL`. [SQLite synchronous modes](https://sqlite.org/pragma.html#pragma_synchronous)
 
 - file: `${DATA_DIR}/db/data.sqlite` (or `~/.kitsune-router/db/data.sqlite`)
 - ⚠️ keep `DATA_DIR` ABSOLUTE for the standalone/bun build (it chdirs into
@@ -218,14 +231,42 @@ operator recovery. Repos live in `src/lib/db/repos/*`; schema/migrations in
   adapter. Recovery is manual — verify a candidate under
   `${DATA_DIR}/db/backups` with `PRAGMA quick_check`, then restore it.
 
-Declarative schema/backup target 4 adds the `(provider, authType, name)` lookup index through the existing
-additive synchronization path. A pre-change backup is attempted automatically;
-generic backup failures retain existing best-effort behavior, while unsafe
-permissions fail closed. Fresh legacy JSON sources are validated together before
-schema/import stamps, and originals remain available for repair. Once SQLite is
+Declarative schema/backup target 5 indexes `usageOutbox(acceptedAt)` for FIFO
+projection. Ties use SQLite rowids. A partial index covers previously failed
+events. One SQLite snapshot reads the trigger-maintained queue depth and bytes,
+the oldest acceptance time, and the failure count. The projector yields after
+20 items, 256 KiB or approximately eight milliseconds of work, then resumes
+on the next event-loop turn when a ready backlog remains.
+
+Per adapter, up to 256 admissions can obtain pricing and await persistence.
+SQLite serializes their write transactions.
+Additional arrivals wait in FIFO order. The default combined capacity is 4,096
+pending event IDs and 16 MiB of serialized input snapshots per adapter.
+`USAGE_ADMISSION_MAX_EVENTS` and `USAGE_ADMISSION_MAX_BYTES` can raise these
+ceilings up to 100,000 IDs and 128 MiB respectively. The byte count measures
+serialized snapshots. Process memory also includes JavaScript objects,
+promises, active pricing results, open HTTP connections and SQLite caches. Duplicate IDs
+share a pending operation. The gateway acknowledges an admission only after
+durable insertion or confirmation of its existing event ID. The durable
+outbox has its own 100,000-row and 128 MiB capacity limits.
+[Upgrade procedure](MIGRATION.md#sqlite-schema-upgrades)
+
+Declarative schema/backup target 4 adds the `(provider, authType, name)` lookup
+index through additive synchronization. Upgrades from older schema targets or
+migration ledger versions require a complete verified rollback snapshot.
+Startup rechecks the schema under the write lock and can reuse a matching
+completed migration by a worker running the same release. Fresh legacy JSON
+sources are staged and validated together before schema/import stamps. SQLite
+imports the same generation that was saved for rollback. Once SQLite is
 authoritative, obsolete JSON is not parsed on every restart. A rejected adapter
 initialization can retry after repair; close/reopen serialization prevents a new
 consumer from receiving the closing handle.
+Native upgrade snapshots include committed WAL changes and pass SQLite's
+integrity check before publication.
+Retention keeps the newest three completed generations with their expected
+files present. Backups from older versions without completion metadata remain
+available for manual review. Additive schema changes and version stamps are
+committed together on initial setup and upgrade.
 The independent versioned migration ledger is separate from that backup target;
 neither field should be manually rewritten to force an upgrade.
 Versioned migration 3 adds nullable `usageHistory.sourceTimestamp`, canonicalizes
@@ -245,15 +286,16 @@ Usage and request logs use the same SQLite layer:
 
 - `src/lib/usageDb.js` re-exports the `usageHistory`, `usageDaily`, log and request-detail repositories
 - State follows the absolute `DATA_DIR`; `usage.json` is a legacy import source, not the active usage database
-- Configuration mutations advance persisted scope revisions in the same transaction. Bounded per-adapter node/combo/connection/key/settings/pricing caches include access/filter parameters and reject stale in-flight snapshots across native SQLite workers. Runtime rotation counters use separate views. Full imports additionally advance the process-local generation and refresh dependent connection/project/quota/MITM state; a post-commit alias replica error is not a database rollback. Multi-process deployments still require coordinating non-repository state and lifecycle.
-- Native prepared statements retain a 256-template LRU working set. Transaction
-  callbacks are synchronous: node:sqlite/sql.js reject Promise/thenable results
-  before commit or nested savepoint release and roll back synchronous writes.
+- Configuration mutations advance persisted scope revisions in the same transaction. Bounded per-adapter node/combo/connection/key/settings/pricing caches include access/filter parameters and reject stale in-flight snapshots across native SQLite workers. Runtime rotation counters use separate views. Full imports additionally advance the process-local generation and refresh dependent connection/project/quota/MITM state. Pending requests, account-selection mutexes and in-flight OAuth refresh deduplication are process-local. An active dashboard usage stream polls for committed usage from other workers. Use a separately supervised production server for each deliberate same-host replica.
+- Native prepared statements retain a 256-template LRU working set. All adapters
+  reject transaction callbacks that return a Promise or thenable and roll back
+  synchronous writes before commit or nested savepoint release.
   Asynchronous continuations must run outside transactions. Optional native
   SQLite loads through the shared runtime resolver so missing addon files can
   reach the existing built-in fallback; standalone tracing retains installed
   native binaries and CLI-managed runtime resolution remains supported.
-- Usage acceptance freezes event identity, token snapshot, recorded timestamp, delivered tier and resolved quote in `usageOutbox`; a unique event index prevents replay duplication. Projection commits history, daily totals, lifetime count and queue removal together. Historical nullable costs remain unchanged. `enqueueRequestUsage` acknowledges durable acceptance only; `saveRequestUsage` waits for history-query visibility. SQLite acceptance/projection is deferred bounded synchronous work, not off-thread execution.
+- Usage acceptance freezes event identity, token snapshot, recorded timestamp, delivered tier and resolved quote in `usageOutbox`. A unique event index prevents replay duplication. Each bounded projection batch commits history, daily totals, lifetime counts and queue removal together. Individual savepoints keep a failed event queued for retry while other events in the batch can commit. `enqueueRequestUsage` acknowledges the outbox commit under the runtime's SQLite durability policy. `saveRequestUsage` waits for history-query visibility.
+- Usage statistics read recent attempts, chart rows, totals and latency from one deferred SQLite snapshot and aggregate those results after the read transaction closes. New quotes and daily summaries include measured nested cache tokens. Usage history keeps the provider payload and the quote recorded at acceptance. Imported daily summaries can contain totals with no corresponding history rows, so their recorded historical totals are retained.
 - New indexed record/outbox timestamps with verified explicit zones normalize
   offsets to UTC while accepted frozen quote timestamps retain their literal
   provenance. Valid zone-less accepted timestamps remain literal unknowns,
@@ -328,9 +370,9 @@ upstream adaptations and their remaining boundaries are recorded in the
 
 `open-sse/config/clientVersions.js` records publisher-verified app releases separately from SDK/runtime and signed protocol pins. A published app version does not verify its bundled SDK or wire profile. Retain unverified SDK/runtime pins rather than replacing them with public SDK latest. Antigravity IDE, CLI, and Hub are separate release lines.
 
-Native Antigravity gateway requests use the separate minimal `antigravity/cli/1.4.0` profile for transport, usage, project discovery and probes. The real IDE profile remains independent for opt-in MITM compatibility; actual IDE passthrough is not forcibly relabeled. Client identity does not grant model entitlement. Argon availability remains subject to eligible paid Pro, Ultra or Enterprise access on the supported App/CLI/extension surface.
+Native Antigravity uses its established CLI transport profile for inference, usage, project discovery and probes. The IDE has its own profile for opt-in MITM compatibility. The December 2 Antigravity product matrix lists Argon and Gemini 3.8 Flash for Gemini Enterprise. Authenticated account availability remains independent. [December 2 provider review](audit/2026-12-02-provider-contracts.md)
 
-OpenCode native session and parent-session aliases use one canonical request-local identity. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
+The OpenCode Free executor forwards the native caller’s session and parent-session aliases and only the tools declared in the request. Calls from other clients carry the Kitsune Router user agent. A throttle stops implicit account retries, and a sequential combo can continue on a route outside the reported quota scope. Devin initializes ACP with integer major version `1` and `clientCapabilities`; incompatible peers terminate through the subprocess cleanup path.
 
 
 ## 5) Legacy Cloud Sync
@@ -669,12 +711,12 @@ Zero actionable compared capability mismatches does not mean all routes were
 verified. The historical snapshot is reconstructed from commit
 `22dc88b304dd15ab1c1692794ead3696bc97994d`, separately from current API captures.
 
-Gemini 4 Argon, Carbon, and Hydrogen share a 1,048,576-token window for input,
-thinking, and output. Direct GenerateContent allows up to 65,536 streaming
-output tokens on all three. The non-streaming ceiling is 32,768 on Argon and
-Carbon and 65,536 on Hydrogen. Claude Opus 5.5 has a 1,000,000-token context
-and 128,000 synchronous output tokens. Independent maximum input is unverified
-for these routes. [Google GenerateContent limits](https://aistudio.google.com/docs/long-decode?generate-content=true).
+Gemini 4 Argon, Carbon, Hydrogen, and Neon share a 1,048,576-token window for
+input, thinking, and output. Direct GenerateContent allows up to 65,536
+streaming output tokens. The non-streaming ceiling is 32,768 on Argon and
+Carbon and 65,536 on Hydrogen and Neon. Claude Opus 5.5 and Fable 5.2 have
+1,000,000-token context windows and 128,000 synchronous output tokens.
+Independent maximum input is unverified for these routes. [Google GenerateContent limits](https://aistudio.google.com/docs/long-decode?generate-content=true) · [Neon model guide](https://aistudio.google.com/docs/models/gemini-4-neon) · [Claude model overview](https://platform.claude.com/docs/en/models/overview)
 
 Reviewed pricing fixes preserve literal provider tariffs, cache-write TTLs and
 full model namespaces. Perplexity Agent's Grok tier begins inclusively at 200,000

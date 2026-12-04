@@ -4,10 +4,9 @@ import { access, constants, readFile } from "fs/promises";
 import { homedir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { createRequire } from "module";
+import { openReadOnlySqlite } from "../../db/helpers/readOnlySqlite.js";
 
 const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
 
 export const ZED_DEFAULT_CREDENTIALS_URL = "https://zed.dev";
 export const ZED_KEYRING_LABEL = "zed-github-account";
@@ -84,8 +83,7 @@ export async function readZedSystemId() {
 
 async function queryKvStore(dbPath, key) {
   try {
-    const Database = require("better-sqlite3");
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const db = await openReadOnlySqlite(dbPath);
     try {
       const row = db.prepare("SELECT value FROM kv_store WHERE key = ? LIMIT 1").get(key);
       return row?.value || null;

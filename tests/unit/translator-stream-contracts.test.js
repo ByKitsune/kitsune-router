@@ -38,6 +38,8 @@ import { handleStreamingResponse } from "../../open-sse/handlers/chatCore/stream
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
 import { initState, translateResponse } from "../../open-sse/translator/index.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { splitToolCallId } from "../../open-sse/translator/concerns/thoughtSignature.js";
+import { claimGeminiToolCallId, reserveGeminiToolCallIds } from "../../open-sse/translator/concerns/geminiToolIds.js";
 
 const LONG_A = "mcp__cloudflare_observability_plugin__search_logs_by_filter_and_timestamp_range_query_v1";
 const LONG_B = "mcp__cloudflare_observability_plugin__search_logs_by_filter_and_timestamp_range_query_v2";
@@ -53,6 +55,9 @@ const CALLS = [
 const CHAT_USAGE = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
 const NATIVE_USAGE = { input_tokens: 11, output_tokens: 7, total_tokens: 18 };
 const GEMINI_USAGE = { promptTokenCount: 11, candidatesTokenCount: 7, totalTokenCount: 18 };
+const SNAKE_GEMINI_USAGE = {
+  promptTokenCount: null, prompt_token_count: 11, candidates_token_count: 6, thoughts_token_count: 1, cached_content_token_count: 3, total_token_count: 18,
+};
 const PROGRAM = "const x = await tools.shell({command: 'pwd'});\nreturn x;";
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
 const IMAGE = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG}` } };
@@ -351,18 +356,36 @@ describe("real same-format stream consumer wiring", () => {
 });
 
 describe("strict Chat stream tool identity", () => {
-  it.each(["deltas", "snapshot"].flatMap(input => ["block_stop", "message_delta", "message_stop", "eof"].map(end => [input, end])))(
+  it("releases each completed Claude argument snapshot and emits the terminal tool reason", () => {
+    const state = initState(F.OPENAI);
+    const feed = event => translateResponse(F.CLAUDE, F.OPENAI, event, state);
+    feed({ type: "message_start", message: { id: "msg_buffer_cleanup" } });
+    const input = { path: "notes.txt", data: "a".repeat(65536) };
+    for (let index = 0; index < 100; index++) {
+      feed({ type: "content_block_start", index, content_block: {
+        type: "tool_use", id: `call_block_${index}`, name: "save", input,
+      } });
+      expect(state.toolCalls.size).toBe(1);
+      const [args] = feed({ type: "content_block_stop", index });
+      expect(JSON.parse(args.choices[0].delta.tool_calls[0].function.arguments)).toEqual(input);
+      expect(state.toolCalls.size).toBe(0);
+    }
+    const [end] = feed({ type: "message_stop" });
+    expect(end.choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it.each(["deltas", "snapshot", "omitted"].flatMap(input => ["block_stop", "message_delta", "message_stop", "eof"].map(end => [input, end])))(
     "emits Claude identity once with %s input flushed at %s", async (input, end) => {
       const expected = input === "deltas" ? CALLS : [
-        { ...CALLS[0], arguments: '{"city":"Paris"}' },
-        { ...CALLS[1], arguments: '{"node":{"node":1}}' },
+        { ...CALLS[0], arguments: input === "omitted" ? "{}" : '{"city":"Paris"}' },
+        { ...CALLS[1], arguments: input === "omitted" ? "{}" : '{"node":{"node":1}}' },
       ];
       const events = [
         { type: "message_start", message: { id: "msg_dense_tools", model: "claude-sonnet-4-6", usage: { input_tokens: 11, output_tokens: 0 } } },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "Before tools." } },
         { type: "content_block_stop", index: 0 },
-        { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: CALLS[0].id, name: "lookup", input: input === "snapshot" ? { city: "Paris" } : {} } },
-        { type: "content_block_start", index: 5, content_block: { type: "tool_use", id: CALLS[1].id, name: "lookup_many", input: input === "snapshot" ? { node: { node: 1 } } : {} } },
+        { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: CALLS[0].id, name: "lookup", ...(input === "omitted" ? {} : { input: input === "snapshot" ? { city: "Paris" } : {} }) } },
+        { type: "content_block_start", index: 5, content_block: { type: "tool_use", id: CALLS[1].id, name: "lookup_many", input: input === "omitted" ? null : input === "snapshot" ? { node: { node: 1 } } : {} } },
       ];
       if (input === "deltas") {
         for (let part = 0; part < 2; part++) for (const [block, call] of [[5, CALLS[1]], [2, CALLS[0]]]) events.push({
@@ -370,6 +393,7 @@ describe("strict Chat stream tool identity", () => {
           delta: { type: "input_json_delta", partial_json: part === 0 ? call.arguments.slice(0, 13) : call.arguments.slice(13) },
         });
       }
+      if (input === "omitted") events.push({ type: "content_block_delta", index: 5, delta: { type: "input_json_delta", partial_json: "" } });
       if (end === "block_stop") events.push({ type: "content_block_stop", index: 5 }, { type: "content_block_stop", index: 2 });
       if (end === "block_stop" || end === "message_delta") events.push({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 7 } });
       if (end !== "eof") events.push({ type: "message_stop" });
@@ -814,6 +838,77 @@ describe("generated media response serializers", () => {
 });
 
 describe("remaining native tool and forced-JSON boundaries", () => {
+  it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES].flatMap(format => [true, false].map(stream => [format, stream])))
+    ("preserves separate tool occurrences for repeated Gemini IDs on %s HTTP with stream=%s", async (client, stream) => {
+      const parts = ["call_shared", "call_shared", " call_shared ", " \t ", "call_unique"].map((id, index) => ({
+        [index % 2 === 0 ? "function_call" : "functionCall"]: { id, name: `lookup_${index}`, args: { index } },
+        ...(index === 0 || index === 1 ? { thoughtSignature: CALLS[0].signature } : {}),
+      }));
+      const native = (bodyParts, terminal = false) => ({
+        responseId: "gemini_distinct_tool_ids", modelVersion: "gemini-2.5-flash",
+        candidates: [{ index: 0, content: { role: "model", parts: bodyParts }, ...(terminal ? { finish_reason: "STOP" } : {}) }],
+        ...(terminal ? { usageMetadata: GEMINI_USAGE } : {}),
+      });
+      socket.reply = stream
+        ? { sse: true, body: [native(parts.slice(0, 2)), native(parts.slice(2, 4)), native(parts.slice(4), true)].map(dataFrame).join("") }
+        : { body: native(parts, true) };
+      const callDefinitions = parts.map(part => part.functionCall || part.function_call);
+      const request = clientBody(client, callDefinitions.map(call => call.name));
+      const result = await dispatch("gemini", "gemini-2.5-flash", client, request, stream);
+      expect(result.success).toBe(true);
+      expect(socket.requests[0].path).toContain("/models/gemini-2.5-flash:");
+      const wire = stream ? await result.response.text() : await result.response.json();
+      const values = stream ? frames(wire).map(frame => frame.data) : null;
+      let calls;
+      if (client === F.OPENAI) {
+        calls = stream ? collectChatCalls(wire) : wire.choices[0].message.tool_calls.map(call => ({ id: call.id, ...call.function }));
+      } else if (client === F.CLAUDE) {
+        calls = stream ? values.filter(event => event.type === "content_block_start" && event.content_block.type === "tool_use").map(event => ({
+          ...event.content_block,
+          arguments: values.filter(delta => delta.index === event.index && delta.delta?.type === "input_json_delta").map(delta => delta.delta.partial_json).join(""),
+        })) : wire.content.filter(part => part.type === "tool_use").map(part => ({ ...part, arguments: JSON.stringify(part.input) }));
+      } else {
+        const output = stream ? values.find(event => event.type === "response.completed").response.output : wire.output;
+        expect(new Set(output.map(item => item.id)).size).toBe(parts.length);
+        calls = output.map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+      }
+      const decoded = calls.map(call => splitToolCallId(call.id));
+      expect(calls.map(call => ({ name: call.name, args: JSON.parse(call.arguments) }))).toEqual(callDefinitions.map(({ name, args }) => ({ name, args })));
+      expect(decoded[0].rawId).toBe("call_shared");
+      expect(decoded.at(-1).rawId).toBe("call_unique");
+      expect(decoded.map(item => item.thoughtSignature)).toEqual(parts.map(part => part.thoughtSignature || ""));
+      expect(new Set(decoded.map(item => item.rawId.trim())).size).toBe(parts.length);
+      expect(decoded.every(item => item.rawId.trim())).toBe(true);
+
+      if (client === F.OPENAI_RESPONSES && stream) {
+        socket.reply = { body: native([{ text: "done" }], true) };
+        const input = [
+          { role: "user", content: [{ type: "input_text", text: "Run the tool contract." }] },
+          ...calls.map(call => ({ type: "function_call", call_id: call.id, name: call.name, arguments: call.arguments })),
+          ...calls.map((call, index) => ({ type: "function_call_output", call_id: call.id, output: JSON.stringify({ value: index }) })).reverse(),
+        ];
+        const replayed = await dispatch("gemini", "gemini-2.5-flash", client, { ...request, input }, false);
+        expect(replayed.success).toBe(true);
+        await replayed.response.json();
+        const replayedParts = socket.requests.at(-1).body.contents.flatMap(content => content.parts);
+        const replayedCalls = replayedParts.filter(part => part.functionCall);
+        const replayedResults = replayedParts.filter(part => part.functionResponse).map(part => part.functionResponse);
+        expect(replayedCalls.map(part => ({ rawId: part.functionCall.id, thoughtSignature: part.thoughtSignature || "" }))).toEqual(decoded);
+        expect(replayedResults).toEqual(decoded.map(({ rawId }, index) => ({ id: rawId, name: callDefinitions[index].name, response: { value: index } })));
+      }
+    });
+
+  it("reserves a later explicit Gemini ID while generating a fallback for an earlier missing ID", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(123);
+    try {
+      const explicit = "lookup-123-0";
+      const reserved = reserveGeminiToolCallIds([{ function_call: { id: explicit, name: "lookup" } }]);
+      const used = new Set();
+      expect(claimGeminiToolCallId("lookup", 0, "", undefined, used, reserved)).not.toBe(explicit);
+      expect(claimGeminiToolCallId("lookup", 1, "", explicit, used, reserved)).toBe(explicit);
+    } finally { now.mockRestore(); }
+  });
+
   it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES])("preserves parallel Gemini tools through the registered %s stream consumer", async client => {
     const native = {
       responseId: "gemini_tools_contract", modelVersion: "gemini-2.5-flash",
@@ -951,8 +1046,10 @@ it.each([F.OPENAI, F.CLAUDE])("preserves a Responses JSON refusal in the actual 
   }
 });
 
-it.each([["MAX_TOKENS", "length"], ["SAFETY", "content_filter"]])("maps Gemini %s consistently at streaming and JSON boundaries", async (reason, expected) => {
-  const native = { responseId: "gemini_stop_contract", modelVersion: "gemini-2.5-flash", candidates: [{ index: 0, content: { role: "model", parts: [{ text: "Partial." }] }, finishReason: reason }], usageMetadata: GEMINI_USAGE };
+it.each([["MAX_TOKENS", "length"], ["SAFETY", "content_filter"]].flatMap(pair =>
+  ["finish_reason", "finishReason"].map(field => [...pair, field])))
+("maps Gemini %s to %s from %s consistently at streaming and JSON boundaries", async (reason, expected, field) => {
+  const native = { responseId: "gemini_stop_contract", modelVersion: "gemini-2.5-flash", candidates: [{ index: 0, content: { role: "model", parts: [{ text: "Partial." }] }, [field]: reason }], usageMetadata: GEMINI_USAGE };
   const streamed = frames(await consume(dataFrame(native), F.GEMINI, F.OPENAI)).map(frame => frame.data);
   expect(streamed.flatMap(chunk => chunk.choices || []).find(choice => choice.finish_reason)?.finish_reason).toBe(expected);
   socket.reply = { body: native };
@@ -962,6 +1059,31 @@ it.each([["MAX_TOKENS", "length"], ["SAFETY", "content_filter"]])("maps Gemini %
   expect(json.choices[0].finish_reason).toBe(expected);
   expect(json.choices[0].message.content).toBe("Partial.");
   expect(json.usage).toMatchObject(CHAT_USAGE);
+});
+
+it("keeps tool calls and the terminal reason in a forced-SSE Gemini response returned as Chat JSON", async () => {
+  const responses = [
+    { response_id: "gemini_snake_case_contract", model_version: "wire-gemini", candidates: [{
+      content: { role: "model", parts: [{ functionCall: null, function_call: { id: "call_partial", name: "lookup", args: { x: 1 } } }] },
+      finish_reason: "FINISH_REASON_UNSPECIFIED",
+    }] },
+    { candidates: [{ finishReason: "0", content: { parts: [{ functionCall: null }] } }] },
+    { candidates: [{ finish_reason: "CONTINUATION" }] },
+    { candidates: [{ finishReason: "FINISH_REASON_UNSPECIFIED", finish_reason: "MAX_TOKENS" }] },
+    { usage_metadata: SNAKE_GEMINI_USAGE },
+  ];
+  const expectedUsage = { ...CHAT_USAGE, prompt_tokens_details: { cached_tokens: 3 }, completion_tokens_details: { reasoning_tokens: 1 } };
+  const streamed = frames(await consume(responses.map(dataFrame).join(""), F.ANTIGRAVITY, F.OPENAI)).map(frame => frame.data);
+  expect(streamed.flatMap(chunk => chunk.choices || []).filter(choice => choice.finish_reason).map(choice => choice.finish_reason)).toEqual(["length"]);
+  expect(streamed.filter(chunk => chunk.usage).at(-1)?.usage).toMatchObject(expectedUsage);
+  socket.reply = { sse: true, body: responses.map(dataFrame).join("") };
+  const result = await dispatch("gemini", "gemini-2.5-flash", F.OPENAI, clientBody(F.OPENAI, ["lookup"]), false);
+  expect(result.success).toBe(true);
+  const json = await result.response.json();
+  expect(json.choices[0]).toMatchObject({ finish_reason: "length", message: {
+    tool_calls: [{ id: "call_partial", function: { name: "lookup", arguments: '{"x":1}' } }],
+  } });
+  expect(json.usage).toMatchObject(expectedUsage);
 });
 
 describe("signed image occurrences and exact native tool names", () => {

@@ -8,7 +8,9 @@ import { execFileSync } from "node:child_process";
 
 let Database = null;
 try {
-  const NativeDatabase = createRequire(import.meta.url)("better-sqlite3");
+  const NativeDatabase = process.versions.bun
+    ? (await import("bun:sqlite")).Database
+    : createRequire(import.meta.url)("better-sqlite3");
   const probe = new NativeDatabase(":memory:");
   probe.close();
   Database = NativeDatabase;

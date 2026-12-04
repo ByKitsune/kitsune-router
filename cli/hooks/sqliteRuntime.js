@@ -1,21 +1,14 @@
-// Ensure better-sqlite3 is installed in USER_DATA_DIR/runtime/node_modules
-// (user-writable, avoids Windows EBUSY locks during npm i -g updates).
-// sql.js is bundled in bin/app already; node:sqlite / bun:sqlite are built-in.
-const { execSync, spawnSync } = require("child_process");
+// Bun uses its built-in SQLite. Node's optional addon lives under
+// USER_DATA_DIR/runtime/node_modules
+// to avoid native file locks when the global CLI package is updated.
+const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
 const { resolveDataDirectory } = require("./dataDirectory");
 
-// Gate the pinned version by Node major, mirroring src/lib/db/driver.js gating
-// style: 13.x is N-API and ships per-platform prebuilds inside the package, so
-// it needs no ABI-specific download. It requires Node >= 22. The older-runtime
-// compatibility branch stays on 12.x; 12.10+ no longer ships Node 20 prebuilds
-// and may need source-build tools. This does not extend CLI support below 22.19.
 const [NODE_MAJOR] = process.versions.node.split(".").map(Number);
-const USE_NAPI_BUILD = Boolean(process.versions.bun) || NODE_MAJOR >= 22;
-const BETTER_SQLITE3_VERSION = USE_NAPI_BUILD ? "13.2.0" : "12.11.1";
-const SQL_JS_VERSION = "1.16.0";
+const SQL_JS_VERSION = "1.17.0";
 
 function getDataDir(env = process.env) {
   return resolveDataDirectory({ env });
@@ -63,7 +56,7 @@ function retainRuntimeDependency(name, version) {
   // New npm releases also review the implicit binding.gyp lifecycle after a
   // later sibling install. This managed N-API pin uses its bundled prebuild:
   // deny only that exact build lifecycle, retaining all other user decisions.
-  const deniedScript = USE_NAPI_BUILD && name === "better-sqlite3" ? `${name}@${version}` : null;
+  const deniedScript = name === "better-sqlite3" && Number(version.split(".")[0]) >= 13 ? `${name}@${version}` : null;
   if (pkg.optionalDependencies?.[name] === version && !Object.hasOwn(pkg.dependencies || {}, name)
       && (!deniedScript || pkg.allowScripts?.[deniedScript] === false)) return;
   const next = { ...pkg, optionalDependencies: { ...pkg.optionalDependencies, [name]: version } };
@@ -166,11 +159,12 @@ function runNpmInstall({ cwd, pkgs, extraArgs = [], timeout = 180000 }) {
   return { ok: res.status === 0, code: res.status, stderr: res.stderr || "", stdout: res.stdout || "" };
 }
 
-function runRuntimeInstall({ cwd, pkgs, extraArgs = [], timeout = 180000 }) {
-  if (!process.versions.bun) return runNpmInstall({ cwd, pkgs, extraArgs, timeout });
+function runRuntimeInstall({ cwd, pkgs, extraArgs = [], timeout = 180000, runtime }) {
+  const bun = runtime?.bun ?? Boolean(process.versions.bun);
+  if (!bun) return runNpmInstall({ cwd, pkgs, extraArgs, timeout });
   // The manifest already contains the exact runtime dependencies. An install
   // keeps sibling packages while using the bundled N-API and tray binaries.
-  const res = spawnSync(process.execPath, ["--no-env-file", "install", "--production", "--ignore-scripts"], {
+  const res = spawnSync(runtime?.command ?? process.execPath, ["--no-env-file", "install", "--production", "--ignore-scripts"], {
     cwd: path.resolve(cwd),
     stdio: ["ignore", "pipe", "pipe"],
     timeout,
@@ -184,43 +178,50 @@ function installSqliteDependencies(pkgs, opts = {}) {
   const extra = [opts.optional ? "--save-optional" : "--save-prod", "--save-exact"];
   if (opts.ignoreScripts) extra.push("--ignore-scripts");
   if (!opts.silent) console.log("⏳ Installing SQLite engine (first run)...");
-  const res = runRuntimeInstall({ cwd, pkgs, extraArgs: extra, timeout: opts.timeout || 180000 });
+  const res = runRuntimeInstall({ cwd, pkgs, extraArgs: extra, timeout: opts.timeout || 180000, runtime: opts.runtime });
   if (!res.ok && !opts.silent) {
     const reason = summarizeNpmError(res.stderr);
     console.warn("⚠️  SQLite engine install failed — using fallback");
     console.warn(`   Reason: ${reason}`);
-    const repair = process.versions.bun ? "bun install --production --ignore-scripts" : `npm install ${pkgs.join(" ")}`;
+    const bun = opts.runtime?.bun ?? Boolean(process.versions.bun);
+    const repair = bun ? "bun install --production --ignore-scripts" : `npm install ${pkgs.join(" ")}`;
     console.warn(`   Retry:  cd "${cwd}" && ${repair}`);
   }
   return res.ok;
 }
 
-// Public: ensure better-sqlite3 native module is installed in user-writable
-// runtime dir. Older CLI builds may have traced sql.js without its .wasm file;
-// verify the bundled or managed runtime binary. node:sqlite is
-// built-in. This is purely a *speed optimization* — app works without
-// better-sqlite3 via fallbacks.
 function isSqlJsWasmValid() {
   const bundledWasm = path.join(__dirname, "..", "app", "node_modules", "sql.js", "dist", "sql-wasm.wasm");
   if (fs.existsSync(bundledWasm)) return true;
   const runtimeWasm = path.join(getRuntimeNodeModules(), "sql.js", "dist", "sql-wasm.wasm");
-  return fs.existsSync(runtimeWasm);
+  return hasModule("sql.js", SQL_JS_VERSION) && fs.existsSync(runtimeWasm);
 }
 
-function ensureSqliteRuntime({ silent = false } = {}) {
-  retainRuntimeDependency("better-sqlite3", BETTER_SQLITE3_VERSION);
-
-  let sqlJsOk = isSqlJsWasmValid();
-  if (!sqlJsOk) {
-    // The retained optional N-API package may also be installed during this
-    // repair; its bundled prebuild must not trigger implicit node-gyp rebuilds.
-    if (process.versions.bun) retainRuntimeDependency("sql.js", SQL_JS_VERSION);
-    sqlJsOk = installSqliteDependencies([`sql.js@${SQL_JS_VERSION}`], { silent, ignoreScripts: USE_NAPI_BUILD });
-    if (sqlJsOk) sqlJsOk = isSqlJsWasmValid();
+function ensureSqliteRuntime({ silent = false, runtime } = {}) {
+  const bun = runtime?.bun ?? Boolean(process.versions.bun);
+  if (bun) {
+    const builtinBun = runtime?.bunSqlite ?? require("./serverRuntime").probeBuiltinBunSqlite();
+    if (!builtinBun) throw new Error("Built-in bun:sqlite is required when the gateway runs on Bun");
+    if (!silent) console.log("✅ SQLite engine ready (built-in Bun SQLite)");
+    return { bunSqlite: true, sqlJs: isSqlJsWasmValid() };
   }
 
-  const needBetterSqlite = !hasModule("better-sqlite3", BETTER_SQLITE3_VERSION) || !isBetterSqliteBinaryValid();
-  if (!needBetterSqlite) {
+  let sqlJsOk = isSqlJsWasmValid();
+  // 13.x uses bundled N-API prebuilds on Node >=22. The older
+  // compatibility branch preserves 12.x without extending CLI support.
+  const useNapiBuild = NODE_MAJOR >= 22;
+  const betterSqliteVersion = useNapiBuild ? "13.2.0" : "12.11.1";
+  const installOptions = { silent, ignoreScripts: useNapiBuild, runtime };
+  retainRuntimeDependency("better-sqlite3", betterSqliteVersion);
+
+  if (!sqlJsOk) {
+    // Older packages may lack the traced WASM. Repair the fallback without
+    // running the managed native addon's implicit rebuild lifecycle.
+    const installed = installSqliteDependencies([`sql.js@${SQL_JS_VERSION}`], installOptions);
+    sqlJsOk = installed && isSqlJsWasmValid();
+  }
+
+  if (hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid()) {
     if (!silent) console.log("✅ SQLite engine ready");
     return { betterSqlite: true, sqlJs: sqlJsOk };
   }
@@ -228,8 +229,8 @@ function ensureSqliteRuntime({ silent = false } = {}) {
   // npm injects an implicit `node-gyp rebuild` for any package carrying a
   // binding.gyp, which would demand build tools even though 13.x already bundles
   // the binary — skip scripts so the bundled prebuild is used as-is.
-  const ok = installSqliteDependencies([`better-sqlite3@${BETTER_SQLITE3_VERSION}`], { optional: true, silent, ignoreScripts: USE_NAPI_BUILD });
-  const betterSqlite = ok && hasModule("better-sqlite3", BETTER_SQLITE3_VERSION) && isBetterSqliteBinaryValid();
+  const ok = installSqliteDependencies([`better-sqlite3@${betterSqliteVersion}`], { ...installOptions, optional: true });
+  const betterSqlite = ok && hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid();
   if (ok && !betterSqlite && !silent) console.warn("⚠️  SQLite engine unavailable — using fallback");
   return {
     betterSqlite,

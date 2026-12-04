@@ -1,9 +1,9 @@
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 export { isTruncatedEmptyCompletion } from "./jsonCompletionOutcome.js";
-import { FORMATS } from "../../translator/formats.js";
+import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
-import { toOpenAIUsage } from "../../translator/concerns/usage.js";
+import { geminiUsageMetadata, toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -16,11 +16,11 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, for
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
-import { buildToolCallId } from "../../translator/concerns/thoughtSignature.js";
+import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } from "../../translator/concerns/geminiToolIds.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeMediaPart } from "../../translator/concerns/multimodal.js";
-import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { geminiFinishReason, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
@@ -29,35 +29,24 @@ function extractGeminiThoughtSignature(part) {
   return part?.thoughtSignature || part?.thought_signature || "";
 }
 
-function buildGeminiToolCall(part, index) {
-  const signature = extractGeminiThoughtSignature(part);
-  const id = buildToolCallId(part.functionCall.name, index, signature, part.functionCall.id);
-  return {
-    id,
-    type: "function",
-    function: {
-      name: part.functionCall.name,
-      arguments: JSON.stringify(part.functionCall.args || {}),
-    },
-  };
-}
-
-function appendGeminiToolCalls(parts, toolCalls) {
+function convertGeminiParts(parts = []) {
+  const text = [];
+  const reasoning = [];
+  const toolCalls = [];
+  const reservedIds = reserveGeminiToolCallIds(parts);
+  const usedIds = new Set();
   for (const part of parts || []) {
-    // Each opaque signature belongs only to the Part returned by Google. A
-    // preceding thought/text/image signature cannot sign a later function call.
-    if (part.functionCall) toolCalls.push(buildGeminiToolCall(part, toolCalls.length));
+    if (part.thought === true && part.text) reasoning.push(part.text);
+    else if (part.text !== undefined) text.push(String(part.text));
+    const call = geminiFunctionCall(part);
+    if (call) {
+      // The provider's signature belongs only to the associated Part.
+      const signature = extractGeminiThoughtSignature(part);
+      const id = claimGeminiToolCallId(call.name, toolCalls.length, signature, call.id, usedIds, reservedIds);
+      toolCalls.push({ id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args || {}) } });
+    }
   }
-}
-
-function convertGeminiParts(parts) {
-  const result = { text: "", reasoning: "", toolCalls: [] };
-  for (const part of parts || []) {
-    if (part.thought === true && part.text) result.reasoning += part.text;
-    else if (part.text !== undefined) result.text += part.text;
-  }
-  appendGeminiToolCalls(parts, result.toolCalls);
-  return result;
+  return { text: text.join(""), reasoning: reasoning.join(""), toolCalls };
 }
 
 export const __test__ = { convertGeminiParts };
@@ -66,14 +55,16 @@ export const __test__ = { convertGeminiParts };
 /**
  * Translate non-streaming response body from provider format → OpenAI format.
  */
-export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null) {
+export function translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames = null, googleChatParts = null) {
   // The actual body shape is authoritative, including gateways which answer
   // Chat JSON after accepting a provider-native request.
   if (Array.isArray(responseBody?.choices)) {
-    for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
-    return openAICompletionToClient(responseBody, sourceFormat, customToolNames);
+    if (!isGoogleFormat(sourceFormat)) {
+      for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
+    }
+    return openAICompletionToClient(responseBody, sourceFormat, customToolNames, googleChatParts);
   }
-  if ([FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.ANTIGRAVITY, FORMATS.VERTEX].includes(sourceFormat) &&
+  if (isGoogleFormat(sourceFormat) &&
       (responseBody?.candidates || responseBody?.response?.candidates)) {
     return nativeGeminiResponseToClient(responseBody, sourceFormat);
   }
@@ -91,7 +82,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
 
     const candidate = response.candidates[0];
     const content = candidate.content;
-    const usage = response.usageMetadata || responseBody.usageMetadata;
+    const usage = geminiUsageMetadata(response) || geminiUsageMetadata(responseBody);
     const convertedParts = convertGeminiParts(content?.parts);
     const textContent = convertedParts.text;
     const reasoningContent = convertedParts.reasoning;
@@ -114,14 +105,14 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (images.length > 0) message.images = images;
     if (!message.content && !message.tool_calls) message.content = "";
 
-    let finishReason = toOpenAIFinish(candidate.finishReason || "STOP", "gemini");
+    let finishReason = toOpenAIFinish(geminiFinishReason(candidate), "gemini");
     if (finishReason === "stop" && toolCalls.length > 0) finishReason = "tool_calls";
 
     const result = {
-      id: `chatcmpl-${response.responseId || Date.now()}`,
+      id: `chatcmpl-${response.responseId || response.response_id || Date.now()}`,
       object: "chat.completion",
-      created: Math.floor(new Date(response.createTime || Date.now()).getTime() / 1000),
-      model: response.modelVersion || "gemini",
+      created: Math.floor(new Date(response.createTime || response.create_time || Date.now()).getTime() / 1000),
+      model: response.modelVersion || response.model_version || "gemini",
       choices: [{ index: 0, message, finish_reason: finishReason }]
     };
 
@@ -189,20 +180,24 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   trackDone();
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   let responseBody;
+  let googleChatParts = null;
+  let errorAccountingUsage;
 
   if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
-    const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
+    const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
     try {
       if (targetFormat === FORMATS.OPENAI_RESPONSES) {
         responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort });
       } else {
         const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
-        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort });
+        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
+        errorAccountingUsage = aggregationState.errorAccountingUsage;
+        googleChatParts = aggregationState.googleChatParts;
       }
     } catch (error) {
       if (error?.code === "usage_acceptance_failed") return createErrorResult(503, error.message, null, { code: error.code });
@@ -217,21 +212,36 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
     }
   }
-  if (Array.isArray(responseBody?.choices)) {
+  if (!isGoogleFormat(sourceFormat) && Array.isArray(responseBody?.choices)) {
     for (const choice of responseBody.choices) normalizeTypedContent(choice?.message);
   }
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
-  // Record incurred tokens before any terminal classification or fallback.
-  const usage = extractUsageFromResponse(responseBody);
+  // Keep incurred tokens on failures as well as successful completions.
+  const usage = errorAccountingUsage || extractUsageFromResponse(responseBody);
   const tierAccounting = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, responseBody);
-  try {
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: tierAccounting });
-  } catch (error) { return createErrorResult(503, error.message, null, { code: error.code }); }
+  const persist = async (status, result) => {
+    try {
+      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: tierAccounting });
+      return result;
+    } catch (error) {
+      return createErrorResult(503, error.message, null, { code: error.code });
+    }
+  };
   const failure = extractResponseError(responseBody) || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
   if (failure) {
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
-    return createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error);
+    return persist("error", createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));
+  }
+  const requestedChoices = body.n;
+  if (sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI && !contentType.includes("text/event-stream")
+    && Number.isSafeInteger(requestedChoices) && requestedChoices > 1 && (finalBody || translatedBody || body).n === requestedChoices) {
+    const returnedChoices = Array.isArray(responseBody?.choices) ? responseBody.choices.length : 0;
+    if (returnedChoices < requestedChoices) {
+      appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream returned ${returnedChoices} of ${requestedChoices} requested choices.`, null,
+        { code: "upstream_incomplete_choices" }));
+    }
   }
   // Detect upstream gateway errors masked as HTTP 200 (e.g. OpenRouter
   // sending choices[0].native_finish_reason:"network_error" with empty content).
@@ -242,13 +252,13 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     || (Array.isArray(rawMsg.tool_calls) && rawMsg.tool_calls.length > 0);
   if (nativeReason && ["network_error", "error", "server_error", "timeout"].includes(nativeReason) && !hasContent) {
     appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream provider error: ${nativeReason}`);
+    return persist("error", createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Upstream provider error: ${nativeReason}`));
   }
 
   // A request can spend its output budget on reasoning before producing text.
   // This is not an account outage: repeating the same budget cannot repair it,
   // and cooling down the credential would block unrelated healthy requests.
-  const budgetError = outputBudgetError(responseBody, sourceFormat, body);
+  const budgetError = outputBudgetError(responseBody, sourceFormat, body, googleChatParts);
   if (budgetError) {
     appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
     const totalLatency = Date.now() - requestStartTime;
@@ -262,14 +272,17 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       response: { error: { code: "output_budget_exhausted", message: budgetError.error } },
       pxpipe, status: "failed"
     }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
-    return budgetError;
+    return persist("error", budgetError);
   }
 
   const emptyError = emptyNonfinalCompletionError(responseBody, usage);
   if (emptyError) {
     appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-    return emptyError;
+    return persist("error", emptyError);
   }
+
+  const accountingError = await persist("ok");
+  if (accountingError) return accountingError;
 
   if (onRequestSuccess) {
     Promise.resolve()
@@ -292,7 +305,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   let translatedResponse = needsTranslation(targetFormat, sourceFormat) || Array.isArray(responseBody?.choices)
-    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames)
+    ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, googleChatParts)
     : responseBody;
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
   // Responses-format translation produces a `object:"response"` body with no

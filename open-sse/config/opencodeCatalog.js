@@ -89,6 +89,29 @@ export function isFreeOpenCodeModel(model) {
   );
 }
 
+const NON_CHAT_TYPES = new Set(["decision", "embedding", "image", "realtime", "transcription", "video"]);
+
+export function normalizeOpenCodeChatModels(rows, product) {
+  const models = Array.isArray(rows) ? rows
+    .filter(row => !NON_CHAT_TYPES.has(row?.type))
+    .map(row => normalizeOpenCodeModel(row, product)) : [];
+  if (!models.length || models.some(model => model?.pricing?.input == null || model.pricing.output == null)
+    || new Set(models.map(model => model.id)).size !== models.length) {
+    throw new Error(`Unrecognized OpenCode ${product} chat catalog. The previous snapshots were retained.`);
+  }
+  return models;
+}
+
 export function getOpenCodeRegistryModel({ id, name, targetFormat, supportedFormats }) {
   return { id, name, targetFormat, supportedFormats };
+}
+
+// These earlier Chat Completions IDs can still appear in saved conversations.
+// Keep their original wire format after the publisher removes them from discovery.
+export function unlistedOpenCodeChatModels(ids, catalog) {
+  const current = new Set(catalog.models.map(model => model.id));
+  return ids.filter(id => !current.has(id)).map(id => ({
+    id, name: id, targetFormat: "openai", supportedFormats: ["openai"], deprecated: true,
+    deprecationNotice: "Compatibility ID from the November 17 catalog. OpenCode no longer lists it in this product.",
+  }));
 }

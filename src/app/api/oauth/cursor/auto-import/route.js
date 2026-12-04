@@ -4,7 +4,7 @@ import { homedir } from "os";
 import { join } from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { loadBetterSqlite } from "@/lib/db/helpers/optionalNativeSqlite.js";
+import { openReadOnlySqlite } from "@/lib/db/helpers/readOnlySqlite.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -74,15 +74,15 @@ const normalize = (value) => {
 };
 
 /**
- * Extract tokens via the optional native better-sqlite3 dependency.
+ * Extract tokens through the runtime's native SQLite support.
  * This is the preferred strategy — no external CLI required.
  */
-async function extractTokensViaBetterSqlite(dbPath) {
-  const Database = loadBetterSqlite();
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+async function extractTokensViaNativeSqlite(dbPath) {
+  const db = await openReadOnlySqlite(dbPath);
   try {
+    const statement = db.prepare("SELECT value FROM itemTable WHERE key=? LIMIT 1");
     const query = (key) => {
-      const row = db.prepare("SELECT value FROM itemTable WHERE key=? LIMIT 1").get(key);
+      const row = statement.get(key);
       return row?.value || null;
     };
 
@@ -105,7 +105,7 @@ async function extractTokensViaBetterSqlite(dbPath) {
 
 /**
  * Extract tokens via sqlite3 CLI.
- * Fallback when better-sqlite3 native bindings are unavailable.
+ * Fallback when the in-process native reader cannot open the database.
  */
 async function extractTokensViaCLI(dbPath) {
   const normalize = (raw) => {
@@ -162,7 +162,7 @@ async function extractTokensViaCLI(dbPath) {
 /**
  * GET /api/oauth/cursor/auto-import
  * Auto-detect and extract Cursor tokens from local SQLite database.
- * Strategy: better-sqlite3 → sqlite3 CLI → manual fallback
+ * Strategy: native SQLite → sqlite3 CLI → manual fallback
  */
 export async function GET() {
   try {
@@ -208,9 +208,9 @@ export async function GET() {
       }
     }
 
-    // Strategy 1: optional better-sqlite3 (no external tools required)
+    // Strategy 1: native SQLite (no external tools required)
     try {
-      const tokens = await extractTokensViaBetterSqlite(dbPath);
+      const tokens = await extractTokensViaNativeSqlite(dbPath);
       if (tokens.accessToken && tokens.machineId) {
         return NextResponse.json({
           found: true,

@@ -5,7 +5,7 @@ beforeEach(() => {
   vi.stubEnv("NODE_ENV", "development");
   vi.resetModules();
   vi.spyOn(console, "log").mockImplementation(() => {});
-  vi.spyOn(console, "warn").mockImplementation(() => {});
+  for (const method of ["warn", "info", "error", "debug"]) vi.spyOn(console, method).mockImplementation(() => {});
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.resetModules(); });
 
@@ -25,16 +25,35 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
     expect(data).toEqual(before);
   });
 
+  it("redacts relay credentials in headers, assignments, tuples and both private URL descriptors", async () => {
+    const log = await import("@/sse/utils/logger.js");
+    const data = {
+      providerSeed: "synthetic-relay-seed", relayToken: "synthetic-relay-token",
+      headers: { "X-Kitsune-Router-Relay-Grant": "synthetic-relay-grant" },
+      rawHeaders: [["x-kitsune-router-relay-grant", "synthetic-relay-tuple"]],
+      status: 403,
+    };
+    for (const version of [1, 2]) {
+      log.warn("PROXY", `https://relay.example/#kitsune-relay-v${version}=synthetic-relay-url `
+        + `#kitsune-relay-v${version}=synthetic-relay-descriptor `
+        + 'providerSeed=synthetic-relay-text "relayToken":"synthetic-relay-json" X-Kitsune-Router-Relay-Grant: synthetic-relay-header', data);
+    }
+    for (const [message] of console.warn.mock.calls) {
+      expect(message).not.toContain("synthetic-relay-");
+      expect(message).toContain('"status":403');
+    }
+  });
+
   it.each([0, false, null])("retains explicit diagnostic data %s", async data => {
     const log = await import("@/sse/utils/logger.js");
     log.info("metadata", "counter", data);
-    expect(console.log.mock.calls[0][0]).toContain(`counter ${String(data)}`);
+    expect(console.info.mock.calls[0][0]).toContain(`counter ${String(data)}`);
   });
 
   it("escapes injected lines and redacts Bearer and URL credentials in crash diagnostics", async () => {
     const log = await import("@/sse/utils/logger.js");
     log.errorLine("request-id", "failure", "upstream failed\n[FORGED] success Authorization: Bearer synthetic-bearer-canary https://user:synthetic-password-canary@example.invalid/v1?token=synthetic-query-canary&status=429");
-    const output = console.log.mock.calls[0][0];
+    const output = console.error.mock.calls[0][0];
     expect(output).not.toContain("\n");
     expect(output).not.toContain("synthetic-bearer-canary");
     expect(output).not.toContain("synthetic-password-canary");
@@ -46,7 +65,7 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
   it("applies the same credential and line boundary to development debug output", async () => {
     const log = await import("open-sse/utils/debugLog.js");
     log.dbg("FETCH", "Authorization: Bearer synthetic-debug-canary\r\nforged output");
-    const output = console.log.mock.calls[0][0];
+    const output = console.debug.mock.calls[0][0];
     expect(output).not.toContain("synthetic-debug-canary");
     expect(output).not.toContain("\n");
     expect(output).not.toContain("\r");
@@ -60,7 +79,7 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
     Object.defineProperty(data, "unsafe", { get: getter, enumerable: true });
     expect(() => log.error("provider", "failed", data)).not.toThrow();
     expect(getter).not.toHaveBeenCalled();
-    expect(console.log.mock.calls[0][0]).toContain("upstream connection closed");
+    expect(console.error.mock.calls[0][0]).toContain("upstream connection closed");
   });
 
   it("preserves authentication policy flags without exposing actual key assignments or swallowing delimiters", async () => {
@@ -75,4 +94,20 @@ describe("request diagnostics redact credentials and preserve useful metadata", 
     expect(output).not.toContain("synthetic-policy-canary");
     expect(output).not.toContain("synthetic-object-policy-canary");
   });
+});
+
+it("routes diagnostics to their severity and honors a quiet request log level", async () => {
+  vi.stubEnv("LOG_LEVEL", "ERROR");
+  const logger = await import("@/sse/utils/logger.js");
+  const internal = await import("open-sse/utils/debugLog.js");
+  logger.request("POST", "/v1/chat");
+  logger.response(200, 5);
+  logger.response(429, 5);
+  logger.stream("chunk");
+  internal.dbg("FETCH", "verbose");
+  expect(console.info).not.toHaveBeenCalled();
+  expect(console.warn).not.toHaveBeenCalled();
+  expect(console.debug).not.toHaveBeenCalled();
+  logger.response(503, 7);
+  expect(console.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("503"));
 });

@@ -23,12 +23,14 @@ describe("proxy diagnostics through a CONNECT-only proxy", () => {
   let authority;
   let testUrl;
   let proxyUrl;
+  let stallConnect;
 
   beforeEach(async () => {
     sockets = new Set();
     connects = [];
     forwarded = [];
     targetRequests = [];
+    stallConnect = null;
     const track = (socket) => {
       sockets.add(socket);
       socket.on("error", () => {});
@@ -59,6 +61,10 @@ describe("proxy diagnostics through a CONNECT-only proxy", () => {
     proxy.on("connection", track);
     proxy.on("connect", (req, socket, head) => {
       connects.push({ method: req.method, url: req.url });
+      if (stallConnect) {
+        stallConnect(socket);
+        return;
+      }
       if (req.url !== authority) {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
@@ -106,6 +112,41 @@ describe("proxy diagnostics through a CONNECT-only proxy", () => {
     });
     expect(result.elapsedMs).toEqual(expect.any(Number));
     expect(result.elapsedMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it.each([
+    ["caller cancellation", 499],
+    ["deadline", 504],
+  ])("releases a socket waiting for CONNECT on %s", async (_reason, status) => {
+    const controller = new AbortController();
+    const closed = new Promise((resolve) => {
+      stallConnect = (socket) => {
+        socket.once("close", resolve);
+        // An HTTP server hands off a half-open socket on CONNECT.
+        socket.once("end", () => socket.end());
+        socket.resume();
+        if (status === 499) controller.abort();
+      };
+    });
+
+    const probe = testProxyUrl({
+      proxyUrl, testUrl, timeoutMs: status === 499 ? 10000 : 350, signal: controller.signal,
+    });
+    let watchdog;
+    try {
+      const [result] = await Promise.race([
+        Promise.all([probe, closed]),
+        new Promise((_, reject) => {
+          watchdog = setTimeout(() => reject(new Error("CONNECT socket was not released")), 2500);
+        }),
+      ]);
+      expect(result).toMatchObject({ ok: false, status });
+      expect(connects).toEqual([{ method: "CONNECT", url: authority }]);
+      expect(targetRequests).toEqual([]);
+      expect(sockets.size).toBe(0);
+    } finally {
+      clearTimeout(watchdog);
+    }
   });
 
   it("rejects ordinary HTTP forwarding with 405 without contacting the target", async () => {

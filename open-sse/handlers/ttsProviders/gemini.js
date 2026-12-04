@@ -1,6 +1,7 @@
 // Gemini TTS — generateContent with AUDIO modality returns PCM L16, wrap as WAV
 import { Buffer } from "node:buffer";
 import { PROVIDER_MEDIA, PROVIDER_MODELS } from "../../providers/index.js";
+import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
 import { getTtsTransport, readTtsJson } from "./_base.js";
 
 const TTS_CFG = PROVIDER_MEDIA["gemini"]?.ttsConfig || {};
@@ -64,11 +65,11 @@ export default {
     const { fetch, signal } = getTtsTransport(credentials, opts);
     if (!credentials?.apiKey) throw new Error("No Gemini API key configured");
     const { modelId, voiceId } = parseGeminiModelVoice(model);
-    const url = `${TTS_BASE}/${modelId}:generateContent?key=${credentials.apiKey}`;
+    const url = `${TTS_BASE}/${modelId}:generateContent`;
     const res = await fetch(url, {
       signal,
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT, "x-goog-api-key": credentials.apiKey },
       body: JSON.stringify({
         contents: [{ parts: [{ text: buildPrompt(text, opts.language) }] }],
         generationConfig: {

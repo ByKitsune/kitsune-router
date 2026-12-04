@@ -10,8 +10,9 @@ const LOG_LEVELS = {
 
 const LEVEL = LOG_LEVELS[process.env.LOG_LEVEL?.toUpperCase?.()] ?? LOG_LEVELS.INFO;
 
+const clockFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 function formatTime() {
-  return new Date().toLocaleTimeString("en-US", { hour12: false });
+  return clockFormat.format(Date.now());
 }
 
 // Colored-dot tags to correlate request lines by session (same session → same color)
@@ -41,7 +42,7 @@ export function line(tag, symbol, message) {
 
 // Like line() but always printed regardless of LOG_LEVEL (errors must never be hidden)
 export function errorLine(tag, symbol, message) {
-  console.log(truncateLogText(`[${formatTime()}] ${formatLogValue(tag)} ${formatLogValue(symbol)} ${formatLogValue(message)}`));
+  console.error(truncateLogText(`[${formatTime()}] ${formatLogValue(tag)} ${formatLogValue(symbol)} ${formatLogValue(message)}`));
 }
 
 // Format thinking intent for the request line ("high(10k)" / "off" / "auto")
@@ -67,13 +68,13 @@ function diagnostic(prefix, message, data) {
 
 export function debug(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.DEBUG) {
-    console.log(diagnostic(`[${formatTime()}] 🔍 [${formatLogValue(tag)}]`, message, data));
+    console.debug(diagnostic(`[${formatTime()}] 🔍 [${formatLogValue(tag)}]`, message, data));
   }
 }
 
 export function info(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.INFO) {
-    console.log(diagnostic(`[${formatTime()}] ℹ️  [${formatLogValue(tag)}]`, message, data));
+    console.info(diagnostic(`[${formatTime()}] ℹ️  [${formatLogValue(tag)}]`, message, data));
   }
 }
 
@@ -85,21 +86,25 @@ export function warn(tag, message, data) {
 
 export function error(tag, message, data) {
   if (LEVEL <= LOG_LEVELS.ERROR) {
-    console.log(diagnostic(`[${formatTime()}] ❌ [${formatLogValue(tag)}]`, message, data));
+    console.error(diagnostic(`[${formatTime()}] ❌ [${formatLogValue(tag)}]`, message, data));
   }
 }
 
 export function request(method, path, extra) {
-  console.log(`\x1b[36m${truncateLogText(`[${formatTime()}] 📥 ${formatLogValue(method)} ${formatLogValue(path)}${formatData(extra)}`)}\x1b[0m`);
+  if (LEVEL > LOG_LEVELS.INFO) return;
+  console.info(truncateLogText(`[${formatTime()}] 📥 ${formatLogValue(method)} ${formatLogValue(path)}${formatData(extra)}`));
 }
 
 export function response(status, duration, extra) {
+  const severity = status >= 500 ? "ERROR" : status >= 400 ? "WARN" : "INFO";
+  if (LEVEL > LOG_LEVELS[severity]) return;
   const icon = status < 400 ? "📤" : "💥";
-  console.log(truncateLogText(`[${formatTime()}] ${icon} ${formatLogValue(status)} (${formatLogValue(duration)}ms)${formatData(extra)}`));
+  console[severity.toLowerCase()](truncateLogText(`[${formatTime()}] ${icon} ${formatLogValue(status)} (${formatLogValue(duration)}ms)${formatData(extra)}`));
 }
 
 export function stream(event, data) {
-  console.log(diagnostic(`[${formatTime()}] 🌊 [STREAM]`, event, data));
+  if (LEVEL > LOG_LEVELS.DEBUG) return;
+  console.debug(diagnostic(`[${formatTime()}] 🌊 [STREAM]`, event, data));
 }
 
 // Mask sensitive data

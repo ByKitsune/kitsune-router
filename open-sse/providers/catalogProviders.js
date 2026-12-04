@@ -6,6 +6,8 @@ export const MODELS_DEV_PROVIDER_IDS = Object.freeze({
   "glm-cn": "zhipuai-coding-plan",
   claude: null,
   commandcode: null, // Public /v1 metadata does not establish the native /alpha route.
+  byteplus: null, // The Singapore Coding Plan has no models.dev product for /api/coding/v3.
+  huggingface: null, // Kitsune serves /hf-inference media, outside the /v1 chat catalog.
   gemini: "google",
   vertex: "google-vertex",
   "vertex-partner": "google-vertex",
@@ -24,7 +26,7 @@ export const MODELS_DEV_PROVIDER_IDS = Object.freeze({
   "alitp-intl": "alibaba-token-plan",
   together: "togetherai",
   fireworks: "fireworks-ai",
-  "volcengine-ark": "volcengine",
+  "volcengine-ark": "volcengine-coding-plan",
   "vercel-ai-gateway": "vercel",
   "kilo-gateway": "kilo",
   iflow: "iflowcn",

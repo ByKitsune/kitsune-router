@@ -46,4 +46,20 @@ describe("anchorClaudeCache marker budget (#3795)", () => {
     });
     expect(countMarkers(out)).toBe(3);
   });
+
+  it("reserves a slot for native automatic caching and clears deferred tool breakpoints", () => {
+    const body = {
+      cache_control: { type: "ephemeral", ttl: "5m" },
+      system: [{ ...MARK }, { ...MARK }],
+      tools: [
+        { name: "read", cache_control: { type: "ephemeral" } },
+        { name: "deferred", defer_loading: true, cache_control: { type: "ephemeral" } },
+      ],
+      messages: [{ role: "user", content: [{ ...MARK }, { ...MARK }] }],
+    };
+    anchorClaudeCache(body, true);
+    expect(body.tools[1]).not.toHaveProperty("cache_control");
+    expect(countMarkers(body) + 1).toBe(4);
+    expect(body.cache_control.ttl).toBe("5m");
+  });
 });

@@ -7,6 +7,7 @@ import {
   resolveKiroModel,
 } from "../config/kiroConstants.js";
 import { v4 as uuidv4 } from "uuid";
+import { ManagedRelayConfigurationError } from "../config/managedRelay.js";
 import { refreshKiroToken } from "../services/tokenRefresh.js";
 import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
@@ -1203,6 +1204,7 @@ export class KiroExecutor extends BaseExecutor {
       return result;
     } catch (error) {
       signal?.throwIfAborted();
+      if (error instanceof ManagedRelayConfigurationError) throw error;
       log?.error?.("TOKEN", `Kiro refresh error: ${error.message}`);
       return null;
     }

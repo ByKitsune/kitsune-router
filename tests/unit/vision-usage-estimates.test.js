@@ -22,6 +22,14 @@ const cases = [
 ];
 
 describe("binary media is not prompt text in fallback usage", () => {
+  it("reports the estimated input and output without adding a fixed allowance", () => {
+    const body = { messages: [{ role: "user", content: "Hi" }] };
+    expect(estimateUsage(body, 8)).toEqual({
+      prompt_tokens: 12, completion_tokens: 2, total_tokens: 14, estimated: true,
+    });
+    expect(estimateUsage(body, 8, "claude")).toEqual({ input_tokens: 12, output_tokens: 2, estimated: true });
+  });
+
   it.each(cases)("keeps %s estimates independent of encoded file size", (_name, make) => {
     const body = make(large);
     const original = JSON.stringify(body);

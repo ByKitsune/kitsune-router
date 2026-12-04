@@ -14,6 +14,10 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 
 ## リリース状況とインストール
 
+**Kitsune Router 1.1.1**. インストール前にリリースタグ、npm のパッケージバージョン、コンテナイメージのタグを確認してください。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
+
+### 2026年11月の配布履歴
+
 **1.0.8 は npm・GitHub Release・正規 GHCR に公開済みです。** SQLite/tray の依存保持を修正しています。公開物の識別子、検証結果と取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。GHCR の匿名 pull-grant では HTTP 401 を観測しており、認証付き取得とは別に扱います。この応答だけでは visibility が private とも、公開ワークフローの書込権限が不足したとも判断しません。
 
 **公開 npm 版の確認:** Node 24.19.0／npm 11.17.0 で、レジストリー上の正確な `@bykitsune/router@1.0.8` に対する一度限りのスクリプト承認を使った通常のグローバルインストールを確認しました。その後のオフライン CLI 起動 2 回、help/version、キー・セッション・mode 0600 の秘密情報の保持、後片付けが成功し、警告・エラーや起動時 npm 実行は観測されませんでした。確認した環境の結果と限界は上の記録を参照してください。
@@ -26,24 +30,28 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 
 旧タグは移動しません。`v1.0.1` は `74583402` で SSH/CI に成功しましたが、GHCR ゲートは login/push 前に失敗し、正規イメージは未公開です。npm publish も失敗し原因は未確定、2026-10-27 の公開読戻しは HTTP 404、GitHub Release も未作成です。`v1.0.0` は `390a6567` に固定され、移行テスト失敗後 npm/GHCR 未公開です。[1.0.1 記録](../releases/RELEASE_NOTES_v1.0.1.md) · [1.0.2 草案](../releases/RELEASE_NOTES_v1.0.2.md)。テスト用時計と npm 診断の改善は本番の並び順・所有権拒否を変えません。旧件数は新版の証拠ではなく、0.x 出典も保持します。
 
+### インストール
+
 必要環境は **Node.js >=22.19.0**。公開後のみ使用してください。
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
-# または: npx @bykitsune/router@1.0.8
+# または: npx @bykitsune/router@1.1.1
 ```
 
 確認済みの正規リポジトリか既存チェックアウトから、ルートで実行します。`app/` サブディレクトリはありません。
 
-**新規**インストールだけで、チェックアウト外の非公開 `kitsune-router.source.env` に秘密を一度生成します（POSIX shell/Node.js）。`next dev` はランチャーの生成処理を使わず、32 文字以上の強い `JWT_SECRET` がなければログイン失敗します。移行時は有効な既存 `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` と絶対 `DATA_DIR` を保持します。例の値を変更するのは新規だけとし、`kitsune-router.source.env` を公開・コミットしないでください。
+**新規**インストールだけで、チェックアウト外の非公開 `kitsune-router.source.env` に秘密を一度生成します（POSIX shell/Bun）。`next dev` はランチャーの生成処理を使わず、32 文字以上の強い `JWT_SECRET` がなければログイン失敗します。移行時は有効な既存 `JWT_SECRET`、`API_KEY_SECRET`、`MACHINE_ID_SALT` と絶対 `DATA_DIR` を保持します。例の値を変更するのは新規だけとし、`kitsune-router.source.env` を公開・コミットしないでください。
+
+ソースからの開発と本番運用には Bun を使用してください。 [Bun でのソースインストール](../docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
 cd kitsune-router
 # Keep runtime secrets outside the checkout and standalone build.
 kitsune_env="$(dirname "$PWD")/kitsune-router.source.env"
-node --input-type=module - "$kitsune_env" "$PWD/.data" <<'NODE'
+bun - "$kitsune_env" "$PWD/.data" <<'BUN'
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const values = {
@@ -59,18 +67,11 @@ try {
 } catch (error) {
   if (error.code !== "EEXIST") throw error; // Preserve an existing installation.
 }
-NODE
+BUN
 chmod 600 "$kitsune_env"
-npm ci
-npm run check:deps
-# Parse env as data; keep --env-file out of Next worker NODE_OPTIONS.
-node --env-file="$kitsune_env" -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun install --frozen-lockfile
+bun run check:deps
+bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
 外部公開前に強い `INITIAL_PASSWORD` を設定してください。`http://localhost:20128/dashboard` で利用権のあるプロバイダーを接続し、ゲートウェイキーを作成・取得します。クライアントの基底 URL は `http://localhost:20128/v1`。実際の一覧からモデルを選びます。`/api/health` は上流の利用権を証明しません。

@@ -2,10 +2,18 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
 import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "../../utils/error.js";
-import { fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
+import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
 import { hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { IMAGE_POLLING_ORIGINS } from "../../config/imagePolling.js";
-import { MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH } from "../../config/mediaConfig.js";
+import { IMAGE_BASE64_PATTERN, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
+
+export function decodeImageBase64(value, maxBytes = MAX_IMAGE_RESPONSE_BYTES) {
+  if (typeof value !== "string" || !value || value.length > 4 * Math.ceil(maxBytes / 3) || !IMAGE_BASE64_PATTERN.test(value)) return null;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length < 12 || bytes.length > maxBytes || bytes.toString("base64") !== value) return null;
+  const mimeType = detectImageMime(bytes);
+  return mimeType ? { bytes, mimeType } : null;
+}
 
 export const POLL_INTERVAL_MS = 1500;
 export const POLL_TIMEOUT_MS = 120000;
@@ -61,7 +69,9 @@ export function reportedImageUsage(value) {
   return { ...structuredClone(raw), ...tokens, ...(typeof tier === "string" && tier ? { actualServiceTier: tier } : {}) };
 }
 
-export async function parseMediaError(response, observeUsage, signal) {
+export async function parseMediaError(response, observeUsage, clientSignal) {
+  const deadline = AbortSignal.timeout(MEDIA_ERROR_BODY_TIMEOUT_MS);
+  const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
   const reader = response.body?.getReader();
   const decoder = new TextDecoder();
   const chunks = [];

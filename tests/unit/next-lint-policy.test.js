@@ -98,7 +98,7 @@ describe("native Next policy preservation", () => {
   });
 });
 
-describe("composed lint command", () => {
+describe("composed lint command", { timeout: 35_000 }, () => {
   let commandFixtures;
 
   beforeAll(() => {

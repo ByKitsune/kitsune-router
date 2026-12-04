@@ -48,6 +48,9 @@ export const MODELS_DEV_PRICING_PRODUCT_POLICY = Object.freeze({
   "opencode-zen": "opencode", "opencode-go": "opencode-go", paraloncloud: "paraloncloud", perplexity: "perplexity",
   "perplexity-agent": "perplexity-agent", poolside: "poolside", sambanova: "sambanova", tokenrouter: "tokenrouter",
   vertex: "google-vertex", "vertex-partner": "google-vertex",
+  // Exact configured endpoints. Kimchi supports API keys and OAuth. Ark's
+  // subscription allowance has no measured USD/token rate on this route.
+  kimchi: "kimchi", "volcengine-ark": "volcengine-coding-plan",
 });
 
 const timestampMs = value => parsePricingTimestamp(value)?.getTime() ?? null;

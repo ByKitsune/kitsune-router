@@ -112,6 +112,18 @@ describe("opaque signature ownership and native dispatch", () => {
     expect(() => openaiToGeminiRequest("gemini-3-pro", body, false)).toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
   });
 
+  it("accepts legacy camel-case tool metadata only when it matches the original signature", () => {
+    const toolCall = call("one");
+    toolCall.extra_content = { google: { thoughtSignature: FIRST } };
+    const body = history([toolCall]);
+    const before = structuredClone(body);
+    const output = openaiToGeminiRequest("gemini-3-pro", body, false);
+    expect(parts(output).find(p => p.functionCall).thoughtSignature).toBe(FIRST);
+    expect(body).toEqual(before);
+    toolCall.extra_content.google.thought_signature = SECOND;
+    expect(() => openaiToGeminiRequest("gemini-3-pro", body, false)).toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
+  });
+
   it.each([
     ["Gemini API", () => new DefaultExecutor("gemini"), value => native(value)],
     ["Vertex", () => new VertexExecutor(), value => native(value)],
@@ -162,6 +174,57 @@ describe("opaque signature ownership and native dispatch", () => {
     expect(normalized[1].parts[0].functionCall).toEqual({ name: "lookup", args: {} });
     expect(request.contents[1].parts[0].functionCall.thoughtSignature).toBe(FIRST);
     expect(request.contents[1].parts[0]).not.toHaveProperty("thoughtSignature");
+  });
+
+  it.each([
+    ["Gemini API", () => new DefaultExecutor("gemini"), request => request],
+    ["Vertex", () => new VertexExecutor(), request => request],
+    ["Gemini CLI", () => new GeminiCLIExecutor(), request => ({ model: "gemini-3-pro", request })],
+    ["Antigravity", () => new AntigravityExecutor(), request => ({ request })],
+  ])("%s keeps the original signed call when unused ProtoJSON aliases are null or empty", async (_name, makeExecutor, wrap) => {
+    io.fetch.mockImplementation(async () => Response.json({ candidates: [] }));
+    const request = { contents: [
+      { role: "user", parts: [{ text: "Find the result" }] },
+      { role: "model", parts: [
+        { text: "Check the source", functionCall: null, function_call: null },
+        { functionCall: null, function_call: { name: "lookup", args: {}, thought_signature: FIRST }, thoughtSignature: "" },
+      ] },
+      { role: "user", parts: [{ functionResponse: null, function_response: { name: "lookup", response: { found: true } } }] },
+    ] };
+    const body = wrap(request);
+    const before = structuredClone(body);
+    await makeExecutor().execute({ model: "gemini-3-pro", body, stream: false,
+      credentials: { ...credentials, providerSpecificData: { projectId: "actual-provisioned-project", location: "global" } } });
+    expect(io.fetch).toHaveBeenCalledTimes(1);
+    const wire = JSON.parse(io.fetch.mock.calls[0][1].body);
+    expect((wire.request || wire).contents.slice(1)).toEqual([
+      { role: "model", parts: [{ text: "Check the source" }, { functionCall: { name: "lookup", args: {} }, thoughtSignature: FIRST }] },
+      { role: "user", parts: [{ functionResponse: { name: "lookup", response: { found: true } } }] },
+    ]);
+    expect(body).toEqual(before);
+  });
+
+  it("recognizes a snake-case tool response as part of the current signed turn", () => {
+    const request = native();
+    request.contents[2].parts[0] = { function_response: request.contents[2].parts[0].functionResponse };
+    expect(() => validateGoogleThoughtSignatures(request.contents, "gemini-3-pro"))
+      .toThrowError(expect.objectContaining({ code: "missing_thought_signature", param: "contents[1].parts[0].thoughtSignature" }));
+  });
+
+  it("rejects a nonempty conflicting signature on the same tool part", () => {
+    const request = native(FIRST);
+    request.contents[1].parts[0].functionCall.thought_signature = SECOND;
+    expect(() => validateGoogleThoughtSignatures(request.contents, "gemini-3-pro"))
+      .toThrowError(expect.objectContaining({ code: "invalid_thought_signature" }));
+  });
+
+  it.each([false, [], { name: "different-tool", args: {} }])("rejects ambiguous tool-call aliases with %j", functionCall => {
+    const request = native(FIRST);
+    const part = request.contents[1].parts[0];
+    part.function_call = part.functionCall;
+    part.functionCall = functionCall;
+    expect(() => validateGoogleThoughtSignatures(request.contents, "gemini-3-pro"))
+      .toThrowError(expect.objectContaining({ code: "unsupported_parameter", param: "contents[1].parts[0].functionCall" }));
   });
 
   it.each([400, 401, 403, 409, 422])("does not retry or change Antigravity endpoints after a %s denial with misleading retry hints", async status => {

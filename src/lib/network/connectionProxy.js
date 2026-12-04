@@ -1,4 +1,5 @@
 import { getProxyPoolById } from "@/models";
+import { withManagedRelayToken } from "open-sse/config/managedRelay.js";
 
 // Safely normalize any value into a trimmed string.
 function normalizeString(value) {
@@ -119,7 +120,7 @@ export async function resolveConnectionProxyConfig(
 
             strictProxy,
 
-            vercelRelayUrl: proxyUrl, // Still mapped to vercelRelayUrl in the unified payload since they use the exact same header spec
+            vercelRelayUrl: proxyPool.relayToken ? withManagedRelayToken(proxyUrl, proxyPool.relayToken, proxyPool) : proxyUrl,
           };
         }
 

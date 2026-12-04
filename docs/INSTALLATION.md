@@ -4,15 +4,7 @@
 
 ## Availability
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
-records original-byte integrity/provenance and a successful fresh public-registry
-global install on Node 24.19/npm 11.17 with two ordinary offline CLI starts,
-help/version, retained private state and zero runtime warnings/errors. Use the
-scoped script review below for npm 11.17. The image passes authenticated runtime
-verification; an anonymous pull grant returned HTTP 401, without establishing
-its visibility setting. This patch fixes managed SQLite/tray dependency retention;
-the receipt preserves the published 1.0.7 installer issue and earlier history.
+Version 1.1.1 uses the npm package `@bykitsune/router` and the linux/amd64 image `ghcr.io/bykitsune/kitsune-router`. The package includes a production server. The CLI prefers Bun when installed. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ### Historical distribution records
 
@@ -20,18 +12,18 @@ the receipt preserves the published 1.0.7 installer issue and earlier history.
 
 `v1.0.1` remains at `745834026a5a9f55dffce40c0ad01bf3106e8237`: its GHCR gate failed before login/push; npm publish failed with cause not yet known and public readback HTTP 404 on 2026-10-27. No canonical GHCR 1.0.1 image was published and no GitHub Release was created. `v1.0.0` remains at `390a65677c06a30084386d2a2adf8b0c48709281`, without npm/GHCR publication after its migration-test failure. Neither tag moves. See [1.0.2 status](../releases/RELEASE_NOTES_v1.0.2.md), not archived attempt commands. Original 0.x artifacts are unchanged.
 
-## Launcher 1.0.8
+## Launcher 1.1.1
 
 Use **Node.js >=22.19.0** and its supported npm. Check `node --version` first.
 
 ```bash
-npx @bykitsune/router@1.0.8
+npx @bykitsune/router@1.1.1
 ```
 
 Or install globally:
 
 ```bash
-npm install -g @bykitsune/router@1.0.8
+npm install -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
@@ -43,7 +35,7 @@ packages. After reviewing that hook, record a one-time approval for the exact
 registry release with this global installation command:
 
 ```bash
-npm install -g --allow-scripts=@bykitsune/router@1.0.8 @bykitsune/router@1.0.8
+npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
 ```
 
 The one-time selector belongs to the global installation transaction. The launcher
@@ -52,7 +44,7 @@ remain available for other npm clients. Do not add this one-time selector to NPX
 or source/project installs; it approves only the exact CLI postinstall for the
 global transaction, not unrelated packages or persistent policy.
 
-The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `npx @bykitsune/router@1.0.8 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
+The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `npx @bykitsune/router@1.1.1 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
 
 The package name and binary differ. Update/uninstall the **scoped package**, not a nonexistent bare `kitsune-router` npm package:
 
@@ -66,6 +58,7 @@ Removing the package does not remove your state. Do not delete data as a trouble
 ## Source checkout
 
 Use **Bun >=1.4.4** from the checkout root. `bun install --frozen-lockfile` imports the committed `package-lock.json` without rewriting it. npm and Bun share this lockfile.
+The installer provisions Bun 1.4.5 when it needs to install Bun. Current CI and source container builds use the same runtime pin.
 
 The initialization below is for a **fresh source install** (POSIX shell and Bun). `next dev` does not run the CLI's secret generator, and source/standalone execution must not assume automatic secret provisioning. A strong `JWT_SECRET` of at least 32 characters is required; otherwise dashboard login fails. Generate it once into private external `kitsune-router.source.env`, reuse it on restarts, and never commit or print it. For existing state, retain the original effective `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and absolute `DATA_DIR` using [migration](MIGRATION.md), not new generated values.
 
@@ -118,7 +111,11 @@ isolated build directory. For example,
 it does not change the runtime file's existing `DATA_DIR`. Do not point automated
 builds/tests at an operator database or copy runtime credentials into the build.
 
-The gateway opens the existing SQLite file with `better-sqlite3` 13.x where its N-API prebuild is available. Otherwise it uses Bun's built-in SQLite. Use the same absolute `DATA_DIR` when switching runtimes.
+The gateway requires built-in `bun:sqlite` when running on Bun. The Bun Docker
+image excludes the optional `better-sqlite3` addon. A Node installation can
+use the optional addon or built-in `node:sqlite`. Use the same absolute
+`DATA_DIR` after stopping the old processes to switch runtimes.
+[Migration and recovery](MIGRATION.md)
 
 Node.js >=22.19.0 remains available for source compatibility. Install with `npm ci`, use `npm run build:node`, and start with `npm run start:node` after loading your existing configuration. For a CLI installed with npm, `KITSUNE_ROUTER_RUNTIME=node kitsune-router` keeps its server on Node.js when Bun is present.
 
@@ -133,8 +130,7 @@ bun --no-env-file cli/cli.js --host 127.0.0.1 --no-browser --skip-update
 
 `--check-install` checks for the generated production entry and build ID without
 creating state, generating secrets, starting the gateway or calling an upstream.
-It is a source addition after the published 1.0.8 artifact; do not assume an
-older installed CLI supports it. Normal CLI startup keeps its documented private
+Version 1.1.1 includes this check. Normal CLI startup keeps its documented private
 secret setup. A version response alone does not establish a usable server build.
 
 The installer prefers Bun, uses Node.js where supported if Bun is unavailable, and tries the published CLI before the source build. `--runtime node` selects Node.js for installation. The source path stops on locked dependency or build failure. `--no-build`
@@ -168,12 +164,15 @@ curl http://localhost:20128/v1/models \
 
 ## State and upgrades
 
-Current Unreleased source adapts existing SQLite state automatically through
-additive synchronization to declarative schema/backup target 4; it adds the indexed provider/auth/name lookup.
+Version 1.1.1 adapts existing SQLite state automatically through
+additive synchronization to schema version 5. It retains the provider/auth/name lookup and adds indexes for pending usage events and retries.
+To move a 1.1.0 managed relay to automatic destinations, deploy a new relay, test it and reassign the provider connections. [Relay upgrade steps](OPERATIONS.md#network-workspace-and-managed-relays)
+
 Keep the same absolute `DATA_DIR`, credentials, installation secrets and mounted
-volume when updating. A schema change attempts a pre-change backup; generic
-backup failures retain the existing best-effort policy, while unsafe backup
-permissions fail closed. Keep a verified full-state backup before upgrading.
+volume when updating. Stop existing processes before upgrading and keep a verified
+full-state backup. An upgrade of an established SQLite schema requires a verified
+rollback snapshot that includes committed WAL changes. Startup stops before
+applying the upgrade if snapshot creation or verification fails.
 Fresh legacy JSON imports stop on invalid/unreadable input before publishing
 schema stamps or the import marker, preserving the source for repair and retry.
 Established SQLite state does not re-import obsolete retained JSON on every boot.
@@ -191,6 +190,38 @@ Defaults: `~/.kitsune-router` on macOS/Linux and `%APPDATA%\kitsune-router` on W
 
 For ZenRouter/9Router, stop the source and its helpers and back up the entire directory. First startup can discover `~/.zenrouter` or `~/.9router`, verify a consistent snapshot and copied files, then create the new directory without deleting originals. Existing destinations are never merged/overwritten. See [MIGRATION.md](MIGRATION.md) for source selection, skip controls, certificate/key preservation and rollback.
 
-Production migration permission policy is unchanged: unreadable native/same-UID ownership still fails closed. On restricted Linux, stop/back up the old state and select it with explicit `DATA_DIR` to keep it in place without relocation, or obtain privileged review. Do not ignore permission errors. Bounded Linux evidence is not general non-root support; native Windows/macOS migration remains unverified. See the [1.0.7 source notes](../releases/RELEASE_NOTES_v1.0.7.md) and [publication follow-up](audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) for current source checks and artifact availability.
+Directory migration stops if it cannot verify native or same-UID ownership. On restricted Linux, stop the old process, back up its state and set an explicit `DATA_DIR` to keep it in place, or request a privileged review. The historical Linux checks cover only the documented configurations. Native Windows and macOS directory migration still await validation. See the [1.0.7 source notes](../releases/RELEASE_NOTES_v1.0.7.md) for the original checks and the [release history](../CHANGELOG.md) for version-specific artifact records.
 
 For containers use [DOCKER.md](../DOCKER.md), keep the same volume mounted at the effective absolute `DATA_DIR` (`/app/data` by default or a supported custom path), and verify the canonical image/version before pulling. Remote access requires authenticated HTTPS and a reviewed proxy/firewall policy. See [integrations](INTEGRATIONS.md) and [operations](OPERATIONS.md).
+
+### Shared SQLite state on one host
+
+Native SQLite processes can share the same absolute `DATA_DIR` on one host with
+a local filesystem that supports SQLite file locks and WAL shared memory. Mount
+the whole data directory so each process sees the same database and the
+`data.sqlite-wal` and `data.sqlite-shm` sidecars. Use separate state for gateways on
+different hosts and for deployments using network filesystems such as NFS or SMB.
+SQLite allows readers alongside a writer and serializes write transactions
+across connections. A synchronous database call can block its own gateway
+thread while waiting for a lock and may return `SQLITE_BUSY`. [SQLite WAL](https://sqlite.org/wal.html)
+
+For shared WAL, verify the loaded engine in every participant, including backup
+or maintenance tools that write or checkpoint the database. Use SQLite 3.51.3
+or later, or a build with the vendor's WAL-reset fix such as 3.50.7 or 3.44.6.
+Node 22.19.0 satisfies the launcher runtime requirement, and its built-in
+`node:sqlite` uses SQLite 3.50.4. Node 22.22.3 bundles SQLite 3.51.3.
+Bun on macOS uses the system SQLite. Check the `[DB] Driver` startup message
+and query `SELECT sqlite_version()` through the engine actually in use.
+[SQLite WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug) ·
+[Node 22.19.0 SQLite source](https://github.com/nodejs/node/blob/v22.19.0/deps/sqlite/sqlite3.h) ·
+[Node 22.22.3 SQLite source](https://github.com/nodejs/node/blob/v22.22.3/deps/sqlite/sqlite3.h) ·
+[Bun SQLite](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
+
+The CLI launcher can stop an existing Kitsune process when starting up. For
+deliberately managed same-host replicas, start each production server directly
+under a supervisor with its own listener and coordinate upgrades and auxiliary
+processes. Use the same time zone for all replicas so local-day usage buckets
+align. Each gateway tracks its own active requests and in-flight account
+coordination. An open usage dashboard detects committed usage from other
+gateways. The SQL.js fallback requires
+exclusive use of the database by one process. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)

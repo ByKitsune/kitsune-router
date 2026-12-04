@@ -13,16 +13,16 @@ import { shouldUseSecureCookie } from "@/lib/auth/dashboardSession";
 
 export async function GET(request) {
   try {
-    const config = await getOidcRuntimeConfig();
+    const config = await getOidcRuntimeConfig(request);
     if (!config) {
       return NextResponse.redirect(new URL("/login?error=oidc_not_configured", getPublicOrigin(request)));
     }
 
     const discovery = await fetchOidcDiscovery(config.issuerUrl);
-    const state = createOidcState();
+    const redirectUri = `${getPublicOrigin(request)}/api/auth/oidc/callback`;
+    const state = createOidcState(config, redirectUri);
     const nonce = createOidcNonce();
     const { verifier, challenge } = createPkcePair();
-    const redirectUri = `${getPublicOrigin(request)}/api/auth/oidc/callback`;
     const authUrl = buildOidcAuthorizationUrl({
       authorizationEndpoint: discovery.authorization_endpoint,
       clientId: config.clientId,

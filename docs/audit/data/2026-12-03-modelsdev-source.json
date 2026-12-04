@@ -1,0 +1,9 @@
+{
+  "sourceUrl": "https://models.dev/api.json",
+  "repository": "https://github.com/anomalyco/models.dev",
+  "retrievedAtUtc": "2026-12-03T15:40:54.694Z",
+  "sha256": "a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a",
+  "retrieval": "validated-https-response",
+  "products": 326,
+  "modelRows": 9813
+}

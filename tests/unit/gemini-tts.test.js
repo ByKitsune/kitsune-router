@@ -50,8 +50,11 @@ describe("Gemini TTS", () => {
 
     expect(result.success).toBe(true);
     expect(global.fetch.mock.calls[0][0]).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-tts-preview:generateContent?key=test-key"
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-tts-preview:generateContent"
     );
+    expect(global.fetch.mock.calls[0][1].headers).toMatchObject({
+      "x-goog-api-key": "test-key", "User-Agent": expect.stringMatching(/^kitsune-router\//),
+    });
 
     const sent = JSON.parse(global.fetch.mock.calls[0][1].body);
     expect(sent.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe("Zephyr");
@@ -73,7 +76,7 @@ describe("Gemini TTS", () => {
 
     expect(result.success).toBe(true);
     expect(global.fetch.mock.calls[0][0]).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=test-key"
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent"
     );
 
     const sent = JSON.parse(global.fetch.mock.calls[0][1].body);

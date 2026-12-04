@@ -66,7 +66,8 @@ describe("documented OpenCode routes through real request preparation and execut
   });
 
   it("retains existing hosted IDs absent from one doc table and does not invent SystemOne support", () => {
-    expect(getDefaultModel("oc")).toBe("muse-spark-1.2-contributor-free");
+    expect(getDefaultModel("oc")).toBe("deepseek-v4.1-flash-free");
+    expect(isValidModel("oc", "muse-spark-1.2-contributor-free")).toBe(true);
     expect(getDefaultModel("opencode-go")).toBe("glm-5.3-flash");
     expect(isValidModel("oc", "fledge-alpha-free")).toBe(true);
     expect(isValidModel("opencode-go", "kimi-k3.1-pro")).toBe(true);

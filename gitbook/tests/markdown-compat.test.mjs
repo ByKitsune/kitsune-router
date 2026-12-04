@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 const requireDocs = createRequire(import.meta.url);
 
-function renderMarkdown(content) {
+function loadMarkdown() {
   const filename = fileURLToPath(new URL("../utils/markdown.js", import.meta.url));
   const bundle = buildSync({
     entryPoints: [filename],
@@ -23,7 +23,11 @@ function renderMarkdown(content) {
   });
   const fixtureModule = { exports: {} };
   vm.runInNewContext(bundle.outputFiles[0].text, { module: fixtureModule, exports: fixtureModule.exports, require: requireDocs, console, URL, TextEncoder, TextDecoder }, { filename });
-  return renderToStaticMarkup(createElement(fixtureModule.exports.MarkdownRenderer, { content }));
+  return fixtureModule.exports;
+}
+
+function renderMarkdown(content, basePath = "") {
+  return renderToStaticMarkup(createElement(loadMarkdown().MarkdownRenderer, { content, basePath }));
 }
 
 describe("docs markdown stable compatibility", () => {
@@ -41,5 +45,24 @@ describe("docs markdown stable compatibility", () => {
     assert.ok(html.includes("<table>"));
     assert.ok(html.includes("<td>stable</td>"));
     assert.ok(html.includes("hljs-keyword"));
+  });
+
+  it("matches each table-of-contents anchor to a unique rendered heading", () => {
+    const content = "# Fixed\n\n## Fixed\n\n### Fixed\n\n~~~md\n## Example\n~~~\n\n## 🚀 Run `bun`";
+    const { extractHeadings } = loadMarkdown();
+    const html = renderMarkdown(content);
+    assert.equal(extractHeadings(content).map(heading => heading.id).join(","), "fixed-1,fixed-2,run-bun");
+    for (const { id } of extractHeadings(content)) assert.match(html, new RegExp('id="' + id + '"'));
+    assert.match(html, /<code>bun<\/code>/);
+    assert.doesNotMatch(html, /id="example"/);
+  });
+
+  it("prefixes root-relative links and images for a subpath export", () => {
+    const content = "[Setup](/en/setup/?step=1#start) [Here](#here) [Relative](../usage/) [Site](https://example.org) [CDN](//example.org/file)\n\n![Icon](/icons/icon.png)";
+    const html = renderMarkdown(content, "/docs");
+    for (const href of ["/docs/en/setup/?step=1#start", "#here", "../usage/", "https://example.org", "//example.org/file"]) {
+      assert.ok(html.includes('href="' + href + '"'));
+    }
+    assert.match(html, /src="\/docs\/icons\/icon\.png"/);
   });
 });

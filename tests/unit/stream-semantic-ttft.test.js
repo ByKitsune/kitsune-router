@@ -87,6 +87,7 @@ describe("semantic content predicate", () => {
     ["reasoning alias", chunk({ reasoning: "Think" })],
     ["readable reasoning details", chunk({ reasoning_details: [{ type: "reasoning.text", text: "Think" }] })],
     ["tool name", chunk({ tool_calls: [{ function: { name: "lookup" } }] })],
+    ["Gemini snake_case tool name", { response: { candidates: [{ content: { parts: [{ function_call: { name: "lookup" } }] } }] } }],
     ["tool arguments", chunk({ tool_calls: [{ function: { arguments: "{}" } }] })],
     ["custom tool arguments", { type: "response.custom_tool_call_input.delta", delta: "command" }],
   ])("recognizes %s without requiring answer text", (_name, data) => {
@@ -121,6 +122,20 @@ describe("semantic content predicate", () => {
 });
 
 describe("semantic streaming TTFT", () => {
+  it.each(["passthrough", "translate"])("detects the first Responses delta coalesced with startup frames in %s", async mode => {
+    const fixture = streamFixture({ mode, targetFormat: FORMATS.OPENAI_RESPONSES,
+      sourceFormat: mode === "passthrough" ? FORMATS.OPENAI_RESPONSES : FORMATS.OPENAI });
+    await fixture.write(100, ": keepalive\r\n\r\n");
+    await fixture.write(250, ": heartbeat\n\n"
+      + frame({ type: "response.created", response: { id: "resp_fixture", status: "in_progress" } })
+      + frame({ type: "response.output_text.delta", delta: "Hello" }));
+    await fixture.write(5000, frame({ type: "response.completed",
+      response: { id: "resp_fixture", status: "completed", usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } }));
+    expect(await fixture.close()).toContain("Hello");
+    expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
+    expect(db.enqueueRequestUsage.mock.calls[0][0].latency).toEqual({ ttft: 250, total: 5000 });
+  });
+
   it.each([
     ["passthrough", FORMATS.OPENAI_RESPONSES],
     ["translate", FORMATS.OPENAI],

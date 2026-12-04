@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
-import { normalizeOpenCodeModel, OPENCODE_CATALOG_URLS } from "../open-sse/config/opencodeCatalog.js";
+import { normalizeOpenCodeChatModels, OPENCODE_CATALOG_URLS } from "../open-sse/config/opencodeCatalog.js";
+import { openCodeGoCatalog, openCodeZenCatalog } from "../open-sse/providers/metadata/opencodeCatalogData.js";
 
 const MAX_BYTES = 4 * 1024 * 1024;
 const target = new URL("../open-sse/providers/metadata/opencodeCatalogData.js", import.meta.url);
@@ -15,12 +16,21 @@ async function capture(product, url) {
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.length > MAX_BYTES) throw new Error(`OpenCode ${product} catalog is too large`);
   const { data } = JSON.parse(new TextDecoder().decode(bytes));
-  const models = Array.isArray(data) ? data.map(row => normalizeOpenCodeModel(row, product)) : [];
-  if (!models.length || models.some(model => !model?.pricing || model.pricing.input === null || model.pricing.output === null)
-    || new Set(models.map(model => model.id)).size !== models.length) {
-    throw new Error(`Unrecognized OpenCode ${product} catalog. The previous snapshots were retained.`);
-  }
+  const models = normalizeOpenCodeChatModels(data, product);
   const source = { url, verifiedAtUtc: new Date().toISOString(), sha256: createHash("sha256").update(bytes).digest("hex") };
+  const previous = product === "go" ? openCodeGoCatalog : openCodeZenCatalog;
+  const priorModels = new Map(previous.models.map(model => [model.id, model]));
+  if (product === "zen") {
+    for (const model of models) {
+      const prior = priorModels.get(model.id);
+      const priorFrom = prior?.priceObservedFrom || previous.source.verifiedAtUtc;
+      const changed = prior && JSON.stringify(prior.pricing) !== JSON.stringify(model.pricing);
+      model.priceObservedFrom = prior && !changed ? priorFrom : source.verifiedAtUtc;
+      const history = [...(prior?.tariffHistory || [])];
+      if (changed) history.push({ from: priorFrom, until: source.verifiedAtUtc, pricing: prior.pricing });
+      if (history.length) model.tariffHistory = history;
+    }
+  }
   const name = product === "zen" ? "openCodeZenCatalog" : "openCodeGoCatalog";
   console.log(`${name}: ${models.length} models`);
   return [`export const ${name} = {`, `  source: ${JSON.stringify(source)},`, "  models: [",

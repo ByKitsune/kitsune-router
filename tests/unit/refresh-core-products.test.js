@@ -1,12 +1,63 @@
 import { describe, expect, it } from "vitest";
 import { getModelSupportedFormats, getModelTargetFormat, getModelType, getProviderModels } from "../../open-sse/config/providerModels.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
-import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
+import { getPublicModelMetadata, getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
+import { VertexExecutor } from "../../open-sse/executors/vertex.js";
 import { resolveTransport } from "../../open-sse/services/provider.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
-import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
+import { calculateCostFromTokens, getDefaultPricing, getPricingForModel } from "../../open-sse/providers/pricing.js";
 
 describe("primary-evidence model product boundaries", () => {
+  it.each([
+    ["gpt-6.2-astra-healthcare", 8, 40, 0.4, 10, 20, 32],
+    ["gpt-6.2-sol-healthcare", 2, 10, 0.1, 2.5, 5, 8],
+    ["gpt-6-astra-healthcare", 10, 50, 1, null, null, 40],
+    ["gpt-6.1-sol-healthcare", 2, 10, 0.1, null, null, 8],
+  ])("scopes %s to OpenAI Responses and bounds its promotional tariffs", (model, input, output, cached, shortWrite, longWrite, fastLongInput) => {
+    expect(getProviderModels("openai").map(row => row.id)).toContain(model);
+    expect(getProviderModels("cx").map(row => row.id)).not.toContain(model);
+    const transport = resolveTransport("openai", getModelTargetFormat("openai", model));
+    expect(getModelSupportedFormats("openai", model)).toEqual(["openai-responses"]);
+    expect(new DefaultExecutor("openai").buildUrl(model, false, 0, { runtimeTransport: transport })).toBe("https://api.openai.com/v1/responses");
+    expect(getCapabilitiesForModel("openai", model)).toMatchObject({ contextWindow: 1050000, maxInput: 922000, maxOutput: 128000 });
+    expect(getPricingForModel("openai", model, { timestamp: "2026-12-31T23:59:59Z" })).toMatchObject({
+      input, output, cached, cache_write_30m: shortWrite, cache_write_12h: longWrite, tier: { threshold: 272000, inclusive: false },
+      service_tiers: { fast: { cache_write_30m: null, tier: { input: fastLongInput } } },
+    });
+    expect(getPricingForModel("openai", model, { timestamp: "2026-11-24T03:00:00Z" }).input).toBeNull();
+    expect(getDefaultPricing({ timestamp: "2027-01-01T00:00:00Z" }).openai[model].input).toBeNull();
+  });
+
+  it.each([
+    ["gemini-4-neon", 65536, 3, 15, 0.15, 3.75],
+    ["gemini-4-hydrogen", 65536, 1.5, 7.5, 0.075, 1.875],
+    ["gemini-4-carbon", 32768, 4, 20, 0.2, null],
+    ["gemini-4-argon", 32768, 4, 20, 0.2, null],
+  ])("registers %s on Vertex GenerateContent with its single-segment limits", (model, nonStreamMaxOutput, input, output, cached, futureWrite) => {
+    expect(getProviderModels("vertex").map(row => row.id)).toContain(model);
+    const caps = getCapabilitiesForModel("vx", model);
+    expect(caps).toMatchObject({ contextWindow: 1048576, maxInput: null, maxOutput: nonStreamMaxOutput });
+    expect(getPublicModelMetadata("vx", model, caps).limits).toMatchObject({ nonStreamMaxOutput, streamMaxOutput: 65536, continuationImplemented: false });
+    const executor = new VertexExecutor();
+    for (const location of [undefined, "eu"]) {
+      const credentials = { accessToken: "test", providerSpecificData: { projectId: "catalog-project", location } };
+      expect(new URL(executor.buildUrl(model, true, 0, credentials)).pathname)
+        .toBe(`/v1/projects/catalog-project/locations/${location || "global"}/publishers/google/models/${model}:streamGenerateContent`);
+    }
+    expect(getPricingForModel("vx", model, { timestamp: "2026-12-04T00:00:00Z" })).toMatchObject({ input, output, cached, cache_creation: null });
+    expect(getDefaultPricing({ timestamp: "2027-01-12T00:00:00Z" }).vertex[model].cache_creation).toBe(futureWrite);
+  });
+
+  it("exposes subscription Fable 5.2 without applying API-key token prices", () => {
+    const model = "claude-fable-5-2";
+    expect(getProviderModels("cc").map(row => row.id)).toContain(model);
+    expect(getReviewedModelMetadata("cc", model)).toMatchObject({
+      billing: { kind: "plan" }, limits: { authenticatedRouteVerified: false, cliDefaultEffort: "medium", routeMaxOutput: null },
+    });
+    expect(getPricingForModel("cc", model)).toMatchObject({ input: null, output: null, cached: null });
+    expect(getPricingForModel("anthropic", model).input).toBe(8);
+  });
+
   it.each(["gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro", "o3-pro", "o1-pro"])("routes %s through Responses instead of unsupported Chat passthrough", model => {
     expect(getModelSupportedFormats("openai", model)).toEqual(["openai-responses"]);
     expect(getModelTargetFormat("openai", model)).toBe("openai-responses");

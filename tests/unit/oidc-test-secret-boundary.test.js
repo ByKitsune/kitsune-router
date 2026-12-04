@@ -14,6 +14,7 @@ import dns from "node:dns";
 const configuredIssuer = "https://8.8.8.8/issuer";
 const draftIssuer = "https://1.1.1.1/issuer";
 const storedSecret = "stored-oidc-secret-canary";
+const peerToken = "trusted-loopback-fixture";
 
 function metadata(issuer) {
   return {
@@ -27,12 +28,18 @@ function metadata(issuer) {
 function request(body = {}) {
   return new NextRequest("http://localhost:20128/api/auth/oidc/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      host: "localhost:20128",
+      "x-kitsune-router-peer-token": peerToken,
+      "x-kitsune-router-real-ip": "127.0.0.1",
+    },
     body: JSON.stringify(body),
   });
 }
 
 beforeEach(() => {
+  vi.stubEnv("KITSUNE_ROUTER_PEER_TOKEN", peerToken);
   fixture.settings = {
     requireLogin: false,
     oidcIssuerUrl: configuredIssuer,
@@ -51,6 +58,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fixture.networkFetch);
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

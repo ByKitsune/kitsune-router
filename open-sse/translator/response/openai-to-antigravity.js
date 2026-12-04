@@ -1,44 +1,11 @@
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { GEMINI_ROLE } from "../schema/index.js";
-import { extractReasoningText } from "../concerns/reasoning.js";
 import { toGeminiUsage } from "../concerns/usage.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
-import { splitToolCallId } from "../concerns/thoughtSignature.js";
-import { normalizeMediaPart } from "../concerns/multimodal.js";
-import { parseDataUri } from "../concerns/image.js";
+import { openAIContentToGeminiParts, openAIToolCallToGeminiPart } from "../concerns/googleResponseParts.js";
 
-export function openAIImagesToGeminiParts(images) {
-  const parts = [];
-  for (const image of images || []) {
-    const normalized = normalizeMediaPart(image);
-    const url = normalized?.image_url?.url;
-    if (!url) continue;
-    const thoughtSignature = image.extra_content?.google?.thought_signature;
-    const signature = typeof thoughtSignature === "string" && thoughtSignature ? { thoughtSignature } : {};
-    const parsed = parseDataUri(url);
-    if (parsed?.mimeType.toLowerCase().startsWith("image/")) {
-      parts.push({ inlineData: { mimeType: parsed.mimeType, data: parsed.base64 }, ...signature });
-    } else if (/^https?:\/\//i.test(url)) {
-      const mimeType = normalized.image_url.mime_type || normalized.image_url.mimeType;
-      parts.push({ fileData: { fileUri: url, ...(mimeType ? { mimeType } : {}) }, ...signature });
-    }
-  }
-  return parts;
-}
-
-export function openAIToolCallToGeminiPart(call, toolNameMap = null) {
-  const fn = call.function || {};
-  let args = fn.arguments || {};
-  if (typeof args === "string") {
-    try { args = JSON.parse(args); } catch { args = {}; }
-  }
-  const { rawId, thoughtSignature } = splitToolCallId(call.id);
-  const id = thoughtSignature ? rawId : call.id;
-  return { functionCall: { ...(id ? { id } : {}),
-    name: toolNameMap?.get(fn.name) || fn.name || call.name || "", args },
-    ...(thoughtSignature ? { thoughtSignature } : {}) };
-}
+export { openAIContentToGeminiParts, openAIToolCallToGeminiPart };
 
 // Convert OpenAI SSE chunk to Antigravity SSE format
 // Real Antigravity format:
@@ -64,24 +31,11 @@ export function openaiToAntigravityResponse(chunk, state) {
   }
 
   // Init state
-  if (!state._toolCallAccum) state._toolCallAccum = {};
+  if (!state._toolCallAccum) state._toolCallAccum = Object.create(null);
   if (!state._responseId) state._responseId = chunk.id || `resp_${Date.now()}`;
   if (!state._modelVersion) state._modelVersion = chunk.model || "";
 
-  const parts = [];
-
-  // Thinking/reasoning → thought part
-  const reasoning = extractReasoningText(delta);
-  if (reasoning) {
-    parts.push({ thought: true, text: reasoning });
-  }
-
-  // Text content
-  if (delta.content) {
-    parts.push({ text: delta.content });
-  }
-  if (typeof delta.refusal === "string" && delta.refusal) parts.push({ text: delta.refusal });
-  parts.push(...openAIImagesToGeminiParts(delta.images));
+  const parts = openAIContentToGeminiParts(delta);
 
   // Accumulate tool calls silently (no emit until finish)
   if (delta.tool_calls) {
@@ -104,12 +58,11 @@ export function openaiToAntigravityResponse(chunk, state) {
     state._geminiTerminalEmitted = true;
     state._geminiFinishPending = null;
     state.finishReason = finishReason;
-    const indices = Object.keys(state._toolCallAccum);
-    for (const idx of indices) {
-      const accum = state._toolCallAccum[idx];
+    for (const accum of Object.values(state._toolCallAccum)) {
       parts.push(openAIToolCallToGeminiPart({ id: accum.id,
         function: { name: accum.name, arguments: accum.arguments.join("") } }, state.toolNameMap));
     }
+    state._toolCallAccum = null;
   }
 
   // Skip empty non-finish chunks

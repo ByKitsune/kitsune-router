@@ -4,12 +4,25 @@
 // Verified updates and retained/blocked pins are documented in:
 // docs/audit/37-client-compatibility-completion-2026-11-12.md
 // docs/audit/data/client-refresh-20261112-*.json
+// docs/audit/2026-12-02-provider-contracts.md records current publisher releases
+// separately from the established wire profiles below.
 // Publisher release/tag and integrity-checked artifact evidence must back each
 // changed pin. Keep OAuth, model discovery, validation and execution aligned.
 // Host/runtime metadata describes the executing gateway where upstream derives
 // it dynamically; do not invent captured hardware, commits or account flags.
 
 import { platform, arch, release } from "os";
+import { BRAND } from "../../branding/identity.mjs";
+import appPackage from "../../package.json" with { type: "json" };
+
+// The product and version of the code making a direct public API request.
+export const KITSUNE_API_USER_AGENT = `${BRAND.binary}/${appPackage.version}`;
+export const PUBLIC_API_ORIGINS = Object.freeze({
+  openai: "https://api.openai.com",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  xai: "https://api.x.ai",
+});
 
 // ─── Claude Code (claude-cli) ──────────────────────────────────────────
 // npm latest/next and public release 2.1.322; delayed stable remains 2.1.311.
@@ -236,14 +249,6 @@ export const IFLOW_USER_AGENT = "iFlow-Cli";
 // 1.141.2. These identity values do not verify the legacy protobuf layout.
 export const WINDSURF_IDE_VERSION = "3.12.43";
 export const WINDSURF_EXTENSION_VERSION = "1.48.2";
-
-// ─── OpenCode (free-tier identity) ─────────────────────────────────────
-// 1.19.5 (npm opencode-ai latest and tagged source). The free-tier backend gates on client
-// identity: `User-Agent: opencode` and non-canonical x-opencode-session values
-// fail with 403 FreeTierError, so the version must stay a real release at or
-// above the minimum it enforces.
-export const OPENCODE_VERSION = "1.19.5";
-export const OPENCODE_USER_AGENT = `opencode/${OPENCODE_VERSION}`;
 
 // ─── Qoder CLI ─────────────────────────────────────────────────────────
 // 1.1.87 (@qoder-ai/qodercli npm latest). Its unsigned OpenAPI requests use

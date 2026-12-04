@@ -57,7 +57,7 @@ function LoginPage() {
           setHasPassword(!!data.hasPassword);
           setUsesDefaultPassword(data.usesDefaultPassword === true);
           setAuthMode(data.authMode || "password");
-          setSsoType(data.ssoType || "oidc");
+          setSsoType(data.ssoType);
           setOidcConfigured(data.oidcConfigured === true);
           setOidcLoginLabel(data.oidcLoginLabel || "Sign in with OIDC");
           setSamlConfigured(data.samlConfigured === true);
@@ -153,7 +153,7 @@ function LoginPage() {
   };
 
   const isSsoEnabled = ["sso", "oidc", "saml", "both"].includes(authMode);
-  const activeSsoType = ssoType || (authMode === "saml" ? "saml" : "oidc");
+  const activeSsoType = ssoType;
 
   const samlAvailable = isSsoEnabled && activeSsoType === "saml" && samlConfigured;
   const oidcAvailable = isSsoEnabled && activeSsoType === "oidc" && oidcConfigured;

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { deleteProviderNode, getProviderNodeById, updateProviderNode } from "@/models";
 import { invalidateDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 
 // PUT /api/provider-nodes/[id] - Update provider node
 export async function PUT(request, { params }) {
@@ -27,26 +28,10 @@ export async function PUT(request, { params }) {
       return NextResponse.json({ error: "Invalid OpenAI compatible API type" }, { status: 400 });
     }
 
-    if (!baseUrl?.trim()) {
-      return NextResponse.json({ error: "Base URL is required" }, { status: 400 });
-    }
-
-    let sanitizedBaseUrl = baseUrl.trim();
-    
-    // Sanitize Base URL for Anthropic Compatible
-    if (node.type === "anthropic-compatible") {
-      sanitizedBaseUrl = sanitizedBaseUrl.replace(/\/$/, "");
-      if (sanitizedBaseUrl.endsWith("/messages")) {
-        sanitizedBaseUrl = sanitizedBaseUrl.slice(0, -9); // remove /messages
-      }
-    }
-
-    // Sanitize Base URL for Custom Embedding (strip trailing slash and /embeddings)
-    if (node.type === "custom-embedding") {
-      sanitizedBaseUrl = sanitizedBaseUrl.replace(/\/$/, "");
-      if (sanitizedBaseUrl.endsWith("/embeddings")) {
-        sanitizedBaseUrl = sanitizedBaseUrl.slice(0, -"/embeddings".length);
-      }
+    const suffix = { "anthropic-compatible": "/messages", "custom-embedding": "/embeddings" }[node.type];
+    const sanitizedBaseUrl = normalizeProviderNodeBaseUrl(baseUrl, suffix);
+    if (!sanitizedBaseUrl) {
+      return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
     }
 
     const updates = {

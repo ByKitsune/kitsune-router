@@ -174,6 +174,10 @@ export async function GET(request) {
       for (const field of ["depth", "bytes", "accepting", "accepted", "projected", "duplicates", "rejected", "errors", "written", "dropped", "retries"]) {
         if (Number.isFinite(result.value[field])) lines.push(line(`kitsunerouter_background_queue_${field}`, result.value[field], { queue }));
       }
+      for (const [metric, field] of [["commit_batches_total", "commitBatches"], ["grouped_receipts_total", "groupedReceipts"],
+        ["commit_batch_max", "commitBatchMax"], ["commit_failures_total", "commitFailures"]]) {
+        if (Number.isFinite(result.value[field])) lines.push(line(`kitsunerouter_background_queue_${metric}`, result.value[field], { queue }));
+      }
     }
   }
   for (const [field, value] of Object.entries(getRequestLogQueueMetrics())) {

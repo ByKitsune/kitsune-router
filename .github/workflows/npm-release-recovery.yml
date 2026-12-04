@@ -1,0 +1,64 @@
+name: Recover npm and GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag
+        required: true
+        type: string
+      original_run_id:
+        description: Original tagged Release & Publish run that preserved the npm tarball
+        required: true
+        type: string
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  RECOVERY_TAG: ${{ inputs.tag }}
+  ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+
+jobs:
+  github-release:
+    if: github.repository == 'ByKitsune/kitsune-router' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.23.0
+      - name: Verify original CI artifact and publish versioned GitHub assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/recover-npm-release.mjs stage
+
+  registry:
+    needs: github-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.23.0
+          registry-url: https://registry.npmjs.org
+      - name: Verify public npm package against original bytes and reconcile latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/recover-npm-release.mjs finish

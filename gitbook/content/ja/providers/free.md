@@ -10,3 +10,7 @@
 Kiro、Qwen、iFlow、OpenCode hosted は上流製品で、Kitsune の別名ではありません。古いモデル・契約表は現権限を保証しません。このゲートウェイの改名で本物の OpenCode Zen 製品/API 識別子を変えないでください。
 
 リセット・再試行を守り、ID・プロキシを回して制限回避しません。ゼロ費用・常時稼働・汎用 Claude 権限は保証しません。ByKitsune アカウントは不要です。[ルーティング](/ja/features/smart-routing/) · [使用量](/ja/features/quota-tracking/)：不明な価格は無料ではありません。
+
+## OpenCode
+
+`oc/` は Free ルートです。2026年12月3日の Zen カタログには、テキストの入力・出力単価がともにゼロのチャットモデルが9件掲載されていました。利用資格はサービスとアカウントによって異なります。`ocg/` は Go の契約向けルートで、参考単価はプラン枠の消費量を表します。Kitsune は `Retry-After` で指定された待機時間を守ります。 [Zen](https://opencode.ai/zen/v1/models) · [Go](https://opencode.ai/zen/go/v1/models)

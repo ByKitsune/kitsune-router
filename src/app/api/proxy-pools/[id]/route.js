@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { publicProxyPool } from "@/lib/network/managedRelayDeployment";
 import {
   deleteProxyPool,
   getProviderConnections,
@@ -38,7 +39,7 @@ function normalizeProxyPoolUpdate(body = {}) {
   }
 
   if (Object.prototype.hasOwnProperty.call(body, "type")) {
-    const validTypes = ["http", "vercel", "cloudflare"];
+    const validTypes = ["http", "vercel", "cloudflare", "deno"];
     updates.type = validTypes.includes(body?.type) ? body.type : "http";
   }
 
@@ -59,7 +60,7 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: "Proxy pool not found" }, { status: 404 });
     }
 
-    return NextResponse.json({ proxyPool });
+    return NextResponse.json({ proxyPool: publicProxyPool(proxyPool) });
   } catch (error) {
     console.log("Error fetching proxy pool:", error);
     return NextResponse.json({ error: "Failed to fetch proxy pool" }, { status: 500 });
@@ -83,8 +84,14 @@ export async function PUT(request, { params }) {
       return NextResponse.json({ error: normalized.error }, { status: 400 });
     }
 
-    const updated = await updateProxyPool(id, normalized.updates);
-    return NextResponse.json({ proxyPool: updated });
+    const { updates } = normalized;
+    if (existing.relayToken && ((updates.proxyUrl && updates.proxyUrl !== existing.proxyUrl)
+      || (updates.type && updates.type !== existing.type))) {
+      return NextResponse.json({ error: "Deploy a new relay to change its URL or platform." }, { status: 400 });
+    }
+    const updated = await updateProxyPool(id, updates);
+    if (!updated) return NextResponse.json({ error: "Proxy pool not found" }, { status: 404 });
+    return NextResponse.json({ proxyPool: publicProxyPool(updated) });
   } catch (error) {
     console.log("Error updating proxy pool:", error);
     return NextResponse.json({ error: "Failed to update proxy pool" }, { status: 500 });

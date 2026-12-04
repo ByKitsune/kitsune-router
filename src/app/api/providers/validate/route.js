@@ -9,8 +9,10 @@ import { resolveQoderCredentials, resolveQoderModels } from "open-sse/services/q
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
+import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
 // Returns true if API key is accepted (status !== 401 && !== 403).
@@ -133,10 +135,12 @@ export async function POST(request) {
         if (!node) {
           return NextResponse.json({ error: "OpenAI Compatible node not found" }, { status: 404 });
         }
-        const modelsUrl = `${node.baseUrl?.replace(/\/$/, "")}/models`;
-        const res = await fetch(modelsUrl, {
+        const baseUrl = normalizeProviderNodeBaseUrl(node.baseUrl);
+        if (!baseUrl) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
+        const res = await fetch(`${baseUrl}/models`, {
           headers: { "Authorization": `Bearer ${apiKey}` },
         });
+        await res.body?.cancel();
         isValid = res.ok;
         return NextResponse.json({
           valid: isValid,
@@ -150,10 +154,12 @@ export async function POST(request) {
         if (!node) {
           return NextResponse.json({ error: "Custom Embedding node not found" }, { status: 404 });
         }
-        const baseUrl = node.baseUrl?.replace(/\/$/, "");
+        const baseUrl = normalizeProviderNodeBaseUrl(node.baseUrl, "/embeddings");
+        if (!baseUrl) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
         const modelsRes = await fetch(`${baseUrl}/models`, {
           headers: { "Authorization": `Bearer ${apiKey}` },
         });
+        await modelsRes.body?.cancel();
         if (modelsRes.ok) {
           return NextResponse.json({ valid: true });
         }
@@ -167,6 +173,7 @@ export async function POST(request) {
           headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ model: "test", input: "ping" }),
         });
+        await embedRes.body?.cancel();
         // 401/403 = bad key; anything else (including 400 "model not found") means key works
         isValid = embedRes.status !== 401 && embedRes.status !== 403;
         return NextResponse.json({
@@ -181,12 +188,9 @@ export async function POST(request) {
           return NextResponse.json({ error: "Anthropic Compatible node not found" }, { status: 404 });
         }
 
-        let normalizedBase = node.baseUrl?.trim().replace(/\/$/, "") || "";
-        if (normalizedBase.endsWith("/messages")) {
-          normalizedBase = normalizedBase.slice(0, -9); // remove /messages
-        }
-
-        const messagesUrl = `${normalizedBase}/v1/messages`;
+        const normalizedBase = normalizeProviderNodeBaseUrl(node.baseUrl, "/messages");
+        if (!normalizedBase) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
+        const messagesUrl = `${normalizedBase.endsWith("/v1") ? normalizedBase : `${normalizedBase}/v1`}/messages`;
         const model = node.defaultModel || getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id;
 
         const res = await fetch(messagesUrl, {
@@ -203,6 +207,7 @@ export async function POST(request) {
             messages: [{ role: "user", content: "test" }],
           }),
         });
+        await res.body?.cancel();
 
         // 400/529 still confirms key accepted; only 401/403 = bad key
         isValid = res.status !== 401 && res.status !== 403;
@@ -287,11 +292,15 @@ export async function POST(request) {
           return NextResponse.json(await validateFalApiKey(apiKey, fetch, { signal: request.signal }));
 
         case "openai":
-          const openaiRes = await fetch("https://api.openai.com/v1/models", {
-            headers: { "Authorization": `Bearer ${apiKey}` },
+        case "xai": {
+          const modelsRes = await fetch(`${PUBLIC_API_ORIGINS[provider]}/v1/models`, {
+            headers: { "Authorization": `Bearer ${apiKey}`, "User-Agent": KITSUNE_API_USER_AGENT },
+            ...(provider === "xai" ? { signal: AbortSignal.timeout(8000) } : {}),
           });
-          isValid = openaiRes.ok;
+          // The xAI setup flow also accepts a key for an account with no API credits.
+          isValid = provider === "xai" ? [200, 403].includes(modelsRes.status) : modelsRes.ok;
           break;
+        }
 
         case "vercel-ai-gateway":
           const vercelAiGatewayRes = await fetch("https://ai-gateway.vercel.sh/v1/models", {
@@ -307,6 +316,7 @@ export async function POST(request) {
               "x-api-key": apiKey,
               "anthropic-version": "2023-06-01",
               "content-type": "application/json",
+              "User-Agent": KITSUNE_API_USER_AGENT,
             },
             body: JSON.stringify({
               model: getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id,
@@ -317,10 +327,14 @@ export async function POST(request) {
           isValid = anthropicRes.status !== 401;
           break;
 
-        case "gemini":
-          const geminiRes = await fetch(`https://generativelanguage.googleapis.com/v1/models?key=${apiKey}`);
+        case "gemini": {
+          const { url, authHeader } = PROVIDERS.gemini.modelsFetcher;
+          const geminiRes = await fetch(url, {
+            headers: { [authHeader]: apiKey, "User-Agent": KITSUNE_API_USER_AGENT },
+          });
           isValid = geminiRes.ok;
           break;
+        }
 
         case "openrouter":
           const openrouterRes = await fetch("https://openrouter.ai/api/v1/models", {
@@ -388,7 +402,6 @@ export async function POST(request) {
         case "bykitsune":
         case "deepseek":
         case "groq":
-        case "xai":
         case "mistral":
         case "perplexity":
         case "together":
@@ -418,10 +431,7 @@ export async function POST(request) {
           const headers = {};
           if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
           const res = await fetch(endpoints[provider], { headers, signal: AbortSignal.timeout(8000) });
-          // xai returns 400 for bad key, 403 for valid-but-no-credit. Other providers use 401.
-          if (provider === "xai") {
-            isValid = res.status === 200 || res.status === 403;
-          } else if (provider === "xiaomi-tokenplan") {
+          if (provider === "xiaomi-tokenplan") {
             // /models returns 403 for valid keys lacking list permission; only 401 means invalid
             isValid = res.status !== 401;
           } else {

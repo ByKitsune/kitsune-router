@@ -68,25 +68,6 @@ export class GeminiCLIExecutor extends BaseExecutor {
     return super.execute(args);
   }
 
-  // Parse RetryInfo.retryDelay from Google API 429 body to surface upstream retry hint
-  parseError(response, bodyText, generic) {
-    const base = super.parseError(response, bodyText, generic);
-    if (response.status !== 429 || !bodyText) return base;
-    try {
-      const parsed = JSON.parse(bodyText);
-      const details = parsed?.error?.details;
-      if (Array.isArray(details)) {
-        for (const d of details) {
-          if (d?.["@type"] === "type.googleapis.com/google.rpc.RetryInfo" && d?.retryDelay) {
-            base.retryAfter = d.retryDelay;
-            break;
-          }
-        }
-      }
-    } catch {}
-    return base;
-  }
-
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     const refreshed = await refreshGoogleToken(credentials.refreshToken, this.config.clientId,
       this.config.clientSecret, log, proxyOptions, signal);

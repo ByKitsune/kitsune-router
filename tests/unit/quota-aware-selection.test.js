@@ -67,6 +67,37 @@ describe("normalizeQuotasToSnapshot", () => {
     });
     expect(snap.remainingFraction).toBeCloseTo(0.1, 5);
   });
+
+  it("only applies Claude model-scoped quota to the matching route", () => {
+    const usage = { quotas: {
+      "weekly (7d)": { remaining: 50, total: 100 },
+      "weekly fable (7d)": { remaining: 0, resetAt: "2026-12-15T00:00:00Z" },
+      "weekly claude sonnet 4.6 (7d)": { remaining: 0, resetAt: "2026-12-10T00:00:00Z" },
+    } };
+    expect(normalizeQuotasToSnapshot("claude", usage, "claude-opus-5-5").blockingExhausted).toBe(false);
+    expect(normalizeQuotasToSnapshot("claude", usage, "claude-fable-5[1m]")).toMatchObject({
+      blockingExhausted: true, blockingResetAt: "2026-12-15T00:00:00Z",
+    });
+    expect(normalizeQuotasToSnapshot("claude", usage, "claude-sonnet-4-6(max)")).toMatchObject({
+      blockingExhausted: true, blockingResetAt: "2026-12-10T00:00:00Z",
+    });
+  });
+
+  it("keeps Codex Spark and Review quotas out of ordinary selection and stops blocking at reset", () => {
+    const usage = { quotas: {
+      session: { remaining: 80, total: 100 },
+      weekly: { remaining: 80, total: 100 },
+      review_session: { remaining: 20, total: 100 },
+      review_weekly: { remaining: 0, resetAt: "2026-12-15T00:00:00Z" },
+      spark_weekly: { remaining: 0, resetAt: "2026-12-14T00:00:00Z" },
+    } };
+    expect(normalizeQuotasToSnapshot("codex", usage, "gpt-6-sol")).toMatchObject({ blockingExhausted: false, remainingFraction: 0.8 });
+    expect(normalizeQuotasToSnapshot("codex", usage, "gpt-6-sol-review(max)")).toMatchObject({
+      remainingFraction: 0.2, blockingExhausted: true, blockingResetAt: "2026-12-15T00:00:00Z",
+    });
+    expect(normalizeQuotasToSnapshot("codex", usage, "gpt-5.3-codex-spark").blockingResetAt).toBe("2026-12-14T00:00:00Z");
+    expect(normalizeQuotasToSnapshot("codex", usage, "gpt-5.3-codex-spark", Date.parse("2026-12-14T00:00:00Z")).blockingExhausted).toBe(false);
+  });
 });
 
 describe("sortConnectionsByRemaining", () => {

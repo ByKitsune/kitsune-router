@@ -20,6 +20,8 @@ export default {
   },
   models: [
     { id: "morph-v3-large", name: "Morph v3 Large" },
+    { id: "morph-ergo", name: "Morph: Amazon Ergo", supportedFormats: ["openai"] },
+    { id: "morph-dsv41flash-1017-fast", name: "Morph: DeepSeek V4.1 Flash 1017 Ultrafast", supportedFormats: ["openai"] },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "morph-glm52-744b", name: "Morph: GLM-5.2", targetFormat: "openai", supportedFormats: ["openai"]},
     {id: "morph-dsv4flash-0731", name: "Morph: DeepSeek V4 Flash 0731", targetFormat: "openai", supportedFormats: ["openai"]},

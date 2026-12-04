@@ -68,10 +68,10 @@ describe("models.dev reference attribution in the pricing editor", () => {
     const inputs = nodes(target).filter(node => node.type === "input");
     expect(inputs[0].props.value).toBe("");
     expect(inputs[1].props.placeholder).toBe("Not specified");
-    expect(text(target)).toContain("models.dev catalog reference · 2026-11-17");
+    expect(text(target)).toContain("models.dev catalog reference · 2026-12-03");
     expect(text(target)).toContain("Reference only, not an invoice");
     expect(text(target)).toContain('"input":0.59');
-    expect(text(target)).toContain("152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0");
+    expect(text(target)).toContain("a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a");
     await modal.save();
     expect(modal.fetch.mock.calls.some(([, options]) => options?.method === "PATCH")).toBe(false);
   });

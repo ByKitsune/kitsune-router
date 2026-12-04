@@ -1,11 +1,6 @@
 # Operate Kitsune Router
 
-**Version 1.0.8 is published on npm, GitHub Release and canonical GHCR.** The
-[publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) records original-byte integrity, provenance and successful actual public-package
-installation/runtime checks. GHCR publication/runtime verification is authenticated;
-an anonymous pull grant returned HTTP 401, without establishing the visibility
-setting. This patch fixes the managed-dependency retention issue recorded for
-1.0.7 (`b7f77d07`). For npm 11.17, follow the [exact CLI lifecycle review guidance](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#npm-1117-script-review).
+Version 1.1.1 runs the production gateway on Bun with native SQLite. New managed relays can follow the gateway’s built-in provider endpoint catalog. [Upgrade and installation](INSTALLATION.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored by [ByKitsune](https://bykitsune.com), not a bundled hosted inference subscription. You control accounts, routing and exposure.
 
@@ -17,10 +12,12 @@ Kitsune Router is a provider-neutral, local-first gateway maintained/sponsored b
 - Keep operator secrets stable. `.env.example` documents current `KITSUNE_ROUTER_*` settings; unprefixed `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and `DATA_DIR` retain their meanings.
 - Migration verifies copied state and keeps the source; existing destinations are never overwritten. Read [MIGRATION.md](MIGRATION.md) before resolving an ambiguous/busy/damaged source or attempting rollback. Existing encryption derivation constants and certificate subjects are intentionally retained.
 
+For measured usage-admission limits, queue drain times and the workload used for each figure, see the [native SQLite capacity report](audit/2026-12-04-native-sqlite-capacity.md).
+
 ### Automatic schema updates
 
-The current Unreleased source upgrades existing SQLite state at startup through
-additive schema synchronization; declarative schema/backup target 4 adds the provider/auth/name lookup index. Keep the same
+Version 1.1.1 upgrades existing SQLite state at startup through
+additive synchronization to schema version 5. Existing version 4 databases gain two indexes for pending usage events and retries. Keep the same
 absolute `DATA_DIR` and installation secrets. No empty replacement database,
 manual model-name rewrite or historical usage repricing is required.
 
@@ -44,55 +41,55 @@ histories; it does not require loading complete request payloads.
 
 ## Source repository and upstream updates
 
-The primary repository is [ByKitsune/kitsune-router](https://github.com/ByKitsune/kitsune-router); its default branch is `master`. Use it as `origin` and track `origin/master` for Kitsune changes. The separate `upstream` remote is [decolua/9router](https://github.com/decolua/9router), whose default branch is also `master`. The two histories have diverged; the older `origin/main` branch is not the current Kitsune release branch.
-
-To inspect upstream changes without modifying the checkout or fetching upstream tags:
+Kitsune tracks `origin/master`. Configure the two comparison remotes once in a fresh clone. Remote names are local Git configuration. [Kitsune](https://github.com/ByKitsune/kitsune-router) · [9Router](https://github.com/decolua/9router) · [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
 
 ```bash
-git remote -v
-git fetch origin
-git fetch upstream --no-tags
-git log --oneline origin/master..upstream/master
-git diff --stat origin/master...upstream/master
+git remote add --no-tags 9router https://github.com/decolua/9router.git
+git remote add --no-tags cliproxyapi https://github.com/router-for-me/CLIProxyAPI.git
 ```
 
-Review and test selected changes on a separate branch or worktree before integrating them into Kitsune. Do not automatically merge all of `upstream/master` into the active checkout: provider behavior, branding, settings, and security or migration safeguards can differ. Updating a source checkout does not itself update a separately deployed service.
+Refresh upstream branch references and inspect recent changes with:
 
-The [November 17 reconciliation](audit/2026-11-17-upstream-reconciliation.md)
-records the fetched upstream tip and selective commit/actual-issue review. The
-local branch named `upstream` tracks `upstream/master`; use the explicit
-`refs/heads/upstream` or `refs/remotes/upstream/master` when a command's ref lookup
-would be ambiguous. An ancestry difference is not proof that a semantic fix is
-missing locally, and this workflow does not require a blanket pull or PR merge.
+```bash
+git fetch --multiple --jobs=2 9router cliproxyapi
+git log -20 --oneline 9router/master
+git log -20 --oneline cliproxyapi/main
+git log --oneline cliproxyapi/main..cliproxyapi/dev
+```
+
+Inspect an individual change with `git show <commit>`. For compatible changes,
+run `git cherry-pick -x <commit>` on a working branch to preserve the source SHA.
+CLIProxyAPI implements its gateway in Go. For protocol fixes, port the behavior
+to the corresponding Kitsune handler, exercise the relevant public route and
+cite the source SHA in the commit or audit. The December audit includes examples
+of both released changes and open PRs. [Upstream audit](audit/2026-12-03-upstream-followup.md)
 
 Keep the deployed service's existing absolute `DATA_DIR` and secrets when preparing an upgrade. Never replace or merge an existing active database with a legacy directory just to align names. Back up and verify all state during a planned maintenance window before changing the deployment or moving data; see [MIGRATION.md](MIGRATION.md).
 
 ## Local and remote access
 
-Dashboard and API share port **20128**. Do not assume a second dashboard at 3000. A typical source invocation is:
+The dashboard and API share port **20128**.
 
-First follow [source installation](INSTALLATION.md#source-checkout) to provision a private stable `JWT_SECRET` (at least 32 characters) and review the other secrets/state path. `next dev` does not run the CLI's secret generator; missing/short JWT secrets make dashboard login fail. Existing installations must keep their effective values via [migration](MIGRATION.md), not generate replacements at each restart.
+For a fresh checkout, provision a stable `JWT_SECRET` of at least 32 characters before starting the development server. The CLI generates secrets for its own launch path. Existing installations must keep their effective secrets and absolute `DATA_DIR`. [Source installation](INSTALLATION.md#source-checkout) · [Migration](MIGRATION.md)
+
+From the checkout root, start the Bun development server on loopback with the private environment file you prepared.
 
 ```bash
-node --env-file=/absolute/private/kitsune-router.source.env -e '
-const result = require("node:child_process").spawnSync(process.execPath,
-  ["node_modules/next/dist/bin/next", "dev", "--port", "20128", "--hostname", "127.0.0.1"],
-  { env: process.env, stdio: "inherit" });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;
-'
+bun --env-file=/absolute/private/kitsune-router.source.env run dev --hostname 127.0.0.1
 ```
 
-Keep that runtime file outside the checkout when producing standalone builds;
-the build correctly rejects copied secret/state files. Generate fresh secrets
-only for a new installation. Existing deployments preserve their effective
-secret values and absolute `DATA_DIR`; see [source installation](INSTALLATION.md#source-checkout).
-The data-only parent avoids propagating `--env-file` into Next development
-workers' `NODE_OPTIONS`; do not execute the JSON-quoted env file as shell code.
+Keep the runtime file outside the checkout when building a standalone server.
+Bun reads it as data and expands unescaped `$NAME` references. Export values
+that contain literal dollar signs before starting. The source guide also covers
+production startup and Node.js compatibility. [Source installation](INSTALLATION.md#source-checkout)
 
 Local-first describes state/control, not a firewall guarantee. The launcher can bind to all interfaces by default; use `kitsune-router --host 127.0.0.1` for local-only access and review actual listeners. For source deployments use their supported bind settings and network policy.
 
 Before exposure, set a strong initial password, configure gateway API keys, and use authenticated HTTPS. Place a reverse proxy on the reviewed trust boundary. Append the actual peer to `X-Forwarded-For` rather than forwarding a client-controlled value verbatim; untrusted `x-kitsune-router-*` fields are not authority. Disable proxy buffering for SSE, choose bounded timeouts/body sizes, and do not publish optional Headroom/MITM control services to the Internet. Inspect current source proxy/auth behavior; a historical audit is not a live security certification.
+
+Disabling **Require login** applies to direct loopback dashboard traffic through the bundled server. Remote dashboard pages and management APIs still require authentication. Turning off dashboard access through a configured tunnel also blocks login, SSO, and management endpoints on that tunnel hostname. The model APIs keep their separate gateway authentication.
+
+The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds.
 
 Token Saver integration versions in this dev checkout: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. The gateway does not install upstream binaries or Python packages automatically; the JavaScript RTK filters and prompt adapters are vendored, while Headroom remains an optional separately managed sidecar.
 
@@ -128,7 +125,11 @@ endpoint and retain guarded remote-input rules. Client `Accept:
 text/event-stream` can receive a final `done` event; it does not make the native
 upstream JSON request a Responses-tool stream. Account/model entitlement errors
 remain terminal, without a guessed alternative model or automatic paid replay.
-Exact image usage is recorded when reported; an absent counter is unknown.
+Exact image usage is recorded and returned when reported. JSON and SSE `done`
+payloads carry `usage`. Binary responses expose `X-Usage-Prompt-Tokens`,
+`X-Usage-Completion-Tokens` and `X-Usage-Total-Tokens` when counts are available.
+For legacy Responses streams, those counts describe the wrapping Responses call.
+They cannot establish how much image quota the account consumed.
 
 Old recipes may retain `image_detail` as a deprecated compatibility hint; the
 native Images request does not forward it or use it to change image processing.
@@ -137,8 +138,8 @@ image; `n > 1` with binary delivery is refused before any generation is submitte
 OpenAI GPT Image 2/2.5 routes also retain applicable native image controls instead
 of dropping them from the outgoing request. Native Codex GIF output is accepted,
 while non-null `frame_count` and `frame_duration_ms` are unsupported and rejected
-before image submission. Invalid supplied image-reference values fail before
-image submission instead of silently turning an edit request into a generation.
+before image submission. Use `image` or `images` for references. An invalid
+reference or an unsupported `reference_images` field fails before submission.
 An existing proactive credential check may precede adapter input validation.
 
 The source contract does not prove availability for every account or rollout.
@@ -175,6 +176,67 @@ credentials or expect an automatic direct/account fallback around the policy.
 Remote/generated image asset reads retain the secure image helper's size, type,
 DNS and address restrictions.
 
+Compatible provider nodes use an absolute HTTP(S) base URL with the route prefix
+in its path, such as `http://localhost:11434/v1`. Configure authentication in
+the connection fields. Query strings, fragments and URL user information are
+rejected on save and before requests, including for previously stored nodes.
+Correct those saved values in the dashboard to resume routing. Saved compatible
+catalog checks use the configured account transport with a ten-second deadline
+and an 8 MiB response limit, and refuse redirects.
+
+### Network workspace and managed relays
+
+Under **Dashboard → Proxy pools → Deploy relay**, select Cloudflare, Deno or
+Vercel. Choose the destinations the relay can reach.
+
+| Relay destinations | What to enter |
+| --- | --- |
+| **Provider catalog (automatic)** | Leave **Additional HTTPS origins** empty for services in Kitsune's built-in endpoint catalog. Kitsune selects the origin for each request, including known inference and OAuth refresh hosts. Add up to 32 exact origins for tenant-specific, regional or custom endpoints that the catalog does not cover. |
+| **Custom origins only** | Enter 1–32 exact origins, separated by commas. Include any separate refresh, usage or model-discovery hosts your connection uses. For example, a Codex connection uses `https://chatgpt.com, https://auth.openai.com`. |
+
+Use the upstream's public HTTPS origin, such as `https://api.openai.com` for
+OpenAI's API or `https://api.anthropic.com` for Anthropic's API. Omit paths,
+query strings and custom ports. Each entry covers the paths on that exact
+hostname. Add each required subdomain separately. The relay refuses redirects.
+In automatic mode the gateway authorizes each catalog request for its method,
+origin and path. Updating the gateway's bundled catalog can therefore add
+supported provider hosts to an existing automatic relay.
+Cursor's native HTTP/2 agent and Ollama Local embeddings reject managed relay
+routing. Their connection checks retain the transport requirements of each
+provider.
+
+Use **Test proxy** to check a pool before assigning it to a provider
+connection. For managed relays, a passing check measures the authenticated
+round trip between Kitsune and the relay. Check the provider connection
+separately to verify its credentials and route. The dashboard displays the
+last completed diagnostic and its duration. Running a check preserves the
+operator's enable/disable setting. The bulk action lets the operator disable
+enabled pools with a completed, failed check.
+
+If Kitsune reports a relay destination rejection, check the destination list.
+A relay authentication error means the configured pool and deployed relay
+credentials need to match. Kitsune can identify these configuration failures
+before charging them against provider account health. A provider can also
+deny a request with HTTP 403. On an older relay, a bare 403 alone cannot
+identify who rejected the request. Successful token refresh verifies the
+refresh endpoint only. A Codex HTTP 400 that explicitly says the model is
+unsupported for the ChatGPT account calls for a model available to that account.
+
+The templates stream HTTP uploads and responses, including SSE. Their upload
+ceiling is 32 MiB and the five-minute deadline includes reading the final
+response bytes. Hosting limits can be lower. Vercel Edge accepts requests up
+to 4.5 MB and requires a response to begin within 25 seconds. A provider's
+429 and `Retry-After` are available to Kitsune over the relay.
+[Platform limits and local streaming measurements](audit/2026-12-03-network-workspace.md)
+
+Relays deployed with Kitsune 1.1.0 keep their original allowlist when the
+gateway is upgraded. To switch to automatic destinations, deploy a new relay
+under a new name, test the pool, assign a provider connection to it and check
+that connection. Move the remaining assignments before retiring the previous
+deployment in the cloud console. Use the same migration steps to change the
+explicit origins embedded in a deployment. If deployment times out, inspect its
+state in the hosting dashboard before creating another one.
+
 The optional Compose Headroom host mapping is `127.0.0.1:8787:8787`; its internal
 Docker URL remains `http://headroom:8787`. Keep the unauthenticated helper on the
 reviewed host/network boundary rather than publishing it remotely. If a native
@@ -195,12 +257,23 @@ working. Native desktop behavior still needs verification on the target OS.
 
 ### Logging bounds and sharing
 
+Use `LOG_LEVEL=INFO` for normal request summaries, `WARN` for warnings and
+errors or `ERROR` for failures only. `DEBUG` includes detailed request and
+stream diagnostics. The request logger writes warnings and failures to stderr.
+The live console in **Dashboard → Console log** labels entries by severity.
+Scroll up to read an earlier entry and scroll back to the bottom to follow new
+lines. The connection indicator shows when live updates are interrupted.
+
+After server instrumentation starts, console output and dashboard history both
+use the bounded formatter. It redacts recognized credentials, URL user info,
+fragments and structured payload fields. Console history retains at most 200
+lines and 512 KiB, with an 8 KiB formatted-line cap. Reconnecting sends the
+current snapshot followed by new lines. Clearing the console also clears pending
+replay. The server drops a slow stream so it can reconnect to current history.
+
 Opt-in request diagnostics use the resolved `DATA_DIR/logs` and store metadata.
-New appended stream/error files stop at 64 KiB and count dropped records;
-queued writes are grouped per file. Console capture retains at most 200 lines
-and 512 KiB, with an 8 KiB formatted-line cap. A slow console-SSE subscriber is
-closed and can reconnect to a bounded snapshot, rather than accumulating an
-unbounded transcript. Clearing the console also clears pending replay.
+New appended stream/error files stop at 64 KiB and count dropped records.
+Queued writes are grouped per file.
 
 Request details reject invalid dates, reversed ranges and unsafe paging; page
 size is bounded to 100. Empty/unknown usage and failed durable acceptance retain
@@ -222,7 +295,15 @@ respect `Retry-After` rather than rotating identities to evade it.
 
 ## Upgrades and verification
 
-**Current stable target: 1.0.8.** Confirm each GitHub Release, npm and GHCR outcome in the [publication receipt](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) before using a corresponding artifact. Follow the current [installation](INSTALLATION.md) and [Docker](../DOCKER.md) guides; a successful source gate does not establish registry publication or anonymous access.
+Preserve the effective data directory and installation secrets when upgrading to 1.1.1. [Installation](INSTALLATION.md) · [Docker](../DOCKER.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+
+### Recover an accepted npm upload
+
+If the release workflow uploaded a package and then timed out waiting for npm, record its run ID and stable tag. GitHub Actions retains the original package under `npm-release-<version>-<commit>`. The normal publication workflow allows about two hours for registry metadata to become visible.
+
+From the default branch, dispatch the [npm release recovery workflow](../.github/workflows/npm-release-recovery.yml) with the stable tag and the original release run ID. Recovery verifies the tagged commit, its CI results and the archived package before publishing the versioned GitHub Release assets. While registry confirmation is pending, the release notes identify GitHub as the available download.
+
+Recovery compares the public npm tarball to the original package before promoting `latest`. A newer release keeps its existing tag. If GitHub reports a conflicting asset or npm serves different bytes, inspect the run and the archived artifact before taking further action.
 
 **Historical 1.0.2 distribution readback:**
 

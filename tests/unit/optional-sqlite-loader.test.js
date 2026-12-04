@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const loader = join(root, "src/lib/db/helpers/optionalNativeSqlite.js");
+const nodeCommand = process.versions.bun ? (process.platform === "win32" ? "node.exe" : "node") : process.execPath;
 const bunCommand = process.versions.bun ? process.execPath : process.platform === "win32" ? "bun.exe" : "bun";
 const bunAvailable = spawnSync(bunCommand, ["--version"], { timeout: 3000 }).status === 0;
 const directories = [];
@@ -27,7 +28,7 @@ function fixture() {
 
 function evaluate(source, directory, environment = {}, { bun = false, addons = true } = {}) {
   const runtimeArgs = bun ? ["--no-env-file", ...(addons ? [] : ["--no-addons"])] : ["--input-type=module"];
-  const result = spawnSync(bun ? bunCommand : process.execPath, [...runtimeArgs, "--eval", source], {
+  const result = spawnSync(bun ? bunCommand : nodeCommand, [...runtimeArgs, "--eval", source], {
     cwd: directory,
     encoding: "utf8",
     timeout: 15000,
@@ -150,7 +151,7 @@ describe("optional native SQLite loading", () => {
     expect(stdout).toContain("fallback database works");
   });
 
-  it.skipIf(!bunAvailable)("keeps a Node database when Bun uses the N-API driver or its built-in fallback", () => {
+  it.skipIf(!bunAvailable)("opens and updates an existing Node database with built-in Bun SQLite regardless of addon availability", () => {
     const { directory } = fixture();
     const driver = JSON.stringify(pathToFileURL(resolve(root, "src/lib/db/driver.js")).href);
     const exercise = (expectedDriver, query) => `
@@ -166,7 +167,7 @@ describe("optional native SQLite loading", () => {
       db.exec('CREATE TABLE runtime_probe(value TEXT)');
       db.run('INSERT INTO runtime_probe VALUES (?)', ['created on Node']);
     `), directory);
-    evaluate(exercise("better-sqlite3", `
+    evaluate(exercise("bun:sqlite", `
       assert.equal(db.get('SELECT value FROM runtime_probe').value, 'created on Node');
       db.run('UPDATE runtime_probe SET value = ?', ['updated on Bun']);
     `), directory, {}, { bun: true });
@@ -177,5 +178,110 @@ describe("optional native SQLite loading", () => {
     evaluate(exercise("better-sqlite3", `
       assert.equal(db.get('SELECT value FROM runtime_probe').value, 'updated by built-in Bun');
     `), directory);
+  }, 15000);
+
+  it.skipIf(!bunAvailable)("preserves bound writes, nested rollback and concurrent WAL readers with built-in Bun SQLite", () => {
+    const { directory } = fixture();
+    const driver = JSON.stringify(pathToFileURL(resolve(root, "src/lib/db/driver.js")).href);
+    const stdout = evaluate(`
+      import assert from 'node:assert/strict';
+      import { Database } from 'bun:sqlite';
+      import { join } from 'node:path';
+      const { getAdapter, closeDb } = await import(${driver});
+      try {
+        const db = await getAdapter();
+        assert.equal(db.driver, 'bun:sqlite');
+        assert.equal(db.get('PRAGMA journal_mode').journal_mode, 'wal');
+        assert.equal(db.get('PRAGMA busy_timeout').timeout, 5000);
+        db.exec('CREATE TABLE native_probe(id INTEGER PRIMARY KEY, value TEXT)');
+        const insert = 'INSERT INTO native_probe(value) VALUES (?)';
+        assert.equal(db.get('SELECT value FROM native_probe WHERE id = ?', [1]), undefined);
+        assert.throws(() => db.run(insert), /too few parameter/i);
+        assert.deepEqual(db.run(insert, ['first']), {changes: 1, lastInsertRowid: 1});
+        const concurrent = new Database(join(process.env.DATA_DIR, 'db', 'data.sqlite'), { readonly: true });
+        const values = 'SELECT value FROM native_probe ORDER BY id';
+        try {
+          concurrent.exec('BEGIN');
+          assert.deepEqual(concurrent.query(values).values(), [['first']]);
+          db.transaction(() => {
+            db.run(insert, ['second']);
+            assert.throws(() => db.transaction(() => {
+              db.run(insert, ['rolled back']);
+              return Promise.resolve();
+            }), /cannot return a promise/i);
+          });
+          db.checkpoint();
+          assert.deepEqual(concurrent.query(values).values(), [['first']]);
+          concurrent.exec('COMMIT');
+          assert.deepEqual(concurrent.query(values).values(), [['first'], ['second']]);
+        } finally { concurrent.close(); }
+        console.log('native Bun SQLite contract verified');
+      } finally { await closeDb(); }
+    `, directory, {}, { bun: true, addons: false });
+    expect(stdout).toContain("native Bun SQLite contract verified");
+  }, 15000);
+
+  it.skipIf(!bunAvailable)("opens existing client databases read-only on Bun with addons disabled", () => {
+    const { directory } = fixture();
+    const reader = JSON.stringify(pathToFileURL(resolve(root, "src/lib/db/helpers/readOnlySqlite.js")).href);
+    const stdout = evaluate(`
+      import assert from 'node:assert/strict';
+      import { Database } from 'bun:sqlite';
+      import { existsSync } from 'node:fs';
+      const { openReadOnlySqlite } = await import(${reader});
+      const writer = new Database('client.sqlite');
+      writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('existing');");
+      writer.close();
+      await assert.rejects(openReadOnlySqlite('missing.sqlite'));
+      assert.equal(existsSync('missing.sqlite'), false);
+      const db = await openReadOnlySqlite('client.sqlite');
+      try {
+        assert.equal(db.prepare('SELECT value FROM fixture').get().value, 'existing');
+        assert.throws(() => db.exec("UPDATE fixture SET value = 'unsupported'"), /readonly/);
+      } finally { db.close(); }
+      assert.equal(existsSync('client.sqlite.native-owners'), false);
+      console.log('read-only Bun client database verified');
+    `, directory, { NODE_PATH: managedRuntime(directory) }, { bun: true, addons: false });
+    expect(stdout).toContain("read-only Bun client database verified");
+  }, 15000);
+
+  it.skipIf(!bunAvailable || process.platform === "win32")("requires a native WAL recovery before opening with SQL.js", () => {
+    const { directory } = fixture();
+    const file = join(directory, "recovery.sqlite");
+    const writer = spawnSync(bunCommand, ["--no-env-file", "--eval", `
+      import { Database } from 'bun:sqlite';
+      const db = new Database(${JSON.stringify(file)});
+      db.exec("CREATE TABLE ledger(value TEXT); INSERT INTO ledger VALUES ('checkpointed'); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+      db.exec("INSERT INTO ledger VALUES ('committed in the WAL')");
+      process.kill(process.pid, 'SIGKILL');
+    `], { cwd: directory, timeout: 5000 });
+    expect(writer.error).toBeUndefined();
+    expect(writer.signal).toBe("SIGKILL");
+
+    const sqljs = JSON.stringify(pathToFileURL(resolve(root, "src/lib/db/adapters/sqljsAdapter.js")).href);
+    const stdout = evaluate(`
+      import assert from 'node:assert/strict';
+      import { existsSync, readFileSync } from 'node:fs';
+      import { Database } from 'bun:sqlite';
+      const { createSqlJsAdapter } = await import(${sqljs});
+      const filename = ${JSON.stringify(file)};
+      const main = readFileSync(filename);
+      const wal = readFileSync(filename + '-wal');
+      assert(wal.length > 0);
+      await assert.rejects(createSqlJsAdapter(filename), { code: 'SQLJS_WAL_RECOVERY_REQUIRED' });
+      assert(!existsSync(filename + '.sqljs-owner'));
+      assert.deepEqual(readFileSync(filename), main);
+      assert.deepEqual(readFileSync(filename + '-wal'), wal);
+      const native = new Database(filename);
+      const sql = 'SELECT value FROM ledger ORDER BY rowid';
+      const expected = [{ value: 'checkpointed' }, { value: 'committed in the WAL' }];
+      try { assert.deepEqual(native.query(sql).all(), expected); }
+      finally { native.close(); }
+      const fallback = await createSqlJsAdapter(filename);
+      try { assert.deepEqual(fallback.all(sql), expected); }
+      finally { fallback.close(); }
+      console.log('native WAL recovered before SQL.js fallback');
+    `, directory, {}, { bun: true, addons: false });
+    expect(stdout).toContain("native WAL recovered before SQL.js fallback");
   }, 15000);
 });

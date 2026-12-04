@@ -3,7 +3,7 @@
  */
 
 import { FORMATS } from "../translator/formats.js";
-import { getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 
 // Legacy per-chunk usage console line; off by default (superseded by "📊 done")
@@ -19,44 +19,11 @@ export const COLORS = {
   cyan: "\x1b[36m"
 };
 
-// Buffer tokens to prevent context errors
-const BUFFER_TOKENS = 2000;
 const firstDefined = (...values) => values.find(value => value !== undefined);
 
 // Get HH:MM:SS timestamp
 function getTimeString() {
   return new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
-
-/**
- * Add buffer tokens to usage to prevent context errors
- * @param {object} usage - Usage object (any format)
- * @returns {object} Usage with buffer added
- */
-export function addBufferToUsage(usage) {
-  if (!usage || typeof usage !== "object") return usage;
-
-  const result = { ...usage };
-
-  // Claude format
-  if (result.input_tokens !== undefined) {
-    result.input_tokens += BUFFER_TOKENS;
-  }
-
-  // OpenAI format
-  if (result.prompt_tokens !== undefined) {
-    result.prompt_tokens += BUFFER_TOKENS;
-  }
-
-  // Calculate or update total_tokens
-  if (result.total_tokens !== undefined) {
-    result.total_tokens += BUFFER_TOKENS;
-  } else if (result.prompt_tokens !== undefined && result.completion_tokens !== undefined) {
-    // Calculate total_tokens if not exists
-    result.total_tokens = result.prompt_tokens + result.completion_tokens;
-  }
-
-  return result;
 }
 
 export function filterUsageForFormat(usage, targetFormat) {
@@ -116,6 +83,8 @@ export function filterUsageForFormat(usage, targetFormat) {
   // Claude's native cache counters are separate from input_tokens. OpenAI
   // clients receive those counters as details, without replacing their own split.
   if (fields === formatFields.default) {
+    const cost = reportedUsageCost(usage);
+    if (cost !== undefined) filtered.cost = cost;
     const cacheRead = usage.cache_read_input_tokens;
     const creation = getCacheCreationUsage(usage);
     const cacheCreation = creation?.total;
@@ -164,6 +133,8 @@ export function normalizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const normalized = {};
+  const cost = reportedUsageCost(usage);
+  if (cost !== undefined) normalized.cost = cost;
   if (usage.estimated === true) normalized.estimated = true;
   if (hasInvalidUsageCounters(usage)) normalized.usage_invalid = true;
   const assignNumber = (key, value) => {
@@ -229,10 +200,21 @@ export function normalizeUsage(usage) {
  */
 export function canonicalizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+  const cost = reportedUsageCost(usage);
+  if (cost !== undefined && (usage.token_counts_missing === true ||
+    (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
+      usage.completion_tokens === undefined && usage.output_tokens === undefined &&
+      usage.total_tokens === undefined && !hasInvalidUsageCounters(usage)))) {
+    // The provider reported an amount but no measured counts for a tariff quote.
+    return { cost, token_counts_missing: true };
+  }
 
   const num = value => value === undefined ? 0 : value !== null && Number.isFinite(Number(value)) ? Number(value) : null;
   const sum = (...values) => values.every(value => value !== null) ? values.reduce((total, value) => total + value, 0) : null;
-  const completion = num(firstDefined(usage.completion_tokens, usage.output_tokens));
+  const observedPrompt = firstDefined(usage.prompt_tokens, usage.input_tokens);
+  const observedCompletion = firstDefined(usage.completion_tokens, usage.output_tokens);
+  const missingPrompt = observedPrompt === undefined && observedCompletion !== undefined;
+  const completion = num(observedCompletion);
   const reasoning = num(firstDefined(usage.reasoning_tokens, usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens));
   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
@@ -242,7 +224,7 @@ export function canonicalizeUsage(usage) {
   const cacheCreation = creation ? creation.total : 0;
   const writes = getOpenAICacheWriteUsage(usage);
 
-  let prompt = num(firstDefined(usage.prompt_tokens, usage.input_tokens));
+  let prompt = num(observedPrompt);
   let cached;
 
   // Claude path: prompt excludes cache; cache_read_input_tokens and/or
@@ -275,6 +257,14 @@ export function canonicalizeUsage(usage) {
     cached_tokens: cached,
     cache_creation_input_tokens: cacheCreation,
   };
+  if (missingPrompt) {
+    // Keep observed output even when the upstream never reported input.
+    delete result.prompt_tokens;
+    if (usage.total_tokens === undefined) delete result.total_tokens;
+    else result.total_tokens = num(usage.total_tokens);
+    result.token_counts_partial = true;
+  }
+  if (cost !== undefined) result.cost = cost;
   if (usage.estimated === true) result.estimated = true;
   if (creation?.fiveMinute !== undefined) result.cache_creation_5m_tokens = creation.fiveMinute;
   if (creation?.oneHour !== undefined) result.cache_creation_1h_tokens = creation.oneHour;
@@ -333,7 +323,8 @@ export function extractUsage(chunk) {
   }
 
   // OpenAI format (also covers DeepSeek which uses prompt_cache_hit_tokens)
-  if (chunk.usage && typeof chunk.usage === "object" && (chunk.usage.prompt_tokens !== undefined || chunk.usage.input_tokens !== undefined || chunk.usage.usage_invalid === true)) {
+  if (chunk.usage && typeof chunk.usage === "object" && (chunk.usage.prompt_tokens !== undefined || chunk.usage.input_tokens !== undefined ||
+    chunk.usage.completion_tokens !== undefined || chunk.usage.output_tokens !== undefined || chunk.usage.usage_invalid === true)) {
     const cachedTokens = firstDefined(chunk.usage.cached_tokens, chunk.usage.prompt_tokens_details?.cached_tokens,
       chunk.usage.input_tokens_details?.cached_tokens, chunk.usage.prompt_cache_hit_tokens);
     const reasoningTokens = firstDefined(chunk.usage.reasoning_tokens, chunk.usage.completion_tokens_details?.reasoning_tokens,
@@ -341,7 +332,7 @@ export function extractUsage(chunk) {
 
     return normalizeUsage({
       ...chunk.usage,
-      prompt_tokens: firstDefined(chunk.usage.prompt_tokens, chunk.usage.input_tokens, 0),
+      prompt_tokens: firstDefined(chunk.usage.prompt_tokens, chunk.usage.input_tokens),
       completion_tokens: firstDefined(chunk.usage.completion_tokens, chunk.usage.output_tokens, 0),
       cached_tokens: cachedTokens,
       reasoning_tokens: reasoningTokens,
@@ -350,11 +341,13 @@ export function extractUsage(chunk) {
       total_tokens: chunk.usage.total_tokens
     });
   }
+  const cost = reportedUsageCost(chunk.usage);
+  if (cost !== undefined) return { cost };
 
   // Gemini format (Antigravity)
   // Antigravity wraps usageMetadata inside response: { response: { usageMetadata: {...} } }
-  const usageMeta = chunk.usageMetadata || chunk.response?.usageMetadata;
-  if (usageMeta && typeof usageMeta === "object") {
+  const usageMeta = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk.response);
+  if (usageMeta) {
     return normalizeUsage(toOpenAIUsage(usageMeta, "gemini"));
   }
 
@@ -379,7 +372,10 @@ export function mergeUsage(prev, next) {
   if (!next) return prev;
   const merged = { ...prev };
   for (const [k, v] of Object.entries(next)) {
-    if (k === "cache_write_invalid" || k === "usage_invalid" || k === "estimated") {
+    if (k === "cost") {
+      // A later final report can correct an earlier amount, including to zero.
+      if (reportedUsageCost(next) !== undefined) merged.cost = v;
+    } else if (k === "cache_write_invalid" || k === "usage_invalid" || k === "estimated") {
       if (v === true) merged[k] = true;
     } else if (v === null && ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens", "ttl_30m_tokens", "ttl_12h_tokens"].includes(k)) {
       merged[k] = null;
@@ -392,6 +388,22 @@ export function mergeUsage(prev, next) {
     }
   }
   return merged;
+}
+
+// Complete upstream snapshots replace earlier estimates and partial counters.
+// Split usage (such as Claude's message_start/message_delta) stays cumulative.
+export function mergeUsageSnapshot(previous, chunk, extracted = extractUsage(chunk)) {
+  if (!extracted) return previous;
+  const raw = chunk?.response?.usage || chunk?.usage;
+  const complete = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk?.response) ||
+    (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
+      (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
+  if (!complete && !(chunk?.type === "message_delta" && chunk.delta?.stop_reason)) {
+    return mergeUsage(previous, extracted);
+  }
+  const cost = extracted.cost ?? previous?.cost;
+  const usage = complete ? extracted : { ...previous, ...extracted };
+  return cost === undefined || usage.cost === cost ? usage : { ...usage, cost };
 }
 
 const ENCODED_MEDIA_TYPES = new Set([
@@ -482,20 +494,16 @@ export function estimateOutputTokens(contentLength) {
 export function formatUsage(inputTokens, outputTokens, targetFormat) {
   // Claude format uses input_tokens/output_tokens
   if (targetFormat === FORMATS.CLAUDE) {
-    return addBufferToUsage({ 
-      input_tokens: inputTokens, 
-      output_tokens: outputTokens, 
-      estimated: true 
-    });
+    return { input_tokens: inputTokens, output_tokens: outputTokens, estimated: true };
   }
 
   // Default: OpenAI format (works for openai, gemini, responses, etc.)
-  return addBufferToUsage({
+  return {
     prompt_tokens: inputTokens,
     completion_tokens: outputTokens,
     total_tokens: inputTokens + outputTokens,
     estimated: true
-  });
+  };
 }
 
 /**

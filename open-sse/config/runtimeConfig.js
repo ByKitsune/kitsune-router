@@ -57,11 +57,14 @@ export const STREAM_STALL_TIMEOUT_MS = envMs("STREAM_STALL_TIMEOUT_MS", 360 * 10
 export const STREAM_FIRST_CHUNK_TIMEOUT_MS = envMs("STREAM_FIRST_CHUNK_TIMEOUT_MS", 200 * 1000);
 
 // SSE keepalive ping interval (ms) during upstream silence / reasoning thinking.
-// Set to 0 to disable. Env: SSE_KEEPALIVE_MS.
+// Positive milliseconds. Unset or zero uses the default. Env: SSE_KEEPALIVE_MS.
 export const SSE_KEEPALIVE_MS = envMs("SSE_KEEPALIVE_MS", 15 * 1000);
 
 // Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1000);
+
+// Bounds a full provider usage probe, including response bodies and legacy fallback.
+export const UPSTREAM_QUOTA_TIMEOUT_MS = 8_000;
 
 export const UPSTREAM_TRANSPORT_CONFIG = {
   connectionsPerOrigin: envMs("UPSTREAM_CONNECTIONS_PER_ORIGIN", 50),

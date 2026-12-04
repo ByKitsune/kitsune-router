@@ -1,7 +1,7 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, GITHUB_COPILOT } from "../config/appConstants.js";
-import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
 import { openaiToOpenAIResponsesRequest } from "../translator/request/openai-responses.js";
 import { openaiResponsesToOpenAIResponse } from "../translator/response/openai-responses.js";
 import { initState, translateRequest, translateResponse } from "../translator/index.js";
@@ -10,6 +10,8 @@ import { readOutputTokenCap, requiresMaxCompletionTokens } from "../translator/f
 import { parseSSELine, formatSSE } from "../utils/streamHelpers.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
+import { readMediaBody } from "../utils/mediaBody.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import { reconcileClaudeThinkingBudget } from "../translator/concerns/thinking.js";
@@ -135,7 +137,7 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   async execute(options) {
-    const { model, log } = options;
+    const { model, log, signal } = options;
 
     // Claude models: route to Copilot's Anthropic-native /v1/messages shim — the only
     // Copilot endpoint that surfaces prompt-cache token counts for Claude. Detected by
@@ -166,11 +168,21 @@ export class GithubExecutor extends BaseExecutor {
     // Gemini/Claude would otherwise loop into a misleading "does not support
     // Responses API" 400 instead of surfacing the real /chat/completions error (#1062).
     if (result.response.status === HTTP_STATUS.BAD_REQUEST && this.supportsResponsesEndpoint(model)) {
-      const errorBody = await result.response.clone().text();
+      let errorBody;
+      try {
+        errorBody = (await readMediaBody(result.response.clone(), {
+          signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: FETCH_CONNECT_TIMEOUT_MS,
+        })).toString("utf8");
+      } catch {
+        if (signal?.aborted) discardAccountResponse(result.response);
+        signal?.throwIfAborted();
+        return result;
+      }
 
       if (errorBody.includes("not accessible via the /chat/completions endpoint") || errorBody.includes("The requested model is not supported")) {
         log?.warn("GITHUB", `Model ${model} requires /responses. Switching...`);
         this.knownCodexModels.add(model);
+        discardAccountResponse(result.response);
         return this.executeWithResponsesEndpoint(options);
       }
     }

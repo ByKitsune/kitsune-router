@@ -1,6 +1,6 @@
 {
   "name": "kitsune-router-docs",
-  "version": "1.0.8",
+  "version": "1.1.1",
   "description": "Kitsune Router documentation. Your models. Your routes.",
   "private": true,
   "allowScripts": {
@@ -17,14 +17,16 @@
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.0",
-    "lucide-react": "^1.73.0",
-    "next": "^16.4.6",
+    "lucide-react": "^1.87.0",
+    "next": "^16.5.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",
     "rehype-highlight": "^7.0.2",
-    "rehype-slug": "^6.0.0",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "unified": "^11.0.5"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",

@@ -150,6 +150,11 @@ describe("opencode-go thinking-suffix guard (regression)", () => {
     vi.clearAllMocks();
   });
 
+  it.each(["openai", "claude"])("uses the published Go GLM-5.4 endpoint for a %s request", async sourceFormat => {
+    const { runtimeTransport } = await route("glm-5.4(high)", sourceFormat);
+    expect(runtimeTransport?.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1/chat/completions");
+  });
+
   it("does NOT route chat-only glm-5.2(max) to /messages on a claude-format request", async () => {
     const { result, runtimeTransport } = await route("glm-5.2(max)", "claude");
     expect(result.success).toBe(true);

@@ -130,12 +130,15 @@ if (videoCommand) {
   return;
 }
 
-// Warm up optional runtime SQLite packages in the data directory so the
-// server can resolve them via NODE_PATH. The built-in engine remains available.
-try { ensureSqliteRuntime({ silent: true }); } catch {}
-
-// Self-heal tray runtime (systray for macOS/Linux only). Windows skipped.
-try { ensureTrayRuntime({ silent: true }); } catch {}
+// Check the selected Bun built-in engine before generating runtime state.
+const runtime = resolveServerInterpreter();
+try { ensureSqliteRuntime({ silent: true, runtime }); }
+catch (error) {
+  if (runtime.bun) {
+    console.error(`[kitsune-router] SQLite startup stopped: ${error.message}`);
+    process.exit(1);
+  }
+}
 
 // Auto-setup: generate + persist the runtime secrets (JWT_SECRET, API_KEY_SECRET,
 // MACHINE_ID_SALT) in the user data dir on first run, so `npm i -g` is usable
@@ -225,13 +228,17 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-// Auto-relaunch after update: detached process has no TTY → fallback to tray
-if (skipUpdate && !trayMode && !process.stdin.isTTY) {
-  trayMode = true;
-  process.env.TRAY_MODE = "1";
+const headless = noBrowser && !trayMode && !process.stdin.isTTY
+  && process.platform === "linux" && !process.env.DISPLAY;
+if (!headless) {
+  try { ensureTrayRuntime({ silent: true }); } catch {}
+  // A detached update relaunch can still use the tray on a desktop.
+  if (skipUpdate && !trayMode && !process.stdin.isTTY) {
+    trayMode = true;
+    process.env.TRAY_MODE = "1";
+  }
 }
 
-const runtime = resolveServerInterpreter();
 const RUNTIME_FLAGS = [...(runtime.bun ? ["--no-env-file"] : []), "--dns-result-order=ipv4first"];
 
 // Compare semver versions: returns 1 if a > b, -1 if a < b, 0 if equal
@@ -834,6 +841,11 @@ function startServer(updatePromise) {
     return trayStartup;
   };
 
+  if (headless) {
+    console.log(`Server: http://${displayHost}:${port}`);
+    return;
+  }
+
   // Tray-only mode: no TUI, just tray icon
   if (trayMode) {
     // Ignore SIGHUP so macOS terminal close doesn't kill the background tray process
@@ -990,7 +1002,7 @@ function startServer(updatePromise) {
           db = new BuiltinDatabase(sqlitePath);
         } catch {}
 
-        if (!db) {
+        if (!db && !runtime.bun) {
           try {
             const runtimeBetter = path.join(dataDir, "runtime", "node_modules", "better-sqlite3");
             const BetterSqlite = require(fs.existsSync(runtimeBetter) ? runtimeBetter : "better-sqlite3");

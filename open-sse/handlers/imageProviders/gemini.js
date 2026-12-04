@@ -1,16 +1,19 @@
 // Google Gemini adapter (Nano Banana models)
 import { nowSec } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
+import { KITSUNE_API_USER_AGENT } from "../../config/clientVersions.js";
 
 const BASE_URL = PROVIDER_MEDIA["gemini"]?.imageConfig?.baseUrl;
 
 export default {
-  buildUrl: (model, creds) => {
-    const apiKey = creds?.apiKey || creds?.accessToken;
+  buildUrl: (model) => {
     const modelId = model.replace(/^models\//, "");
-    return `${BASE_URL}/${modelId}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    return `${BASE_URL}/${modelId}:generateContent`;
   },
-  buildHeaders: () => ({ "Content-Type": "application/json" }),
+  buildHeaders: (credentials) => ({
+    "Content-Type": "application/json", "User-Agent": KITSUNE_API_USER_AGENT,
+    "x-goog-api-key": credentials?.apiKey || credentials?.accessToken,
+  }),
   buildBody: (_model, body) => ({
     contents: [{ parts: [{ text: body.prompt }] }],
     generationConfig: { responseModalities: ["TEXT", "IMAGE"] },

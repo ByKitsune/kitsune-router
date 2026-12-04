@@ -37,7 +37,7 @@ export default {
     { id: "Qwen/Qwen3.7-Plus", name: "Qwen3.7 Plus" },
     { id: "Qwen/Qwen3.6-Plus", name: "Qwen3.6 Plus" },
     { id: "Qwen/Qwen3.5-9B", name: "Qwen3.5 9B" },
-    { id: "MiniMaxAI/MiniMax-M3", name: "MiniMax M3" },
+    { id: "MiniMaxAI/MiniMax-M3", name: "MiniMax M3", deprecated: true, deprecationDate: "2026-11-07", deprecationNotice: "Together removed this model from serverless inference on November 7, 2026. On-demand dedicated endpoints can still deploy it." },
   ],
   serviceKinds: ["llm"],
   embeddingConfig: { baseUrl: "https://api.together.xyz/v1/embeddings" },

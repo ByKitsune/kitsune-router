@@ -1,9 +1,20 @@
 # Nhật ký thay đổi
 
-## Mã nguồn chưa phát hành — 2026-11-17
+## Kitsune Router 1.1.1
 
-Ứng dụng vẫn giữ phiên bản **1.0.8**. Các thay đổi này không thay thế gói đã
-phát hành, tag hoặc kết quả xác minh lịch sử bên dưới.
+Relay mới trên Cloudflare, Deno và Vercel có thể dùng danh mục nhà cung cấp của Kitsune để gọi API và làm mới token OAuth. Gateway cấp quyền cho từng yêu cầu trong danh mục theo phương thức HTTP, nguồn và đường dẫn. Thông báo chẩn đoán phân biệt lỗi chính sách của relay với phản hồi từ nhà cung cấp.
+
+[GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [`ghcr.io/bykitsune/kitsune-router:1.1.1`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/DOCKER.md)
+
+## Kitsune Router 1.1.0
+
+Bun chạy máy chủ từ mã nguồn và cung cấp SQLite tích hợp. Relay truyền tải lên và trả kết quả theo luồng, đồng thời tôn trọng hạn mức của nhà cung cấp. OpenCode V1 và V2 có thể dùng Kitsune làm gateway. Ứng dụng và tài liệu dùng Next.js 16.5.
+
+[GitHub Release v1.1.0](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.0) · [@bykitsune/router@1.1.0](https://www.npmjs.com/package/@bykitsune/router/v/1.1.0) · [`ghcr.io/bykitsune/kitsune-router:1.1.0`](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/DOCKER.md)
+
+## Trạng thái mã nguồn ngày 17 tháng 11 năm 2026
+
+Tại ngày 17 tháng 11, mã nguồn mang phiên bản **1.0.8**. Các mục dưới đây mô tả trạng thái tại thời điểm đó.
 
 - Cập nhật phụ thuộc ổn định và khai báo import trực tiếp; giới hạn bộ nhớ câu
   lệnh SQLite, làm mới OAuth và theo dõi đăng nhập; giữ ngữ nghĩa hủy và kiểm tra

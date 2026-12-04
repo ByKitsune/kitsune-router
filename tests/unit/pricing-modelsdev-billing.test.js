@@ -56,8 +56,11 @@ describe("2026-10-17 provider-scoped billing evidence", () => {
   it("uses Groq's literal hosted GPT OSS tariff instead of an unknown or vendor price", () => {
     const tokens = { prompt_tokens: 1000000, cached_tokens: 500000, completion_tokens: 100000, reasoning_tokens: 60000 };
     const pricing = getPricingForModel("groq", "openai/gpt-oss-120b");
-    expect(calculateCostFromTokens(tokens, pricing)).toBeCloseTo(0.1725, 12);
-    expect(calculateCostBreakdown(tokens, pricing).totalCost).toBeCloseTo(0.1725, 12);
+    expect(calculateCostFromTokens(tokens, pricing)).toBeCloseTo(0.321, 12);
+    expect(calculateCostBreakdown(tokens, pricing).totalCost).toBeCloseTo(0.321, 12);
+    expect(calculateCostFromTokens(tokens, getPricingForModel("groq", "openai/gpt-oss-120b", {
+      timestamp: "2026-12-02T12:00:00Z",
+    }))).toBeCloseTo(0.1725, 12);
   });
 
   it("does not substitute SiliconFlow's hosted DeepSeek tariff with the cheaper vendor tariff", () => {

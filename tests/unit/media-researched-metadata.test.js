@@ -19,6 +19,11 @@ beforeEach(() => {
 afterEach(() => { setCatalogSource(null); vi.unstubAllGlobals(); });
 
 describe("media billing units and independent limits", () => {
+  it("advertises supported web search routes and omits the retired MiniMax chat-tool route", async () => {
+    const ids = (await buildModelsList(["webSearch"])).map(row => row.id);
+    expect(ids).toContain("gemini/search");
+    expect(ids).not.toContain("minimax/search");
+  });
   // Compatible input-only quotes from the providers' pricing pages:
   // https://ai.google.dev/gemini-api/docs/pricing
   // https://docs.voyageai.com/docs/pricing.md

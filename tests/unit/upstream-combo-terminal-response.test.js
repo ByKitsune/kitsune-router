@@ -8,6 +8,22 @@ const run = (handleSingleModel, signal) => handleComboChat({
 });
 
 describe("combo terminal response preservation", () => {
+  it("waits before the next model but does not delay the final transient error", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const failure = () => Response.json({ error: { message: "request not allowed" } }, { status: 502 });
+      const attempt = vi.fn(async () => failure());
+      let response;
+      const pending = run(attempt).then(result => { response = result; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempt).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(attempt).toHaveBeenCalledTimes(2);
+      expect(response?.status).toBe(502);
+      await pending;
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each([
     [500, "quota exceeded", "rate_limit_exceeded"],
     [402, "insufficient credits", "insufficient_credits"],

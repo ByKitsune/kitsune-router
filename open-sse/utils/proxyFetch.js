@@ -1,6 +1,8 @@
 import { Readable } from "node:stream";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
+import { MANAGED_RELAY, ManagedRelayConfigurationError, unmarkedManagedRelayDenials, unwrapManagedRelay } from "../config/managedRelay.js";
+import { UPSTREAM_DELIVERY_UNCONFIRMED, UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { getUpstreamDispatcher, trackBypassRequest } from "./transportPool.js";
 
 export { closeUpstreamPools, configureUpstreamPools, getUpstreamPoolStats } from "./transportPool.js";
@@ -22,6 +24,7 @@ const MITM_BYPASS_HOSTS = [
 ];
 const GOOGLE_DNS_SERVERS = ["8.8.8.8", "8.8.4.4"];
 const MITM_BYPASS_COOLDOWN_MS = 15 * 60 * 1000;
+const readOnlyMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 const mitmBypassCooldown = (globalThis.__mitmBypassCooldown ??= new Map());
 
 function markMitmBypassCooldown(host) {
@@ -46,6 +49,12 @@ function normalizeString(value) {
 function throwIfCancelled(signal, error) {
   if (signal?.aborted) throw signal.reason ?? error ?? new DOMException("Aborted", "AbortError");
   if (error?.name === "AbortError" || error?.message === "aborted" || error?.code === "ABORT_ERR") throw error;
+}
+
+function unconfirmedDelivery() {
+  return Object.assign(new Error("[ProxyFetch] Upstream delivery is unconfirmed; replay refused"), {
+    code: UPSTREAM_DELIVERY_UNCONFIRMED,
+  });
 }
 
 async function resolveRealIP(hostname, signal) {
@@ -153,6 +162,7 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
     let req;
     let res;
     let socket;
+    let tlsConnected = false;
     let receivedHeaders = false;
     let finished = false;
     let release;
@@ -172,7 +182,15 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
     const fail = error => {
       if (finished) return;
       finished = true;
-      if (!receivedHeaders) reject(error);
+      if (!receivedHeaders) {
+        // An authenticated socket can already be carrying a partial request
+        // before the request's finish event or a response header arrives.
+        const couldHaveWritten = tlsConnected && req?.headersSent;
+        if ((!options.signal?.aborted || options.signal.reason instanceof UpstreamHeadersTimeout)
+          && couldHaveWritten && !readOnlyMethods.has(req.method)) {
+          reject(unconfirmedDelivery());
+        } else reject(error);
+      }
       res?.destroy(error);
       req?.destroy(error);
       cleanup();
@@ -192,7 +210,10 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
           checkServerIdentity: (_host, cert) => tls.checkServerIdentity(hostname, cert),
           ...(options.rejectUnauthorized === undefined ? {} : { rejectUnauthorized: options.rejectUnauthorized }),
         });
-        socket.once("secureConnect", () => clearTimeout(connectTimer));
+        socket.once("secureConnect", () => {
+          tlsConnected = true;
+          clearTimeout(connectTimer);
+        });
         return socket;
       };
       const headers = new Headers(options.headers);
@@ -237,18 +258,28 @@ async function createBypassRequest(parsedUrl, realIP, options = {}) {
 
 export const __testing = { createBypassRequest };
 
+// Switching the destination or Fetch implementation requires carrying the
+// original RequestInit across without cloning or buffering a streaming upload.
+function inheritRequestInit(input, options = {}) {
+  const init = { ...options };
+  for (const field of [
+    "method", "headers", "signal", "cache", "credentials", "integrity", "mode",
+    "redirect", "referrer", "referrerPolicy", "keepalive",
+  ]) {
+    if (init[field] === undefined) init[field] = input[field];
+  }
+  init.body ??= input.body;
+  init.duplex ??= "half";
+  return init;
+}
+
 async function fetchWithDispatcher(fetchImpl, input, options) {
   // Bun's native fetch ignores the Undici dispatcher option. Use the same
   // implementation that owns the proxy/tunnel and pinned connection pool.
   if (!process.versions.bun || fetchImpl !== runtimeFetch || typeof runtimeFetch.preconnect !== "function") return fetchImpl(input, options);
   const { fetch, FormData: UndiciFormData, Request: UndiciRequest } = await import("undici/index.js");
   const request = input instanceof Request && !(input instanceof UndiciRequest)
-    ? new UndiciRequest(input.url, {
-      method: input.method, headers: input.headers, body: input.body, signal: input.signal,
-      cache: input.cache, credentials: input.credentials, integrity: input.integrity,
-      mode: input.mode, redirect: input.redirect, referrer: input.referrer,
-      referrerPolicy: input.referrerPolicy, keepalive: input.keepalive, duplex: "half",
-    })
+    ? new UndiciRequest(input.url, inheritRequestInit(input))
     : input;
   if (options.body?.[Symbol.toStringTag] === "FormData" && !(options.body instanceof UndiciFormData)) {
     const body = new UndiciFormData();
@@ -259,6 +290,7 @@ async function fetchWithDispatcher(fetchImpl, input, options) {
 }
 
 export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
+  if (options.signal === undefined && url?.signal) options = { ...options, signal: url.signal };
   throwIfCancelled(options.signal);
   const targetUrl = typeof url === "string" ? url : url.url ?? url.toString();
   // Next installs its own fetch wrapper after instrumentation has installed
@@ -290,16 +322,67 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   }
 
   if (relayUrl) {
+    let sentMutation = false;
     try {
       const parsed = new URL(targetUrl);
-      const headers = new Headers(options.headers);
-      headers.set("x-relay-target", `${parsed.protocol}//${parsed.host}`);
-      headers.set("x-relay-path", `${parsed.pathname}${parsed.search}`);
-      const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relayUrl).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
+      const relay = unwrapManagedRelay(relayUrl);
+      const init = typeof url?.url === "string" ? inheritRequestInit(url, options) : options;
+      const headers = new Headers(init.headers);
+      // The relay hop owns its authority. Proxy credentials belong only to
+      // the original proxy and must never be sent to a hosted relay.
+      headers.delete("host");
+      headers.delete("proxy-authorization");
+      headers.set(MANAGED_RELAY.targetHeader, parsed.origin);
+      headers.set(MANAGED_RELAY.pathHeader, `${parsed.pathname}${parsed.search}`);
+      headers.delete(MANAGED_RELAY.authHeader);
+      headers.delete(MANAGED_RELAY.grantHeader);
+      headers.delete(MANAGED_RELAY.healthHeader);
+      headers.delete(MANAGED_RELAY.failureHeader);
+      if (relay.token) {
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port
+          || (!relay.providerSeed && relay.allowedOrigins && !relay.allowedOrigins.includes(parsed.origin))) {
+          throw new ManagedRelayConfigurationError("destination-not-allowed");
+        }
+        headers.set(MANAGED_RELAY.authHeader, relay.token);
+        if (relay.providerSeed) {
+          const { createProviderRelayGrant } = await import("./providerRelayGrant.js");
+          const grant = createProviderRelayGrant(relay, parsed.origin, parsed.pathname + parsed.search, init.method ?? "GET");
+          if (grant) headers.set(MANAGED_RELAY.grantHeader, grant);
+        }
+      }
+      const dispatcher = await getUpstreamDispatcher({ relayUrl: new URL(relay.url).origin, headersTimeoutMs: options.upstreamHeadersTimeoutMs });
       throwIfCancelled(options.signal);
-      return await fetchWithDispatcher(fetchImpl, relayUrl, { ...options, headers, dispatcher, redirect: "error" });
+      sentMutation = !readOnlyMethods.has((init.method ?? "GET").toUpperCase());
+      let response = await fetchWithDispatcher(fetchImpl, relay.url, { ...init, headers, dispatcher, redirect: "error" });
+      if (response.headers.has(MANAGED_RELAY.grantHeader)) {
+        const responseHeaders = new Headers(response.headers);
+        responseHeaders.delete(MANAGED_RELAY.grantHeader);
+        response = new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
+      }
+      if (relay.token) {
+        const failure = response.headers.get(MANAGED_RELAY.failureHeader);
+        // Only the managed worker sets these markers; it removes upstream
+        // copies. Older workers and edge platforms can send unmarked 403s.
+        if ((response.status === 401 && failure === "relay-authentication") ||
+            (response.status === 403 && failure === "destination-not-allowed")) {
+          void response.body?.cancel().catch(() => {});
+          throw new ManagedRelayConfigurationError(failure);
+        }
+        if (response.status === 403 && failure === null) unmarkedManagedRelayDenials.add(response);
+        if (response.status === 502 || response.status === 504) {
+          const uncertain = failure === "delivery-unconfirmed" && sentMutation;
+          if (uncertain || failure === "redirect-refused") {
+            void response.body?.cancel().catch(() => {});
+            if (uncertain) throw unconfirmedDelivery();
+            throw new Error("[ProxyFetch] Relay refused an upstream redirect");
+          }
+        }
+      }
+      return response;
     } catch (error) {
+      if (sentMutation && options.signal?.reason instanceof UpstreamHeadersTimeout) throw unconfirmedDelivery();
       throwIfCancelled(options.signal, error);
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED || error instanceof ManagedRelayConfigurationError) throw error;
       throw new Error(`[ProxyFetch] Relay required but failed${proxyOptions?.strictProxy === true ? " (strictProxy=true)" : ""}; direct egress is disabled`);
     }
   }
@@ -334,8 +417,10 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       }
       markMitmBypassCooldown(parsedUrl.hostname);
     } catch (error) {
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED && options.signal?.reason instanceof UpstreamHeadersTimeout) throw error;
       throwIfCancelled(options.signal, error);
       markMitmBypassCooldown(parsedUrl.hostname);
+      if (error?.code === UPSTREAM_DELIVERY_UNCONFIRMED) throw error;
       console.warn(`[ProxyFetch] MITM bypass failed — skipping direct-IP attempts for ${Math.round(MITM_BYPASS_COOLDOWN_MS / 60000)}m on ${parsedUrl.hostname}`);
     }
   }

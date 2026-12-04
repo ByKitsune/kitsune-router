@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { BaseExecutor } from "./base.js";
+import { BaseExecutor, DEFER_RETRY_TO_ROUTER } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import {
   ANTIGRAVITY_HEADERS,
@@ -8,7 +8,7 @@ import {
   ANTIGRAVITY_PROMPT_REWRITES,
   ANTIGRAVITY_TELEMETRY_KEYS,
 } from "../config/appConstants.js";
-import { CLAUDE_MIN_THINKING_BUDGET, HTTP_STATUS } from "../config/runtimeConfig.js";
+import { CLAUDE_MIN_THINKING_BUDGET, FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
 import { ANTIGRAVITY_MAX_OUTPUT_TOKENS } from "../config/antigravity.js";
 import { isGemini4Model } from "../config/models.js";
 import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
@@ -22,6 +22,9 @@ import { getThinkingContext, setThinkingContext, thinkingBudgetError } from "../
 import { validateSupportedParams } from "../translator/concerns/paramSupport.js";
 import { sanitizeAntigravitySystemPrompt } from "../translator/request/openai-to-gemini.js";
 import { normalizeThoughtSignaturePart, validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
+import { retryAfterDateMs } from "../services/accountFallback.js";
+import { MAX_UPSTREAM_ERROR_BYTES, parseGoogleRetryDeadline } from "../utils/error.js";
+import { readMediaBody } from "../utils/mediaBody.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
 function sanitizeFunctionName(name) {
@@ -264,7 +267,7 @@ export class AntigravityExecutor extends BaseExecutor {
     }
 
     // ─── Standard (non-image) request ───
-    const rawContents = body.request?.contents || [];
+    const rawContents = validateGoogleThoughtSignatures(body.request?.contents || [], cleanModel);
     const cleanedContents = [];
 
     // Google Antigravity wire protocol:
@@ -276,20 +279,18 @@ export class AntigravityExecutor extends BaseExecutor {
 
     for (const c of rawContents) {
       let role = c.role;
-      if (c.parts?.some(p => p.functionResponse)) {
+      if (c.parts?.some(p => p?.functionResponse)) {
         role = functionResponseRole;
       }
 
       const validParts = (c.parts || [])
-        .map((part, index) => normalizeThoughtSignaturePart(part, `contents[${cleanedContents.length}].parts[${index}]`))
-        .filter(part => !(part.text === "" && Object.keys(part).length === 1));
+        .filter(part => part && !(part.text === "" && Object.keys(part).length === 1));
 
       if (validParts.length > 0) {
         cleanedContents.push({ role, parts: validParts });
       }
     }
 
-    validateGoogleThoughtSignatures(cleanedContents, cleanModel);
     const mergedContents = normalizeGeminiContents(cleanedContents, cleanModel, { ensureUserTurns: false });
     if (mergedContents.length === 0) {
       mergedContents.push({ role: "user", parts: [{ text: "..." }] });
@@ -348,11 +349,18 @@ export class AntigravityExecutor extends BaseExecutor {
     // Strip tools/toolConfig (handled separately) and blacklisted fields that Google rejects
     const { tools: _originalTools, toolConfig: _originalToolConfig, ...requestWithoutTools } = body.request || {};
     stripBlacklisted(requestWithoutTools);
-    
+
+    const systemParts = requestWithoutTools.systemInstruction?.parts;
+    if (systemParts !== undefined && (!Array.isArray(systemParts) || systemParts.some(part =>
+      !part || typeof part !== "object" || Array.isArray(part)))) {
+      throw Object.assign(new Error("systemInstruction.parts must be an array of objects"), {
+        code: "unsupported_parameter", param: "request.systemInstruction.parts",
+      });
+    }
     // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
     // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
-    if (requestWithoutTools.systemInstruction?.parts) {
-      for (const part of requestWithoutTools.systemInstruction.parts) {
+    if (systemParts) {
+      for (const part of systemParts) {
         if (typeof part.text !== "string") continue;
         for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) {
           part.text = part.text.replaceAll(from, to);
@@ -477,32 +485,16 @@ export class AntigravityExecutor extends BaseExecutor {
   parseRetryHeaders(headers) {
     if (!headers?.get) return null;
 
-    const retryAfter = headers.get('retry-after');
-    if (retryAfter) {
-      const seconds = parseInt(retryAfter, 10);
-      if (!isNaN(seconds) && seconds > 0) return seconds * 1000;
+    const now = Date.now();
+    const retryAt = retryAfterDateMs(headers.get("retry-after"), now);
+    if (retryAt != null) return Math.ceil(retryAt - now);
 
-      const date = new Date(retryAfter);
-      if (!isNaN(date.getTime())) {
-        const diff = date.getTime() - Date.now();
-        return diff > 0 ? diff : null;
-      }
-    }
+    const numeric = value => /^\d+(?:\.\d+)?$/.test(value || "") ? Number(value) : NaN;
+    const resetAfter = numeric(headers.get("x-ratelimit-reset-after")) * 1000;
+    if (Number.isFinite(resetAfter) && resetAfter > 0) return Math.ceil(resetAfter);
 
-    const resetAfter = headers.get('x-ratelimit-reset-after');
-    if (resetAfter) {
-      const seconds = parseInt(resetAfter, 10);
-      if (!isNaN(seconds) && seconds > 0) return seconds * 1000;
-    }
-
-    const resetTimestamp = headers.get('x-ratelimit-reset');
-    if (resetTimestamp) {
-      const ts = parseInt(resetTimestamp, 10) * 1000;
-      const diff = ts - Date.now();
-      return diff > 0 ? diff : null;
-    }
-
-    return null;
+    const resetAt = numeric(headers.get("x-ratelimit-reset")) * 1000;
+    return Number.isFinite(resetAt) && resetAt > now ? Math.ceil(resetAt - now) : null;
   }
 
   // Parse retry time from Antigravity error message body
@@ -537,54 +529,42 @@ export class AntigravityExecutor extends BaseExecutor {
     return ANTIGRAVITY_TRANSIENT_ERROR_PATTERNS.some(pattern => pattern.test(message || ""));
   }
 
-  // Parse Antigravity 429/409/403 errors to extract precise resetsAtMs for quota-aware routing
-  parseError(response, bodyText, generic) {
-    if ((response.status === HTTP_STATUS.RATE_LIMITED || response.status === HTTP_STATUS.CONFLICT || response.status === HTTP_STATUS.FORBIDDEN) && bodyText) {
-      try {
-        let errorJson = null;
-        try {
-          errorJson = JSON.parse(bodyText);
-        } catch {}
-
-        const errorMessage = this.extractErrorMessage(errorJson, bodyText);
-        let retryMs = this.parseRetryHeaders(response.headers);
-        if (!retryMs) {
-          retryMs = this.parseRetryFromErrorMessage(errorMessage);
-        }
-
-        if (retryMs && retryMs > 0) {
-          const resetsAtMs = Date.now() + retryMs;
-          return { status: response.status, message: errorMessage || bodyText, resetsAtMs };
-        }
-      } catch { /* fall through to super */ }
-    }
-    return super.parseError(response, bodyText, generic);
+  // Keep the retry hook and router on the same header precedence.
+  parseError(response, bodyText, generic, structuredReset) {
+    const parsed = super.parseError(response, bodyText, generic);
+    if (![HTTP_STATUS.RATE_LIMITED, HTTP_STATUS.CONFLICT, HTTP_STATUS.FORBIDDEN, HTTP_STATUS.SERVICE_UNAVAILABLE].includes(response.status)) return parsed;
+    const retryMs = this.parseRetryHeaders(response.headers)
+      || (!structuredReset && this.parseRetryFromErrorMessage(parsed.message));
+    return retryMs ? { ...parsed, resetsAtMs: Date.now() + retryMs } : parsed;
   }
 
-  // Hook called by BaseExecutor.tryRetry: derive delay from Retry-After (header → body),
-  // cap at MAX_RETRY_AFTER_MS, else retry transient Antigravity failures with backoff.
+  // BaseExecutor waits for short explicit delays. Longer deadlines are
+  // surfaced to routing instead of replaying the same request early.
   // Return false to veto (fallback URL / final error).
-  async computeRetryDelay(response, attempt) {
+  async computeRetryDelay(response, attempt, _delayMs, { signal, withinBudget = true } = {}) {
     // Retry hints and ambiguous words in an auth/policy denial never authorize
     // repeating the rejected request. Preserve the provider's explicit failure.
     if (response.status >= 400 && response.status < 500 && response.status !== HTTP_STATUS.RATE_LIMITED) return false;
-    let bodyText = "";
-    let errorJson = null;
-    let retryMs = this.parseRetryHeaders(response.headers);
+    const headerDelay = this.parseRetryHeaders(response.headers);
+    if (headerDelay) return withinBudget && headerDelay <= MAX_RETRY_AFTER_MS ? headerDelay : DEFER_RETRY_TO_ROUTER;
 
+    let bodyText;
     try {
-      bodyText = await response.clone().text();
-      errorJson = bodyText ? JSON.parse(bodyText) : null;
+      bodyText = (await readMediaBody(response.clone(), {
+        signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: FETCH_CONNECT_TIMEOUT_MS,
+      })).toString("utf8");
     } catch {
-      // ignore parse errors → fall through to status/message based retry
+      signal?.throwIfAborted();
+      return false;
     }
+    let errorJson = null;
+    try { errorJson = JSON.parse(bodyText); } catch { /* Keep plain text errors. */ }
 
     const errorMessage = this.extractErrorMessage(errorJson, bodyText);
-
-    if (!retryMs) {
-      retryMs = this.parseRetryFromErrorMessage(errorMessage);
-    }
-    if (retryMs) return retryMs <= MAX_RETRY_AFTER_MS ? retryMs : false;
+    const now = Date.now();
+    const structuredReset = parseGoogleRetryDeadline(response.status, errorJson?.error, now);
+    const retryMs = structuredReset ? structuredReset.resetsAtMs - now : this.parseRetryFromErrorMessage(errorMessage);
+    if (retryMs) return withinBudget && retryMs <= MAX_RETRY_AFTER_MS ? retryMs : DEFER_RETRY_TO_ROUTER;
 
     if (!this.isTransientAntigravityError(response.status, errorMessage)) return false;
 
