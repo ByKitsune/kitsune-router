@@ -51,7 +51,7 @@ import { getGeminiServiceTierSelection, getServiceTierAccounting, prepareService
 import { rejectUnsupportedDocuments } from "../translator/concerns/requestMedia.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { startRequestPhase } from "../utils/requestTiming.js";
-import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES } from "../config/errorConfig.js";
+import { REQUEST_SAFETY_ERROR_CODES, REQUEST_SAFETY_ERROR_MESSAGES, UPSTREAM_ACCOUNT_POLICY_DENIED } from "../config/errorConfig.js";
 
 function routingFailureMessage(error) {
   if (error instanceof ManagedRelayConfigurationError) return error.publicMessage;
@@ -652,7 +652,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }, { signal: streamController.signal });
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     providerErrorDiagnostics = await readProviderError();
-    permanentDenial ||= permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
+    permanentDenial ||= providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
+      permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
     const knownQuota = providerErrorDiagnostics.googleQuota === true;
     if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {

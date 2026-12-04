@@ -130,6 +130,34 @@ beforeEach(() => {
 });
 
 describe("routed credential persistence fences", () => {
+  it("returns a typed Antigravity policy denial before refresh or selecting another account", async () => {
+    const model = "gemini-3.8-flash";
+    io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "test-project" });
+    io.markUnavailable.mockResolvedValue({ shouldFallback: true });
+    io.execute.mockResolvedValueOnce({
+      ...result(), response: Response.json({ response: { error: {
+        code: 403, status: "PERMISSION_DENIED", details: [
+          { "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+            metadata: { appeal_url: "https://example.invalid/account/private-id" } },
+        ],
+      } } }, { status: 403 }),
+    });
+    const response = await handleChat(new Request("http://127.0.0.1:20128/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        model: `antigravity/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
+      }),
+    }));
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const body = await response.json();
+    expect(body.error).toMatchObject({ code: "upstream_account_policy_denied", type: "permission_error" });
+    expect(JSON.stringify(body)).not.toContain("private-id");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+  });
+
   it("honors a typed Google 403 quota deadline without refreshing or replaying inference", async () => {
     const model = "gemini-3.1-pro-preview";
     io.credentials.mockResolvedValue({ ...credential(), provider: "gemini-cli", projectId: "test-project" });
