@@ -7,6 +7,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Require native `bun:sqlite` for the Bun gateway and local SQLite credential imports. The Bun container excludes `better-sqlite3` and SQL.js. [Installation](docs/INSTALLATION.md)
+- Group durable usage writes into bounded SQLite transactions. Requests receive their accounting receipt after commit. Metrics show batch sizes and failures. Preserve output-only Chat usage with an unknown tariff when the upstream reports no input count.
+- Create a verified snapshot before repairing a compatible older SQLite layout, including databases whose recorded schema version is already current. Legacy JSON import accepts a UTF-8 byte order mark and preserves disabled records and zero counters. [Migration](docs/MIGRATION.md#sqlite-schema-upgrades)
+- Keep assertions and unfamiliar diagnostics in compressed build logs, validate additional Gemini schema counts, and honor provider quota deadlines. Bound HTTP error reads and preserve provider-reported usage and confirmed policy denials. [December 5 upstream audit](docs/audit/39-upstream-runtime-and-storage-2026-12-05.md)
 - Close finished SSE streams and release their readers even when an upstream cancellation acknowledgment stalls. Bound Copilot error inspection to 8 KiB and cancel abandoned responses before switching routes.
 - Release completed Claude tool state, emit valid JSON arguments for tools with omitted input, and accept Gemini's camel-case and snake-case wire fields. Preserve provider-issued thought signatures on their original parts and lower legacy Claude reasoning fields to native Messages controls.
 - Preserve provider-reported chat costs separately from Kitsune tariff calculations. Record measured usage on failed and cancelled requests with the corresponding terminal status. Return measured Codex image usage in JSON, SSE and binary response headers. [Upstream audit](docs/audit/38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md)
