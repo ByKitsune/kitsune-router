@@ -59,3 +59,20 @@ bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usa
 USAGE_ADMISSION_MAX_EVENTS=100000 USAGE_ADMISSION_MAX_BYTES=134217728 \
   bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usage.mjs accounting 100000 100000
 ```
+
+## December 5 follow-up on admission commits
+
+The accounting queue now writes priced events in one SQLite transaction per group of up to 64 events or 512 KiB. Each group checks the durable queue limits under the writer lock and resolves receipts after the commit and any required disk export. The existing unique event ID resolves retries across workers. A rolled-back group receives no successful receipt, and its events can be submitted again with the same IDs. The authenticated metrics endpoint exposes counts for committed groups, grouped receipts, the largest committed group, and failed group commits.
+
+Two additional runs per revision used isolated checkouts in baseline, candidate, candidate, baseline order. The baseline was `c125c9d63`. The candidate changed the admission queue and the usage repository call site. Both used the same benchmark, Bun 1.4.5, SQLite 3.54.1 and fresh WAL files. Other work on the shared host contributed to timing variation. [Baseline source](https://github.com/ByKitsune/kitsune-router/commit/c125c9d63a3b27c5ec593b454f92c04c262f2a57) · [Benchmark script](../../scripts/benchmark-sqlite-usage.mjs)
+
+| Workload | Source | Durably admitted or HTTP completed per second | Fully projected per second | p95 |
+| --- | --- | ---: | ---: | ---: |
+| 100,000 accounting events, window of 2,048 | Baseline | 6,479–6,547 | 3,031–3,389 | 403.9–407.7 ms |
+| 100,000 accounting events, window of 2,048 | Grouped commits | 7,141–9,009 | 2,427–3,812 | 245.2–387.1 ms |
+| 2,048 loopback chat calls, window of 1,024 | Baseline | 170 | 170 | 4.67–7.87 s |
+| 2,048 loopback chat calls, window of 1,024 | Grouped commits | 194–230 | 194–230 | 4.68–5.30 s |
+
+Each candidate accounting run used **1,564 successful commits for 100,000 receipts**, with a maximum group of 64. Both accounting revisions accepted every submission in this windowed workload. Each HTTP run exercised 1,024 simultaneous route handlers and sent one provider call per request. Each candidate HTTP receipt used its own commit. The measured reduction in commit count applies to the accounting workload.
+
+Every run confirmed exact history, unique event IDs, daily and lifetime totals, an empty outbox and `PRAGMA quick_check` after reopening the database. The accounting rows retained 700,000 input and 300,000 output tokens. Group admission and replay tests also exercise count and byte limits, loss of an uncommitted group, and four concurrent SQLite writer processes. SQLite continues to serialize writes to each file.
