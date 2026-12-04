@@ -787,7 +787,7 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
       // For transient errors (503/502/504), wait for cooldown before falling through
       // so a briefly-overloaded provider gets a chance to recover rather than being
       // skipped immediately (fixes: combo falls through on transient 503)
-      if (!availability.kind && !reset && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      if (i + 1 < rotatedModels.length && !availability.kind && !reset && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         if (!await waitForComboDelay(cooldownMs, signal)) return cancelledResponse();

@@ -149,6 +149,59 @@ describe("official Anthropic API-key rate-limit headers on Messages", () => {
     return response;
   };
 
+  it.each([null, "30"])("keeps the account on cooldown until all reported exhausted windows reopen (Retry-After=%s)", async retryAfter => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+    try {
+      io.connections = [connection("account-a", "anthropic")];
+      const executor = new DefaultExecutor("anthropic");
+      io.execute.mockImplementation(options => executor.execute(options));
+      io.nativeFetch.mockImplementation(async () => make429({
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "2026-12-05T00:10:00Z",
+        "anthropic-ratelimit-output-tokens-remaining": "0",
+        "anthropic-ratelimit-output-tokens-reset": "2026-12-05T11:00:00Z",
+        "anthropic-ratelimit-input-tokens-remaining": "25",
+        "anthropic-ratelimit-input-tokens-reset": "2026-12-05T23:00:00Z",
+        ...(retryAfter !== null ? { "retry-after": retryAfter } : {}),
+      }));
+      const first = await messagesPost(request(`anthropic/${model}`));
+      expect(first.status).toBe(429);
+      expect(first.headers.get("retry-after")).toBe("39600");
+      const patch = io.updateProviderConnection.mock.calls.find(([, patch]) => patch.errorCode === 429)?.[1];
+      expect(Object.entries(patch).find(([field]) => field.startsWith("modelLock_"))?.[1]).toBe("2026-12-05T11:00:00.000Z");
+
+      vi.setSystemTime(new Date("2026-12-05T07:00:00Z"));
+      const stillBlocked = await messagesPost(request(`anthropic/${model}`));
+      expect(stillBlocked.status).toBe(429);
+      expect(stillBlocked.headers.get("retry-after")).toBe("14400");
+      expect(io.nativeFetch).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    [officialUrl, "2026-02-30T12:00:00Z"],
+    ["https://relay.example/v1/messages", "2026-12-05T23:00:00Z"],
+  ])("keeps standard Retry-After for invalid or unofficial reset metadata (%s, %s)", async (finalUrl, reset) => {
+    diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+    try {
+      io.connections = [connection("account-a", "anthropic")];
+      io.execute.mockImplementation(async () => ({
+        response: make429({
+          "anthropic-ratelimit-requests-remaining": "0",
+          "anthropic-ratelimit-requests-reset": reset,
+          "retry-after": "30",
+        }, finalUrl), responseFormat: "claude", url: officialUrl, headers: {},
+      }));
+      const result = await messagesPost(request(`anthropic/${model}`));
+      expect(result.status).toBe(429);
+      expect(result.headers.get("retry-after")).toBe("30");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("exposes only valid headers from the final real Anthropic executor attempt and leaves aggregate cooldown unchanged", async () => {
     diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");
     diagnostics.expectError("❌ anthropic [429]: [429]: Rate limit reached");

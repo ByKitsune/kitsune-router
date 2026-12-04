@@ -16,7 +16,7 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
-import { preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
+import { exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -760,7 +760,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       streamController.handleComplete();
       return createErrorResult(503, "Usage accounting could not be determined; do not retry this request", null, { code: "usage_accounting_uncertain" });
     }
-    const { statusCode, message, resetsAtMs } = diagnostics;
+    const { statusCode, message } = diagnostics;
+    const anthropicResetAtMs = (provider === "anthropic" || provider === "claude") && !proxyOptions.vercelRelayUrl
+      ? exhaustedAnthropicRateLimitReset(providerResponse, providerUrl)
+      : null;
+    const resetsAtMs = anthropicResetAtMs === null ? diagnostics.resetsAtMs
+      : Math.max(anthropicResetAtMs, Number.isFinite(diagnostics.resetsAtMs) ? diagnostics.resetsAtMs : 0);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -784,7 +789,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logError(new Error(message));
     streamController.handleComplete();
-    const result = createErrorResult(statusCode, errMsg, resetsAtMs, diagnostics);
+    const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
+      ? diagnostics : { ...diagnostics, anthropicResetAtMs });
     if (provider === "anthropic" && credentials?.apiKey && !proxyOptions.vercelRelayUrl &&
         sourceFormat === FORMATS.CLAUDE && providerResponseFormat === FORMATS.CLAUDE) {
       preserveAnthropicRateLimitHeaders(result.response, providerResponse, providerUrl);

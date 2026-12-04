@@ -17,11 +17,28 @@ function isValidReset(value) {
   return Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day);
 }
 
+function isOfficialMessagesResponse(upstream, requestUrl) {
+  try {
+    return isAnthropicMessages(new URL(requestUrl)) &&
+      (!upstream.url || isAnthropicMessages(new URL(upstream.url)));
+  } catch { return false; }
+}
+
+export function exhaustedAnthropicRateLimitReset(upstream, requestUrl, now = Date.now()) {
+  if (upstream.status !== HTTP_STATUS.RATE_LIMITED || !isOfficialMessagesResponse(upstream, requestUrl)) return null;
+  let latest = now;
+  for (const scope of RATE_SCOPES) {
+    const remaining = upstream.headers.get(`anthropic-ratelimit-${scope}-remaining`);
+    if (!COUNTER.test(remaining || "") || Number(remaining) !== 0) continue;
+    const reset = upstream.headers.get(`anthropic-ratelimit-${scope}-reset`);
+    if (reset && isValidReset(reset)) latest = Math.max(latest, Date.parse(reset));
+  }
+  return latest > now ? latest : null;
+}
+
 export function preserveAnthropicRateLimitHeaders(response, upstream, upstreamUrl) {
   if (response.status !== HTTP_STATUS.RATE_LIMITED || upstream.status !== HTTP_STATUS.RATE_LIMITED) return;
-  try {
-    if (!isAnthropicMessages(new URL(upstreamUrl)) || (upstream.url && !isAnthropicMessages(new URL(upstream.url)))) return;
-  } catch { return; }
+  if (!isOfficialMessagesResponse(upstream, upstreamUrl)) return;
 
   // These are the documented Messages API counters and reset timestamps.
   // Subscription windows, identities and headers from previous attempts stay private.

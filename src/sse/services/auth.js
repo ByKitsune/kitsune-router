@@ -724,10 +724,19 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
+    const now = Date.now();
+    const providerId = resolveProviderId(provider);
     // OpenCode and Antigravity can report exact resets beyond the generic cap.
-    cooldownMs = openCodeProvider || resolveProviderId(provider) === "antigravity"
-      ? resetsAtMs - Date.now()
-      : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
+    cooldownMs = openCodeProvider || providerId === "antigravity"
+      ? resetsAtMs - now
+      : Math.min(resetsAtMs - now, MAX_RATE_LIMIT_COOLDOWN_MS);
+    // Documented counters from the official Messages endpoint describe
+    // exhausted windows, even when a generic retry hint is shorter.
+    const anthropicReset = errorText?.anthropicResetAtMs;
+    if ((providerId === "anthropic" || providerId === "claude") && Number(status) === 429 &&
+        Number.isFinite(anthropicReset) && anthropicReset <= resetsAtMs) {
+      cooldownMs = Math.max(cooldownMs, anthropicReset - now);
+    }
     newBackoffLevel = 0;
   } else {
     ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel));
