@@ -13,7 +13,7 @@ ZenRouter `v0.9.5` is a major milestone release delivering a comprehensive audit
   - **Local Host**: Workstation development environment.
   - **Worker Node 1 (`159.223.88.62`)**: Ubuntu 26.04 x64 (8 vCPU / 8 GB RAM) dedicated test execution engine running full Vitest suites (3,500+ tests across 431 test files).
   - **Worker Node 2 (`157.230.34.190`)**: Ubuntu 26.04 x64 (8 vCPU / 8 GB RAM) compilation and static analysis engine running Next.js standalone webpack builds and ESLint checks.
-  - **Live Production VPS (`187.127.214.246`)**: Strict read-only audit and live telemetry inspection.
+  - **Live Production VPS (`72.60.78.58`)**: Strict read-only audit and live telemetry inspection.
 - **Two-Way-Safe Synchronization**: Continuous file synchronization via Mutagen with strict exclusion of secrets, `.env*`, and databases (`*.sqlite`, `*.db`).
 - **Resumable Real-Time Job Streaming**: Isolated execution directories under `/root/zenrouter-worker-mesh/jobs/` with live streaming of stdout/stderr, exit codes, and artifact preservation.
 

@@ -23,7 +23,7 @@ ZenRouter now includes an automated multi-node compute mesh via `scripts/worker-
 - **Local Host**: Workstation development environment.
 - **Worker Node 1 (`159.223.88.62`, `ubuntu-8c4-sgp1-13`)**: Dedicated 8-vCPU / 8-GB test executor running the complete Vitest test suite.
 - **Worker Node 2 (`157.230.34.190`, `ubuntu-8c4-sgp1-92`)**: Dedicated 8-vCPU / 8-GB build and static analysis node running Next.js standalone webpack builds and ESLint checks.
-- **Live Production VPS (`187.127.214.246`)**: Strict read-only live telemetry and traffic inspection.
+- **Live Production VPS (`72.60.78.58`)**: Strict read-only live telemetry and traffic inspection.
 
 ### Synchronization
 - Bidirectional synchronization via Mutagen daemon with automated flush routines (`node scripts/worker-mesh.mjs flush`).
