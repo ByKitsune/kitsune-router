@@ -239,6 +239,16 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       if (!first) return null;
       if (usage && sawChat) {
         usage = { ...usage };
+        // A Chat trailer can carry output counts separately from input counts.
+        if (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
+          incurredUsage?.prompt_tokens !== undefined && incurredUsage.estimated !== true) {
+          usage.prompt_tokens = incurredUsage.prompt_tokens;
+          if (incurredUsage.prompt_tokens_details) usage.prompt_tokens_details ??= incurredUsage.prompt_tokens_details;
+          if (usage.total_tokens === undefined && Number.isSafeInteger(usage.prompt_tokens) && Number.isSafeInteger(usage.completion_tokens)) {
+            const total = usage.prompt_tokens + usage.completion_tokens;
+            if (Number.isSafeInteger(total) && usage.prompt_tokens >= 0 && usage.completion_tokens >= 0) usage.total_tokens = total;
+          }
+        }
         if (incurredUsage?.cost !== undefined) usage.cost = incurredUsage.cost;
         else delete usage.cost;
       }

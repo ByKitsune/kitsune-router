@@ -286,7 +286,7 @@ function readRecentUsage(db) {
 }
 
 async function calculateCost(provider, model, tokens, timestamp) {
-  if (tokens?.token_counts_missing === true) {
+  if (tokens?.token_counts_missing === true || tokens?.token_counts_partial === true) {
     return {
       cost: null, pricing: null,
       breakdown: { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null },
@@ -490,6 +490,7 @@ function recoverUsageRow(db, row, resolveTariff, calculateBreakdown) {
   if (!pricing) return false;
   const rawTokens = parseJson(row.tokens, null);
   const tokens = canonicalizeUsage(rawTokens);
+  if (tokens?.token_counts_partial === true) return false;
   if (!(tokens?.total_tokens > 0) || (rawTokens?.total_tokens > 0 && rawTokens.total_tokens !== tokens.total_tokens
     && !Object.hasOwn(rawTokens, "cache_read_input_tokens") && !Object.hasOwn(rawTokens, "cache_creation_input_tokens"))) return false;
   tokens.actualServiceTier = rawTokens.actualServiceTier;

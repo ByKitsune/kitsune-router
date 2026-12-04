@@ -211,7 +211,10 @@ export function canonicalizeUsage(usage) {
 
   const num = value => value === undefined ? 0 : value !== null && Number.isFinite(Number(value)) ? Number(value) : null;
   const sum = (...values) => values.every(value => value !== null) ? values.reduce((total, value) => total + value, 0) : null;
-  const completion = num(firstDefined(usage.completion_tokens, usage.output_tokens));
+  const observedPrompt = firstDefined(usage.prompt_tokens, usage.input_tokens);
+  const observedCompletion = firstDefined(usage.completion_tokens, usage.output_tokens);
+  const missingPrompt = observedPrompt === undefined && observedCompletion !== undefined;
+  const completion = num(observedCompletion);
   const reasoning = num(firstDefined(usage.reasoning_tokens, usage.completion_tokens_details?.reasoning_tokens, usage.output_tokens_details?.reasoning_tokens));
   // Fall back to the nested prompt_tokens_details.cache_creation_tokens shape
   // (buildUsage()'s OpenAI-forwarding format) when the top-level field is
@@ -221,7 +224,7 @@ export function canonicalizeUsage(usage) {
   const cacheCreation = creation ? creation.total : 0;
   const writes = getOpenAICacheWriteUsage(usage);
 
-  let prompt = num(firstDefined(usage.prompt_tokens, usage.input_tokens));
+  let prompt = num(observedPrompt);
   let cached;
 
   // Claude path: prompt excludes cache; cache_read_input_tokens and/or
@@ -254,6 +257,13 @@ export function canonicalizeUsage(usage) {
     cached_tokens: cached,
     cache_creation_input_tokens: cacheCreation,
   };
+  if (missingPrompt) {
+    // Keep observed output even when the upstream never reported input.
+    delete result.prompt_tokens;
+    if (usage.total_tokens === undefined) delete result.total_tokens;
+    else result.total_tokens = num(usage.total_tokens);
+    result.token_counts_partial = true;
+  }
   if (cost !== undefined) result.cost = cost;
   if (usage.estimated === true) result.estimated = true;
   if (creation?.fiveMinute !== undefined) result.cache_creation_5m_tokens = creation.fiveMinute;
@@ -313,7 +323,8 @@ export function extractUsage(chunk) {
   }
 
   // OpenAI format (also covers DeepSeek which uses prompt_cache_hit_tokens)
-  if (chunk.usage && typeof chunk.usage === "object" && (chunk.usage.prompt_tokens !== undefined || chunk.usage.input_tokens !== undefined || chunk.usage.usage_invalid === true)) {
+  if (chunk.usage && typeof chunk.usage === "object" && (chunk.usage.prompt_tokens !== undefined || chunk.usage.input_tokens !== undefined ||
+    chunk.usage.completion_tokens !== undefined || chunk.usage.output_tokens !== undefined || chunk.usage.usage_invalid === true)) {
     const cachedTokens = firstDefined(chunk.usage.cached_tokens, chunk.usage.prompt_tokens_details?.cached_tokens,
       chunk.usage.input_tokens_details?.cached_tokens, chunk.usage.prompt_cache_hit_tokens);
     const reasoningTokens = firstDefined(chunk.usage.reasoning_tokens, chunk.usage.completion_tokens_details?.reasoning_tokens,
@@ -321,7 +332,7 @@ export function extractUsage(chunk) {
 
     return normalizeUsage({
       ...chunk.usage,
-      prompt_tokens: firstDefined(chunk.usage.prompt_tokens, chunk.usage.input_tokens, 0),
+      prompt_tokens: firstDefined(chunk.usage.prompt_tokens, chunk.usage.input_tokens),
       completion_tokens: firstDefined(chunk.usage.completion_tokens, chunk.usage.output_tokens, 0),
       cached_tokens: cachedTokens,
       reasoning_tokens: reasoningTokens,

@@ -202,6 +202,26 @@ describe("native usage accuracy at the actual SQLite acceptance boundary", () =>
     expect(await usage.getUsageHistory()).toMatchObject([{ status: "ok", cost: null, tokens: { cost: reportedCost, token_counts_missing: true } }]);
   });
 
+  it.each([false, true])("retains an output-only count and any earlier measured prompt count (split=%s)", async split => {
+    const { handleForcedSSEToJson } = await import("../../open-sse/handlers/chatCore/sseToJsonHandler.js");
+    const first = split ? [{ choices: [], usage: { prompt_tokens: 100 } }] : [];
+    const result = await handleForcedSSEToJson(chatContext(chatSSE(
+      ...first, chatChunk, { choices: [], usage: { completion_tokens: 10, cost: reportedCost } },
+    )));
+    const publicUsage = (await result.response.json()).usage;
+    expect(publicUsage).toEqual(split ? { ...chatUsage, cost: reportedCost } : { completion_tokens: 10, cost: reportedCost });
+    await usage.flushUsageQueue();
+    const [row] = await usage.getUsageHistory();
+    expect(row.tokens).toMatchObject(split ? { ...chatUsage, cost: reportedCost }
+      : { completion_tokens: 10, cost: reportedCost, token_counts_partial: true });
+    if (split) expect(row.cost).toBeCloseTo(0.0003, 12);
+    else {
+      expect(row.cost).toBeNull();
+      expect(row.tokens).not.toHaveProperty("prompt_tokens");
+      expect(row.tokens).not.toHaveProperty("total_tokens");
+    }
+  });
+
   it("returns real cost on streaming usage frames and keeps it when counters arrive separately", async () => {
     const { handleStreamingResponse, buildOnStreamComplete } = await import("../../open-sse/handlers/chatCore/streamingHandler.js");
     const { createStreamController } = await import("../../open-sse/utils/streamHandler.js");
