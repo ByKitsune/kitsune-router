@@ -55,11 +55,26 @@ describe("legacy Codex image SSE completion and ownership", () => {
     try {
       const result = await bounded(pending);
       expect(result.value?.data).toEqual([{ b64_json: image }]);
+      expect(result.value?.usage).toEqual(rawUsage);
       expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage);
       expect(source.cancel).toHaveBeenCalledOnce();
       expect(source.stream.locked).toBe(false);
       expect(source.reads).toBe(1);
     } finally { source.release(); await pending; }
+  });
+
+  it("reports the latest measured token counts and details in the legacy done event", async () => {
+    const finalUsage = { input_tokens: 8, output_tokens: 5, total_tokens: 13,
+      input_tokens_details: { cached_tokens: 3 }, output_tokens_details: { reasoning_tokens: 2 } };
+    const source = upstream([inProgressUsage, event("response.completed", { response: {
+      output: [{ type: "image_generation_call", result: image }], usage: finalUsage,
+    } })], { close: true });
+    const onUsage = vi.fn();
+    const { sseResponse } = await codex.parseResponse(source.response, { streamToClient: true, onUsage });
+    const wire = await sseResponse.text();
+    const done = wire.split("\n\n").find(frame => frame.startsWith("event: done\n"));
+    expect(JSON.parse(done.split("\ndata: ")[1])).toMatchObject({ data: [{ b64_json: image }], usage: finalUsage });
+    expect(onUsage).toHaveBeenCalledOnce();
   });
 
   it("reads data-only event types and CR framing across every UTF-8 byte boundary", async () => {
@@ -145,7 +160,9 @@ describe("legacy Codex image SSE completion and ownership", () => {
   it("retains the legacy image-done-only EOF artifact without inventing usage", async () => {
     const source = upstream([imageDone], { close: true });
     const onUsage = vi.fn();
-    expect((await codex.parseResponse(source.response, { onUsage })).data).toEqual([{ b64_json: image }]);
+    const result = await codex.parseResponse(source.response, { onUsage });
+    expect(result.data).toEqual([{ b64_json: image }]);
+    expect(result).not.toHaveProperty("usage");
     expect(onUsage).not.toHaveBeenCalled();
     expect(source.stream.locked).toBe(false);
   });

@@ -129,9 +129,20 @@ export async function handleImageGenerationCore({
     if (binary) {
       await markSuccess();
       const extension = binary.extension || (binary.mimeType === "image/jpeg" ? "jpg" : binary.mimeType.split("/")[1]);
-      return { success: true, response: new Response(binary.bytes, {
-        headers: { "Content-Type": binary.mimeType, "Content-Disposition": `inline; filename="image.${extension}"`, "Access-Control-Allow-Origin": "*" },
-      }) };
+      const headers = {
+        "Content-Type": binary.mimeType,
+        "Content-Disposition": `inline; filename="image.${extension}"`,
+        "Access-Control-Allow-Origin": "*",
+      };
+      if (provider === "codex" && measured) {
+        const usageHeaders = {
+          "X-Usage-Prompt-Tokens": String(measured.prompt_tokens),
+          "X-Usage-Completion-Tokens": String(measured.completion_tokens),
+          "X-Usage-Total-Tokens": String(measured.total_tokens),
+        };
+        Object.assign(headers, usageHeaders, { "Access-Control-Expose-Headers": Object.keys(usageHeaders).join(", ") });
+      }
+      return { success: true, response: new Response(binary.bytes, { headers }) };
     }
     await markSuccess();
     return { success: true, response: new Response(JSON.stringify(finalBody), {

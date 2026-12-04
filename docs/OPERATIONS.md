@@ -125,7 +125,11 @@ endpoint and retain guarded remote-input rules. Client `Accept:
 text/event-stream` can receive a final `done` event; it does not make the native
 upstream JSON request a Responses-tool stream. Account/model entitlement errors
 remain terminal, without a guessed alternative model or automatic paid replay.
-Exact image usage is recorded when reported; an absent counter is unknown.
+Exact image usage is recorded and returned when reported. JSON and SSE `done`
+payloads carry `usage`. Binary responses expose `X-Usage-Prompt-Tokens`,
+`X-Usage-Completion-Tokens` and `X-Usage-Total-Tokens` when counts are available.
+For legacy Responses streams, those counts describe the wrapping Responses call.
+They cannot establish how much image quota the account consumed.
 
 Old recipes may retain `image_detail` as a deprecated compatibility hint; the
 native Images request does not forward it or use it to change image processing.
@@ -134,8 +138,8 @@ image; `n > 1` with binary delivery is refused before any generation is submitte
 OpenAI GPT Image 2/2.5 routes also retain applicable native image controls instead
 of dropping them from the outgoing request. Native Codex GIF output is accepted,
 while non-null `frame_count` and `frame_duration_ms` are unsupported and rejected
-before image submission. Invalid supplied image-reference values fail before
-image submission instead of silently turning an edit request into a generation.
+before image submission. Use `image` or `images` for references. An invalid
+reference or an unsupported `reference_images` field fails before submission.
 An existing proactive credential check may precede adapter input validation.
 
 The source contract does not prove availability for every account or rollout.

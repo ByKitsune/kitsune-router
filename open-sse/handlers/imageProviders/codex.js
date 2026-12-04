@@ -45,6 +45,20 @@ function normalizeResponsesUsage(raw) {
   return usage;
 }
 
+function imageResult({ imageB64, usage }) {
+  return {
+    created: nowSec(),
+    data: [{ b64_json: imageB64 }],
+    ...(usage && { usage: {
+      input_tokens: usage.prompt_tokens,
+      output_tokens: usage.completion_tokens,
+      total_tokens: usage.total_tokens,
+      ...(usage.cached_tokens !== undefined && { input_tokens_details: { cached_tokens: usage.cached_tokens } }),
+      ...(usage.reasoning_tokens !== undefined && { output_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }),
+    } }),
+  };
+}
+
 function imageStreamError(response, error) {
   if (error instanceof SyntaxError) return new Error("Codex image stream contains invalid event data.");
   const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: {
@@ -163,7 +177,7 @@ function createImageReader(response, { log, clientSignal, onUsage }) {
     await completion;
     if (abortReason) throw abortReason;
     clientSignal?.throwIfAborted();
-    return { done: true, imageB64, failed, error: failure };
+    return { done: true, imageB64, usage, failed, error: failure };
   };
   clientSignal?.addEventListener("abort", onAbort, { once: true });
   if (clientSignal?.aborted) onAbort();
@@ -214,7 +228,7 @@ function buildSseResponse(providerResponse, options) {
         if (chunk.imageB64 && !chunk.failed) {
           if (options.onRequestSuccess) await options.onRequestSuccess();
           options.clientSignal?.throwIfAborted();
-          controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify({ created: nowSec(), data: [{ b64_json: chunk.imageB64 }] })}\n\n`));
+          controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify(imageResult(chunk))}\n\n`));
         } else {
           const error = chunk.error || new Error("Codex did not return a completed image.");
           controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: error.message, ...(error.code ? { code: error.code } : {}) })}\n\n`));
@@ -265,7 +279,7 @@ export default {
       const result = await session.next();
       if (!result.done) continue;
       if (!result.imageB64 || result.failed) throw result.error || new Error("Codex did not return a completed image.");
-      return { created: nowSec(), data: [{ b64_json: result.imageB64 }] };
+      return imageResult(result);
     }
   },
   normalize: (responseBody) => responseBody,

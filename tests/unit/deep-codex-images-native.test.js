@@ -282,6 +282,17 @@ describe("Codex native Images API rather than a guessed text-model Responses req
     expect(route.requests).toHaveLength(1);
   });
 
+  it("rejects an unsupported reference field before submitting a text-only image job", async () => {
+    const route = await relay();
+    const result = await invoke("gpt-image-2", {
+      body: { prompt: "Apply this reference", reference_images: [{ file_id: "fixture-reference" }] },
+    });
+    expect(result).toMatchObject({ success: false, status: 400 });
+    expect((await result.response.json()).error.message).toContain("Use image or images");
+    expect(route.requests).toEqual([]);
+    expect(unexpectedEgress).toEqual([]);
+  });
+
   it("wraps a native JSON result in a client SSE done event without putting stream on the upstream wire", async () => {
     const route = await relay();
     const onRequestSuccess = vi.fn();

@@ -6,6 +6,7 @@ import { MAX_IMAGE_BYTES } from "../../config/mediaConfig.js";
 import { sanitizeClientError } from "../../utils/clientErrors.js";
 
 function references(body = {}) {
+  if (body.reference_images != null) throw new Error("Use image or images for reference images");
   const images = body.images ?? [];
   if (!Array.isArray(images)) throw new Error("images must be an array");
   const image = body.image;
