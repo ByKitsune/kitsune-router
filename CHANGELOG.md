@@ -7,6 +7,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Close finished SSE streams and release their readers even when an upstream cancellation acknowledgment stalls. Bound Copilot error inspection to 8 KiB and cancel abandoned responses before switching routes.
+- Release completed Claude tool state, emit valid JSON arguments for tools with omitted input, and accept Gemini's camel-case and snake-case wire fields. Preserve provider-issued thought signatures on their original parts and lower legacy Claude reasoning fields to native Messages controls.
+- Preserve provider-reported chat costs separately from Kitsune tariff calculations. Record measured usage on failed and cancelled requests with the corresponding terminal status. Return measured Codex image usage in JSON, SSE and binary response headers. [Upstream audit](docs/audit/38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md)
 - Allow up to two hours for npm to expose an accepted upload. The release recovery workflow can publish the original GitHub assets while npm propagates and promote the verified package once the public registry serves matching bytes. [Publication recovery](docs/OPERATIONS.md#recover-an-accepted-npm-upload)
 
 ## [1.1.1] — 2026-12-04
