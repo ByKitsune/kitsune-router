@@ -193,7 +193,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       incurredUsage = mergeUsageSnapshot(incurredUsage, parsed);
       actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
       const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
-      if (failure) { usage = canonicalizeUsage(incurredUsage) || failure.usage || usage; streamError = failure.error; stopped = true; return false; }
+      if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
       const isChat = Array.isArray(parsed.choices);
       const type = event.event || parsed.type;
       const nativeTerminal = !isChat && (targetFormat === FORMATS.CLAUDE ? type === "message_stop"
@@ -278,7 +278,11 @@ export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFo
   const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState, provider);
   try {
     await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline });
-    return aggregate.result();
+    const result = aggregate.result();
+    // Preserve native error fields in the result and record the measured
+    // accounting snapshot from all frames before and including the failure.
+    if (result?.error && translationState) translationState.errorAccountingUsage = aggregate.snapshot().usage;
+    return result;
   } catch (error) {
     if (signal?.aborted) {
       await onAbort?.(aggregate.snapshot());
@@ -424,8 +428,9 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, parsed);
     const failure = extractResponseError(parsed);
     if (failure) {
-      await persist(usage, "error", ctx.serviceTier);
-      appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
+      const accounted = aggregationState.errorAccountingUsage || usage;
+      await persist(accounted, "error", ctx.serviceTier);
+      appendLog({ tokens: accounted, status: `FAILED ${failure.status}` });
       return createErrorResult(failure.status, failure.error.message || "Upstream SSE stream failed", null, failure.error);
     }
     const budgetError = outputBudgetError(parsed, sourceFormat, body, aggregationState.googleChatParts);

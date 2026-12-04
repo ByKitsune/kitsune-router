@@ -214,17 +214,17 @@ describe("native usage accuracy at the actual SQLite acceptance boundary", () =>
     expect(await usage.getUsageHistory()).toMatchObject([{ status: "ok", tokens: { ...chatUsage, cost: reportedCost } }]);
   });
 
-  it("keeps measured counters and a failed outcome when an SSE error follows an estimate and final usage", async () => {
+  it.each([undefined, 0])("keeps measured counters and a failed outcome with SSE error cost %j", async errorCost => {
     const { handleForcedSSEToJson } = await import("../../open-sse/handlers/chatCore/sseToJsonHandler.js");
     const result = await handleForcedSSEToJson(chatContext(chatSSE(
       { choices: [], usage: { prompt_tokens: 500, completion_tokens: 50, estimated: true } },
       { choices: [], usage: { ...chatUsage, cost: reportedCost } },
-      { error: { type: "server_error", message: "test failure" } },
+      { error: { type: "server_error", message: "test failure" }, ...(errorCost === undefined ? {} : { usage: { cost: errorCost } }) },
     )));
     expect(result.success).toBe(false);
     await usage.flushUsageQueue();
     const rows = await usage.getUsageHistory();
-    expect(rows).toMatchObject([{ status: "error", tokens: { ...chatUsage, cost: reportedCost } }]);
+    expect(rows).toMatchObject([{ status: "error", tokens: { ...chatUsage, cost: errorCost ?? reportedCost } }]);
     expect(rows[0].tokens).not.toHaveProperty("estimated");
   });
 

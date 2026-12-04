@@ -181,6 +181,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   let responseBody;
   let googleChatParts = null;
+  let errorAccountingUsage;
 
   if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
@@ -195,6 +196,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
+        errorAccountingUsage = aggregationState.errorAccountingUsage;
         googleChatParts = aggregationState.googleChatParts;
       }
     } catch (error) {
@@ -216,7 +218,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
   // Keep incurred tokens on failures as well as successful completions.
-  const usage = extractUsageFromResponse(responseBody);
+  const usage = errorAccountingUsage || extractUsageFromResponse(responseBody);
   const tierAccounting = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, responseBody);
   const persist = async (status, result) => {
     try {
