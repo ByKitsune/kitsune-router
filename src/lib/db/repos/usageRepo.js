@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { initializeOutbox, acceptOutbox, admitUsage, projectOutboxBatch, scheduleOutbox, usageOutboxMetrics } from "../helpers/usageOutbox.js";
+import { initializeOutbox, hasAcceptedUsage, queueOutboxAcceptance, admitUsage, projectOutboxBatch, scheduleOutbox, usageOutboxMetrics } from "../helpers/usageOutbox.js";
 import { readScopeRevision } from "../helpers/scopedCache.js";
 import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
@@ -627,9 +627,7 @@ export async function enqueueRequestUsage(entry) {
   // retry quote) while it waits. Only the active pricing group can expand it.
   const bytes = Buffer.byteLength(JSON.stringify(snapshot));
   const operation = admitUsage(state, eventId, bytes, async () => {
-    const existing = db.get(`SELECT eventId FROM usageHistory WHERE eventId = ?`, [eventId])
-      || db.get(`SELECT eventId FROM usageOutbox WHERE eventId = ?`, [eventId]);
-    if (existing) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
+    if (hasAcceptedUsage(db, eventId)) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
     if (!Object.hasOwn(snapshot, "quote")) {
       const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
       snapshot.cost = cost;
@@ -638,7 +636,7 @@ export async function enqueueRequestUsage(entry) {
       snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
       snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
     }
-    return acceptOutbox(db, snapshot);
+    return queueOutboxAcceptance(db, snapshot);
   });
   // Preserve a frozen quote if a write fails and this caller retries. Once
   // the receipt is durable the database owns the identity and quote.

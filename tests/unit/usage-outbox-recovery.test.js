@@ -49,10 +49,10 @@ async function crashAfterAccept({ project = false } = {}) {
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     const { getAdapter } = await import(${JSON.stringify(driver)});
     const { initializeUsagePersistence } = await import(${JSON.stringify(repo)});
-    const { acceptOutbox, projectOutboxBatch } = await import(${JSON.stringify(outbox)});
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import(${JSON.stringify(outbox)});
     const db = await getAdapter();
     const state = initializeUsagePersistence(db); state.stopped = true; clearTimeout(state.timer);
-    acceptOutbox(db, ${JSON.stringify(payload)});
+    await queueOutboxAcceptance(db, ${JSON.stringify(payload)});
     ${project ? "projectOutboxBatch(db, { force: true });" : ""}
     process.stdout.write("READY\\n"); setInterval(() => {}, 1000);
   `], { env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory }, stdio: ["ignore", "pipe", "pipe"] });
@@ -75,7 +75,7 @@ function startUsageWriter(worker, eventCount) {
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     const { getAdapter } = await import(${JSON.stringify(moduleUrl("driver.js"))});
     const { initializeUsagePersistence } = await import(${JSON.stringify(moduleUrl("repos/usageRepo.js"))});
-    const { acceptOutbox, projectOutboxBatch } = await import(${JSON.stringify(moduleUrl("helpers/usageOutbox.js"))});
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import(${JSON.stringify(moduleUrl("helpers/usageOutbox.js"))});
     const db = await getAdapter();
     const state = initializeUsagePersistence(db);
     state.stopped = true;
@@ -86,13 +86,13 @@ function startUsageWriter(worker, eventCount) {
     process.stdin.pause();
     try {
       const entry = ${JSON.stringify(frozenRequest("shared-event"))};
-      acceptOutbox(db, entry);
-      for (let index = 0; index < ${eventCount}; index++) {
-        acceptOutbox(db, { ...entry, eventId: \`worker-${worker}-\${index}\` });
-        if (index % 5 === 0) {
-          projectOutboxBatch(db);
-          await new Promise(resolve => setImmediate(resolve));
-        }
+      await queueOutboxAcceptance(db, entry);
+      for (let offset = 0; offset < ${eventCount}; offset += 5) {
+        const writes = Array.from({ length: Math.min(5, ${eventCount} - offset) }, (_, index) =>
+          queueOutboxAcceptance(db, { ...entry, eventId: \`worker-${worker}-\${offset + index}\` }));
+        await Promise.all(writes);
+        projectOutboxBatch(db);
+        await new Promise(resolve => setImmediate(resolve));
       }
       projectOutboxBatch(db);
     } finally {
@@ -235,6 +235,63 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(await usage.flushUsageQueue({ deadline: Date.now() + 20000 })).toMatchObject({ drained: true, depth: 0 });
     expect(adapter.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(entries.length);
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe(String(entries.length));
+  });
+
+  it.each([
+    { length: 130, padding: 0, batches: 3, groupMax: 64, grouped: 130 },
+    { length: 5, padding: 224 * 1024, batches: 3, groupMax: 2, grouped: 4 },
+  ])("acknowledges grouped writes only after their count/byte-bounded SQLite transactions ($length events)", async ({ length, padding, batches, groupMax, grouped }) => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const transactions = vi.spyOn(adapter, "transaction");
+    const receipts = Array.from({ length }, (_, index) => queueOutboxAcceptance(adapter, {
+      ...frozenRequest(`grouped-${index}`), padding: "x".repeat(padding),
+    }));
+    expect(adapter.get("SELECT COUNT(*) AS n FROM usageOutbox").n).toBe(0);
+    const accepted = await Promise.all(receipts);
+    expect(accepted.every(receipt => receipt.accepted && !receipt.duplicate)).toBe(true);
+    expect(transactions).toHaveBeenCalledTimes(batches);
+    const count = adapter.get("SELECT COUNT(*) AS n, SUM(bytes) AS bytes FROM usageOutbox");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: count.n, bytes: count.bytes, accepted: length,
+      commitBatches: batches, groupedReceipts: grouped, commitBatchMax: groupMax, commitFailures: 0 });
+  });
+
+  it("admits duplicates while enforcing the shared capacity within one writer group", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    adapter.run("UPDATE _meta SET value = '99999' WHERE key = 'usageOutboxDepth'");
+    const lastSlot = frozenRequest("last-slot");
+    const [accepted, crowded, duplicate] = await Promise.allSettled([
+      queueOutboxAcceptance(adapter, lastSlot),
+      queueOutboxAcceptance(adapter, frozenRequest("too-late")),
+      queueOutboxAcceptance(adapter, lastSlot),
+    ]);
+    expect(accepted).toMatchObject({ status: "fulfilled", value: { accepted: true, duplicate: false } });
+    expect(crowded).toMatchObject({ status: "rejected", reason: { code: "USAGE_OUTBOX_FULL", eventId: "too-late" } });
+    expect(duplicate).toMatchObject({ status: "fulfilled", value: { accepted: true, duplicate: true } });
+    expect(adapter.all("SELECT eventId FROM usageOutbox")).toEqual([{ eventId: "last-slot" }]);
+  });
+
+  it("rejects every receipt from a rolled-back acceptance group, then allows the same IDs to retry", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const entries = [frozenRequest("first-in-commit"), frozenRequest("rollback-commit"), frozenRequest("last-in-commit")];
+    adapter.exec(`CREATE TRIGGER rollback_acceptance BEFORE INSERT ON usageOutbox
+      WHEN NEW.eventId = 'rollback-commit' BEGIN SELECT RAISE(ROLLBACK, 'fixture rolled back acceptance'); END`);
+    const results = await Promise.allSettled(entries.map(entry => queueOutboxAcceptance(adapter, entry)));
+    expect(results.every(result => result.status === "rejected")).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ accepted: 0, depth: 0, bytes: 0, commitFailures: 1 });
+
+    adapter.exec("DROP TRIGGER rollback_acceptance");
+    const retried = await Promise.all(entries.map(entry => queueOutboxAcceptance(adapter, entry)));
+    expect(retried.every(receipt => receipt.accepted && !receipt.duplicate)).toBe(true);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ accepted: 3, depth: 3 });
+  });
+
+  it("rejects a priced event if the database closes before its writer group runs", async () => {
+    const { queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const expected = expect(queueOutboxAcceptance(adapter, frozenRequest("closed-before-commit")))
+      .rejects.toMatchObject({ code: "USAGE_DB_CLOSED", eventId: "closed-before-commit" });
+    await adapter.close();
+    await expected;
+    adapter = null;
   });
 
   it("honors per-process count limits while coalescing an id already at capacity", async () => {

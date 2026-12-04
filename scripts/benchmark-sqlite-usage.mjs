@@ -193,6 +193,9 @@ try {
   assert.equal(queue.retries, 0);
   assert.equal(queue.errors, report.fullRefusals);
   const projectedAt = performance.now();
+  for (const field of ["commitBatches", "groupedReceipts", "commitBatchMax", "commitFailures"]) {
+    if (Number.isFinite(queue[field])) report[field] = queue[field];
+  }
   if (send) assert.equal(report.uniqueUpstreamCalls, count);
   else assert((await enqueueRequestUsage(entry(0))).duplicate);
   latencies.sort((a, b) => a - b);

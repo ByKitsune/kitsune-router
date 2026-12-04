@@ -2,6 +2,8 @@ const states = globalThis[Symbol.for("kitsunerouter.db.usageOutbox")] ||= new We
 const MAX_EVENTS = 100_000;
 const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_ACTIVE_ADMISSIONS = 256;
+const ADMISSION_COMMIT_SIZE = 64;
+const ADMISSION_COMMIT_BYTES = 512 * 1024;
 const BATCH_SIZE = 20;
 const BATCH_BYTES = 256 * 1024;
 const BATCH_WRITE_MS = 8;
@@ -16,10 +18,11 @@ export function initializeOutbox(db, project, onProjected = () => {}) {
   const state = {
     timer: null, timerDue: 0, stopped: false, project, onProjected,
     accepted: 0, projected: 0, duplicates: 0, retries: 0, rejected: 0, errors: 0,
+    commitBatches: 0, groupedReceipts: 0, commitBatchMax: 0, commitFailures: 0,
     maxAdmissions: admissionLimit(process.env.USAGE_ADMISSION_MAX_EVENTS, 4096, MAX_EVENTS),
     maxAdmissionBytes: admissionLimit(process.env.USAGE_ADMISSION_MAX_BYTES, 16 * 1024 * 1024, MAX_BYTES),
     activeAdmissions: 0, admissionBytes: 0, admissionTimer: null, firstAdmission: null, lastAdmission: null,
-    admissions: new Map(), identities: new WeakMap(), snapshots: new WeakMap(), closed: false,
+    admissions: new Map(), identities: new WeakMap(), snapshots: new WeakMap(), pendingCommits: [], closed: false,
   };
   states.set(db, state);
   const close = db.close.bind(db);
@@ -28,6 +31,7 @@ export function initializeOutbox(db, project, onProjected = () => {}) {
     state.closed = true;
     if (state.admissionTimer) clearImmediate(state.admissionTimer);
     state.admissionTimer = null;
+    for (const record of state.pendingCommits.splice(0)) record.reject(closedUsageError(record.eventId));
     while (state.firstAdmission) {
       const job = shiftAdmission(state);
       state.admissions.delete(job.id);
@@ -121,8 +125,12 @@ export function scheduleOutbox(db, delayMs = 25) {
   state.timer.unref?.();
 }
 
-export function acceptOutbox(db, payload) {
-  const state = outboxState(db);
+export function hasAcceptedUsage(db, eventId) {
+  return Boolean(db.get(`SELECT 1 FROM usageHistory WHERE eventId = ?
+    UNION ALL SELECT 1 FROM usageOutbox WHERE eventId = ? LIMIT 1`, [eventId, eventId]));
+}
+
+function encodeOutboxRecord(state, payload) {
   if (state.closed) throw closedUsageError(payload?.eventId);
   if (typeof payload?.eventId !== "string" || !payload.eventId || payload.eventId.length > 200) throw new TypeError("Invalid usage eventId");
   const serialized = JSON.stringify(payload);
@@ -131,23 +139,88 @@ export function acceptOutbox(db, payload) {
     state.rejected++;
     throw Object.assign(new Error("Usage event exceeds durable record limit"), { code: "USAGE_EVENT_TOO_LARGE" });
   }
-  let duplicate = false;
-  db.transaction(() => {
-    if (db.get("SELECT id FROM usageHistory WHERE eventId = ?", [payload.eventId])
-      || db.get("SELECT eventId FROM usageOutbox WHERE eventId = ?", [payload.eventId])) { duplicate = true; return; }
-    const count = Number(db.get("SELECT value FROM _meta WHERE key = 'usageOutboxDepth'")?.value || 0);
-    const storedBytes = Number(db.get("SELECT value FROM _meta WHERE key = 'usageOutboxBytes'")?.value || 0);
-    if (count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES) {
-      state.rejected++;
-      throw Object.assign(new Error("Durable usage outbox is full; retry acceptance"), { code: "USAGE_OUTBOX_FULL" });
-    }
-    db.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
-      [payload.eventId, serialized, bytes, Date.now()]);
+  return { eventId: payload.eventId, serialized, bytes, acceptedAt: Date.now() };
+}
+
+function commitOutboxRecords(db, state, records) {
+  const outcomes = db.transaction(() => {
+    let count, storedBytes;
+    return records.map(({ eventId, serialized, bytes, acceptedAt }) => {
+      if (hasAcceptedUsage(db, eventId)) return { eventId, accepted: true, duplicate: true };
+      if (count === undefined) {
+        const limits = db.get(`SELECT
+          (SELECT value FROM _meta WHERE key = 'usageOutboxDepth') AS depth,
+          (SELECT value FROM _meta WHERE key = 'usageOutboxBytes') AS bytes`);
+        count = Number(limits.depth || 0);
+        storedBytes = Number(limits.bytes || 0);
+      }
+      if (count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES) {
+        return Object.assign(new Error("Durable usage outbox is full; retry acceptance"), { code: "USAGE_OUTBOX_FULL", eventId });
+      }
+      db.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
+        [eventId, serialized, bytes, acceptedAt]);
+      count++;
+      storedBytes += bytes;
+      return { eventId, accepted: true, duplicate: false };
+    });
   });
-  db.flushDurable?.();
-  state[duplicate ? "duplicates" : "accepted"]++;
-  scheduleOutbox(db);
-  return { eventId: payload.eventId, accepted: true, duplicate };
+  if (outcomes.some(outcome => outcome.accepted)) db.flushDurable?.();
+  let accepted = 0;
+  for (const outcome of outcomes) {
+    if (outcome.accepted) {
+      accepted++;
+      state[outcome.duplicate ? "duplicates" : "accepted"]++;
+    } else state.rejected++;
+  }
+  if (accepted) {
+    state.commitBatches++;
+    state.commitBatchMax = Math.max(state.commitBatchMax, accepted);
+    if (accepted > 1) state.groupedReceipts += accepted;
+    scheduleOutbox(db);
+  }
+  return outcomes;
+}
+
+export function acceptOutbox(db, payload) {
+  const state = outboxState(db);
+  const [outcome] = commitOutboxRecords(db, state, [encodeOutboxRecord(state, payload)]);
+  if (!outcome.accepted) throw outcome;
+  return outcome;
+}
+
+function commitPendingOutbox(db, state) {
+  while (state.pendingCommits.length) {
+    let count = 0, bytes = 0;
+    for (const record of state.pendingCommits) {
+      if (count === ADMISSION_COMMIT_SIZE || bytes + record.bytes > ADMISSION_COMMIT_BYTES) break;
+      count++;
+      bytes += record.bytes;
+    }
+    const batch = state.pendingCommits.splice(0, count);
+    try {
+      const outcomes = commitOutboxRecords(db, state, batch);
+      for (const [index, record] of batch.entries()) {
+        const outcome = outcomes[index];
+        if (outcome.accepted) record.resolve(outcome);
+        else record.reject(outcome);
+      }
+    } catch (error) {
+      state.commitFailures++;
+      for (const record of batch) record.reject(error);
+    }
+  }
+}
+
+export function queueOutboxAcceptance(db, payload) {
+  const state = outboxState(db);
+  const record = encodeOutboxRecord(state, payload);
+  // Pricing is already admission-limited. Group records priced in the same
+  // turn under one writer lock, but settle receipts only after the commit and
+  // any adapter-specific durable flush complete.
+  return new Promise((resolve, reject) => {
+    state.pendingCommits.push({ ...record, resolve, reject });
+    if (state.pendingCommits.length === 1) void Promise.resolve().then(() => commitPendingOutbox(db, state));
+  });
 }
 
 export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
@@ -229,6 +302,8 @@ export function usageOutboxMetrics(db) {
     accepted: state.accepted, projected: state.projected, duplicates: state.duplicates, retries: state.retries,
     errors: state.errors, rejected: state.rejected, accepting: state.admissions.size,
     activeAdmissions: state.activeAdmissions, admissionBytes: state.admissionBytes,
+    commitBatches: state.commitBatches, groupedReceipts: state.groupedReceipts,
+    commitBatchMax: state.commitBatchMax, commitFailures: state.commitFailures,
     depth: queue.depth, bytes: queue.bytes, failedEvents: queue.failedEvents || 0,
     oldestAgeMs: queue.oldest == null ? 0 : Math.max(0, Date.now() - queue.oldest),
   };
