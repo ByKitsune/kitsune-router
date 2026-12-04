@@ -221,6 +221,30 @@ describe("optional native SQLite loading", () => {
     expect(stdout).toContain("native Bun SQLite contract verified");
   }, 15000);
 
+  it.skipIf(!bunAvailable)("opens existing client databases read-only on Bun with addons disabled", () => {
+    const { directory } = fixture();
+    const reader = JSON.stringify(pathToFileURL(resolve(root, "src/lib/db/helpers/readOnlySqlite.js")).href);
+    const stdout = evaluate(`
+      import assert from 'node:assert/strict';
+      import { Database } from 'bun:sqlite';
+      import { existsSync } from 'node:fs';
+      const { openReadOnlySqlite } = await import(${reader});
+      const writer = new Database('client.sqlite');
+      writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('existing');");
+      writer.close();
+      await assert.rejects(openReadOnlySqlite('missing.sqlite'));
+      assert.equal(existsSync('missing.sqlite'), false);
+      const db = await openReadOnlySqlite('client.sqlite');
+      try {
+        assert.equal(db.prepare('SELECT value FROM fixture').get().value, 'existing');
+        assert.throws(() => db.exec("UPDATE fixture SET value = 'unsupported'"), /readonly/);
+      } finally { db.close(); }
+      assert.equal(existsSync('client.sqlite.native-owners'), false);
+      console.log('read-only Bun client database verified');
+    `, directory, { NODE_PATH: managedRuntime(directory) }, { bun: true, addons: false });
+    expect(stdout).toContain("read-only Bun client database verified");
+  }, 15000);
+
   it.skipIf(!bunAvailable || process.platform === "win32")("requires a native WAL recovery before opening with SQL.js", () => {
     const { directory } = fixture();
     const file = join(directory, "recovery.sqlite");

@@ -108,13 +108,13 @@ synthetic process/HTTP fixtures, not a claim that a real Windows/macOS tray icon
 was tested in the Linux cloud environment. See the
 [source reconciliation audit](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md).
 
-The launcher prefers Bun >=1.4.4 for the gateway when available. A Node
-launcher can use `KITSUNE_ROUTER_RUNTIME=node` to retain Node.js. Bun uses
-`bun:sqlite` first and needs no addon installation when its built-in engine is
-available. Optional `better-sqlite3` 13.2.0 is Bun's native fallback and Node's
-first choice. Node can also use `node:sqlite`. One data directory retains
-settings, credentials and history across runtime changes. The bundled SQL.js fallback requires
-`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive data directory ownership.
+The launcher prefers Bun >=1.4.4 for the gateway when available. Bun requires
+its built-in `bun:sqlite` engine. A Node launcher can use
+`KITSUNE_ROUTER_RUNTIME=node` to retain Node.js with optional `better-sqlite3`
+or built-in `node:sqlite`. The bundled SQL.js fallback for Node requires
+`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive data directory
+ownership. One data directory retains settings, credentials and history
+across runtime changes.
 
 ## Existing installations
 

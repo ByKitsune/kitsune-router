@@ -14,6 +14,8 @@ const monacoSanitizerImport = "./dompurify/dompurify.js";
 const tracingRoot = process.env.NEXT_TRACING_ROOT_MODE === "workspace"
   ? join(projectRoot, "..")
   : projectRoot;
+const nodeAddonTrace = "./node_modules/better-sqlite3/**/*";
+const bunContainerBuild = process.env.KITSUNE_CONTAINER_BUILD === "1";
 // NINEROUTER_* is a migration-only alias; new configurations use KITSUNE_ROUTER_*.
 const proxyClientMaxBodySize = process.env.KITSUNE_ROUTER_PROXY_CLIENT_MAX_BODY_SIZE || process.env.NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE || "128mb";
 
@@ -40,10 +42,11 @@ const nextConfig = {
     // Optional native SQLite is loaded through Node's runtime require so an
     // omitted optional dependency cannot fail webpack resolution. Retain its
     // complete native asset closure when it is installed; an absent glob is OK.
-    "/*": ["./src/mitm/**/*", "./cli/hooks/*.js", "./branding/identity.mjs", "./src/shared/constants/mitmToolHosts.js", "./open-sse/config/clientVersions.js", "./node_modules/next/dist/lib/metadata/**/*", "./node_modules/better-sqlite3/**/*"]
+    "/*": ["./src/mitm/**/*", "./cli/hooks/*.js", "./branding/identity.mjs", "./src/shared/constants/mitmToolHosts.js", "./open-sse/config/clientVersions.js", "./node_modules/next/dist/lib/metadata/**/*", ...(bunContainerBuild ? [] : [nodeAddonTrace])]
   },
   outputFileTracingExcludes: {
     "*": [
+      ...(bunContainerBuild ? [nodeAddonTrace, "./node_modules/sql.js/**/*"] : []),
       "./gitbook/**/*", "./.verification/**/*", "./verification/**/*",
       "./cli/.build-home/**/*", "./cli/app/**/*", "./data/**/*", "./.data/**/*",
       "./.kitsune-router/**/*", "./.zenrouter/**/*", "./.9router/**/*", // Never trace legacy private state.

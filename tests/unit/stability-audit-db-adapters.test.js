@@ -112,6 +112,7 @@ it("does not schedule SQL.js database export for a read snapshot", async () => {
 describe.each([
   ["node:sqlite", createNodeSqliteAdapter],
   ["better-sqlite3", createBetterSqliteAdapter],
+  ...(process.versions.bun ? [["bun:sqlite", createBunSqliteAdapter]] : []),
 ])("%s prepared statement retention", (_name, factory) => {
   it("reuses hot queries and evicts old templates during a long-running workload", async () => {
     const adapter = await open(factory);
@@ -121,6 +122,7 @@ describe.each([
     expect(adapter.get(cold, ["original"])).toEqual({ value: "original" });
     for (let index = 0; index < 512; index++) {
       expect(adapter.get(hot, [index])).toEqual({ value: index });
+      expect(adapter.get(hot, [-index - 1])).toEqual({ value: -index - 1 });
       expect(adapter.get(`SELECT ? AS value /* variable template ${index} */`, [index])).toEqual({ value: index });
     }
     expect(adapter.get(cold, ["reloaded"])).toEqual({ value: "reloaded" });

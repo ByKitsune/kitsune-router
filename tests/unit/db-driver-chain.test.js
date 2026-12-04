@@ -24,17 +24,13 @@ function mockBetterSqliteUnavailable() {
 }
 
 function mockBunSqliteUnavailable() {
-  diagnostics.expectWarn("[DB] bun:sqlite unavailable: simulated unavailable");
   vi.doMock("@/lib/db/adapters/bunSqliteAdapter.js", () => ({ createBunSqliteAdapter: unavailable }));
 }
 
 function mockNativeDriversUnavailable() {
-  if (isBun) mockBunSqliteUnavailable();
   mockBetterSqliteUnavailable();
-  if (!isBun) {
-    diagnostics.expectWarn("[DB] node:sqlite unavailable: simulated unavailable");
-    vi.doMock("@/lib/db/adapters/nodeSqliteAdapter.js", () => ({ createNodeSqliteAdapter: unavailable }));
-  }
+  diagnostics.expectWarn("[DB] node:sqlite unavailable: simulated unavailable");
+  vi.doMock("@/lib/db/adapters/nodeSqliteAdapter.js", () => ({ createNodeSqliteAdapter: unavailable }));
 }
 
 beforeEach(() => {
@@ -51,6 +47,7 @@ afterEach(() => {
   vi.doUnmock("@/lib/db/adapters/betterSqliteAdapter.js");
   vi.doUnmock("@/lib/db/adapters/nodeSqliteAdapter.js");
   vi.doUnmock("@/lib/db/adapters/bunSqliteAdapter.js");
+  vi.doUnmock("@/lib/db/adapters/sqljsAdapter.js");
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
@@ -72,14 +69,14 @@ describe("Driver fallback chain", () => {
     expect(db.driver).toBe("node:sqlite");
   });
 
-  it("falls back to sql.js when both native drivers unavailable", async () => {
+  it.skipIf(isBun)("falls back to sql.js on Node when both native drivers are unavailable", async () => {
     mockNativeDriversUnavailable();
     const { getAdapter } = await import("@/lib/db/driver.js");
     const db = await getAdapter();
     expect(db.driver).toBe("sql.js");
   });
 
-  it("fails closed without the explicit sql.js single-process contract", async () => {
+  it.skipIf(isBun)("fails closed on Node without the explicit sql.js single-process contract", async () => {
     mockNativeDriversUnavailable();
     delete process.env.KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS;
     const { getAdapter } = await import("@/lib/db/driver.js");
@@ -102,13 +99,21 @@ describe("Driver fallback chain", () => {
     expect(fallback).not.toHaveBeenCalled();
   });
 
-  it("can use the N-API addon on Bun when the built-in engine is unavailable", async () => {
+  it("stops Bun startup when built-in SQLite is unavailable without trying other engines", async () => {
     const version = Object.getOwnPropertyDescriptor(process.versions, "bun");
     if (!version) Object.defineProperty(process.versions, "bun", { configurable: true, value: "fixture" });
     try {
       mockBunSqliteUnavailable();
+      const fallback = vi.fn();
+      vi.doMock("@/lib/db/adapters/betterSqliteAdapter.js", () => ({ createBetterSqliteAdapter: fallback }));
+      vi.doMock("@/lib/db/adapters/nodeSqliteAdapter.js", () => ({ createNodeSqliteAdapter: fallback }));
+      vi.doMock("@/lib/db/adapters/sqljsAdapter.js", () => ({ createSqlJsAdapter: fallback }));
       const { getAdapter } = await import("@/lib/db/driver.js");
-      expect((await getAdapter()).driver).toBe("better-sqlite3");
+      await expect(getAdapter()).rejects.toMatchObject({
+        code: "BUN_SQLITE_UNAVAILABLE",
+        cause: { message: "simulated unavailable" },
+      });
+      expect(fallback).not.toHaveBeenCalled();
     } finally {
       if (!version) delete process.versions.bun;
     }

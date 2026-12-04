@@ -130,9 +130,15 @@ if (videoCommand) {
   return;
 }
 
-// Prepare fallbacks for the runtime that will execute the gateway.
+// Check the selected Bun built-in engine before generating runtime state.
 const runtime = resolveServerInterpreter();
-try { ensureSqliteRuntime({ silent: true, runtime }); } catch {}
+try { ensureSqliteRuntime({ silent: true, runtime }); }
+catch (error) {
+  if (runtime.bun) {
+    console.error(`[kitsune-router] SQLite startup stopped: ${error.message}`);
+    process.exit(1);
+  }
+}
 
 // Auto-setup: generate + persist the runtime secrets (JWT_SECRET, API_KEY_SECRET,
 // MACHINE_ID_SALT) in the user data dir on first run, so `npm i -g` is usable
@@ -996,7 +1002,7 @@ function startServer(updatePromise) {
           db = new BuiltinDatabase(sqlitePath);
         } catch {}
 
-        if (!db) {
+        if (!db && !runtime.bun) {
           try {
             const runtimeBetter = path.join(dataDir, "runtime", "node_modules", "better-sqlite3");
             const BetterSqlite = require(fs.existsSync(runtimeBetter) ? runtimeBetter : "better-sqlite3");

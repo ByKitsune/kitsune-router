@@ -31,14 +31,15 @@ const sqliteFileOptions = {
   },
 };
 
-async function tryBunSqlite() {
+async function openBunSqlite() {
   try {
     const { createBunSqliteAdapter } = await import("./adapters/bunSqliteAdapter.js");
     return await createBunSqliteAdapter(DATA_FILE, sqliteFileOptions);
   } catch (e) {
     stopOnNativeOpenError(e);
-    console.warn(`[DB] bun:sqlite unavailable: ${e.message}`);
-    return null;
+    throw Object.assign(new Error("Built-in bun:sqlite is required when the gateway runs on Bun", { cause: e }), {
+      code: "BUN_SQLITE_UNAVAILABLE",
+    });
   }
 }
 
@@ -86,15 +87,10 @@ async function initAdapter() {
   assertNoDataDirRelocation();
   ensureBackupDirs();
   assertNoSqlJsOwner(DATA_FILE);
-  // Order per runtime:
-  //   Bun:  bun:sqlite → better-sqlite3 (N-API) → sql.js
-  //   Node: better-sqlite3 → node:sqlite (≥22.5) → sql.js
-  const bun = Boolean(process.versions.bun);
-  let adapter = bun ? await tryBunSqlite() : null;
-  if (!adapter) adapter = await tryBetterSqlite();
-  if (!adapter && !bun) adapter = await tryNodeSqlite();
-  if (!adapter) adapter = await trySqlJs();
-  if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
+  const adapter = process.versions.bun
+    ? await openBunSqlite()
+    : await tryBetterSqlite() ?? await tryNodeSqlite() ?? await trySqlJs();
+  if (!adapter) throw new Error("[DB] No SQLite driver available on Node");
 
   if (!state.logged) {
     console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);

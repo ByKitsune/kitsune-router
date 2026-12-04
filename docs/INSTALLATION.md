@@ -111,10 +111,11 @@ isolated build directory. For example,
 it does not change the runtime file's existing `DATA_DIR`. Do not point automated
 builds/tests at an operator database or copy runtime credentials into the build.
 
-The gateway prefers built-in `bun:sqlite` on Bun and the optional
-`better-sqlite3` addon on Node. Bun can fall back to the addon and Node can
-fall back to `node:sqlite`. Use the same absolute `DATA_DIR` when switching
-runtimes after stopping the old processes. [Migration and recovery](MIGRATION.md)
+The gateway requires built-in `bun:sqlite` when running on Bun. The Bun Docker
+image excludes the optional `better-sqlite3` addon. A Node installation can
+use the optional addon or built-in `node:sqlite`. Use the same absolute
+`DATA_DIR` after stopping the old processes to switch runtimes.
+[Migration and recovery](MIGRATION.md)
 
 Node.js >=22.19.0 remains available for source compatibility. Install with `npm ci`, use `npm run build:node`, and start with `npm run start:node` after loading your existing configuration. For a CLI installed with npm, `KITSUNE_ROUTER_RUNTIME=node kitsune-router` keeps its server on Node.js when Bun is present.
 

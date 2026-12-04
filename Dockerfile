@@ -15,7 +15,7 @@ COPY . ./
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN HOME=/tmp/kitsune-router-build-home DATA_DIR=/tmp/kitsune-router-build-data \
   KITSUNE_ROUTER_MIGRATION=skip NEXT_PHASE=phase-production-build \
-  DISABLE_BACKGROUND_TOKEN_REFRESH=1 bun run build
+  DISABLE_BACKGROUND_TOKEN_REFRESH=1 KITSUNE_CONTAINER_BUILD=1 bun run build
 
 FROM ${BUN_IMAGE} AS runner
 WORKDIR /app
@@ -39,14 +39,11 @@ COPY --from=builder /app/cli/hooks/containerEntrypoint.js ./cli/hooks/containerE
 COPY --from=builder /app/open-sse ./open-sse
 # Ensure `next` is available at runtime in case tracing did not include it.
 COPY --from=builder /app/node_modules/next ./node_modules/next
-# sql.js loads dist/sql-wasm.wasm by path at runtime; tracing only follows JS imports,
-# so the last-resort DB driver would abort with ENOENT on the missing binary.
-COPY --from=builder /app/node_modules/sql.js ./node_modules/sql.js
 # node-machine-id is createRequire-loaded at runtime; tracing omits it.
 COPY --from=builder /app/node_modules/node-machine-id ./node_modules/node-machine-id
-COPY --from=builder /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
 
-RUN mkdir -p /app/data /app/data-home && chown -R bun:bun /app
+RUN test ! -e /app/node_modules/better-sqlite3 && test ! -e /app/node_modules/sql.js && \
+  mkdir -p /app/data /app/data-home && chown -R bun:bun /app
 
 # Fix mounted-volume ownership, then exec the actual command as the bun user.
 # The Bun command preloads the shared JSON/legacy-env secret resolver;

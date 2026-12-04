@@ -4,8 +4,13 @@ const MAX_STATEMENTS = 256;
 
 export function createStatementCache(database) {
   const statements = new Map();
+  let recentSql;
+  let recentStatement;
   return {
     prepare(sql) {
+      // Consecutive operations in a batch already touch the newest entry.
+      // Skip the LRU map mutations until the SQL changes.
+      if (recentStatement && sql === recentSql) return recentStatement;
       let statement = statements.get(sql);
       if (statement) {
         statements.delete(sql);
@@ -13,6 +18,8 @@ export function createStatementCache(database) {
         statement = database.prepare(sql);
       }
       statements.set(sql, statement);
+      recentSql = sql;
+      recentStatement = statement;
       if (statements.size > MAX_STATEMENTS) {
         const oldest = statements.keys().next().value;
         const evicted = statements.get(oldest);
@@ -24,6 +31,8 @@ export function createStatementCache(database) {
       return statement;
     },
     clear() {
+      recentSql = undefined;
+      recentStatement = undefined;
       for (const statement of statements.values()) statement.finalize?.();
       statements.clear();
     },

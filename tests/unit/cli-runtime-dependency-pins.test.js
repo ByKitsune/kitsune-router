@@ -39,9 +39,11 @@ function runtimeProvisioning({ node = process.versions.node, existingSqlJs, runt
       return require(name);
     },
   }, { filename: filename.pathname });
-  const result = fixtureModule.exports.ensureSqliteRuntime({ silent: true, runtime });
+  let result, error;
+  try { result = fixtureModule.exports.ensureSqliteRuntime({ silent: true, runtime }); }
+  catch (failure) { error = failure.message; }
   const manifest = path.join(dataDir, "runtime", "package.json");
-  return { calls, result, manifest: fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")) : null };
+  return { calls, ...(error ? { error } : { result }), manifest: fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")) : null };
 }
 
 describe("CLI runtime dependency pins", () => {
@@ -74,12 +76,10 @@ describe("CLI runtime dependency pins", () => {
     expect(runtimeProvisioning({ runtime })).toEqual({ calls: [], manifest: null, result: { bunSqlite: true, sqlJs: false } });
   });
 
-  it("provisions N-API and SQL.js with the selected Bun executable when its built-in engine is unavailable", () => {
+  it("requires Bun's built-in engine before installing dependencies or changing runtime state", () => {
     const runtime = { command: "/fixture/bin/bun", bun: true, bunSqlite: false };
-    const { calls, manifest, result } = runtimeProvisioning({ node: "20.20.0", runtime });
-    expect(calls).toEqual([{ command: runtime.command, args: ["--no-env-file", "install", "--production", "--ignore-scripts"] }]);
-    expect(manifest.optionalDependencies).toMatchObject({ "better-sqlite3": "13.2.0", "sql.js": "1.17.0" });
-    expect(manifest.allowScripts).toEqual({ "better-sqlite3@13.2.0": false });
-    expect(result).toEqual({ betterSqlite: false, sqlJs: false });
+    expect(runtimeProvisioning({ node: "20.20.0", runtime })).toEqual({
+      calls: [], manifest: null, error: "Built-in bun:sqlite is required when the gateway runs on Bun",
+    });
   });
 });

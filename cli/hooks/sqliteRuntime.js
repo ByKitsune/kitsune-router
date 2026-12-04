@@ -1,5 +1,5 @@
-// Prepare SQLite runtime dependencies only when needed. Bun uses its built-in
-// driver first. Managed addons live under USER_DATA_DIR/runtime/node_modules
+// Bun uses its built-in SQLite. Node's optional addon lives under
+// USER_DATA_DIR/runtime/node_modules
 // to avoid native file locks when the global CLI package is updated.
 const { spawnSync } = require("child_process");
 const fs = require("fs");
@@ -199,28 +199,26 @@ function isSqlJsWasmValid() {
 
 function ensureSqliteRuntime({ silent = false, runtime } = {}) {
   const bun = runtime?.bun ?? Boolean(process.versions.bun);
-  const builtinBun = runtime?.bunSqlite ?? (bun && require("./serverRuntime").probeBuiltinBunSqlite());
-  let sqlJsOk = isSqlJsWasmValid();
-  if (builtinBun) {
+  if (bun) {
+    const builtinBun = runtime?.bunSqlite ?? require("./serverRuntime").probeBuiltinBunSqlite();
+    if (!builtinBun) throw new Error("Built-in bun:sqlite is required when the gateway runs on Bun");
     if (!silent) console.log("✅ SQLite engine ready (built-in Bun SQLite)");
-    return { bunSqlite: true, sqlJs: sqlJsOk };
+    return { bunSqlite: true, sqlJs: isSqlJsWasmValid() };
   }
 
-  // 13.x uses bundled N-API prebuilds on Bun and Node >=22. The older
+  let sqlJsOk = isSqlJsWasmValid();
+  // 13.x uses bundled N-API prebuilds on Node >=22. The older
   // compatibility branch preserves 12.x without extending CLI support.
-  const useNapiBuild = bun || NODE_MAJOR >= 22;
+  const useNapiBuild = NODE_MAJOR >= 22;
   const betterSqliteVersion = useNapiBuild ? "13.2.0" : "12.11.1";
   const installOptions = { silent, ignoreScripts: useNapiBuild, runtime };
   retainRuntimeDependency("better-sqlite3", betterSqliteVersion);
 
-  let bunInstallResult;
   if (!sqlJsOk) {
     // Older packages may lack the traced WASM. Repair the fallback without
     // running the managed native addon's implicit rebuild lifecycle.
-    if (bun) retainRuntimeDependency("sql.js", SQL_JS_VERSION);
     const installed = installSqliteDependencies([`sql.js@${SQL_JS_VERSION}`], installOptions);
     sqlJsOk = installed && isSqlJsWasmValid();
-    if (bun) bunInstallResult = installed; // Bun installs the full manifest, including the addon.
   }
 
   if (hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid()) {
@@ -231,7 +229,7 @@ function ensureSqliteRuntime({ silent = false, runtime } = {}) {
   // npm injects an implicit `node-gyp rebuild` for any package carrying a
   // binding.gyp, which would demand build tools even though 13.x already bundles
   // the binary — skip scripts so the bundled prebuild is used as-is.
-  const ok = bunInstallResult ?? installSqliteDependencies([`better-sqlite3@${betterSqliteVersion}`], { ...installOptions, optional: true });
+  const ok = installSqliteDependencies([`better-sqlite3@${betterSqliteVersion}`], { ...installOptions, optional: true });
   const betterSqlite = ok && hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid();
   if (ok && !betterSqlite && !silent) console.warn("⚠️  SQLite engine unavailable — using fallback");
   return {
