@@ -132,6 +132,29 @@ describe("Antigravity -> Codex public outbound schema", () => {
     expect(fixture.updateConnection).not.toHaveBeenCalled();
   });
 
+  it("normalizes protobuf string and object bounds on the outbound tool and response schemas", async () => {
+    const objectLiteral = { minLength: "2", maxProperties: "3" };
+    const toolSchema = { type: "OBJECT", minProperties: "1", maxProperties: "2", properties: {
+      minLength: { type: "STRING", minLength: "2", maxLength: "12", default: "4" },
+      metadata: { type: "OBJECT", minProperties: "0", maxProperties: "3", default: objectLiteral },
+    } };
+    const responseSchema = { type: "OBJECT", minProperties: "1", properties: {
+      summary: { type: "STRING", minLength: "2", maxLength: "100" },
+    } };
+    const response = await send(request(toolSchema, { responseMimeType: "application/json", responseSchema }));
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(fixture.dispatch).toHaveBeenCalledOnce();
+    const wire = JSON.parse(fixture.dispatch.mock.calls[0][1].body);
+    expect(wire.tools[0].parameters).toEqual({ type: "object", minProperties: 1, maxProperties: 2, properties: {
+      minLength: { type: "string", minLength: 2, maxLength: 12, default: "4" },
+      metadata: { type: "object", minProperties: 0, maxProperties: 3, default: objectLiteral },
+    } });
+    expect(wire.text.format.schema).toEqual({ type: "object", minProperties: 1, properties: {
+      summary: { type: "string", minLength: 2, maxLength: 100 },
+    } });
+  });
+
   it.each([
     { minItems: "-1" }, { maxItems: "1.5" }, { minItems: "9007199254740992" },
     { minItems: "4", maxItems: "3" }, { minItems: "quota exhausted retry-after 30s" },
@@ -156,6 +179,19 @@ describe("Antigravity -> Codex public outbound schema", () => {
     expect(await response.json()).toMatchObject({ error: { code: "unsupported_parameter", param: "generationConfig.responseSchema" } });
     expect(fixture.dispatch).not.toHaveBeenCalled();
     expect(selectionSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.updateConnection).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: "STRING", minLength: "1.1" },
+    { type: "STRING", maxLength: "-5" },
+    { type: "OBJECT", minProperties: true },
+    { type: "OBJECT", maxProperties: "9007199254740992" },
+  ])("rejects invalid protobuf string/object bounds before dispatch or account locking %j", async schema => {
+    const response = await send(request({ type: "OBJECT", properties: { nested: schema } }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "unsupported_parameter", param: "tools" } });
+    expect(fixture.dispatch).not.toHaveBeenCalled();
     expect(fixture.updateConnection).not.toHaveBeenCalled();
   });
 });

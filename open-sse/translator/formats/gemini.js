@@ -147,7 +147,7 @@ export function collapseGeminiParts(parts) {
 // Proto JSON can encode int64 values as strings, including exponent notation.
 // Check the decimal digits before converting to Number: rounding can otherwise
 // turn a fractional or unsafe value into an apparently safe integer.
-function schemaArrayBound(value) {
+function protobufSchemaBound(value) {
   if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : null;
   if (typeof value !== "string") return null;
   const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
@@ -174,7 +174,7 @@ function schemaArrayBound(value) {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function invalidSchemaArrayBound(message, param) {
+function invalidSchemaBound(message, param) {
   return Object.assign(new Error(message), {
     code: "unsupported_parameter", type: "invalid_request_error", status: 400, param,
   });
@@ -186,14 +186,14 @@ export function geminiSchemaToJSONSchema(schema, preservePropertyOrdering = fals
   const { nullable, enumDescriptions, propertyOrdering, ...result } = schema;
   if (preservePropertyOrdering && propertyOrdering !== undefined) result.propertyOrdering = structuredClone(propertyOrdering);
   if (typeof result.type === "string") result.type = result.type.toLowerCase();
-  for (const key of ["minItems", "maxItems"]) {
+  for (const key of ["minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"]) {
     if (!Object.hasOwn(result, key)) continue;
-    const bound = schemaArrayBound(result[key]);
-    if (bound === null) throw invalidSchemaArrayBound(`Schema ${key} must be a safe nonnegative integer.`, param);
+    const bound = protobufSchemaBound(result[key]);
+    if (bound === null) throw invalidSchemaBound(`Schema ${key} must be a safe nonnegative integer.`, param);
     result[key] = bound;
   }
   if (result.minItems !== undefined && result.maxItems !== undefined && result.minItems > result.maxItems) {
-    throw invalidSchemaArrayBound("Schema minItems must not exceed maxItems.", param);
+    throw invalidSchemaBound("Schema minItems must not exceed maxItems.", param);
   }
   const convert = child => geminiSchemaToJSONSchema(child, preservePropertyOrdering, param);
   // Schema maps have arbitrary property names, which must never be interpreted
