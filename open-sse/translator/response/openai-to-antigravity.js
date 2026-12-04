@@ -31,7 +31,7 @@ export function openaiToAntigravityResponse(chunk, state) {
   }
 
   // Init state
-  if (!state._toolCallAccum) state._toolCallAccum = {};
+  if (!state._toolCallAccum) state._toolCallAccum = Object.create(null);
   if (!state._responseId) state._responseId = chunk.id || `resp_${Date.now()}`;
   if (!state._modelVersion) state._modelVersion = chunk.model || "";
 
@@ -58,12 +58,11 @@ export function openaiToAntigravityResponse(chunk, state) {
     state._geminiTerminalEmitted = true;
     state._geminiFinishPending = null;
     state.finishReason = finishReason;
-    const indices = Object.keys(state._toolCallAccum);
-    for (const idx of indices) {
-      const accum = state._toolCallAccum[idx];
+    for (const accum of Object.values(state._toolCallAccum)) {
       parts.push(openAIToolCallToGeminiPart({ id: accum.id,
         function: { name: accum.name, arguments: accum.arguments.join("") } }, state.toolNameMap));
     }
+    state._toolCallAccum = null;
   }
 
   // Skip empty non-finish chunks

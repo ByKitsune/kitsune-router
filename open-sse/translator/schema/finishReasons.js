@@ -19,6 +19,8 @@ export const CLAUDE_STOP = {
 
 // Gemini finishReason values.
 export const GEMINI_FINISH = {
+  UNSPECIFIED: "FINISH_REASON_UNSPECIFIED",
+  CONTINUATION: "CONTINUATION",
   STOP: "STOP",
   MAX_TOKENS: "MAX_TOKENS",
   SAFETY: "SAFETY",

@@ -14,12 +14,14 @@ import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
 import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
+import { geminiFinishReason } from "../../translator/concerns/finishReason.js";
+import { geminiUsageMetadata } from "../../translator/concerns/usage.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { getResponseServiceTier, getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
-import { extractUsage, canonicalizeUsage, mergeUsage } from "../../utils/usageTracking.js";
+import { canonicalizeUsage, mergeUsageSnapshot } from "../../utils/usageTracking.js";
 import { toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, consumeSSEStream, isValidStreamIndex, SSE_COMPLETION_GRACE_MS } from "../../utils/sse.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
@@ -147,7 +149,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
     if (failure) { streamError ||= failure.error; return; }
     first ||= { id: chunk.id, created: chunk.created, model: chunk.model };
     actualServiceTier = getResponseServiceTier(chunk) ?? actualServiceTier;
-    if (chunk.usage) usage = chunk.usage;
+    if (chunk.usage && (!usage || Object.keys(chunk.usage).some(field => field !== "cost"))) usage = chunk.usage;
     for (const choice of chunk.choices || []) {
       const index = choice.index ?? 0;
       if (!isValidStreamIndex(index)) throw new RangeError("Invalid upstream choice index");
@@ -188,15 +190,15 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
         return false;
       }
       const parsed = !chunk.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...chunk, type: event.event } : chunk;
-      incurredUsage = mergeUsage(incurredUsage, extractUsage(parsed));
+      incurredUsage = mergeUsageSnapshot(incurredUsage, parsed);
       actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
       const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
-      if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
+      if (failure) { usage = canonicalizeUsage(incurredUsage) || failure.usage || usage; streamError = failure.error; stopped = true; return false; }
       const isChat = Array.isArray(parsed.choices);
       const type = event.event || parsed.type;
       const nativeTerminal = !isChat && (targetFormat === FORMATS.CLAUDE ? type === "message_stop"
         : targetFormat === FORMATS.OLLAMA ? parsed.done === true
-          : (parsed.candidates || parsed.response?.candidates)?.some(candidate => Boolean(candidate.finishReason)));
+          : (parsed.candidates || parsed.response?.candidates)?.some(geminiFinishReason));
       if (isChat) {
         sawChat = true;
         normalizeChatDeltaFields(parsed);
@@ -208,7 +210,14 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       if (isChat) terminal = choices.size > 0 && [...choices.keys()].every(index => chatFinished.has(index));
       else if (nativeTerminal) terminal = true;
       if (streamError) { stopped = true; return false; }
-      if (nativeTerminal) { stopped = true; return false; }
+      // Google can follow the final candidate with a separate usage frame.
+      // A terminal candidate is enough to complete, but allow that accounting
+      // trailer to arrive within the same bounded grace used for Chat usage.
+      const googleUsage = isGoogleFormat(targetFormat) && (geminiUsageMetadata(parsed.response) || geminiUsageMetadata(parsed));
+      if ((nativeTerminal && !isGoogleFormat(targetFormat)) || (terminal && googleUsage)) {
+        stopped = true;
+        return false;
+      }
       if (terminal) completionDeadline ??= Date.now() + SSE_COMPLETION_GRACE_MS;
       else completionDeadline = null;
       return true;
@@ -228,6 +237,11 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
         ...(actualServiceTier ? { service_tier: actualServiceTier } : {}),
       };
       if (!first) return null;
+      if (usage && sawChat) {
+        usage = { ...usage };
+        if (incurredUsage?.cost !== undefined) usage.cost = incurredUsage.cost;
+        else delete usage.cost;
+      }
       const orderedChoices = [...choices.entries()].sort((a, b) => a[0] - b[0]);
       if (googleClient && sawChat) state.googleChatParts = orderedChoices[0]?.[1].googleParts || [];
       return {
@@ -291,7 +305,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     request: extractRequestConfig(body, stream),
     providerRequest: finalBody || translatedBody || null
   };
-  const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
+  const persist = (tokens, status, accounting) => acceptUsageRecord({ provider, model, tokens, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: accounting });
+  const onAbort = snapshot => persist(extractUsageFromResponse(snapshot), "aborted", getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot));
 
   // Codex/Responses API SSE path
   // Branch on the UPSTREAM format (targetFormat = format we spoke to the provider in),
@@ -304,7 +319,6 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       const usage = jsonResponse.usage || {};
       const recordedUsage = extractUsageFromResponse(jsonResponse);
       ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, jsonResponse);
-      await acceptUsageRecord({ provider, model, tokens: recordedUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: ctx.serviceTier });
       const nativeFailure = extractResponseError(jsonResponse) || unsupportedResponseMedia(targetFormat, sourceFormat, jsonResponse);
       const failure = outputBudgetError(jsonResponse, sourceFormat, body)
         || (nativeFailure ? createErrorResult(
@@ -312,6 +326,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
           nativeFailure.error.message || "Upstream Responses stream failed",
           null, nativeFailure.error
         ) : null);
+      await persist(recordedUsage, failure ? "error" : "ok", ctx.serviceTier);
       if (failure) {
         appendLog({ tokens: recordedUsage, status: `FAILED ${failure.response.status}` });
         const totalLatency = Date.now() - requestStartTime;
@@ -407,14 +422,15 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     const usage = parsed.usage || {};
     ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, parsed);
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, eventId: usageEventId, timestamp: usageTimestamp, silent: true, serviceTier: ctx.serviceTier });
     const failure = extractResponseError(parsed);
     if (failure) {
+      await persist(usage, "error", ctx.serviceTier);
       appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
       return createErrorResult(failure.status, failure.error.message || "Upstream SSE stream failed", null, failure.error);
     }
     const budgetError = outputBudgetError(parsed, sourceFormat, body, aggregationState.googleChatParts);
     if (budgetError) {
+      await persist(usage, "error", ctx.serviceTier);
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_REQUEST}` });
       const totalLatency = Date.now() - requestStartTime;
       saveRequestDetail(buildRequestDetail({
@@ -427,9 +443,11 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     }
     const emptyError = emptyNonfinalCompletionError(parsed, usage);
     if (emptyError) {
+      await persist(usage, "error", ctx.serviceTier);
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
       return emptyError;
     }
+    await persist(usage, "ok", ctx.serviceTier);
     if (onRequestSuccess) await onRequestSuccess();
     appendLog({ tokens: usage, status: "200 OK" });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));

@@ -2,6 +2,14 @@
 // One entry per direction; switch by special format, default handles common providers.
 import { OPENAI_FINISH, CLAUDE_STOP, GEMINI_FINISH } from "../schema/finishReasons.js";
 
+function terminalGeminiReason(reason) {
+  return reason && reason !== "0" && reason !== GEMINI_FINISH.UNSPECIFIED && reason !== GEMINI_FINISH.CONTINUATION ? reason : null;
+}
+
+export function geminiFinishReason(candidate) {
+  return terminalGeminiReason(candidate?.finishReason) ?? terminalGeminiReason(candidate?.finish_reason);
+}
+
 // upstream finish/stop reason → OpenAI finish_reason
 export function toOpenAIFinish(reason, format) {
   switch (format) {

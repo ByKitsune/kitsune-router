@@ -52,17 +52,34 @@ function clientUsage(usage) {
     ...(usage.usage_invalid ? { usage_invalid: true } : {}), ...(usage.estimated ? { estimated: true } : {}) };
 }
 
-function flushToolInputSnapshot(state, toolCall, results) {
-  if (!toolCall?.inputSnapshot || toolCall.hasInputDeltas || toolCall.snapshotEmitted) return;
-  toolCall.snapshotEmitted = true;
-  results.push(createChunk(state, { tool_calls: [{
-    index: toolCall.index, function: { arguments: toolCall.inputSnapshot },
-  }] }));
+function closeToolInput(state, blockIndex, results) {
+  const toolCall = state.toolCalls?.get(blockIndex);
+  if (!toolCall) return;
+  state.toolCalls.delete(blockIndex);
+  if (!toolCall.hasInputDeltas) {
+    results.push(createChunk(state, { tool_calls: [{
+      index: toolCall.index, function: { arguments: JSON.stringify(toolCall.input ?? {}) },
+    }] }));
+  }
 }
 
-function flushToolInputSnapshots(state, results) {
+function closeToolInputs(state, results) {
   if (!state.toolCalls) return;
-  for (const toolCall of state.toolCalls.values()) flushToolInputSnapshot(state, toolCall, results);
+  for (const index of state.toolCalls.keys()) closeToolInput(state, index, results);
+}
+
+function finalizeNativeBlock(message, chunks, index) {
+  const fields = chunks.get(index);
+  if (!fields) return;
+  chunks.delete(index);
+  const block = message.content[index];
+  for (const field of ["text", "thinking", "signature"]) {
+    if (fields[field]) block[field] = (block[field] || "") + fields[field].join("");
+  }
+  if (fields.partial_json) {
+    try { block.input = JSON.parse(fields.partial_json.join("")); }
+    catch { /* An interrupted tool block has no completed native input object. */ }
+  }
 }
 
 function captureNativeClaudeResponse(chunk, state) {
@@ -84,6 +101,8 @@ function captureNativeClaudeResponse(chunk, state) {
           : delta?.type === "input_json_delta" ? "partial_json" : null;
     const fields = state.nativeBlockChunks.get(chunk.index);
     if (field && fields && typeof delta[field] === "string") (fields[field] ??= []).push(delta[field]);
+  } else if (chunk?.type === "content_block_stop") {
+    finalizeNativeBlock(message, state.nativeBlockChunks, chunk.index);
   } else if (chunk?.type === "message_delta") {
     Object.assign(message, chunk.delta);
     if (chunk.usage) {
@@ -94,17 +113,7 @@ function captureNativeClaudeResponse(chunk, state) {
     }
   }
   if (!chunk || chunk.type === "message_stop") {
-    for (const [index, fields] of state.nativeBlockChunks) {
-      const block = message.content[index];
-      for (const field of ["text", "thinking", "signature"]) {
-        if (fields[field]) block[field] = (block[field] || "") + fields[field].join("");
-      }
-      if (fields.partial_json) {
-        try { block.input = JSON.parse(fields.partial_json.join("")); }
-        catch { /* An interrupted tool block has no completed native input object. */ }
-      }
-    }
-    state.nativeBlockChunks.clear();
+    for (const index of state.nativeBlockChunks.keys()) finalizeNativeBlock(message, state.nativeBlockChunks, index);
     message.content = message.content.filter(Boolean);
   }
 }
@@ -114,7 +123,7 @@ export function claudeToOpenAIResponse(chunk, state) {
   if (state.collectNativeResponse) captureNativeClaudeResponse(chunk, state);
   if (!chunk) {
     const results = [];
-    flushToolInputSnapshots(state, results);
+    closeToolInputs(state, results);
     return results.length > 0 ? results : null;
   }
 
@@ -182,8 +191,8 @@ export function claudeToOpenAIResponse(chunk, state) {
         };
         state.toolCalls.set(chunk.index, {
           index: toolCallIndex,
-          inputSnapshot: block.input && typeof block.input === "object" ? JSON.stringify(block.input) : null,
-          hasInputDeltas: false, snapshotEmitted: false,
+          input: block.input && typeof block.input === "object" ? block.input : null,
+          hasInputDeltas: false,
         });
         results.push(createChunk(state, { tool_calls: [toolCall] }));
       }
@@ -203,6 +212,7 @@ export function claudeToOpenAIResponse(chunk, state) {
         if (toolCall) {
           if (!delta.partial_json) break;
           toolCall.hasInputDeltas = true;
+          toolCall.input = null;
           results.push(createChunk(state, {
             tool_calls: [{
               index: toolCall.index,
@@ -220,7 +230,7 @@ export function claudeToOpenAIResponse(chunk, state) {
         state.serverToolBlockIndex = -1;
         break;
       }
-      flushToolInputSnapshot(state, state.toolCalls.get(chunk.index), results);
+      closeToolInput(state, chunk.index, results);
       if (state.inThinkingBlock && chunk.index === state.currentBlockIndex) {
         // End of thinking is signaled by state, not by a literal </think> text
         // chunk (see content_block_start above). Consumers that need an explicit
@@ -256,7 +266,7 @@ export function claudeToOpenAIResponse(chunk, state) {
       }
 
       if (chunk.delta?.stop_reason) {
-        flushToolInputSnapshots(state, results);
+        closeToolInputs(state, results);
         state.finishReason = convertStopReason(chunk.delta.stop_reason);
         const finalChunk = createChunk(state, {}, state.finishReason);
 
@@ -276,9 +286,9 @@ export function claudeToOpenAIResponse(chunk, state) {
     }
 
     case "message_stop": {
-      flushToolInputSnapshots(state, results);
+      closeToolInputs(state, results);
       if (!state.finishReasonSent) {
-        const finishReason = state.finishReason || (state.toolCalls?.size > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP);
+        const finishReason = state.finishReason || (state.toolCallIndex > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP);
         const usageObj = (state.usage && typeof state.usage === "object") ? { usage: clientUsage(state.usage) } : {};
         results.push({ ...createChunk(state, {}, finishReason), ...usageObj });
         state.finishReasonSent = true;

@@ -1,7 +1,8 @@
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
-import { fromOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { fromOpenAIFinish, geminiFinishReason } from "../../translator/concerns/finishReason.js";
+import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
 import { toGeminiUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -54,10 +55,10 @@ export function isTruncatedEmptyCompletion(responseBody, orderedGoogleParts = nu
   const gemini = responseBody.response || responseBody;
   const candidate = gemini.candidates?.[0];
   if (candidate) {
-    if (candidate.finishReason === "MAX_TOKENS") truncated = true;
+    if (geminiFinishReason(candidate) === "MAX_TOKENS") truncated = true;
     for (const part of candidate.content?.parts || []) {
       if (part.thought === true) continue;
-      if (part.text || part.functionCall || part.inlineData || part.inline_data) { usable = true; break; }
+      if (part.text || geminiFunctionCall(part) || part.inlineData || part.inline_data) { usable = true; break; }
     }
   }
   return truncated && !usable;

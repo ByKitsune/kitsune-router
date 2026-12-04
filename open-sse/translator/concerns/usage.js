@@ -1,6 +1,19 @@
 const firstDefined = (...values) => values.find(value => value !== undefined);
 const validCount = value => (typeof value === "number" || typeof value === "string" && value.trim() !== "")
   && Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+const usageObject = value => value && typeof value === "object" && !Array.isArray(value) ? value : null;
+const geminiCount = (camel, snake) => camel == null && snake !== undefined ? snake : camel;
+
+export function geminiUsageMetadata(chunk) {
+  return usageObject(chunk?.usageMetadata) || usageObject(chunk?.usage_metadata);
+}
+
+// Some Chat providers return an explicit charge. Keep this independent of the
+// token counters and the router's tariff estimate. A reported zero is valid.
+export function reportedUsageCost(usage) {
+  const cost = usage?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
 
 // Inspect only documented accounting fields, never arbitrary response/tool payloads.
 // Run before normalizers/optional-detail builders can omit malformed counters.
@@ -16,7 +29,13 @@ export function hasInvalidUsageCounters(raw, kind) {
     values.push(details?.cached_tokens, details?.cache_creation_tokens, details?.cache_creation_5m_tokens, details?.cache_creation_1h_tokens);
   }
   values.push(raw.completion_tokens_details?.reasoning_tokens, raw.output_tokens_details?.reasoning_tokens);
-  if (kind === "gemini") values.push(raw.promptTokenCount, raw.candidatesTokenCount, raw.totalTokenCount, raw.cachedContentTokenCount, raw.thoughtsTokenCount);
+  if (kind === "gemini") values.push(
+    geminiCount(raw.promptTokenCount, raw.prompt_token_count),
+    geminiCount(raw.candidatesTokenCount, raw.candidates_token_count),
+    geminiCount(raw.totalTokenCount, raw.total_token_count),
+    geminiCount(raw.cachedContentTokenCount, raw.cached_content_token_count),
+    geminiCount(raw.thoughtsTokenCount, raw.thoughts_token_count),
+  );
   if (kind === "kiro") values.push(raw.inputTokens, raw.outputTokens, raw.cachedTokens);
   if (kind === "ollama") values.push(raw.prompt_eval_count, raw.eval_count, raw.prompt_eval_cached_count);
   if (kind === "commandcode") values.push(raw.inputTokens, raw.outputTokens, raw.totalTokens, raw.cachedInputTokens,
@@ -162,17 +181,18 @@ const USAGE_EXTRACTORS = {
     return { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cacheRead, cacheCreationTokens: cacheCreate };
   },
   gemini(raw) {
-    const cached = n(raw.cachedContentTokenCount);
-    const prompt = n(raw.promptTokenCount);
-    const thoughts = n(raw.thoughtsTokenCount);
-    const total = n(raw.totalTokenCount);
-    let candidates = n(raw.candidatesTokenCount);
+    const cached = n(geminiCount(raw.cachedContentTokenCount, raw.cached_content_token_count));
+    const prompt = n(geminiCount(raw.promptTokenCount, raw.prompt_token_count));
+    const thoughts = n(geminiCount(raw.thoughtsTokenCount, raw.thoughts_token_count));
+    const reportedTotal = geminiCount(raw.totalTokenCount, raw.total_token_count);
+    const total = n(reportedTotal);
+    let candidates = n(geminiCount(raw.candidatesTokenCount, raw.candidates_token_count));
     // Fallback: derive candidates from total when upstream omits it
     if (candidates === 0 && total > 0) {
       candidates = total - prompt - thoughts;
       if (candidates < 0) candidates = 0;
     }
-    return { promptTokens: prompt, completionTokens: candidates + thoughts, totalTokens: typeof raw.totalTokenCount === "number" || validCount(raw.totalTokenCount) ? total : prompt + candidates + thoughts, cachedTokens: cached, reasoningTokens: thoughts };
+    return { promptTokens: prompt, completionTokens: candidates + thoughts, totalTokens: typeof reportedTotal === "number" || validCount(reportedTotal) ? total : prompt + candidates + thoughts, cachedTokens: cached, reasoningTokens: thoughts };
   },
   kiro(raw) {
     const input = n(raw.inputTokens), output = n(raw.outputTokens);
@@ -256,7 +276,10 @@ export function toOpenAIUsage(raw, kind) {
     args.cacheWrite12hTokens = writes.twelveHour;
     args.cacheWriteInvalid = writes.invalid;
   }
-  return buildUsage(args);
+  const usage = buildUsage(args);
+  const cost = reportedUsageCost(raw);
+  if (cost !== undefined) usage.cost = cost;
+  return usage;
 }
 
 // Chat/Responses output counts include reasoning; Gemini reports that slice separately.

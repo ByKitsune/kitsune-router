@@ -653,7 +653,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     providerErrorDiagnostics = await readProviderError();
     permanentDenial ||= permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
-    const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
+    const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
     const knownQuota = providerErrorDiagnostics.googleQuota === true;
     if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {
       if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
@@ -746,7 +746,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     trackPendingRequest(model, provider, connectionId, false, true);
     const diagnostics = providerErrorDiagnostics || await readProviderError();
     try {
-      await acceptUsageRecord({ provider, model, tokens: incurredUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, silent: true, serviceTier: errorServiceTier });
+      const status = clientSignal?.aborted || streamController.signal?.aborted ? "aborted" : "error";
+      await acceptUsageRecord({ provider, model, tokens: incurredUsage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status, silent: true, serviceTier: errorServiceTier });
     } catch (error) {
       streamController.handleComplete();
       return createErrorResult(503, error.message, null, { code: error.code });

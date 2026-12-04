@@ -286,6 +286,12 @@ function readRecentUsage(db) {
 }
 
 async function calculateCost(provider, model, tokens, timestamp) {
+  if (tokens?.token_counts_missing === true) {
+    return {
+      cost: null, pricing: null,
+      breakdown: { inputCost: null, cachedCost: null, cacheCreationCost: null, outputCost: null, reasoningCost: null, totalCost: null },
+    };
+  }
   const legacyCached = legacyCachedTokens(tokens);
   const nestedCached = legacyCached == null ? nestedCachedTokens(tokens) : undefined;
   const cachedCount = nestedCached === undefined ? undefined : validCachedTokenCount(nestedCached);

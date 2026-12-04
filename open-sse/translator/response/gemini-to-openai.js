@@ -2,11 +2,11 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { ROLE, OPENAI_BLOCK, OPENAI_FINISH, DEFAULT_IMAGE_MIME } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { toOpenAIUsage } from "../concerns/usage.js";
+import { geminiUsageMetadata, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { encodeDataUri } from "../concerns/image.js";
-import { toOpenAIFinish } from "../concerns/finishReason.js";
-import { claimGeminiToolCallId, reserveGeminiToolCallIds } from "../concerns/geminiToolIds.js";
+import { geminiFinishReason, toOpenAIFinish } from "../concerns/finishReason.js";
+import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } from "../concerns/geminiToolIds.js";
 
 // Build chunk meta for current gemini state
 function chunkMeta(state) {
@@ -14,13 +14,12 @@ function chunkMeta(state) {
 }
 
 // Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
-function emitFunctionCall(functionCall, state, reservedIds) {
+function emitFunctionCall(functionCall, state, reservedIds, thoughtSignature) {
   const rawName = functionCall.name;
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap?.get(rawName) || rawName;
   const fcArgs = functionCall.args || {};
   const toolCallIndex = state.functionIndex++;
-  const thoughtSignature = functionCall.thoughtSignature || "";
   const toolCall = {
     id: claimGeminiToolCallId(fcName, toolCallIndex, thoughtSignature, functionCall.id, state.geminiUsedToolCallIds ??= new Set(), reservedIds),
     index: toolCallIndex,
@@ -41,7 +40,7 @@ export function geminiToOpenAIResponse(chunk, state) {
   // Handle Antigravity wrapper
   const response = chunk.response || chunk;
   if (!response) return null;
-  const usageMeta = response.usageMetadata || chunk.usageMetadata;
+  const usageMeta = geminiUsageMetadata(response) || geminiUsageMetadata(chunk);
   const geminiUsage = toOpenAIUsage(usageMeta, "gemini");
   if (geminiUsage) state.usage = geminiUsage;
   const candidate = response.candidates?.[0];
@@ -64,7 +63,9 @@ export function geminiToOpenAIResponse(chunk, state) {
     const previous = state.nativeResponse?.response || state.nativeResponse || {};
     const previousCandidate = previous.candidates?.[0] || {};
     const parts = state.nativeGeminiParts ??= [];
-    if (Array.isArray(content?.parts)) parts.push(...content.parts);
+    if (Array.isArray(content?.parts)) {
+      for (const part of content.parts) parts.push(part);
+    }
     const native = {
       ...previous, ...response,
       candidates: [{ ...previousCandidate, ...candidate, content: { ...previousCandidate.content, ...content, parts } }],
@@ -74,15 +75,15 @@ export function geminiToOpenAIResponse(chunk, state) {
 
   // Initialize state
   if (!state.messageId) {
-    state.messageId = response.responseId || `msg_${Date.now()}`;
-    state.model = response.modelVersion || "gemini";
+    state.messageId = response.responseId || response.response_id || `msg_${Date.now()}`;
+    state.model = response.modelVersion || response.model_version || "gemini";
     state.functionIndex = 0;
     state.geminiToolCallCount = 0;
     results.push(buildChunk(chunkMeta(state), { role: ROLE.ASSISTANT }, null));
   }
 
   // Process parts
-  if (content?.parts) {
+  if (Array.isArray(content?.parts)) {
     const reservedIds = reserveGeminiToolCallIds(content.parts);
     for (const part of content.parts) {
       const hasThoughtSig = part.thoughtSignature || part.thought_signature;
@@ -103,25 +104,6 @@ export function geminiToOpenAIResponse(chunk, state) {
         continue;
       }
       
-      // Handle thought signature (thinking mode)
-      if (hasThoughtSig) {
-        const hasTextContent = part.text !== undefined && part.text !== "";
-        const hasFunctionCall = !!part.functionCall;
-        
-        if (hasTextContent) {
-          results.push(buildChunk(
-            chunkMeta(state),
-            isThought ? reasoningDelta(part.text) : { content: part.text },
-            null
-          ));
-        }
-        
-        if (hasFunctionCall) {
-          results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state, reservedIds));
-        }
-        continue;
-      }
-
       // Text content. Gemini marks model-internal thinking with `thought: true`.
       // Some responses include a thoughtSignature, but Google AI Studio/Gemini API
       // can also stream thought parts without a signature; those must not be
@@ -135,16 +117,18 @@ export function geminiToOpenAIResponse(chunk, state) {
       }
 
       // Function call
-      if (part.functionCall) {
-        results.push(emitFunctionCall({ ...part.functionCall, thoughtSignature: hasThoughtSig }, state, reservedIds));
+      const functionCall = geminiFunctionCall(part);
+      if (functionCall) {
+        results.push(emitFunctionCall(functionCall, state, reservedIds, hasThoughtSig));
       }
 
     }
   }
 
   // Finish reason - include usage in final chunk
-  if (candidate.finishReason) {
-    let finishReason = toOpenAIFinish(candidate.finishReason, "gemini");
+  const upstreamFinish = geminiFinishReason(candidate);
+  if (upstreamFinish) {
+    let finishReason = toOpenAIFinish(upstreamFinish, "gemini");
     if (finishReason === OPENAI_FINISH.STOP && state.geminiToolCallCount > 0) {
       finishReason = OPENAI_FINISH.TOOL_CALLS;
     }

@@ -31,6 +31,12 @@ A synthetic Node 24.23.0 comparison sent 1,000 distinct 32 KiB Claude tool snaps
 
 ## Accounting and image output
 
+The Bun 1.4.5 persistence check drained writes and reopened the SQLite file.
+Failed and cancelled rows retained their terminal status and the provider's
+reported amount. A cost-only row had no available token tariff.
+`PRAGMA quick_check` returned `ok` in WAL mode. Chat usage frames containing
+only `completion_tokens` still need coverage for the isolated output counter.
+
 | Disposition | Evidence |
 | --- | --- |
 | Fixed in Kitsune | Chat JSON, aggregated SSE-to-JSON and streaming usage preserve a valid provider-reported `usage.cost`, including an explicit zero and an amount reported in a separate frame. SQLite retains that amount with token data. The history total still uses the recorded Kitsune tariff. Streaming failure and disconnect preserve measured usage with `error` or `aborted` status and a single event ID. [9Router #5961](https://github.com/decolua/9router/issues/5961) · [#3488](https://github.com/decolua/9router/issues/3488) · [#4005](https://github.com/decolua/9router/issues/4005) · [CLIProxyAPI #5819](https://github.com/router-for-me/CLIProxyAPI/issues/5819) · [Usage and persistence fixtures](../../tests/unit/usage-accounting-provenance.test.js) |

@@ -1,7 +1,7 @@
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
-import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
+import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS } from "./sse.js";
@@ -14,9 +14,11 @@ import { decloakStreamChunk } from "./claudeCloaking.js";
 import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
 import { sanitizeClientError } from "./clientErrors.js";
 import { extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
+import { geminiFinishReason } from "../translator/concerns/finishReason.js";
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
+import { geminiUsageMetadata, reportedUsageCost } from "../translator/concerns/usage.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -33,7 +35,7 @@ function isTerminalPayload(chunk, format, event = null) {
   if (format === FORMATS.OPENAI) return chunk?.choices?.some(choice => Boolean(choice?.finish_reason));
   if (responsesFormat(format)) return isOpenAIResponsesTerminalEvent(event, chunk);
   if (format === FORMATS.CLAUDE) return (event || chunk?.type) === "message_stop";
-  if (isGoogleFormat(format)) return (chunk?.candidates || chunk?.response?.candidates)?.some(candidate => Boolean(candidate?.finishReason));
+  if (isGoogleFormat(format)) return (chunk?.candidates || chunk?.response?.candidates)?.some(geminiFinishReason);
   return format === FORMATS.OLLAMA && chunk?.done === true;
 }
 
@@ -172,12 +174,7 @@ export function createSSEStream(options = {}) {
     actualServiceTier = getResponseServiceTier(chunk, undefined, provider) ?? actualServiceTier;
     const extracted = extractUsage(chunk);
     if (!extracted) return false;
-    const raw = chunk?.response?.usage || chunk?.usage;
-    const complete = chunk?.usageMetadata || chunk?.response?.usageMetadata ||
-      (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
-        (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
-    usage = complete ? extracted : chunk?.type === "message_delta" && chunk.delta?.stop_reason
-      ? { ...usage, ...extracted } : mergeUsage(usage, extracted);
+    usage = mergeUsageSnapshot(usage, chunk, extracted);
     return true;
   };
   const accumulateContent = (parsed, eventName) => {
@@ -300,6 +297,11 @@ export function createSSEStream(options = {}) {
     if (sourceFormat === FORMATS.OPENAI) {
       normalizeChatDeltaFields(data);
       discardEmptyChatToolDeltas(data);
+      if (data.usage && typeof data.usage === "object" && !Array.isArray(data.usage)) {
+        const cost = usage?.cost ?? reportedUsageCost(data.usage);
+        if (cost !== undefined) data.usage.cost = cost;
+        else delete data.usage.cost;
+      }
     }
     if (!hasValuableContent(data, sourceFormat)) return;
     if (chatInputSeen && sourceFormat === FORMATS.OPENAI && !releaseTerminal && !extractResponseError(data) && data.choices?.some(choice => choice.finish_reason)) {
@@ -408,7 +410,7 @@ export function createSSEStream(options = {}) {
         deferredNative = null;
         let terminalChunk = !passthrough && !parsed.type && eventName ? { ...parsed, type: eventName } : parsed;
         if (!passthrough && trailer && isGoogleFormat(targetFormat)) {
-          const usageMetadata = trailer.parsed.response?.usageMetadata || trailer.parsed.usageMetadata;
+          const usageMetadata = geminiUsageMetadata(trailer.parsed.response) || geminiUsageMetadata(trailer.parsed);
           terminalChunk = parsed.response ? { ...terminalChunk, response: { ...terminalChunk.response, usageMetadata } } : { ...terminalChunk, usageMetadata };
         }
         await controller.ready();
@@ -568,7 +570,7 @@ export function createSSEStream(options = {}) {
     const nativeTerminal = chatInput ? allChatChoicesFinished() : isTerminalPayload(parsed, targetFormat, eventName);
     if (chatInput || nativeTerminal) inputTerminalSeen = Boolean(nativeTerminal);
     if (chatInput && !nativeTerminal) completionDeadline = null;
-    const googleUsage = parsed.response?.usageMetadata || parsed.usageMetadata;
+    const googleUsage = isGoogleFormat(targetFormat) && (geminiUsageMetadata(parsed.response) || geminiUsageMetadata(parsed));
     if (nativeTerminal && !chatInput && ((responsesFormat(targetFormat) && !parsed.response?.usage) || (isGoogleFormat(targetFormat) && !googleUsage))) {
       deferredNative = { parsed, eventName: event.event }; armCompletion(controller); return;
     }
@@ -588,7 +590,10 @@ export function createSSEStream(options = {}) {
       if (!clientTerminalSeen) await flushTranslation(controller);
       await finish(controller);
     } else if (inputTerminalSeen) {
-      const trailer = Array.isArray(parsed.choices) && parsed.choices.length === 0 && parsed.usage;
+      // Allow the usual bounded grace window when a cost-only trailer
+      // arrives before the frame containing token counters.
+      const trailer = Array.isArray(parsed.choices) && parsed.choices.length === 0 && parsed.usage &&
+        !(Object.keys(parsed.usage).length === 1 && reportedUsageCost(parsed.usage) !== undefined);
       if (trailer && (deferredClientTerminals.size || chatToolIdentities.hasPending())) await flushDeferred(controller);
       else armCompletion(controller);
     }

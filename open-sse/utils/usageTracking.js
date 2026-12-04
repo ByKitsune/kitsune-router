@@ -3,7 +3,7 @@
  */
 
 import { FORMATS } from "../translator/formats.js";
-import { getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 
 // Legacy per-chunk usage console line; off by default (superseded by "📊 done")
@@ -83,6 +83,8 @@ export function filterUsageForFormat(usage, targetFormat) {
   // Claude's native cache counters are separate from input_tokens. OpenAI
   // clients receive those counters as details, without replacing their own split.
   if (fields === formatFields.default) {
+    const cost = reportedUsageCost(usage);
+    if (cost !== undefined) filtered.cost = cost;
     const cacheRead = usage.cache_read_input_tokens;
     const creation = getCacheCreationUsage(usage);
     const cacheCreation = creation?.total;
@@ -131,6 +133,8 @@ export function normalizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
   const normalized = {};
+  const cost = reportedUsageCost(usage);
+  if (cost !== undefined) normalized.cost = cost;
   if (usage.estimated === true) normalized.estimated = true;
   if (hasInvalidUsageCounters(usage)) normalized.usage_invalid = true;
   const assignNumber = (key, value) => {
@@ -196,6 +200,14 @@ export function normalizeUsage(usage) {
  */
 export function canonicalizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+  const cost = reportedUsageCost(usage);
+  if (cost !== undefined && (usage.token_counts_missing === true ||
+    (usage.prompt_tokens === undefined && usage.input_tokens === undefined &&
+      usage.completion_tokens === undefined && usage.output_tokens === undefined &&
+      usage.total_tokens === undefined && !hasInvalidUsageCounters(usage)))) {
+    // The provider reported an amount but no measured counts for a tariff quote.
+    return { cost, token_counts_missing: true };
+  }
 
   const num = value => value === undefined ? 0 : value !== null && Number.isFinite(Number(value)) ? Number(value) : null;
   const sum = (...values) => values.every(value => value !== null) ? values.reduce((total, value) => total + value, 0) : null;
@@ -242,6 +254,7 @@ export function canonicalizeUsage(usage) {
     cached_tokens: cached,
     cache_creation_input_tokens: cacheCreation,
   };
+  if (cost !== undefined) result.cost = cost;
   if (usage.estimated === true) result.estimated = true;
   if (creation?.fiveMinute !== undefined) result.cache_creation_5m_tokens = creation.fiveMinute;
   if (creation?.oneHour !== undefined) result.cache_creation_1h_tokens = creation.oneHour;
@@ -317,11 +330,13 @@ export function extractUsage(chunk) {
       total_tokens: chunk.usage.total_tokens
     });
   }
+  const cost = reportedUsageCost(chunk.usage);
+  if (cost !== undefined) return { cost };
 
   // Gemini format (Antigravity)
   // Antigravity wraps usageMetadata inside response: { response: { usageMetadata: {...} } }
-  const usageMeta = chunk.usageMetadata || chunk.response?.usageMetadata;
-  if (usageMeta && typeof usageMeta === "object") {
+  const usageMeta = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk.response);
+  if (usageMeta) {
     return normalizeUsage(toOpenAIUsage(usageMeta, "gemini"));
   }
 
@@ -346,7 +361,10 @@ export function mergeUsage(prev, next) {
   if (!next) return prev;
   const merged = { ...prev };
   for (const [k, v] of Object.entries(next)) {
-    if (k === "cache_write_invalid" || k === "usage_invalid" || k === "estimated") {
+    if (k === "cost") {
+      // A later final report can correct an earlier amount, including to zero.
+      if (reportedUsageCost(next) !== undefined) merged.cost = v;
+    } else if (k === "cache_write_invalid" || k === "usage_invalid" || k === "estimated") {
       if (v === true) merged[k] = true;
     } else if (v === null && ["cache_write_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens", "ttl_30m_tokens", "ttl_12h_tokens"].includes(k)) {
       merged[k] = null;
@@ -359,6 +377,22 @@ export function mergeUsage(prev, next) {
     }
   }
   return merged;
+}
+
+// Complete upstream snapshots replace earlier estimates and partial counters.
+// Split usage (such as Claude's message_start/message_delta) stays cumulative.
+export function mergeUsageSnapshot(previous, chunk, extracted = extractUsage(chunk)) {
+  if (!extracted) return previous;
+  const raw = chunk?.response?.usage || chunk?.usage;
+  const complete = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk?.response) ||
+    (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
+      (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
+  if (!complete && !(chunk?.type === "message_delta" && chunk.delta?.stop_reason)) {
+    return mergeUsage(previous, extracted);
+  }
+  const cost = extracted.cost ?? previous?.cost;
+  const usage = complete ? extracted : { ...previous, ...extracted };
+  return cost === undefined || usage.cost === cost ? usage : { ...usage, cost };
 }
 
 const ENCODED_MEDIA_TYPES = new Set([

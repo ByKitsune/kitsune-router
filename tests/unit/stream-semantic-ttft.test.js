@@ -87,6 +87,7 @@ describe("semantic content predicate", () => {
     ["reasoning alias", chunk({ reasoning: "Think" })],
     ["readable reasoning details", chunk({ reasoning_details: [{ type: "reasoning.text", text: "Think" }] })],
     ["tool name", chunk({ tool_calls: [{ function: { name: "lookup" } }] })],
+    ["Gemini snake_case tool name", { response: { candidates: [{ content: { parts: [{ function_call: { name: "lookup" } }] } }] } }],
     ["tool arguments", chunk({ tool_calls: [{ function: { arguments: "{}" } }] })],
     ["custom tool arguments", { type: "response.custom_tool_call_input.delta", delta: "command" }],
   ])("recognizes %s without requiring answer text", (_name, data) => {

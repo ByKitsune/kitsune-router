@@ -4,10 +4,18 @@ function idKey(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function functionCallObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) && typeof value.name === "string" && value.name ? value : null;
+}
+
+export function geminiFunctionCall(part) {
+  return functionCallObject(part?.functionCall) ?? functionCallObject(part?.function_call);
+}
+
 export function reserveGeminiToolCallIds(parts) {
   let reserved;
   for (const part of parts || []) {
-    const id = idKey(part.functionCall?.id);
+    const id = idKey(geminiFunctionCall(part)?.id);
     if (id) (reserved ??= new Set()).add(id);
   }
   return reserved;

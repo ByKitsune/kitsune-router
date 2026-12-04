@@ -2,6 +2,7 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { readScopeRevision } from "../helpers/scopedCache.js";
 import { REQUEST_DETAIL_QUERY_LIMITS } from "open-sse/config/logging.js";
+import { reportedUsageCost } from "open-sse/translator/concerns/usage.js";
 
 const DEFAULT_MAX_RECORDS = 200;
 const DEFAULT_BATCH_SIZE = 20;
@@ -116,10 +117,13 @@ function projectDetail(detail) {
   const text = value => typeof value === "string" ? value.slice(0, 200) : null;
   const timestamp = text(detail.timestamp) || new Date().toISOString();
   const redact = value => value == null ? {} : { redacted: true };
+  const cost = reportedUsageCost(detail.tokens);
+  const tokens = metadataMap(detail.tokens);
+  if (cost !== undefined) tokens.cost = cost;
   return {
     id: text(detail.id) || `${timestamp}-${Math.random().toString(36).slice(2, 10)}`,
     timestamp, provider: text(detail.provider), model: text(detail.model), connectionId: text(detail.connectionId), status: text(detail.status),
-    latency: metadataMap(detail.latency), tokens: metadataMap(detail.tokens),
+    latency: metadataMap(detail.latency), tokens,
     request: redact(detail.request), providerRequest: redact(detail.providerRequest), providerResponse: redact(detail.providerResponse), response: redact(detail.response),
     ...(detail.pxpipe ? { pxpipe: {
       ...metadataMap(detail.pxpipe),

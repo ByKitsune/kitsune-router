@@ -270,7 +270,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     };
     let accountingError;
     try {
-      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
+      await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: failed ? "error" : "ok", latency: usageLatency, label: "STREAM USAGE", silent: true, serviceTier: tierAccounting });
     } catch (error) {
       accountingError = error;
     }
@@ -332,7 +332,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       console.error("[RequestDetail] Failed to update aborted stream:", err.message);
     });
 
-    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
+    await acceptUsageRecord({ provider, model, tokens: usage, connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", label: "STREAM USAGE (aborted)", silent: true, serviceTier: tierAccounting });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
   });
 
