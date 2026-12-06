@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { calculateCostFromTokens } from "../../open-sse/providers/pricing.js";
 
-const fixture = vi.hoisted(() => ({ prices: {}, adapter: null, getAdapter: vi.fn(), read: vi.fn(), write: vi.fn(() => { throw new Error("Unexpected state write"); }) }));
+const fixture = vi.hoisted(() => ({ prices: {}, adapter: null, getAdapter: vi.fn(), read: vi.fn(), readOne: vi.fn(), write: vi.fn(() => { throw new Error("Unexpected state write"); }) }));
 vi.mock("../../src/lib/db/helpers/kvStore.js", () => ({ makeKv: () => ({ getAll: async () => fixture.prices, set: fixture.write, setMany: fixture.write, remove: fixture.write, clear: fixture.write }) }));
 vi.mock("../../src/lib/db/driver.js", () => ({ getAdapter: fixture.getAdapter }));
 
@@ -10,11 +10,16 @@ beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
   fixture.read.mockImplementation((sql, keys) => {
-    expect([["cacheRevision:pricing"], ["cacheRevision:nodes", "cacheRevision:pricing"]]).toContainEqual(keys);
+    expect(keys).toEqual(["cacheRevision:nodes", "cacheRevision:pricing"]);
     expect(sql).toBe(`SELECT key, value FROM _meta WHERE key IN (${keys.map(() => "?").join(",")})`);
     return keys.map(key => ({ key, value: "0" }));
   });
-  fixture.adapter = { all: fixture.read, run: fixture.write, exec: fixture.write, transaction: fixture.write, pragma: fixture.write, close: vi.fn() };
+  fixture.readOne.mockImplementation((sql, keys) => {
+    expect(sql).toBe("SELECT value FROM _meta WHERE key = ?");
+    expect(keys).toEqual(["cacheRevision:pricing"]);
+    return { value: "0" };
+  });
+  fixture.adapter = { get: fixture.readOne, all: fixture.read, run: fixture.write, exec: fixture.write, transaction: fixture.write, pragma: fixture.write, close: vi.fn() };
   fixture.getAdapter.mockResolvedValue(fixture.adapter);
   vi.stubGlobal("fetch", vi.fn(() => { throw Error("Unexpected network request"); }));
 });
@@ -22,7 +27,7 @@ afterEach(() => {
   try {
     expect(fixture.getAdapter).toHaveBeenCalled();
     expect(fixture.read).toHaveBeenCalledWith("SELECT key, value FROM _meta WHERE key IN (?,?)", ["cacheRevision:nodes", "cacheRevision:pricing"]);
-    expect(fixture.read).toHaveBeenCalledWith("SELECT key, value FROM _meta WHERE key IN (?)", ["cacheRevision:pricing"]);
+    expect(fixture.readOne).toHaveBeenCalledWith("SELECT value FROM _meta WHERE key = ?", ["cacheRevision:pricing"]);
     expect(fixture.write).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
   } finally {
