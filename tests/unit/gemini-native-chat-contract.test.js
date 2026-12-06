@@ -135,6 +135,7 @@ describe.each([
     expect(media(wire)).toEqual([pngA, pngA, pngB]);
     expect(JSON.stringify(wire).split(pngA).length - 1).toBe(2);
     if (provider === "gemini") {
+      expect(wire).not.toHaveProperty("stream");
       expect(wire.generationConfig.thinkingConfig).toMatchObject({ thinkingLevel: "low", includeThoughts: true });
       expect(wire.contents[1].parts.map(part => part.thoughtSignature)).toEqual([requestSignature, undefined]);
     }

@@ -155,6 +155,11 @@ export class DefaultExecutor extends BaseExecutor {
     }
 
     if ((credentials?.runtimeTransport?.format || this.config.format) === FORMATS.GEMINI) {
+      // The public API selects streaming in the URL method. GenerateContentRequest has no stream field.
+      if (this.provider === "gemini" && transformed && Object.hasOwn(transformed, "stream")) {
+        transformed = { ...transformed };
+        delete transformed.stream;
+      }
       const contents = validateGoogleThoughtSignatures(transformed?.contents, model);
       if (contents !== transformed?.contents) transformed = { ...transformed, contents };
     }
