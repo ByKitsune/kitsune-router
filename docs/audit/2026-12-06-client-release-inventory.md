@@ -33,6 +33,10 @@ The other 17 publisher entries have no previously configured application release
 
 OpenCode's native V2 configuration accepts both `provider/model#variant` and an object with separate provider, model and variant fields. The Kitsune dashboard now matches both forms to the model's catalog entry. Reapplying the same model preserves the user's variant. Removing that model also clears its explorer selection and updates a removed primary selection to an available model. These cases were exercised against the settings routes using temporary JSON files. [OpenCode 2.4.5 configuration schema](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/schema/src/config/model.ts) · [Kitsune integration](../INTEGRATIONS.md#opencode)
 
+## Published client interoperability
+
+Three released clients completed isolated streaming turns with synthetic credentials. Codex 0.174.0 read its saved gateway profile and requested `/v1/responses`. Claude Code 2.1.337 sent `POST /v1/messages` with the configured route and consumed a complete Messages event stream. An older gateway URL ending in `/v1` produced the legacy doubled path handled by Kitsune's compatibility rewrite. Gemini CLI 0.72.0 sent a Developer API request to `/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse`. The Bun router forwarded it through its Gemini handler using a separate upstream key and returned the fixture's text to the CLI. These trials used loopback fixtures. Production access depends on the provider account. [Configuration](../INTEGRATIONS.md) · [Legacy URL rewrite](../../next.config.mjs)
+
 ## Signature and session checks under Bun
 
 All 347 cases in 21 local protocol and identity suites passed on Bun 1.4.5. A setup assertion checked the actual runtime inside every Vitest worker. The tests used synthetic opaque values and local or mocked upstreams. The publisher remains responsible for issuing and authenticating production signatures.
