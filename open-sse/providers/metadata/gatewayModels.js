@@ -8120,4 +8120,28 @@ for (const [provider, models] of Object.entries(nativeCatalogRefresh20261104)) {
   }
 }
 
+// The hosted NIM request schema sets the output ceiling independently of
+// the model card's context length and a catalog's theoretical output limit.
+for (const [id, maxOutput] of Object.entries({
+  "minimaxai/minimax-m3.1-flash": 65536,
+  "mistralai/mistral-large-4-1t-a52b": 262144,
+  "nvidia/ising-calibration-1.5-31b": 32768,
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 65536,
+  "nvidia/nemotron-3.5-bolt-e4b": 65536,
+  "nvidia/nemotron-3.5-content-safety": 4096,
+  "nvidia/nemotron-3.5-lightning-30b-a3b": 32768,
+  "nvidia/riva-translate-4b-instruct-v2": 4096,
+  "poolside/laguna-xs-2.1": 16384,
+  "stepfun-ai/step-5-preview": 1048576,
+  "thinkingmachines/inkling-2-small": 131072,
+})) {
+  const source = `https://build.nvidia.com/${id}/apireference.md`;
+  gatewayModels.nvidia[id] = {
+    capabilities: { maxOutput }, sources: [source],
+    limits: { fieldSources: { maxOutput: source }, authenticatedRouteVerified: false },
+    pricing: { input: null, output: null, cached: null },
+    billing: { kind: "account-specific", note: "NVIDIA's hosted trial and production access have account-specific terms." },
+  };
+}
+
 export default gatewayModels;

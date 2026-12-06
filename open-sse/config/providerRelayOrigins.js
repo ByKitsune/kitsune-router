@@ -44,7 +44,7 @@ function bundledOrigins() {
     for (const transport of [entry.transport, ...(entry.transports ?? [])]) {
       if (!transport) continue;
       targets.push(...endpoints(transport, transportKeys), ...endpoints(transport.usage, usageKeys),
-        ...Object.values(transport.regions ?? {}), transport.modelsFetcher?.url);
+        ...Object.values(transport.regions ?? {}), ...Object.values(transport.modelUrls ?? {}), transport.modelsFetcher?.url);
     }
     for (const key of mediaConfigs) {
       targets.push(...endpoints(entry[key], ["baseUrl", "pollUrl", "validateUrl"]));

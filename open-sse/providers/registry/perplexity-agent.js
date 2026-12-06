@@ -27,6 +27,9 @@ export default {
   },
   models: [
     { id: "anthropic/claude-fable-5", name: "claude fable 5" },
+    { id: "openai/gpt-6.2-sol", name: "GPT-6.2 Sol" },
+    { id: "openai/gpt-6.2-astra", name: "GPT-6.2 Astra" },
+    { id: "anthropic/claude-fable-5-2", name: "Claude Fable 5.2 (requires non-ZDR access)" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "anthropic/claude-haiku-5-5", name: "Claude Haiku 5 5"},
     {id: "openai/gpt-6-astra", name: "Gpt 6 Astra"},
@@ -69,7 +72,7 @@ export default {
     { id: "perplexity/kimi-k3", name: "Kimi k3" },
     { id: "perplexity/sonar", name: "Perplexity Sonar" },
     { id: "openai/gpt-5.5", name: "GPT-5.5" },
-    { id: "openai/gpt-5.4", name: "GPT-5.4" },
+    { id: "openai/gpt-5.4", name: "GPT-5.4", deprecated: true, deprecationNotice: "The Perplexity Agent models.dev catalog marks this ID deprecated. Select an active model from the Agent API model table." },
     { id: "openai/gpt-5.4-mini", name: "GPT-5.4 Mini" },
     { id: "anthropic/claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
     { id: "anthropic/claude-opus-4-8", name: "Claude Opus 4.8" },

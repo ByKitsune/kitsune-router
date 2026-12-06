@@ -185,6 +185,8 @@ export class DefaultExecutor extends BaseExecutor {
   }
 
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
+    // Regional serverless routes have a publisher-specified endpoint for each literal ID.
+    if (this.config.modelUrls && Object.hasOwn(this.config.modelUrls, model)) return this.config.modelUrls[model];
     // Runtime transport (multi-endpoint providers): use the sourceFormat-matched endpoint
     const rt = credentials?.runtimeTransport;
     const runtimeFormat = rt?.format || this.config.format;

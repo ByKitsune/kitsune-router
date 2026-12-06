@@ -22,6 +22,8 @@ export default {
   },
   models: [
     { id: "qwen4-max", name: "Qwen4 Max" },
+    { id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B" },
+    { id: "kimi-k3", name: "Kimi K3" },
     { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
     { id: "qwen3.8-max", name: "Qwen3.8 max" },
     { id: "qwen3.8-flash", name: "Qwen3.8 flash" },

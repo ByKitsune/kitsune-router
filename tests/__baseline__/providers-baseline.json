@@ -313,7 +313,15 @@
   "fireworks": {
     "baseUrl": "https://api.fireworks.ai/inference/v1/chat/completions",
     "validateUrl": "https://api.fireworks.ai/inference/v1/models",
-    "format": "openai"
+    "format": "openai",
+    "modelUrls": {
+      "accounts/fireworks/routers/kimi-k3p1-pro-us": "https://us.api.fireworks.ai/inference/v1/chat/completions",
+      "accounts/fireworks/routers/kimi-k3-us": "https://us.api.fireworks.ai/inference/v1/chat/completions",
+      "accounts/fireworks/routers/deepseek-v4p1-flash-us": "https://us.api.fireworks.ai/inference/v1/chat/completions",
+      "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us": "https://us.api.fireworks.ai/inference/v1/chat/completions",
+      "accounts/fireworks/routers/glm-5p3-us": "https://us.api.fireworks.ai/inference/v1/chat/completions",
+      "accounts/fireworks/routers/glm-5p3-flash-us": "https://us.api.fireworks.ai/inference/v1/chat/completions"
+    }
   },
   "ftstoresz": {
     "baseUrl": "https://ai.ftstoresz.com/v1/chat/completions",
@@ -860,6 +868,21 @@
           "beam-contributor",
           "glm-5.4",
           "minimax-m4"
+        ]
+      },
+      {
+        "format": "openai-responses",
+        "baseUrl": "https://opencode.ai/inference/go/openai/v1/responses",
+        "headers": {
+          "User-Agent": "kitsune-router"
+        },
+        "auth": {
+          "combined": true,
+          "header": "Authorization",
+          "scheme": "bearer"
+        },
+        "modelIds": [
+          "subq-savant-1.4-free"
         ]
       },
       {

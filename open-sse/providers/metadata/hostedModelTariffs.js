@@ -1,9 +1,52 @@
 // Exact model tariff observations from the provider's own hosted product.
 // These records are independent of subscription quotas and upstream vendor rates.
 import { PRICING_RATE_FIELDS } from "../../config/pricingConfig.js";
+import { siliconFlowTariffs } from "./siliconFlowTariffs.js";
 
 const unknownTokenRates = Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
+// The Agent API quotes cache writes without specifying a cache lifetime.
+function agentGptRate(input, output, longOutput, cachedFraction, flex = false) {
+  const rates = multiple => ({
+    input: input * multiple, output: output * multiple, cached: input * cachedFraction * multiple,
+    reasoning: output * multiple,
+    tier: { threshold: 272000, input: input * 2 * multiple, output: longOutput * multiple,
+      cached: input * 2 * cachedFraction * multiple, reasoning: longOutput * multiple },
+  });
+  return { ...rates(1), service_tiers: { priority: rates(2), ...(flex && { flex: rates(0.5) }) } };
+}
+
 const captures = [
+  ...siliconFlowTariffs,
+  {
+    provider: "groq", preserveCatalogHistory: true,
+    source: { url: "https://console.groq.com/docs/models", verifiedAtUtc: "2026-12-06T09:28:28.227Z",
+      sha256: "58b411827a0a299ddba23a9146578fce0dad1e3d48bddb785d1581e912273ebe" },
+    documentation: "https://console.groq.com/docs/content-moderation",
+    note: "Groq's preview model catalog quotes input and output in USD per million tokens.",
+    models: {
+      "meta-llama/llama-prompt-guard-2-22m": { input: 0.03, output: 0.03 },
+      "meta-llama/llama-prompt-guard-2-86m": { input: 0.04, output: 0.04 },
+    },
+  },
+  {
+    provider: "groq", preserveCatalogHistory: true,
+    source: { url: "https://console.groq.com/docs/model/openai/gpt-oss-safeguard-20b", verifiedAtUtc: "2026-12-06T09:33:00.980Z",
+      sha256: "8d1c23dfff466c649f0a5f4f4d5d0302671e67ded3b861011ac9606cbdf5296d" },
+    documentation: "https://console.groq.com/docs/content-moderation",
+    note: "Groq publishes separate input, cached-input and output rates for its safety model.",
+    models: { "openai/gpt-oss-safeguard-20b": { input: 0.17, output: 0.36, cached: 0.09 } },
+  },
+  {
+    provider: "groq",
+    source: { url: "https://console.groq.com/docs/model/meta-models/muse-spark-open", verifiedAtUtc: "2026-12-06T09:33:00.974Z",
+      sha256: "9b04ebe68b3320a0401b9a6995b0c4cdbfa5927023667ddbcb523c0acc245c21" },
+    documentation: "https://console.groq.com/docs/models",
+    note: "Groq directs limited-preview customers to sales for access and pricing.",
+    capabilities: { contextWindow: 131072, maxOutput: 131072, vision: true, reasoning: true, tools: true, structuredOutput: true },
+    limits: { scope: "hosted-chat-enterprise-preview", unverifiedCapabilityFields: ["maxInput"] },
+    billing: { kind: "enterprise-quote", quoteStatus: "quote-required", unverifiedPriceFields: PRICING_RATE_FIELDS },
+    models: { "meta-models/muse-spark-open": unknownTokenRates },
+  },
   {
     provider: "fireworks",
     source: {
@@ -187,12 +230,109 @@ const captures = [
       "command-a-vision-07-2025": unknownTokenRates, "command-a-translate-08-2025": unknownTokenRates,
     },
   },
+  {
+    provider: "chutes", retainPrevious: true,
+    source: {
+      url: "https://llm.chutes.ai/v1/models", verifiedAtUtc: "2026-12-06T09:23:20.015Z",
+      sha256: "da2c3ccbe0d06fc21dd7e16ae636c462c94a4a1432fc031524b8aa95b8134c51",
+    },
+    documentation: "https://chutes.ai/pricing",
+    note: "The Chutes inference catalog quotes USD per million input, output and cached input tokens. Cache write prices are unpublished.",
+    models: { "moonshotai/Kimi-K3-TEE": { input: 1.85, output: 9.5, cached: 0.140045 } },
+  },
+  {
+    provider: "kimchi", retainPrevious: true,
+    source: {
+      url: "https://docs.kimchi.dev/docs/model-apis-pricing.md", verifiedAtUtc: "2026-12-06T09:28:23.269Z",
+      sha256: "09347c5b7c58d3e85fbf7f7c1f12643e0677798df3bc382e72afd5f96347b838",
+    },
+    documentation: "https://docs.kimchi.dev/docs/model-apis-pricing.md",
+    note: "Serverless Cast AI model rates per million tokens. External providers have separate surcharges.",
+    models: {
+      "kimi-k3": { input: 3, output: 15, cached: 0.3 },
+      "deepseek-v4-flash-0731": { input: 0.14, output: 0.28, cached: 0.07 },
+      "glm-5.3": { input: 1.4, output: 4.4, cached: 0.14 },
+      "glm-5.3-flash": { input: 0.15, output: 0.5, cached: 0.03 },
+      "minimax-m3": { input: 0.3, output: 1.2, cached: 0.06 },
+      "gemma-4-31b": { input: 0.09, output: 0.34, cached: 0.05 },
+      "deepseek-v4.1-flash-1017": { input: 0.3, output: 1.2, cached: 0.006 },
+      "kimi-k3.1-pro": { input: 2, output: 10, cached: 0.2 },
+      "minimax-m3.1-flash": { input: 0.15, output: 0.6, cached: 0.015 },
+      "muse-spark-open-fp4": { input: 1.25, output: 4.25, cached: 0.15 },
+      "ergo-1.0": { input: 1, output: 3, cached: 0.03 }
+    },
+  },
+  {
+    provider: "together", retainPrevious: true,
+    source: {
+      url: "https://docs.together.ai/docs/serverless-models.md", verifiedAtUtc: "2026-12-06T09:24:13.330Z",
+      sha256: "f1f0cf3782f7fe94c88184e016b4733364d2f441ee47fda934800d7efb529e90",
+    },
+    documentation: "https://docs.together.ai/docs/serverless-models.md",
+    note: "Together serverless Chat rates per million tokens. Dedicated deployments are priced separately.",
+    models: {
+      "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast": { input: 0.6, output: 2.4, cached: 0.012 },
+      "elorian-labs/glimpse-1.0": { input: 0.6, output: 3, cached: 0.06 },
+      "meta-models/Muse-Glimmer-30B": { input: 0.35, output: 1.5, cached: 0.04 },
+      "MiniMaxAI/MiniMax-M3.1-Flash": { input: 0.15, output: 0.6, cached: 0.015 },
+      "moonshotai/Kimi-K3.1-Pro": { input: 2, output: 10, cached: 0.2 },
+      "nvidia/NVIDIA-Nemotron-3.5-Super-VL": { input: 0.15, output: 0.5, cached: 0.02 },
+      "Prism-ML/Ternary-Bonsai-27B": { input: 0, output: 0 },
+      "Qwen/Qwen4-Max": { input: 1.5, output: 4.5, cached: 0.075 },
+      "ricursive-ai/Ripple-65B-Preview": { input: 0.2, output: 0.6, cached: 0.02 },
+      "stepfun-ai/Step-5": { input: 1, output: 2.7, cached: 0.1 },
+      "tencent/Hy4": { input: 0.834, output: 2.501, cached: 0.042 },
+      "thinkingmachines/Inkling-2-Small": { input: 0.3, output: 1, cached: 0.03 }
+    },
+  },
+  {
+    provider: "fireworks", retainPrevious: true,
+    source: {
+      url: "https://docs.fireworks.ai/guides/spot-serverless.md", verifiedAtUtc: "2026-12-06T09:26:54.500Z",
+      sha256: "18c3f5184c96b88e35360ef3189fd89effa4b61e21b4e8bbf25fb1cd2d7639e2",
+    },
+    documentation: "https://docs.fireworks.ai/guides/spot-serverless.md",
+    note: "Standard and Spot prices are specific to these model IDs. Spot uses best-effort capacity.",
+    models: {
+      "accounts/fireworks/models/glm-5p3": { input: 1.4, output: 4.4, cached: 0.26 },
+      "accounts/fireworks/models/kimi-k3": { input: 3, output: 15, cached: 0.3 },
+      "accounts/fireworks/models/deepseek-v4p1-flash": { input: 0.3, output: 1.2, cached: 0.006 },
+      "accounts/fireworks/models/deepseek-v4p1-flash-1017": { input: 0.3, output: 1.2, cached: 0.006 },
+      "accounts/fireworks/routers/deepseek-v4p1-flash-spot": { input: 0.15, output: 0.6, cached: 0.003 },
+      "accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": { input: 0.15, output: 0.6, cached: 0.003 }
+    },
+  },
+  {
+    provider: "perplexity-agent", retainPrevious: true,
+    source: {
+      url: "https://docs.perplexity.ai/docs/agent-api/models.md", verifiedAtUtc: "2026-12-06T09:24:13.060Z",
+      sha256: "ddd5a0b6be1172c861d6cc570034f503765ddeeb11674324ddda4ca5c5ce6f11",
+    },
+    documentation: "https://docs.perplexity.ai/docs/agent-api/models.md",
+    cacheWriteReferences: {
+      "openai/gpt-6.2-sol": { rate: 2.5, tier: { threshold: 272000, rate: 5 } },
+      "openai/gpt-6.2-astra": { rate: 10, tier: { threshold: 272000, rate: 20 } },
+      "openai/gpt-5.6-sol": { rate: 6.25, tier: { threshold: 272000, rate: 12.5 } },
+      "anthropic/claude-haiku-5-5": { rate: 0.125, tier: { threshold: 100000, rate: 0.625 } },
+      "anthropic/claude-fable-5-2": 10,
+    },
+    note: "Agent API default-processing USD per million tokens. GPT-6.2 priority prices are double the published base rates. The explicit Flex request is unavailable.",
+    models: {
+      "openai/gpt-6.2-sol": agentGptRate(2, 10, 15, 0.05),
+      "openai/gpt-6.2-astra": agentGptRate(8, 40, 60, 0.05),
+      "openai/gpt-5.6-sol": agentGptRate(5, 30, 45, 0.1, true),
+      "anthropic/claude-haiku-5-5": { input: 0.1, output: 0.5, cached: 0.01,
+        tier: { threshold: 100000, input: 0.5, output: 2.5, cached: 0.05 } },
+      "anthropic/claude-fable-5-2": { input: 8, output: 40, cached: 0.2 },
+    },
+  },
 ];
 
 export function applyHostedModelTariffs(metadata) {
-  for (const { provider, source, documentation, note, models, cacheWriteReferences, retainPrevious, billing } of captures) {
+  for (const { provider, source, documentation, note, models, cacheWriteReferences, retainPrevious, preserveCatalogHistory, billing, limits, capabilities } of captures) {
     const records = metadata[provider] ||= {};
     for (const [model, pricing] of Object.entries(models)) {
+      const cacheWrite = cacheWriteReferences?.[model];
       const previous = records[model] || {};
       const free = pricing.input === 0 && pricing.output === 0;
       const rates = { reasoning: pricing.output, ...pricing };
@@ -207,6 +347,8 @@ export function applyHostedModelTariffs(metadata) {
       }
       records[model] = {
         ...previous,
+        ...(capabilities && { capabilities: { ...previous.capabilities, ...capabilities } }),
+        ...(limits && { limits: { ...previous.limits, ...limits } }),
         pricing,
         sources: [...new Set([...(previous.sources || []), source.url, documentation])],
         billing: {
@@ -217,12 +359,13 @@ export function applyHostedModelTariffs(metadata) {
             unverifiedPriceFields: PRICING_RATE_FIELDS.filter(field => !Number.isFinite(rates[field])),
           }),
           ...billing,
-          ...(cacheWriteReferences?.[model] !== undefined && {
-            cacheWriteReference: { rate: cacheWriteReferences[model], lifetime: null },
+          ...(cacheWrite !== undefined && {
+            cacheWriteReference: { ...(typeof cacheWrite === "number" ? { rate: cacheWrite } : cacheWrite), lifetime: null },
           }),
-          note: free ? "The current public Kilo catalog lists zero text input and output rates. Availability can change." : note,
+          note: free ? "The publisher lists zero text input and output rates. Availability can change." : note,
         },
-        provenance: { ...previous.provenance, catalog: source, ...(history.length && { tariffHistory: history }) },
+        provenance: { ...previous.provenance, catalog: source, ...(history.length && { tariffHistory: history }),
+          ...(preserveCatalogHistory && !Object.keys(previous).length && { catalogEstimateBeforeReview: true }) },
       };
     }
   }

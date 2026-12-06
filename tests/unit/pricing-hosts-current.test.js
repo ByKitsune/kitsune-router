@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
+import { filterAdvertisedModels, isValidModel } from "../../open-sse/config/providerModels.js";
 import groqRegistry from "../../open-sse/providers/registry/groq.js";
 import cerebrasRegistry from "../../open-sse/providers/registry/cerebras.js";
 import togetherRegistry from "../../open-sse/providers/registry/together.js";
@@ -12,9 +13,12 @@ import voyageRegistry from "../../open-sse/providers/registry/voyage-ai.js";
 const ids = (r) => r.models.map((m) => m.id);
 
 describe("inference hosts drop retired serverside IDs", () => {
-  it("groq dropped Llama-4/Qwen3-32B and added current IDs", () => {
+  it("groq lists current public models and preserves explicit committed-spend routes", () => {
     expect(ids(groqRegistry)).not.toContain("meta-llama/llama-4-maverick-17b-128e-instruct");
-    expect(ids(groqRegistry)).not.toContain("qwen/qwen3-32b");
+    for (const id of ["qwen/qwen3-32b", "qwen/qwen3.6-27b", "meta-llama/llama-4-scout-17b-16e-instruct"]) {
+      expect(isValidModel("groq", id)).toBe(true);
+      expect(filterAdvertisedModels("groq", groqRegistry.models).map(row => row.id)).not.toContain(id);
+    }
     for (const id of ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"]) {
       expect(ids(groqRegistry)).toContain(id);
     }

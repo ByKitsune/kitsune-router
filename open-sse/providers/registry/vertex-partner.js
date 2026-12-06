@@ -22,6 +22,8 @@ export default {
   },
   models: [
     { id: "deepseek-ai/deepseek-v3.2-maas", name: "DeepSeek V3.2 (Vertex)" },
+    { id: "deepseek-ai/deepseek-v4.1-flash-maas", name: "DeepSeek V4.1 Flash (Vertex)" },
+    { id: "deepseek-ai/deepseek-v4.1-flash-1017-maas", name: "DeepSeek V4.1 Flash 1017 (Vertex)" },
     { id: "qwen/qwen3-next-80b-a3b-thinking-maas", name: "Qwen3 Next 80B Thinking (Vertex)" },
     { id: "qwen/qwen3-next-80b-a3b-instruct-maas", name: "Qwen3 Next 80B Instruct (Vertex)" },
     { id: "zai-org/glm-5-maas", name: "GLM-5 (Vertex)" },

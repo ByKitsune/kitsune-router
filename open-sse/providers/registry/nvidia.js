@@ -23,6 +23,17 @@ export default {
   },
   models: [
     { id: "minimaxai/minimax-m2.7", name: "MiniMax M2.7" },
+    { id: "minimaxai/minimax-m3.1-flash", name: "MiniMax-M3.1-Flash" },
+    { id: "mistralai/mistral-large-4-1t-a52b", name: "Mistral Large 4" },
+    { id: "nvidia/ising-calibration-1.5-31b", name: "Ising Calibration 1.5 31B" },
+    { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", name: "Nemotron 3 Nano Omni" },
+    { id: "nvidia/nemotron-3.5-bolt-e4b", name: "Nemotron 3.5 Bolt E4B" },
+    { id: "nvidia/nemotron-3.5-content-safety", name: "Nemotron 3.5 Content Safety" },
+    { id: "nvidia/nemotron-3.5-lightning-30b-a3b", name: "Nemotron 3.5 Lightning 30B A3B" },
+    { id: "nvidia/riva-translate-4b-instruct-v2", name: "Riva Translate 4B Instruct v2" },
+    { id: "poolside/laguna-xs-2.1", name: "Laguna XS 2.1" },
+    { id: "stepfun-ai/step-5-preview", name: "Step 5 Preview" },
+    { id: "thinkingmachines/inkling-2-small", name: "Inkling 2 Small" },
     // Public catalog listing only; trial credits and paid entitlement are account-specific.
     { id: "deepseek-ai/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", supportedFormats: ["openai"] },
     { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", name: "Nemotron 3.5 Super VL", supportedFormats: ["openai"] },

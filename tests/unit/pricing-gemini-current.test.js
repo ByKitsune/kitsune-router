@@ -44,6 +44,25 @@ describe("current public Gemini Developer API rates", () => {
     expect(calculateCostFromTokens(allComponents, getPricingForModel("vertex", model, current))).toBeNull();
   });
 
+  it("keeps Argon's wire ID and identical per-tier Carbon prices across the December redirect", async () => {
+    const old = "gemini-4-argon";
+    const target = "gemini-4-carbon";
+    for (const timestamp of ["2026-12-14T23:59:59Z", "2026-12-15T01:00:00Z", "2026-12-15T08:00:00Z", "2027-01-05T00:00:00Z"]) {
+      const rates = getPricingForModel("gemini", old, { timestamp });
+      expect(rates).toEqual(getPricingForModel("gemini", target, { timestamp }));
+      expect(rates).toMatchObject({ input: 4, output: 20, service_tiers: { priority: { cached: 0.36 } } });
+    }
+    const ids = (await buildModelsList(["llm"])).map(row => row.id);
+    for (const deprecated of [old, "gemini-3.5-flash", "gemini-3.7-flash"]) {
+      expect(ids).not.toContain(`gemini/${deprecated}`);
+      expect(getModelUpstreamId("gemini", deprecated)).toBe(deprecated);
+    }
+    expect(ids).toContain(`gemini/${target}`);
+    expect(getPublicModelMetadata("gemini", old).limits.documentedBillingRedirect).toMatchObject({
+      model: target, effectiveDate: "2026-12-15", effectiveFrom: "2026-12-15T08:00:00.000Z",
+    });
+  });
+
   it("publishes Neon Developer API limits alongside only the verified route's launch rates", async () => {
     const model = "gemini-4-neon";
     const timestamp = "2026-12-02T12:00:00Z";

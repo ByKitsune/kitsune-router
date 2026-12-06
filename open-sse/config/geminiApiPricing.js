@@ -44,7 +44,8 @@ const schedules = {
     initial: conventional([3, 15, 0.15], [1.5, 7.5, 0.075], [5.4, 27, 0.27]),
     effectiveFrom: "2026-11-19T00:00:00Z",
   },
-  "gemini-4-argon": { ...gemini4Promotion, effectiveFrom: "2026-10-14T00:00:00Z" },
+  "gemini-4-argon": { ...gemini4Promotion, effectiveFrom: "2026-10-14T00:00:00Z",
+    redirectTo: "gemini-4-carbon", redirectOn: "2026-12-15", sameRatesAtRedirect: true },
   "gemini-4-carbon": { ...gemini4Promotion, effectiveFrom: "2026-11-11T00:00:00Z" },
   "gemini-4-hydrogen": {
     initial: conventional([1.5, 7.5, 0.075], [0.75, 3.75, 0.0375], [2.7, 13.5, 0.135]),
@@ -58,8 +59,8 @@ const schedules = {
   "gemini-3.1-pro-preview-customtools": { ...proPreviewSchedule, effectiveFrom: "2026-10-17T00:00:00Z" },
   // Google explicitly names the billed destinations for these redirects.
   // Before the switch, the resolver uses the existing 2.5 specifications.
-  "gemini-2.5-flash": { initial: null, redirectTo: "gemini-3.5-flash-lite", nextOn: "2026-12-01" },
-  "gemini-2.5-pro": { initial: null, redirectTo: "gemini-3.8-flash", nextOn: "2026-12-01" },
+  "gemini-2.5-flash": { initial: null, redirectTo: "gemini-3.5-flash-lite", redirectOn: "2026-12-01" },
+  "gemini-2.5-pro": { initial: null, redirectTo: "gemini-3.8-flash", redirectOn: "2026-12-01" },
 };
 
 export const GEMINI_API_PRICED_MODELS = Object.keys(schedules);
@@ -77,8 +78,8 @@ export function getGeminiApiBillingRedirect(model) {
   if (!schedule?.redirectTo) return null;
   return {
     model: schedule.redirectTo,
-    effectiveDate: schedule.nextOn,
-    effectiveFrom: new Date(latestSwitchTime(schedule.nextOn)).toISOString(),
+    effectiveDate: schedule.redirectOn,
+    effectiveFrom: new Date(latestSwitchTime(schedule.redirectOn)).toISOString(),
     source: GEMINI_API_DEPRECATIONS_URL,
   };
 }
@@ -91,29 +92,30 @@ function switchStatus(date, nextOn) {
   return date < latestSwitchTime(nextOn) ? "uncertain" : "next";
 }
 
-function priceDate(schedule, timestamp) {
+function scheduleAt(model, timestamp) {
+  let schedule = getGeminiApiPriceSchedule(model);
+  if (!schedule) return null;
   const date = parsePricingTimestamp(timestamp);
-  if (!date || (schedule.effectiveFrom && date < Date.parse(schedule.effectiveFrom))) return null;
-  return date;
+  if (!date || (schedule.effectiveFrom && date < Date.parse(schedule.effectiveFrom))) return { schedule, status: "uncertain" };
+  if (schedule.redirectTo) {
+    const redirect = switchStatus(date, schedule.redirectOn);
+    if (redirect === "uncertain" && !schedule.sameRatesAtRedirect) return { schedule, status: "uncertain" };
+    if (redirect === "next") schedule = getGeminiApiPriceSchedule(schedule.redirectTo);
+  }
+  return { schedule, status: switchStatus(date, schedule.nextOn) };
 }
 
 export function getGeminiApiTokenPricing(model, { timestamp = Date.now() } = {}) {
-  const schedule = getGeminiApiPriceSchedule(model);
-  if (!schedule) return null;
-  const date = priceDate(schedule, timestamp);
-  if (!date) return tokens(null, null, null);
-  const status = switchStatus(date, schedule.nextOn);
-  if (status === "next" && schedule.redirectTo) return getGeminiApiTokenPricing(schedule.redirectTo, { timestamp });
+  const selected = scheduleAt(model, timestamp);
+  if (!selected) return null;
+  const { schedule, status } = selected;
   return status === "uncertain" ? tokens(null, null, null) : schedule[status];
 }
 
 export function getGeminiApiCacheStorage(model, { timestamp = Date.now() } = {}) {
-  const schedule = getGeminiApiPriceSchedule(model);
-  if (!schedule) return null;
-  const date = priceDate(schedule, timestamp);
-  if (!date) return null;
-  const status = switchStatus(date, schedule.nextOn);
-  if (status === "next" && schedule.redirectTo) return getGeminiApiCacheStorage(schedule.redirectTo, { timestamp });
+  const selected = scheduleAt(model, timestamp);
+  if (!selected) return null;
+  const { schedule, status } = selected;
   const prices = status === "initial" ? schedule.storage : status === "next" ? schedule.nextStorage : null;
   return prices ? { currency: "USD", unit: "1M token-hours", price: prices.default, service_tiers: prices } : null;
 }

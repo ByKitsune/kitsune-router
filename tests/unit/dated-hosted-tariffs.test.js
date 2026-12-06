@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getDefaultPricing, getPricingForModel } from "../../open-sse/providers/pricing.js";
 import { getPublicModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
+import { filterAdvertisedModels, getProviderModels, isValidModel } from "../../open-sse/config/providerModels.js";
 
 describe("hosted model price changes by observation time", () => {
   it.each([
@@ -11,12 +12,40 @@ describe("hosted model price changes by observation time", () => {
     ["morph", "morph-glm53-744b", "2026-12-03T15:45:39.483Z", [0.976, 4.555, 0.197], [1.042, 4.864, 0.211]],
     ["venice", "mistral-small-3-2-24b-instruct", "2026-12-03T15:45:39.342Z", [0.09375, 0.25], [0.075, 0.2]],
     ["groq", "openai/gpt-oss-20b", "2026-12-03T15:47:28.912Z", [0.075, 0.3, 0.0375], [0.17, 0.36, 0.09]],
+    ["chutes", "moonshotai/Kimi-K3-TEE", "2026-12-06T09:23:20.015Z", [1.85, 9.5, 0.185], [1.85, 9.5, 0.140045]],
+    ["siliconflow", "moonshotai/Kimi-K2.5", "2026-12-06T09:29:53.006Z", [0.45, 2.25, 0.07], [0.5, 2.5, 0.15]],
   ])("retains previous %s/%s rates up to the observed change", (provider, model, boundary, previous, current) => {
     for (const [timestamp, [input, output, cached]] of [[Date.parse(boundary) - 1, previous], [boundary, current]]) {
       const price = getPricingForModel(provider, model, { timestamp });
       expect(price).toMatchObject({ input, output });
       expect(price.cached ?? null).toBe(cached ?? null);
       expect(getDefaultPricing({ timestamp })[provider][model]).toEqual(price);
+    }
+  });
+
+  it("retains the earlier exact catalog quote for an in-flight request after the first primary review", () => {
+    const model = "Qwen/Qwen3-8B";
+    const before = getPricingForModel("siliconflow", model, { timestamp: "2026-12-03T16:00:00Z" });
+    expect(before?.provenance).toMatchObject({ kind: "models-dev-catalog-estimate", product: "siliconflow", model });
+    expect(getPricingForModel("siliconflow", model, { timestamp: "2026-12-07T16:00:00Z" })).toMatchObject({ input: 0.06, output: 0.06 });
+    const nanCache = getPricingForModel("siliconflow", "Qwen/Qwen3-Coder-480B-A35B-Instruct");
+    expect(nanCache.cached).toBeUndefined();
+    expect(getPublicModelMetadata("siliconflow", "Qwen/Qwen3.8-27B")).toMatchObject({
+      capabilities: { contextWindow: 262144, maxOutput: 262144 }, limits: { unverifiedCapabilityFields: ["maxInput"] },
+    });
+  });
+
+  it("keeps Groq contract prices unknown and filters models SiliconFlow marked deprecated", () => {
+    expect(getPricingForModel("groq", "meta-models/muse-spark-open")).toMatchObject({ input: null, output: null, cached: null });
+    expect(getPublicModelMetadata("groq", "meta-models/muse-spark-open")).toMatchObject({
+      billing: { kind: "enterprise-quote" }, capabilities: { contextWindow: 131072, maxOutput: 131072, vision: true },
+    });
+    expect(getPricingForModel("groq", "openai/gpt-oss-safeguard-20b").cached).toBe(0.09);
+    const ids = filterAdvertisedModels("siliconflow", getProviderModels("siliconflow")).map(row => row.id);
+    expect(ids).toContain("moonshotai/Kimi-K3.1-Pro");
+    for (const deprecated of ["Qwen/Qwen3.5-397B-A17B", "MiniMaxAI/MiniMax-M2.5"]) {
+      expect(ids).not.toContain(deprecated);
+      expect(isValidModel("siliconflow", deprecated)).toBe(true);
     }
   });
 

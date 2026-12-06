@@ -80,7 +80,7 @@ describe("public gateway catalog at the client registry boundary", () => {
     ["nvidia", "minimaxai/minimax-m2.7"],
     ["ollama", "gpt-oss:120b"],
     ["siliconflow", "deepseek-ai/DeepSeek-V4-Pro"],
-    ["together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"],
+    ["together", "moonshotai/Kimi-K3.1-Pro"],
     ["venice", "venice-uncensored-1-2"],
     ["kgw", "kilo-auto/free"],
     ["openrouter", "openai/text-embedding-3-large"],

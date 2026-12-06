@@ -20,10 +20,11 @@ afterEach(() => setCatalogSource(null));
 // except endpoint-specific Google/Anthropic facts cited in the cases below.
 // Different providers deliberately publish different limits for the same weights.
 describe("October registry metadata reaches effective consumers", () => {
-  it("advertises native Argon with the REST single-request ceiling, not long-decode capacity", async () => {
+  it("preserves native Argon's REST single-request ceiling for a configured legacy route", async () => {
     // https://ai.google.dev/gemini-api/docs/generate-content/long-decode
     // REST generateContent: 32,768; streamGenerateContent: 65,536; further
     // output requires continuation hops that this gateway does not implement.
+    fixture.customModels = [{ providerAlias: "gemini", id: "gemini-4-argon", type: "llm" }];
     const model = (await buildModelsList(["llm"])).find(m => m.id === "gemini/gemini-4-argon");
     expect(model).toMatchObject({
       context_length: 1048576,

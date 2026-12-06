@@ -52,6 +52,7 @@ export function applyGeminiDeveloperCatalog(metadata) {
     const { nextRates: _genericTransition, ...billing } = record.billing || {};
     const targetId = schedule.redirectTo || id;
     const sources = [...(record.sources || []), `${GEMINI_API_PRICING_URL}#${targetId}`];
+    if (schedule.sameRatesAtRedirect) sources.push(`${docs}/changelog#12-01-2026`, `${GEMINI_API_PRICING_URL}#${id}`);
     if (schedule.redirectTo) sources.push(GEMINI_API_DEPRECATIONS_URL);
     record.sources = [...new Set(sources)];
     record.pricing = schedule.initial || record.pricing;

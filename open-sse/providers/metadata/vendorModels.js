@@ -131,6 +131,11 @@ const glm53Flash = {
   sources: ["https://docs.z.ai/guides/vlm/glm-5.3-flash.md"],
 };
 const glmRows = {
+  "glm-5.4": {
+    capabilities: { contextWindow: 1000000, maxOutput: 131072, vision: true, videoInput: true, reasoning: true, tools: true },
+    sources: ["https://docs.z.ai/guides/llm/glm-5.4.md"],
+    limits: { catalogAsOf: "2026-12-06" }, billing: { reviewedAt: "2026-12-06" },
+  },
   "glm-5.3": glm53,
   "glm-5.3-flash": glm53Flash,
   "glm-5.3-flashx": { billing: { note: "Coding Plan points are not PAYG dollars. FlashX entitlement is not established by the current Coding Plan allowlist; compatibility ID retained without a retirement claim." } },
@@ -141,7 +146,7 @@ const glmRows = {
   "glm-4.7-flash": {}, "glm-4.7-flashx": {}, "glm-4.6": {},
   "glm-4.6v": {}, "glm-4.6v-flashx": {}, "glm-4.5": {}, "glm-4.5v": {}, "glm-4.5-air": {},
 };
-const glmNote = "GLM Coding Plan points/quota subscription, not the separate PAYG API. Current international guide supports GLM-5.3 and GLM-5.3-Flash on Lite/Pro/Max and documents 1M context. Historical IDs remain compatibility entries, not current entitlement proof. No API-dollar input/output/cache invoice rate is verified for this product.";
+const glmNote = "GLM Coding Plan points/quota subscription, not the separate PAYG API. Current international guide supports GLM-5.4, GLM-5.3 and GLM-5.3-Flash on Lite/Pro/Max and documents 1M context. Historical IDs remain compatibility entries, not current entitlement proof. No API-dollar input/output/cache invoice rate is verified for this product.";
 
 const minimaxPricing = "https://platform.minimax.io/docs/guides/pricing-paygo.md";
 const minimaxCnPricing = "https://platform.minimaxi.com/docs/guides/pricing-paygo.md";
@@ -230,7 +235,7 @@ const poolsideSource = "https://docs.poolside.ai/get-started/supported-models.md
 const poolsideNote = "Poolside-hosted S/XS access is advertised free for a limited time, with no permanent paid tariff or promotion expiry published. Do not manufacture a permanent zero quote. Self-managed supported-model specs and architecture positions do not prove account-specific hosted entitlement or an independent output ceiling. Existing IDs retained; no authenticated inference performed.";
 const agentSource = "https://docs.perplexity.ai/docs/agent-api/models.md";
 const agentQuickstart = "https://docs.perplexity.ai/docs/agent-api/quickstart.md";
-const agentNote = "Perplexity Agent default-processing USD/1M-token quote, not the original vendor's invoice. Tools/invocations are separate. Output includes reasoning. /v1/responses is an officially documented alias of /v1/agent. No provider-global input modalities or output caps are inferred for this route. Anthropic models require max_output_tokens. Public documentation is not account entitlement or authenticated acceptance.";
+const agentNote = "Perplexity Agent default-processing USD/1M-token quote, not the original vendor's invoice. Tools/invocations are separate. Output includes reasoning. /v1/responses is an officially documented alias of /v1/agent. No provider-global input modalities or output caps are inferred for this route. max_output_tokens is optional for all model families. Public documentation is not account entitlement or authenticated acceptance.";
 const agentLegacy = { billing: { quoteStatus: "unpublished", kind: "unverified-legacy", note: "Absent from the current Agent model/pricing table. Compatibility ID retained, not declared retired or rejected; no native-vendor or old Agent tariff is fabricated as current billing." } };
 function agentGpt(input, output, cached, longInput, longOutput, longCached) {
   const quote = { input, output, cached, tier: { threshold: 272000, input: longInput, output: longOutput, cached: longCached } };
@@ -386,7 +391,7 @@ export default {
     catalogProvider: "zhipuai-coding-plan", sources: [glmCnSource, catalogSource],
     billing: {
       unit: "points", kind: "subscription", quoteStatus: "subscription-unknown", region: "China",
-      note: "CN Coding Plan supports GLM-5.3/Flash, not PAYG API-dollar billing. Points: GLM5.3 input/cache/output coefficients6.9/1.7/24; Flash2.3/0.56/8, divided by10000. Peak Mon-Fri14:00-18:00 UTC+8; other times consume50% points. Rolling5h and subscription-anchored7day quotas; no fee-to-token USD conversion. Older IDs retained without assumed entitlement or retirement.",
+      note: "CN Coding Plan includes GLM-5.4, GLM-5.3 and GLM-5.3-Flash. Points: GLM5.3 input/cache/output coefficients6.9/1.7/24; Flash2.3/0.56/8, divided by10000. Peak Mon-Fri14:00-18:00 UTC+8; other times consume50% points. Rolling5h and subscription-anchored7day quotas; no fee-to-token USD conversion. Older IDs retained without assumed entitlement or retirement.",
     },
   }),
   minimax: reviewed({

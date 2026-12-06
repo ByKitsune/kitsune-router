@@ -792,6 +792,10 @@ export function getPricingForModel(provider, model, options = {}) {
         const prior = at && reviewed.provenance?.tariffHistory?.find(period =>
           (!period.from || at >= Date.parse(period.from)) && at < Date.parse(period.until));
         if (prior) return { reasoning: prior.pricing.output, ...prior.pricing };
+        if (at && start && at < start && reviewed.provenance?.catalogEstimateBeforeReview) {
+          const estimate = getModelsDevPricingEstimate(provider, id, options);
+          if (estimate) return estimate;
+        }
         return Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
       }
     }
