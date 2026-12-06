@@ -49,7 +49,14 @@ async function worker(action, eventIds = []) {
           apiKey: "synthetic-worker-key-private-tail", tokens: { prompt_tokens: 2, completion_tokens: 3 } });
       }
     } else {
-      projectOutboxBatch(adapter, { force: true });
+      // Exercise one externally visible commit even if projection needs
+      // multiple internal batches on a busy CI worker.
+      adapter.transaction(() => {
+        for (let remaining = 3; remaining > 0; remaining--) {
+          if (!projectOutboxBatch(adapter, { force: true })) return;
+        }
+        throw new Error("Sibling projection did not exhaust the two-event fixture");
+      });
     }
     console.log(JSON.stringify({ pid: process.pid, driver: adapter.driver }));
     await closeDb();

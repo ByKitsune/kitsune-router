@@ -45,6 +45,7 @@ const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 const USAGE_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
+const USAGE_LABEL_SCOPES = ["connections", "apiKeys", "nodes"];
 const COMPONENT_COST_FIELDS = ["inputCost", "cachedCost", "outputCost"];
 const PRICING_RECOVERY_BATCH_SIZE = 128;
 const acceptedQuoteTimestamp = Symbol.for("kitsunerouter.usage.acceptedQuoteTimestamp");
@@ -803,26 +804,31 @@ function readUsageLatency(db, dateStart, nowIso) {
   try {
     const where = `${dateStart ? "WHERE timestamp >= ? AND timestamp <= ?" : "WHERE timestamp <= ?"} AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
     const params = dateStart ? [dateStart, nowIso] : [nowIso];
+    // Ties share a histogram entry. Rank offsets stay identical to ORDER BY
+    // with floor(n * fraction), including the upper median for an even sample.
     const row = db.get(
-      `SELECT COUNT(*) AS n, MIN(ttftMs) AS min, MAX(ttftMs) AS max, AVG(ttftMs) AS mean
-         FROM usageHistory ${where} AND ttftMs IS NOT NULL`, params
+      `WITH histogram AS (
+         SELECT ttftMs, COUNT(*) AS samples FROM usageHistory
+         ${where} AND ttftMs IS NOT NULL GROUP BY ttftMs
+       ), ranked AS (
+         SELECT ttftMs, samples, SUM(samples) OVER (ORDER BY ttftMs) AS cumulative,
+                SUM(samples) OVER () AS population
+         FROM histogram
+       )
+       SELECT SUM(samples) AS n, MIN(ttftMs) AS min, MAX(ttftMs) AS max,
+              TOTAL(ttftMs * 1.0 * samples) / SUM(samples) AS mean,
+              MIN(CASE WHEN cumulative > CAST(population * 0.5 AS INTEGER) THEN ttftMs END) AS median,
+              MIN(CASE WHEN cumulative > CAST(population * 0.9 AS INTEGER) THEN ttftMs END) AS p90
+       FROM ranked`,
+      params
     );
     if (!row?.n) return undefined;
-
-    // Keep the percentile queries in the same snapshot as the sample count.
-    const pick = fraction => {
-      const offset = Math.min(row.n - 1, Math.floor(row.n * fraction));
-      return db.get(
-        `SELECT ttftMs FROM usageHistory ${where} AND ttftMs IS NOT NULL ORDER BY ttftMs ASC LIMIT 1 OFFSET ?`,
-        [...params, offset]
-      )?.ttftMs ?? null;
-    };
     return {
       samples: row.n,
       ttftMinMs: row.min,
       ttftMeanMs: Math.round(row.mean),
-      ttftMedianMs: pick(0.5),
-      ttftP90Ms: pick(0.9),
+      ttftMedianMs: row.median,
+      ttftP90Ms: row.p90,
       ttftMaxMs: row.max,
     };
   } catch {
@@ -837,8 +843,11 @@ function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySum
     const snapshot = {
       recentRequests: readRecentUsage(db),
       recent10: db.all(
-        `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory
-           WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
+        `SELECT substr(timestamp, 1, 16) AS minute, COUNT(*) AS requests,
+                TOTAL(promptTokens) AS promptTokens, TOTAL(completionTokens) AS completionTokens,
+                CASE WHEN COUNT(*) = COUNT(cost) THEN TOTAL(cost) END AS cost
+           FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}
+           GROUP BY minute`,
         [tenMinutesAgo.toISOString(), nowIso]
       ),
       latency: readUsageLatency(db, dateStart, nowIso),
@@ -848,18 +857,9 @@ function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySum
       const params = [cutoff, nowIso];
       const where = `WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
       snapshot.days = loadDaysInRange(db, maxDays, now);
-      snapshot.modelLastUsed = db.all(
-        `SELECT model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY model, provider`, params
-      );
-      snapshot.accountLastUsed = db.all(
-        `SELECT connectionId, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory
-           ${where} AND connectionId IS NOT NULL GROUP BY connectionId, model, provider`, params
-      );
-      snapshot.apiKeyLastUsed = db.all(
-        `SELECT apiKey, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY apiKey, model, provider`, params
-      );
-      snapshot.endpointLastUsed = db.all(
-        `SELECT endpoint, model, provider, MAX(timestamp) AS lastUsed FROM usageHistory ${where} GROUP BY endpoint, model, provider`, params
+      snapshot.lastUsed = db.all(
+        `SELECT model, provider, connectionId, apiKey, endpoint, MAX(timestamp) AS lastUsed
+           FROM usageHistory ${where} GROUP BY model, provider, connectionId, apiKey, endpoint`, params
       );
     } else {
       snapshot.history = db.all(
@@ -875,7 +875,23 @@ function readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySum
 export async function getUsageStats(period = "all") {
   if (!USAGE_PERIODS.has(period)) throw new RangeError("Invalid usage period");
   const db = await getAdapter();
+  let pending = pendingStatsReads.get(db);
+  if (!pending) {
+    pending = new Map();
+    pendingStatsReads.set(db, pending);
+  }
+  const revision = readScopeRevision(db, USAGE_LABEL_SCOPES);
+  const active = pending.get(period);
+  if (active?.revision === revision) return active.read;
+  const release = () => {
+    if (pending.get(period)?.read === read) pending.delete(period);
+  };
+  const read = calculateUsageStats(period, db, release).finally(release);
+  pending.set(period, { revision, read });
+  return read;
+}
 
+async function calculateUsageStats(period, db, release) {
   const [{ getProviderConnections }, { getApiKeys }, { getProviderNodes }] = await Promise.all([
     import("./connectionsRepo.js"),
     import("./apiKeysRepo.js"),
@@ -913,6 +929,9 @@ export async function getUsageStats(period = "all") {
   } else if (maxDays) {
     dateStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - maxDays + 1).toISOString();
   }
+  // Concurrent SSE subscribers can share pre-query work. Release the entry
+  // before the snapshot so later callers get their own committed read.
+  release();
   const snapshot = readUsageStatsSnapshot(db, { now, tenMinutesAgo, dateStart, useDailySummary, maxDays });
 
   const stats = {
@@ -943,21 +962,10 @@ export async function getUsageStats(period = "all") {
     }
   }
 
-  const bucketMap = {};
+  const minuteRows = new Map(snapshot.recent10.map(({ minute, ...totals }) => [minute, totals]));
   for (let i = 0; i < 10; i++) {
-    const ts = currentMinuteStart - (9 - i) * 60 * 1000;
-    bucketMap[ts] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 };
-    stats.last10Minutes.push(bucketMap[ts]);
-  }
-  for (const r of snapshot.recent10) {
-    const tt = new Date(r.timestamp).getTime();
-    const minuteStart = Math.floor(tt / 60000) * 60000;
-    if (bucketMap[minuteStart]) {
-      bucketMap[minuteStart].requests++;
-      bucketMap[minuteStart].promptTokens += r.promptTokens || 0;
-      bucketMap[minuteStart].completionTokens += r.completionTokens || 0;
-      bucketMap[minuteStart].cost = addNullableCost(bucketMap[minuteStart].cost, r.cost);
-    }
+    const minute = new Date(currentMinuteStart - (9 - i) * 60000).toISOString().slice(0, 16);
+    stats.last10Minutes.push(minuteRows.get(minute) ?? { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 });
   }
 
   if (useDailySummary) {
@@ -1072,35 +1080,18 @@ export async function getUsageStats(period = "all") {
       }
     }
 
-    // Overlay the precise last-used timestamps on the daily summaries.
-    for (const r of snapshot.modelLastUsed) {
+    // The maximum of the per-combination maxima gives each dimension's
+    // precise last-used value while scanning the requested range only once.
+    for (const r of snapshot.lastUsed) {
       const modelKey = r.provider ? `${r.model} (${r.provider})` : r.model;
-      if (stats.byModel[modelKey] && new Date(r.lastUsed) > new Date(stats.byModel[modelKey].lastUsed)) {
-        stats.byModel[modelKey].lastUsed = r.lastUsed;
-      }
-    }
-
-    for (const r of snapshot.accountLastUsed) {
-      const accountKey = accountUsageKey(r.connectionId, r.model, r.provider);
-      if (stats.byAccount[accountKey] && new Date(r.lastUsed) > new Date(stats.byAccount[accountKey].lastUsed)) {
-        stats.byAccount[accountKey].lastUsed = r.lastUsed;
-      }
-    }
-
-    for (const r of snapshot.apiKeyLastUsed) {
-      const apiKeyKey = (r.apiKey && typeof r.apiKey === "string")
-        ? `${apiKeyIdentity(r.apiKey, apiKeyMap[r.apiKey])}|${r.model}|${r.provider || "unknown"}`
-        : `local-no-key|${r.model}|${r.provider || "unknown"}`;
-      if (stats.byApiKey[apiKeyKey] && new Date(r.lastUsed) > new Date(stats.byApiKey[apiKeyKey].lastUsed)) {
-        stats.byApiKey[apiKeyKey].lastUsed = r.lastUsed;
-      }
-    }
-
-    for (const r of snapshot.endpointLastUsed) {
-      const endpoint = r.endpoint || "Unknown";
-      const endpointKey = `${endpoint}|${r.model}|${r.provider || "unknown"}`;
-      if (stats.byEndpoint[endpointKey] && new Date(r.lastUsed) > new Date(stats.byEndpoint[endpointKey].lastUsed)) {
-        stats.byEndpoint[endpointKey].lastUsed = r.lastUsed;
+      const accountKey = r.connectionId == null ? null : accountUsageKey(r.connectionId, r.model, r.provider);
+      const apiKey = apiKeyIdentity(r.apiKey, apiKeyMap[r.apiKey]);
+      const apiKeyKey = `${apiKey}|${r.model}|${r.provider || "unknown"}`;
+      const endpointKey = `${r.endpoint || "Unknown"}|${r.model}|${r.provider || "unknown"}`;
+      const lastUsed = Date.parse(r.lastUsed);
+      for (const bucket of [stats.byModel[modelKey], accountKey == null ? null : stats.byAccount[accountKey],
+        stats.byApiKey[apiKeyKey], stats.byEndpoint[endpointKey]]) {
+        if (bucket && lastUsed > Date.parse(bucket.lastUsed)) bucket.lastUsed = r.lastUsed;
       }
     }
   } else {

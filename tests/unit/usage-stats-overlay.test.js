@@ -67,11 +67,13 @@ describe("getUsageStats overlay aggregation", () => {
       await enqueueRequestUsage({ ...entry, eventId: "snapshot-next", latency: { ttft: 5 } });
       const get = db.get.bind(db);
       let projected;
+      let afterCommit;
       const hook = vi.spyOn(db, "get").mockImplementation((sql, parameters) => {
         const row = get(sql, parameters);
         if (sql.includes("MIN(ttftMs)")) {
           hook.mockRestore();
           projected = projectOutboxBatch(writer, { force: true });
+          afterCommit = getUsageStats("all");
         }
         return row;
       });
@@ -87,11 +89,56 @@ describe("getUsageStats overlay aggregation", () => {
       } finally {
         hook.mockRestore();
       }
-      const next = await getUsageStats("all");
+      const next = await afterCommit;
       expect(next).toMatchObject({ totalRequests: 2, totalPromptTokens: 24, latency: { samples: 2, ttftMinMs: 5 } });
       expect(next.recentRequests).toHaveLength(2);
     } finally {
       await writer.close();
+    }
+  });
+
+  it("shares simultaneous same-period statistics reads without caching later calls", async () => {
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const db = await getAdapter();
+    const queries = vi.spyOn(db, "get");
+    const latencyQueries = () => queries.mock.calls.filter(([sql]) => sql.includes("MIN(ttftMs)")).length;
+    try {
+      const snapshots = await Promise.all(Array.from({ length: 20 }, () => getUsageStats("7d")));
+      expect(snapshots.every(({ totalRequests }) => totalRequests === 0)).toBe(true);
+      expect(latencyQueries()).toBe(1);
+      await Promise.all([getUsageStats("7d"), getUsageStats("24h")]);
+      expect(latencyQueries()).toBe(3);
+    } finally {
+      queries.mockRestore();
+    }
+  });
+
+  it("starts a new statistics read after the accounting labels change", async () => {
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const { bumpScopeRevisions } = await import("../../src/lib/db/helpers/cacheRevisions.js");
+    const db = await getAdapter();
+    const queries = vi.spyOn(db, "get");
+    const all = db.all.bind(db);
+    let nextRead;
+    const revisions = vi.spyOn(db, "all").mockImplementation((sql, params) => {
+      const rows = all(sql, params);
+      if (params?.includes("cacheRevision:apiKeys")) {
+        revisions.mockRestore();
+        queueMicrotask(() => {
+          db.transaction(() => bumpScopeRevisions(db, ["apiKeys"]));
+          nextRead = getUsageStats("all");
+        });
+      }
+      return rows;
+    });
+    try {
+      await getUsageStats("all");
+      expect(nextRead).toBeDefined();
+      await nextRead;
+      expect(queries.mock.calls.filter(([sql]) => sql.includes("MIN(ttftMs)"))).toHaveLength(2);
+    } finally {
+      revisions.mockRestore();
+      queries.mockRestore();
     }
   });
 
@@ -111,6 +158,17 @@ describe("getUsageStats overlay aggregation", () => {
     expect(stats.totalRequests).toBe(3);
     expect(stats.latency).toEqual({
       samples: 2, ttftMinMs: 36, ttftMeanMs: 59, ttftMedianMs: 81, ttftP90Ms: 81, ttftMaxMs: 81,
+    });
+  });
+
+  it("keeps exact percentile ranks across repeated and zero latencies", async () => {
+    const latencies = [0.2, 0.4, 5, 5, 5, 30, 30, 30, 80, 100];
+    for (const [index, ttft] of latencies.entries()) {
+      await saveRequestUsage({ eventId: `latency-rank-${index}`, provider: "latency-fixture", model: "model", latency: { ttft } });
+    }
+    const stats = await getUsageStats("24h");
+    expect(stats.latency).toEqual({
+      samples: 10, ttftMinMs: 0, ttftMeanMs: 29, ttftMedianMs: 30, ttftP90Ms: 100, ttftMaxMs: 100,
     });
   });
 
@@ -164,6 +222,25 @@ describe("getUsageStats overlay aggregation", () => {
     const account = Object.values(stats.byAccount).find(row => row.connectionId === "conn-12345678" && row.rawModel === "gpt-4o");
     expect(account).toBeDefined();
     expect(account.lastUsed).toBe(ts2);
+  });
+
+  it("keeps account, API key and endpoint maxima independent across request combinations", async () => {
+    const oldest = "2026-08-25T10:00:00.000Z";
+    const newer = "2026-08-25T11:00:00.000Z";
+    const newest = "2026-08-25T12:00:00.000Z";
+    const rows = [
+      { timestamp: newest, connectionId: "beta-connection", apiKey: null, endpoint: "/v1/responses" },
+      { timestamp: oldest, connectionId: "alpha-connection", apiKey: "sk-alpha-fixture", endpoint: "/v1/chat/completions" },
+      { timestamp: newer, connectionId: "alpha-connection", apiKey: "sk-beta-fixture", endpoint: "/v1/responses" },
+    ];
+    for (const row of rows) await saveRequestUsage({ ...row, provider: "fixture", model: "model" });
+    const stats = await getUsageStats("all");
+    expect(stats.byModel["model (fixture)"].lastUsed).toBe(newest);
+    expect(Object.values(stats.byAccount).find(row => row.connectionId === "alpha-connection").lastUsed).toBe(newer);
+    expect(Object.values(stats.byApiKey).find(row => row.keyName === "sk-alpha...").lastUsed).toBe(oldest);
+    expect(Object.values(stats.byApiKey).find(row => row.apiKeyKey === "local-no-key").lastUsed).toBe(newest);
+    expect(stats.byEndpoint["/v1/chat/completions|model|fixture"].lastUsed).toBe(oldest);
+    expect(stats.byEndpoint["/v1/responses|model|fixture"].lastUsed).toBe(newest);
   });
 
   it("counts native input/output tokens consistently in live and daily views", async () => {
