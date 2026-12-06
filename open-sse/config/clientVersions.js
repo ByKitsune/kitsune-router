@@ -4,9 +4,8 @@
 // Verified updates and retained/blocked pins are documented in:
 // docs/audit/37-client-compatibility-completion-2026-11-12.md
 // docs/audit/data/client-refresh-20261112-*.json
-// docs/audit/2026-12-02-provider-contracts.md records current publisher releases
-// separately from the established wire profiles below. Current publisher releases
-// and official source URLs for the dashboard are in clientReleases.json.
+// docs/audit/2026-12-06-client-release-inventory.md compares these account
+// profiles with the publisher releases recorded in clientReleases.json.
 // Publisher release/tag and integrity-checked artifact evidence must back each
 // changed pin. Keep OAuth, model discovery, validation and execution aligned.
 // Host/runtime metadata describes the executing gateway where upstream derives
@@ -34,9 +33,8 @@ export function openAIKeyMediaHeaders(provider, credentials, url) {
 }
 
 // ─── Claude Code (claude-cli) ──────────────────────────────────────────
-// npm latest/next and public release 2.1.322; delayed stable remains 2.1.311.
-// SHA-512-verified native artifact reviewed on 2026-11-12; SDK stays independent.
-// Follow the existing non-prerelease latest policy, not the delayed stable tag.
+// The November 12 review verified the native 2.1.322 artifact by SHA-512.
+// This account transport profile and its bundled SDK have separate versions.
 export const CLAUDE_CODE_VERSION = "2.1.322";
 export const CLAUDE_CLI_USER_AGENT = `claude-cli/${CLAUDE_CODE_VERSION} (external, sdk-cli)`;
 export const CLAUDE_OAUTH_BETA_FLAG = "oauth-2025-04-20";
