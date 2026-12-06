@@ -5,8 +5,9 @@ import { exec } from "child_process";
 import { promisify } from "util";
 import os from "os";
 import { OpenCodeConfigError, readOpenCodeConfig, updateOpenCodeConfig } from "@/shared/utils/opencodeConfig";
-import { applyOpenCodeSelection, explorerDefaults, kitsuneModelId, openCodeBaseUrl, openCodeFields, openCodeModelSelection } from "@/shared/utils/opencodeProvider";
-import { PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { applyOpenCodeSelection, explorerDefaults, kitsuneModelId, openCodeBaseUrl, openCodeFields, openCodeModelSelection, openCodeStatus } from "@/shared/utils/opencodeProvider";
+import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
+import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 
 const execAsync = promisify(exec);
 
@@ -43,22 +44,7 @@ export async function GET() {
       });
     }
 
-    const fields = openCodeFields(config);
-    const providerConfig = config?.[fields.providers]?.kitsunerouter;
-    const modelMap = providerConfig?.models || {};
-
-    return NextResponse.json({
-      installed: true,
-      config,
-      hasKitsuneRouter: !!providerConfig,
-      configPath,
-      opencode: {
-        models: Object.keys(modelMap),
-        activeModel: kitsuneModelId(config?.model, fields),
-        subagentModel: kitsuneModelId(config?.[fields.agents]?.explorer?.model, fields),
-        baseURL: providerConfig?.[fields.settings]?.baseURL || null,
-      },
-    });
+    return NextResponse.json({ installed: true, configPath, ...openCodeStatus(config) });
   } catch (error) {
     console.log("Error checking opencode settings:", error);
     return errorResponse(error, "Failed to check opencode settings");
@@ -78,21 +64,28 @@ export async function POST(request) {
     const selection = openCodeModelSelection(modelsArray, activeModel, subagentModel);
     if (!selection) return NextResponse.json({ error: "At least one model is required" }, { status: 400 });
 
-    let keyToUse = apiKey;
-    if (!keyToUse || keyToUse === "sk_kitsunerouter" || keyToUse === "sk_9router") {
+    if (apiKey != null && typeof apiKey !== "string") return NextResponse.json({ error: "Invalid API key" }, { status: 400 });
+    const explicitKey = apiKey?.trim();
+    const selectedKey = explicitKey && !["sk_kitsunerouter", "sk_9router"].includes(explicitKey) ? explicitKey : null;
+    let automaticKey;
+    if (!selectedKey && isTrustedGatewayEndpoint(normalizedBaseUrl)) {
       try {
         const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
-        const keys = await getApiKeys();
-        const active = keys?.filter(k => k.isActive);
-        keyToUse = active?.length > 0 ? active[0].key : (keyToUse || "sk_kitsunerouter");
-      } catch {
-        keyToUse = keyToUse || "sk_kitsunerouter";
-      }
+        automaticKey = (await getApiKeys())?.find(key => key.isActive)?.key;
+      } catch { /* A local gateway can run without configured API keys. */ }
+      automaticKey ||= "sk_kitsunerouter";
     }
 
     const { getOpenCodeModalities } = await import("@/lib/modelCatalog/openCodeModalities");
     const { configPath } = await updateOpenCodeConfig((config) => {
-      applyOpenCodeSelection(config, selection, normalizedBaseUrl, keyToUse, getOpenCodeModalities);
+      const fields = openCodeFields(config);
+      const previous = config[fields.providers]?.kitsunerouter?.[fields.settings];
+      const sameDestination = normalizeProviderNodeBaseUrl(previous?.baseURL) === normalizedBaseUrl;
+      if (!selectedKey && !automaticKey && !sameDestination) {
+        throw new OpenCodeConfigError("Select an API key for this endpoint.", 400);
+      }
+      const useAutomatic = !sameDestination || ["sk_kitsunerouter", "sk_9router"].includes(previous?.apiKey);
+      applyOpenCodeSelection(config, selection, normalizedBaseUrl, selectedKey || (useAutomatic && automaticKey), getOpenCodeModalities);
     }, { create: true });
 
     return NextResponse.json({

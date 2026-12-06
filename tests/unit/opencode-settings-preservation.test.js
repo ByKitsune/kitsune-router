@@ -5,6 +5,9 @@ import path from "node:path";
 import { parseJSONC } from "confbox";
 import { GET, POST, PATCH, DELETE } from "../../src/app/api/cli-tools/opencode-settings/route.js";
 
+const getApiKeys = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeys }));
+
 const sandbox = "/tmp/opencode/zen-wave-20261019/opencode";
 const endpoint = "http://localhost/api/cli-tools/opencode-settings";
 const applyBody = {
@@ -96,6 +99,7 @@ function expectUnrelated(config) {
 }
 
 beforeEach(async () => {
+  getApiKeys.mockReset();
   await fs.mkdir(sandbox, { recursive: true });
   dir = await fs.mkdtemp(path.join(sandbox, "case-"));
   const home = path.join(dir, "home");
@@ -126,7 +130,10 @@ describe("OpenCode settings preserve existing JSONC", () => {
     const data = await response.json();
     expect(data).toMatchObject({ installed: true, hasKitsuneRouter: true, configPath: file,
       opencode: { models: ["update", "keep"], activeModel: "update", baseURL: "http://old/v1" } });
-    expectUnrelated(data.config);
+    expect(data.config).toEqual({ provider: { kitsunerouter: { models: {
+      update: { modalities: { input: ["text"], output: ["text"] } }, keep: {},
+    } } } });
+    expectUnrelated(await readConfig(file));
     expect(await fs.readFile(file, "utf8")).toBe(source);
   });
 
@@ -135,7 +142,8 @@ describe("OpenCode settings preserve existing JSONC", () => {
     const file = await seed(text);
     const response = await GET();
     expect(response.status).toBe(200);
-    expect((await response.json()).config).toEqual(JSON.parse(text));
+    expect((await response.json()).config).toEqual({ provider: {} });
+    expect(await readConfig(file)).toEqual(JSON.parse(text));
     expect(await fs.readFile(file, "utf8")).toBe(text);
   });
 
@@ -149,13 +157,14 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect(config.provider.kitsunerouter).toMatchObject({
       npm: "@ai-sdk/openai-compatible",
       name: "My router",
-      options: { baseURL: "http://localhost:20128/v1", apiKey: "fixture-key", headers: { "x-custom": "keep" } },
+      options: { baseURL: "http://localhost:20128/v1", apiKey: "fixture-key" },
       models: {
         update: { name: "My model", limit: { context: 32000 }, modalities: { input: ["text"], output: ["text"] } },
         keep: { name: "Keep" },
         added: { name: "added" },
       },
     });
+    expect(config.provider.kitsunerouter.options).not.toHaveProperty("headers");
     expect(config.model).toBe("kitsunerouter/added");
     expect(config.agent.explorer).toEqual({ description: "My explorer", mode: "subagent", model: "kitsunerouter/added", prompt: "Keep explorer" });
     const written = await fs.readFile(file, "utf8");
@@ -164,6 +173,75 @@ describe("OpenCode settings preserve existing JSONC", () => {
     }
     expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
     expect(await fs.readdir(configDir)).toEqual([name]);
+  });
+
+  it.each([["providers", "settings", "capabilities"], ["provider", "options", "modalities"]])(
+    "projects only safe %s fields and confines credentials to their original endpoint", async (providers, settings, modalities) => {
+      const baseUrl = "https://gateway.example.test/tenant-a/v1";
+      const file = await seed(JSON.stringify({
+        mcp: { private: { environment: { PASSWORD: "fixture-mcp-secret" } } },
+        [providers]: {
+          other: { [settings]: { apiKey: "fixture-unrelated-secret" } },
+          kitsunerouter: {
+            [settings]: { baseURL: baseUrl, apiKey: "fixture-saved-secret", headers: { cookie: "fixture-cookie-secret" }, timeout: 3000 },
+            env: ["FIXTURE_PROVIDER_TOKEN"], headers: { Authorization: "fixture-provider-secret" },
+            models: { update: { name: "model label", limit: { context: 10000 }, headers: { "X-Model-Key": "fixture-model-secret" },
+              [settings]: { token: "fixture-model-option" }, body: { auth: "fixture-request-secret" },
+              variants: [{ id: "fast", headers: { foo: "fixture-variant-secret" } }],
+              [modalities]: { input: ["text", "fixture-hidden"], output: ["text"], unrelated: "fixture-hidden" },
+            } },
+          },
+        },
+      }));
+      const before = await fs.readFile(file, "utf8");
+      const status = await (await GET()).json();
+      expect(JSON.stringify(status)).not.toMatch(/fixture-|FIXTURE_PROVIDER_TOKEN/i);
+      expect(status.config[providers].kitsunerouter.models.update[modalities]).toEqual({ input: ["text"], output: ["text"] });
+
+      const changed = { ...applyBody, baseUrl: "https://gateway.example.test/tenant-b/v1" };
+      expect((await POST(request("POST", { ...changed, apiKey: "sk_kitsunerouter" }))).status).toBe(400);
+      expect(await fs.readFile(file, "utf8")).toBe(before);
+      expect((await POST(request("POST", { ...applyBody, baseUrl, apiKey: undefined }))).status).toBe(200);
+      const same = (await readConfig(file))[providers].kitsunerouter;
+      expect(same[settings]).toMatchObject({ apiKey: "fixture-saved-secret", headers: { cookie: "fixture-cookie-secret" } });
+      expect(same.models.update.variants[0].headers.foo).toBe("fixture-variant-secret");
+
+      expect((await POST(request("POST", changed))).status).toBe(200);
+      const stored = await readConfig(file);
+      const current = stored[providers].kitsunerouter;
+      expect(current[settings]).toEqual({ baseURL: changed.baseUrl, apiKey: applyBody.apiKey, timeout: 3000 });
+      expect(current).not.toHaveProperty("headers");
+      expect(current).not.toHaveProperty("env");
+      expect(current.models.update.variants).toEqual([{ id: "fast" }]);
+      expect(JSON.stringify(current)).not.toMatch(/fixture-(?:saved|cookie|provider|model|request|variant)-/);
+      expect(stored[providers].other[settings].apiKey).toBe("fixture-unrelated-secret");
+      expect(stored.mcp.private.environment.PASSWORD).toBe("fixture-mcp-secret");
+    }
+  );
+
+  it("uses a stored gateway API key only on the server-configured endpoint", async () => {
+    vi.stubEnv("BASE_URL", "https://router.example.test/tenant-a");
+    vi.stubEnv("NEXT_PUBLIC_BASE_URL", "");
+    getApiKeys.mockResolvedValue([{ key: "fixture-db-credential", isActive: true }]);
+    const custom = { ...applyBody, baseUrl: "https://router.example.test/tenant-b", apiKey: undefined };
+    expect((await POST(request("POST", custom))).status).toBe(400);
+    expect(getApiKeys).not.toHaveBeenCalled();
+    const trusted = await POST(request("POST", { ...custom, baseUrl: "https://router.example.test/tenant-a/v1" }));
+    expect(trusted.status).toBe(200);
+    expect(getApiKeys).toHaveBeenCalledOnce();
+    const { configPath } = await trusted.json();
+    expect((await readConfig(configPath)).provider.kitsunerouter.options.apiKey).toBe("fixture-db-credential");
+    expect(JSON.stringify(await (await GET()).json())).not.toContain("fixture-db-credential");
+  });
+
+  it("omits malformed credential-bearing base URLs from status", async () => {
+    await seed(JSON.stringify({ provider: {
+      kitsunerouter: { options: { baseURL: "https://user:fixture-password@router.example.test/v1" } },
+      "9router": { options: { baseURL: "https://router.example.test/v1?key=fixture-password" } },
+    } }));
+    const status = await (await GET()).json();
+    expect(status.opencode.baseURL).toBeNull();
+    expect(JSON.stringify(status)).not.toContain("fixture-password");
   });
 
   it.each(["opencode.json", "opencode.jsonc"])("PATCH changes only the active model in %s", async (name) => {
@@ -310,10 +388,10 @@ describe("OpenCode settings preserve existing JSONC", () => {
       subagentModel: "oc/team/explorer",
     }));
     expect(response.status).toBe(200);
-    const { config, opencode } = await (await GET()).json();
+    const { opencode } = await (await GET()).json();
     expect(opencode.baseURL).toBe("https://router.example.test/gateway/v1");
-    expect(config.model).toBe("kitsunerouter/oc/team/main");
-    expect(config.agent.explorer.model).toBe("kitsunerouter/oc/team/explorer");
+    expect(opencode.activeModel).toBe("oc/team/main");
+    expect(opencode.subagentModel).toBe("oc/team/explorer");
     expect(opencode.models).toEqual(["oc/team/main", "oc/team/explorer"]);
   });
 
@@ -322,8 +400,8 @@ describe("OpenCode settings preserve existing JSONC", () => {
       ...applyBody, models: ["oc/first"], activeModel: "oc/selected", subagentModel: "",
     }));
     expect(response.status).toBe(200);
-    const { config, opencode } = await (await GET()).json();
-    expect(config.agent.explorer.model).toBe(config.model);
+    const { opencode } = await (await GET()).json();
+    expect(opencode.subagentModel).toBe(opencode.activeModel);
     expect(opencode.models).toEqual(["oc/first", "oc/selected"]);
   });
 

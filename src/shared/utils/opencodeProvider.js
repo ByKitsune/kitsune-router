@@ -1,3 +1,4 @@
+import { normalizeProviderNodeBaseUrl } from "open-sse/utils/providerNodeUrl.js";
 export { normalizeV1BaseUrl as openCodeBaseUrl } from "open-sse/utils/providerNodeUrl.js";
 
 const legacy = { providers: "provider", settings: "options", agents: "agent", modalities: "modalities", adapter: { npm: "@ai-sdk/openai-compatible" } };
@@ -41,11 +42,72 @@ export function openCodeModelSelection(models, activeModel, subagentModel) {
   };
 }
 
+const modalityTypes = new Set(["text", "pdf", "image", "audio", "video"]);
+
+function publicModalities(value) {
+  const modalities = {};
+  for (const direction of ["input", "output"]) {
+    const types = value?.[direction];
+    if (Array.isArray(types)) modalities[direction] = types.filter(type => modalityTypes.has(type));
+  }
+  return modalities;
+}
+
+// Preserve the config shape the manual editor uses without serializing credentials,
+// request overlays, unrelated providers, or MCP environment variables to the browser.
+export function openCodeStatus(config) {
+  const fields = openCodeFields(config);
+  const provider = config?.[fields.providers]?.kitsunerouter;
+  const baseURL = normalizeProviderNodeBaseUrl(provider?.[fields.settings]?.baseURL);
+  const models = Object.fromEntries(Object.entries(provider?.models || {}).map(([id, model]) => {
+    const modalities = publicModalities(model?.[fields.modalities]);
+    return [id, Object.keys(modalities).length ? { [fields.modalities]: modalities } : {}];
+  }));
+  const providers = {};
+  if (provider) providers.kitsunerouter = { models };
+  const legacyURL = normalizeProviderNodeBaseUrl(config?.provider?.["9router"]?.options?.baseURL);
+  const visible = config ? { [fields.providers]: providers } : null;
+  if (visible && legacyURL) (visible.provider ??= {})["9router"] = { options: { baseURL: legacyURL } };
+  return {
+    config: visible, hasKitsuneRouter: Boolean(provider),
+    opencode: { models: Object.keys(models), baseURL,
+      activeModel: kitsuneModelId(config?.model, fields),
+      subagentModel: kitsuneModelId(config?.[fields.agents]?.explorer?.model, fields) },
+  };
+}
+
+function rebindProvider(previous, fields) {
+  const provider = { ...fields.adapter };
+  // The Responses adapter is another supported first-party package.
+  if (fields === native && previous.package === "@opencode/ai/providers/openai-compatible/responses") provider.package = previous.package;
+  if (typeof previous.name === "string") provider.name = previous.name;
+  const timeout = previous[fields.settings]?.timeout;
+  if (Number.isFinite(timeout)) provider[fields.settings] = { timeout };
+  // Provider/model/variant headers, bodies and arbitrary SDK options can all
+  // contain credentials. Carry only descriptive model fields to the new URL.
+  provider.models = Object.fromEntries(Object.entries(previous.models || {}).map(([id, model]) => {
+    const metadata = {};
+    for (const field of ["id", "modelID", "name", "family", "releaseDate", "type", "disabled", "limit", "cost", fields.modalities]) {
+      if (Object.hasOwn(model || {}, field)) metadata[field] = model[field];
+    }
+    if (Array.isArray(model?.variants)) {
+      metadata.variants = model.variants.filter(variant => typeof variant?.id === "string").map(({ id }) => ({ id }));
+    } else if (model?.variants && typeof model.variants === "object") {
+      metadata.variants = Object.fromEntries(Object.keys(model.variants).map(name => [name, {}]));
+    }
+    return [id, metadata];
+  }));
+  return provider;
+}
+
 export function applyOpenCodeSelection(config, selection, baseURL, apiKey, resolveModalities) {
   const fields = openCodeFields(config);
   const providers = config[fields.providers] ??= {};
-  const provider = providers.kitsunerouter ??= { ...fields.adapter };
-  provider[fields.settings] = { ...provider[fields.settings], baseURL, apiKey };
+  const previous = providers.kitsunerouter;
+  const sameDestination = Boolean(previous && normalizeProviderNodeBaseUrl(previous[fields.settings]?.baseURL) === baseURL);
+  const provider = sameDestination ? previous : previous ? rebindProvider(previous, fields) : { ...fields.adapter };
+  providers.kitsunerouter = provider;
+  provider[fields.settings] = { ...provider[fields.settings], baseURL, ...(apiKey && { apiKey }) };
   const additions = selection.ids.filter((id) => !Object.hasOwn(provider.models || {}, id)).map((id) => {
     const modalities = resolveModalities?.(id);
     return [id, { name: id, ...(modalities && { [fields.modalities]: modalities }) }];

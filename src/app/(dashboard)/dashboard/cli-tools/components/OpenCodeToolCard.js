@@ -16,7 +16,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
   const [restoring, setRestoring] = useState(false);
   const [message, setMessage] = useState(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
-  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const [keyChoice, setKeyChoice] = useState(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [subagentModel, setSubagentModel] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
@@ -54,17 +54,6 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
   useEffect(() => {
     selectedModelsRef.current = selectedModels;
   }, [selectedModels]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (apiKeys?.length > 0 && !selectedApiKey) {
-      const nextApiKey = apiKeys[0].key;
-      (async () => {
-        if (!cancelled) setSelectedApiKey(nextApiKey);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [apiKeys, selectedApiKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -128,25 +117,26 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
     return () => { cancelled = true; };
   }, [status]);
 
+  const getEffectiveBaseUrl = () => openCodeBaseUrl(customBaseUrl || baseUrl);
+  const selectedApiKey = keyChoice?.endpoint === getEffectiveBaseUrl() ? keyChoice.key : "";
+
   const saveModels = async (models) => {
     try {
-      const keyToUse = (selectedApiKey && selectedApiKey.trim() && selectedApiKey !== "sk_kitsunerouter" && selectedApiKey !== "sk_9router")
-        ? selectedApiKey
-        : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : selectedApiKey));
       const validActiveModel = models.includes(activeModel) ? activeModel : (models[0] || "");
-      await fetch("/api/cli-tools/opencode-settings", {
+      const res = await fetch("/api/cli-tools/opencode-settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
+          apiKey: selectedApiKey || undefined,
           models,
           activeModel: validActiveModel,
           subagentModel,
         }),
       });
+      if (!res.ok) setMessage({ type: "error", text: (await res.json()).error || "Failed to save models" });
     } catch (error) {
-      console.log("Error saving models:", error);
+      setMessage({ type: "error", text: error.message });
     }
   };
 
@@ -162,22 +152,16 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
 
   const configStatus = getConfigStatus();
 
-  const getEffectiveBaseUrl = () => openCodeBaseUrl(customBaseUrl || baseUrl);
-
   const handleApply = async () => {
     setApplying(true);
     setMessage(null);
     try {
-      const keyToUse = (selectedApiKey && selectedApiKey.trim() && selectedApiKey !== "sk_kitsunerouter" && selectedApiKey !== "sk_9router")
-        ? selectedApiKey
-        : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : selectedApiKey));
-
       const res = await fetch("/api/cli-tools/opencode-settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
+          apiKey: selectedApiKey || undefined,
           models: selectedModels,
           activeModel: activeModel === "" ? "" : (activeModel || selectedModels[0]),
           subagentModel: subagentModel
@@ -223,9 +207,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
   };
 
   const getManualConfigs = () => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim() && selectedApiKey !== "sk_kitsunerouter" && selectedApiKey !== "sk_9router")
-      ? selectedApiKey
-      : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>"));
+    const keyToUse = selectedApiKey || "<API_KEY_FROM_DASHBOARD>";
 
     const modelsToShow = selectedModels.length > 0 ? selectedModels : ["provider/model-id"];
     const selection = openCodeModelSelection(modelsToShow, activeModel || modelsToShow[0], subagentModel);
@@ -340,7 +322,7 @@ export default function OpenCodeToolCard({ tool, isExpanded, onToggle, baseUrl, 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect autoSelectFirst={false} value={selectedApiKey} onChange={key => setKeyChoice({ endpoint: getEffectiveBaseUrl(), key })} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
                 </div>
 
                 {/* Models */}
