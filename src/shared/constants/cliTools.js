@@ -243,21 +243,20 @@ export const CLI_TOOLS = {
     color: "#7C3AED",
     description: "Continue AI Assistant",
     configType: "guide",
+    docsUrl: "https://docs.continue.dev/reference",
     guideSteps: [
-      { step: 1, title: "Open Config", desc: "Open Continue configuration file" },
+      { step: 1, title: "Open Config", desc: "Open ~/.continue/config.yaml" },
       { step: 2, title: "API Key", type: "apiKeySelector" },
       { step: 3, title: "Select Model", type: "modelSelector" },
-      { step: 4, title: "Add Model Config", desc: "Add the following configuration to your models array:" },
+      { step: 4, title: "Add Model Config", desc: "Add this entry under models." },
     ],
     codeBlock: {
-      language: "json",
-      code: `{
-  "apiBase": "{{baseUrl}}",
-  "title": "{{model}}",
-  "model": "{{model}}",
-  "provider": "openai",
-  "apiKey": "{{apiKey}}"
-}`,
+      language: "yaml",
+      code: `  - name: {{model}}
+    provider: openai
+    model: {{model}}
+    apiBase: {{baseUrl}}
+    apiKey: {{apiKey}}`,
     },
   },
   amp: {
@@ -511,3 +510,11 @@ export const getProviderModelsForMapping = (providers) => {
   });
   return result;
 };
+
+// JSON strings are valid YAML double-quoted scalars. Substitute once so
+// user-selected model IDs and API keys are always literal values.
+export function renderCliGuideTemplate(text, values, yamlScalars = false) {
+  return text.replace(/\{\{(baseUrl|apiKey|model)\}\}/g, (_, key) =>
+    yamlScalars ? JSON.stringify(values[key]) : values[key]
+  );
+}

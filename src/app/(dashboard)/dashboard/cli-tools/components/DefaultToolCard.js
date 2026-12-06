@@ -1,5 +1,7 @@
 "use client";
 
+import { renderCliGuideTemplate } from "@/shared/constants/cliTools.js";
+import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
 import { useState } from "react";
 import { Card, ModelSelectModal } from "@/shared/components";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
@@ -22,16 +24,13 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
       ? selectedApiKey 
       : (!cloudEnabled ? "sk_kitsunerouter" : "your-api-key");
     
-    // Add /v1 suffix only if not already present (DRY - avoid duplicate)
-    const normalizedBaseUrl = baseUrl || "http://localhost:20128";
-    const baseUrlWithV1 = normalizedBaseUrl.endsWith("/v1") 
-      ? normalizedBaseUrl 
-      : `${normalizedBaseUrl}/v1`;
-    
-    return text
-      .replace(/\{\{baseUrl\}\}/g, baseUrlWithV1)
-      .replace(/\{\{apiKey\}\}/g, keyToUse)
-      .replace(/\{\{model\}\}/g, modelValue || "provider/model-id");
+    const values = {
+      baseUrl: normalizeV1BaseUrl(baseUrl || "http://localhost:20128") || "",
+      apiKey: keyToUse,
+      model: modelValue || "provider/model-id",
+    };
+    const yamlScalars = tool.codeBlock?.language === "yaml" && text === tool.codeBlock.code;
+    return renderCliGuideTemplate(text, values, yamlScalars);
   };
 
   const { copy: copyToClipboard } = useCopyToClipboard();

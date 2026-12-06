@@ -1,9 +1,12 @@
 {
   "-compatible models manually or import them from the /models endpoint.": "- model kompatibel secara manual atau impor dari titik akhir /models.",
+  "Add this entry under models.": "Tambahkan entri ini di bagian models.",
+  "Change saved credential": "Ganti kredensial tersimpan",
   "Checking coding client...": "Memeriksa klien pemrograman...",
   "Codewhale / DeepSeek TUI configuration": "Konfigurasi Codewhale / DeepSeek TUI",
   "Codewhale and DeepSeek TUI were not found locally": "Codewhale dan DeepSeek TUI tidak ditemukan di komputer ini",
   "Install Codewhale with npm": "Instal Codewhale dengan npm",
+  "Open ~/.continue/config.yaml": "Buka ~/.continue/config.yaml",
   "Save the manual profile on the computer running Codewhale, then launch": "Simpan profil manual di komputer yang menjalankan Codewhale, lalu jalankan",
   "Select Model for Codewhale / DeepSeek TUI": "Pilih model untuk Codewhale / DeepSeek TUI",
   "— queries all models in parallel, then a judge synthesizes one answer. Best quality, but costs the most: every request bills all panel models + the judge (N+1 calls)": "— menanyakan semua model secara paralel, lalu juri mensintesis satu jawaban. Kualitas terbaik, tetapi biaya paling mahal: setiap permintaan menagih semua model panel + juri (N+1 panggilan)",
