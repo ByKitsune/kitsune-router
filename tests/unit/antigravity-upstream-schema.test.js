@@ -80,6 +80,31 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     expect(body).toEqual(original);
   });
 
+  it.each(["anyOf", "oneOf"])("retains every legacy object branch and common requirement in %s", keyword => {
+    const schema = {
+      [keyword]: [
+        { type: "object", properties: { action: { type: "string", const: "read" }, path: { type: "string" } }, required: ["action", "path"] },
+        { type: "object", properties: { action: { type: "string", const: "write" }, text: { type: "string" } }, required: ["action", "text"] },
+      ],
+    };
+    const expected = { type: "object", properties: {
+      action: { type: "string", enum: ["read", "write"] }, path: { type: "string" }, text: { type: "string" },
+    }, required: ["action"] };
+    expect(clean(schema)).toEqual(expected);
+    expect(nativeParameters(nativeRequest(schema))).toEqual(expected);
+    expect(clean({ ...schema, type: "object", properties: { action: { type: "string" }, tenant: { type: "string" } }, required: ["tenant"] }))
+      .toEqual({ ...expected, properties: { ...expected.properties, action: { type: "string" }, tenant: { type: "string" } }, required: ["tenant", "action"] });
+  });
+
+  it("rejects conflicts that have no compatible legacy object projection", () => {
+    const schema = { oneOf: [
+      { type: "object", properties: { data: { type: "string" } } },
+      { type: "object", properties: { data: { type: "object", properties: { nested: { type: "string" } } } } },
+    ] };
+    expect(() => clean(schema)).toThrow(/incompatible property schemas/);
+    expect(() => nativeParameters(nativeRequest(schema))).toThrow(/incompatible property schemas/);
+  });
+
   it("prefers a structural union branch when its schema supplies real structure", () => {
     const schema = {
       type: "object",

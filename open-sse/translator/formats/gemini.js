@@ -492,27 +492,64 @@ function selectBest(items) {
   return bestIdx;
 }
 
-// Flatten anyOf/oneOf
-function flattenAnyOfOneOf(obj) {
-  if (!obj || typeof obj !== "object") return;
+function legacyObjectBranch(branch) {
+  return branch.type === "object" || (branch.type === undefined && branch.properties
+    && typeof branch.properties === "object" && !Array.isArray(branch.properties));
+}
 
-  if (obj.anyOf && Array.isArray(obj.anyOf) && obj.anyOf.length > 0) {
-    const nonNullSchemas = obj.anyOf.filter(s => s && s.type !== "null");
-    if (nonNullSchemas.length > 0) {
-      const bestIdx = selectBest(nonNullSchemas);
-      const selected = nonNullSchemas[bestIdx];
-      delete obj.anyOf;
-      Object.assign(obj, selected);
+// The legacy Schema dialect represents one object shape. Retain unconditional
+// constraints and every branch's fields. Conditional requirements stay in full
+// JSON Schema on the developer API path.
+function mergeLegacyObjectBranches(obj, branches) {
+  const parent = obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
+    ? obj.properties : {};
+  const propertySchemas = new Map();
+  for (const { properties } of branches) {
+    for (const [name, property] of Object.entries(properties || {})) {
+      if (Object.hasOwn(parent, name)) continue;
+      const schemas = propertySchemas.get(name);
+      if (schemas) schemas.push(property);
+      else propertySchemas.set(name, [property]);
     }
   }
 
-  if (obj.oneOf && Array.isArray(obj.oneOf) && obj.oneOf.length > 0) {
-    const nonNullSchemas = obj.oneOf.filter(s => s && s.type !== "null");
-    if (nonNullSchemas.length > 0) {
-      const bestIdx = selectBest(nonNullSchemas);
-      const selected = nonNullSchemas[bestIdx];
-      delete obj.oneOf;
-      Object.assign(obj, selected);
+  const properties = Object.fromEntries([...propertySchemas].map(([name, schemas]) => {
+    if (schemas.length === 1) return [name, schemas[0]];
+    if (schemas.some(schema => !schema || typeof schema !== "object" || Array.isArray(schema))) {
+      throw invalidSchemaBound("Tool object union has incompatible property schemas for this endpoint.", "tools");
+    }
+    const variants = schemas.map(({ enum: values, description, ...base }) => ({ values, description, base }));
+    const { description, base } = variants[0];
+    if (!variants.every(variant => sameSchema(base, variant.base))) {
+      throw invalidSchemaBound("Tool object union has incompatible property schemas for this endpoint.", "tools");
+    }
+    const values = variants.every(variant => Array.isArray(variant.values))
+      ? [...new Set(variants.flatMap(variant => variant.values))] : null;
+    return [name, {
+      ...base,
+      ...(description && variants.every(variant => variant.description === description) ? { description } : {}),
+      ...(values ? { enum: values } : {}),
+    }];
+  }));
+  const required = branches.map(branch => new Set(Array.isArray(branch.required) ? branch.required : []));
+  const common = [...required[0]].filter(name => required.every(fields => fields.has(name)));
+  obj.type = "object";
+  obj.properties = { ...properties, ...parent };
+  obj.required = [...new Set([...(Array.isArray(obj.required) ? obj.required : []), ...common])];
+}
+
+function flattenAnyOfOneOf(obj) {
+  if (!obj || typeof obj !== "object") return;
+
+  for (const keyword of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(obj[keyword])) continue;
+    const branches = obj[keyword].filter(branch => branch && branch.type !== "null");
+    if (branches.length === 0) continue;
+    delete obj[keyword];
+    if (branches.length > 1 && (!obj.type || obj.type === "object") && branches.every(legacyObjectBranch)) {
+      mergeLegacyObjectBranches(obj, branches);
+    } else {
+      Object.assign(obj, branches[selectBest(branches)]);
     }
   }
 
@@ -555,14 +592,14 @@ function ensureObjectType(obj) {
 
 // Compare the original tuple schemas, ignoring object-key order but NOT
 // constraints that later sanitizer passes may discard or approximate.
-function sameTupleSchema(left, right) {
+function sameSchema(left, right) {
   if (left === right) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
   if (Array.isArray(left) !== Array.isArray(right)) return false;
   if (Array.isArray(left) && left.length !== right.length) return false;
   const keys = Object.keys(left);
   return keys.length === Object.keys(right).length &&
-    keys.every(key => Object.hasOwn(right, key) && sameTupleSchema(left[key], right[key]));
+    keys.every(key => Object.hasOwn(right, key) && sameSchema(left[key], right[key]));
 }
 
 // Google's positional tuple keywords cannot reach its single-Schema items
@@ -584,9 +621,9 @@ function normalizeTupleItems(obj) {
     const tailKeyword = keyword === "items" ? "additionalItems" : "items";
     const tail = typeof obj[tailKeyword] === "string" ? { type: obj[tailKeyword] } : obj[tailKeyword];
     const incompatibleTail = Object.hasOwn(obj, tailKeyword) &&
-      !sameTupleSchema(tuple[0], tail);
+      !sameSchema(tuple[0], tail);
     if (incompatibleTail || (tuple.length > 0 && !tuple.every(item => item && typeof item === "object" &&
-      !Array.isArray(item) && sameTupleSchema(item, tuple[0])))) {
+      !Array.isArray(item) && sameSchema(item, tuple[0])))) {
       throw Object.assign(new Error("Tool schema contains heterogeneous tuple items or incompatible tuple tails; use a uniform array schema."), {
         code: "unsupported_parameter", type: "invalid_request_error", status: 400, param: "tools",
       });

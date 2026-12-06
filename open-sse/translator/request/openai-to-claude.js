@@ -22,19 +22,27 @@ export function normalizeClaudeInputSchema(rawSchema) {
   const schema = { ...rawSchema };
   schema.type = "object";
 
-  const branches = schema.anyOf || schema.oneOf || schema.allOf;
-  if (Array.isArray(branches)) {
-    if (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties)) {
-      schema.properties = {};
-    }
-    if (Object.keys(schema.properties).length === 0) {
-      schema.properties = { ...schema.properties };
-      for (const branch of branches) {
-        if (branch && typeof branch === "object" && branch.properties && typeof branch.properties === "object") {
-          Object.assign(schema.properties, branch.properties);
-        }
+  const alternatives = schema.anyOf || schema.oneOf;
+  const branches = alternatives || schema.allOf;
+  const hasProperties = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties);
+  if (Array.isArray(branches) && (!hasProperties || Object.keys(schema.properties).length === 0)) {
+    const propertySchemas = new Map();
+    for (const branch of branches) {
+      const properties = branch?.properties;
+      if (!properties || typeof properties !== "object" || Array.isArray(properties)) continue;
+      for (const [name, property] of Object.entries(properties)) {
+        const schemas = propertySchemas.get(name);
+        if (schemas) schemas.push(property);
+        else propertySchemas.set(name, [property]);
       }
     }
+    // The original composition remains authoritative. A synthesized property
+    // must accept every value allowed by that composition.
+    schema.properties = Object.fromEntries([...propertySchemas].map(([name, schemas]) => [
+      name,
+      alternatives && schemas.length !== branches.length ? {}
+        : schemas.length === 1 ? schemas[0] : { [alternatives ? "anyOf" : "allOf"]: schemas },
+    ]));
   }
 
   return schema;

@@ -20,6 +20,25 @@ describe("Claude tool input_schema normalization (#4075)", () => {
     expect(normalizeClaudeInputSchema({})).toEqual({ type: "object" });
   });
 
+  it.each(["anyOf", "oneOf"])("keeps both conditional tool shapes and their discriminator in %s", keyword => {
+    const read = { type: "string", enum: ["read"] };
+    const write = { type: "string", enum: ["write"] };
+    const branches = [
+      { properties: { action: read, path: { type: "string" } }, required: ["action", "path"] },
+      { properties: { action: write, contents: { type: "string" } }, required: ["action", "contents"] },
+    ];
+    const raw = { [keyword]: branches };
+    const result = normalizeClaudeInputSchema(raw);
+    expect(result).toEqual({
+      type: "object",
+      [keyword]: branches,
+      properties: { action: { anyOf: [read, write] }, path: {}, contents: {} },
+    });
+    expect(normalizeClaudeInputSchema({ ...raw, properties: { action: { type: "string" } } }).properties)
+      .toEqual({ action: { type: "string" } });
+    expect(raw).toEqual({ [keyword]: branches });
+  });
+
   it("leaves standard object schema intact", () => {
     const standard = {
       type: "object",
