@@ -73,23 +73,42 @@ const deepseekPro = {
   },
 };
 
+const alibabaOpenCodeIntl = "https://www.alibabacloud.com/help/en/model-studio/opencode";
+const alibabaOpenCodeCn = "https://help.aliyun.com/zh/model-studio/opencode";
+const studioKimi31 = "https://www.alibabacloud.com/help/en/model-studio/kimi-k3-1-pro";
 const codingRows = {
-  "qwen3.7-plus": { capabilities: caps(1000000, 64000, { vision: true, videoInput: true, reasoning: true, tools: true }) },
+  "qwen3.7-plus": { capabilities: caps(1000000, 65536, { vision: true, videoInput: true, reasoning: true, tools: true }) },
   "qwen3.6-plus": { capabilities: caps(1000000, 65536, { vision: true, videoInput: true, reasoning: true, tools: true }) },
   "qwen3.5-plus": { capabilities: caps(1000000, 65536, { vision: true, videoInput: true, reasoning: true, tools: true }) },
-  "kimi-k2.5": { capabilities: caps(262144, 32768, { vision: true, reasoning: true, tools: true }) },
+  "kimi-k2.5": { capabilities: caps(262144, 98304, { vision: true, reasoning: true, tools: true }) },
   "glm-5": { capabilities: caps(202752, 16384, { reasoning: true, tools: true }) },
-  "MiniMax-M2.5": { capabilities: caps(196608, 24576, { reasoning: true, tools: true }) },
+  "MiniMax-M2.5": { capabilities: caps(196608, 32768, { reasoning: true, tools: true }) },
 };
-const codingNote = "Coding Plan's exact allowlist has six models. Dedicated sk-sp keys and coding endpoints consume request quotas, not PAYG tokens: 6000/5h rolling, 45000/week (Monday 00:00 UTC+8), 90000/subscription month. Interactive supported-tool use only; not application backends or batch API traffic. Context/output values retain literal product-catalog comparisons, not authenticated entitlement verification. No API-dollar token or cache tariff is implied by the monthly subscription price.";
+// Both regional guides publish the exact Coding Plan configuration for all six IDs.
+function regionalCodingRows(source) {
+  return Object.fromEntries(Object.entries(codingRows).map(([id, row]) => [id, {
+    ...row, sources: [source], limits: {
+      reviewedAt: "2026-12-06", fieldSources: { contextWindow: source, maxOutput: source },
+      maxOutputScope: "Publisher-recommended output budget for the regional Coding Plan client configuration.",
+    },
+  }]));
+}
+const codingRowsCn = regionalCodingRows(alibabaOpenCodeCn);
+const codingRowsIntl = regionalCodingRows(alibabaOpenCodeIntl);
+const codingNote = "Coding Plan's exact allowlist has six models. Dedicated sk-sp keys and coding endpoints consume request quotas, not PAYG tokens: 6000/5h rolling, 45000/week (Monday 00:00 UTC+8), 90000/subscription month. Interactive supported-tool use only; not application backends or batch API traffic. The regional client configuration supplies context and output budgets. No API-dollar token or cache tariff is implied by the monthly subscription price.";
 const tokenPlanSource = "https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview";
 const qwen4Source = "https://www.alibabacloud.com/help/en/model-studio/qwen4-max";
 const tokenPlanQwen4 = {
-  capabilities: caps(null, null, { vision: true, reasoning: true }),
-  limits: { catalogAsOf: "2026-12-02", contextWindowStatus: "The Personal Token Plan supports this ID and visual reasoning. The standard Model Studio API limits are documented separately; exact plan limits remain unverified." },
+  capabilities: caps(1000000, 262144, { vision: true, reasoning: true }),
+  sources: [alibabaOpenCodeIntl],
+  limits: {
+    reviewedAt: "2026-12-06", nonThinkingMaxOutput: 131072, thinkingMaxOutput: 262144,
+    maxOutputScope: "The published Personal Token Plan client profile specifies 262144 tokens for thinking and answer combined. The non-thinking ceiling is 131072.",
+    fieldSources: { contextWindow: alibabaOpenCodeIntl, maxOutput: alibabaOpenCodeIntl },
+  },
   billing: { reviewedAt: "2026-12-02" },
 };
-const tokenPlanNote = "Personal Token Plan, Singapore Global deployment only. Dynamic Credits depend on model, tokens, thinking and tools; not USD token prices. Monthly quota resets on the subscription cycle; unused Credits do not roll over. Limited-time 22:00-08:00 UTC+8 discounts: Qwen3.8 Max/Flash consume 40%; DeepSeek V4 Pro-0813/Flash-0731/V4.1 Flash/Flash-1017 consume 50%. No promotion expiry published. Interactive coding/agent tools only. Independent maximum input/output remains unverified. Compatibility IDs absent from the current list are preserved, not declared retired.";
+const tokenPlanNote = "Personal Token Plan, Singapore Global deployment only. Dynamic Credits depend on model, tokens, thinking and tools; not USD token prices. Monthly quota resets on the subscription cycle; unused Credits do not roll over. Limited-time 22:00-08:00 UTC+8 discounts: Qwen3.8 Max/Flash consume 40%; DeepSeek V4 Pro-0813/Flash-0731/V4.1 Flash/Flash-1017 consume 50%. No promotion expiry published. Interactive coding/agent tools only. Limits depend on the model and the plan-specific client configuration. Compatibility IDs absent from the current list are preserved, not declared retired.";
 const tokenPlanRows = {
   "auto": { capabilities: { reasoning: true } },
   "qwen4-max": tokenPlanQwen4,
@@ -174,7 +193,7 @@ const minimaxM4Billing = {
 const minimaxM4Limits = (sdkPage) => ({
   scope: "public-api-specification", catalogProvider: null, catalogModelId: null, catalogAsOf: null,
   apiDefaultReasoningEffort: "max",
-  fieldSources: { contextWindow: sdkPage },
+  fieldSources: { contextWindow: sdkPage, videoInput: sdkPage },
 });
 
 const kimiSource = "https://www.kimi.com/code/docs/en/kimi-code/models.html";
@@ -308,16 +327,16 @@ export default {
     billing: { currency: "USD", unit: "per_1000000_tokens", kind: "time-dependent-payg", quoteStatus: "quote-verified" },
   }),
   alicode: reviewed({
-    ...codingRows,
-    "qwen3.5-plus": { ...codingRows["qwen3.5-plus"], capabilities: { ...codingRows["qwen3.5-plus"].capabilities, videoInput: false } },
+    ...codingRowsCn,
+    "qwen3.5-plus": { ...codingRowsCn["qwen3.5-plus"], capabilities: { ...codingRows["qwen3.5-plus"].capabilities, videoInput: false } },
   }, {
     catalogProvider: "alibaba-coding-plan-cn", sources: ["https://help.aliyun.com/zh/model-studio/coding-plan", catalogSource],
     billing: { currency: "CNY", unit: "month", kind: "subscription", quoteStatus: "subscription-unknown", region: "China", note: codingNote },
   }),
   "alicode-intl": reviewed({
-    ...codingRows,
-    "kimi-k2.5": { ...codingRows["kimi-k2.5"], capabilities: { ...codingRows["kimi-k2.5"].capabilities, videoInput: true } },
-    "MiniMax-M2.5": { ...codingRows["MiniMax-M2.5"], capabilities: { ...codingRows["MiniMax-M2.5"].capabilities, maxInput: 196601 } },
+    ...codingRowsIntl,
+    "kimi-k2.5": { ...codingRowsIntl["kimi-k2.5"], capabilities: { ...codingRows["kimi-k2.5"].capabilities, videoInput: true } },
+    "MiniMax-M2.5": { ...codingRowsIntl["MiniMax-M2.5"], capabilities: { ...codingRows["MiniMax-M2.5"].capabilities, maxInput: 196601 } },
   }, {
     catalogProvider: "alibaba-coding-plan", sources: ["https://www.alibabacloud.com/help/en/model-studio/coding-plan", catalogSource],
     billing: { currency: "USD", unit: "month", kind: "subscription", quoteStatus: "subscription-unknown", region: "International", note: codingNote },
@@ -333,15 +352,19 @@ export default {
         catalogAsOf: "2026-12-02",
         nonThinkingMode: { maxInput: 991808, maxOutput: 131072 },
         thinkingMode: { maxInput: 983616, maxOutput: 262144 },
-        fieldSources: { contextWindow: qwen4Source, maxInput: qwen4Source, maxOutput: qwen4Source },
+        fieldSources: { contextWindow: qwen4Source, maxInput: qwen4Source, maxOutput: qwen4Source, pdf: qwen4Source },
       },
       pricing: { input: 1.5, output: 4.5 },
       sources: [qwen4Source],
       billing: { reviewedAt: "2026-12-02", note: `${studioNote} The console supplies the explicit cache write/read and implicit read rates for Qwen4 Max; those rates remain unknown here.` },
     },
     "kimi-k3.1-pro": {
-      capabilities: caps(1048576, null, { vision: true, videoInput: true, tools: true, reasoning: true, thinkingCanDisable: false }),
-      limits: { catalogAsOf: "2026-12-02", contextWindowScope: "Exact Singapore Model Studio catalog reference. An independent output ceiling is unverified." },
+      capabilities: caps(1048576, 1048576, { maxInput: 1048576, vision: true, tools: true, structuredOutput: true, reasoning: true, thinkingCanDisable: false }),
+      sources: [studioKimi31],
+      limits: {
+        reviewedAt: "2026-12-06", contextWindowScope: "Input and output share a 1048576-token window. The published ceilings also apply in thinking mode.",
+        fieldSources: { contextWindow: studioKimi31, maxInput: studioKimi31, maxOutput: studioKimi31, videoInput: studioKimi31, structuredOutput: studioKimi31 },
+      },
       pricing: { input: 2, output: 10, cached: 0.2, cache_creation: 2, cache_creation_1h: 4 },
       billing: { reviewedAt: "2026-12-02", note: `${studioNote} The exact Singapore table publishes the USD0.20 cache hit. The cache reference specifies creation at 100% of input for 5 minutes and 200% for 1 hour.` },
     },

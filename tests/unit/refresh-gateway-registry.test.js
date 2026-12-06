@@ -98,13 +98,12 @@ describe("public gateway catalog at the client registry boundary", () => {
     expect(getCapabilitiesForModel("opencode", "deepseek-v4.1-flash-free")).toMatchObject({ audioInput: false, videoInput: false, imageOutput: false, audioOutput: false });
   });
 
-  it("does not promise audio/video or media generation for a newly seeded hosted text model", async () => {
+  it("uses the NVIDIA Super VL request schema for video input and its completion ceiling", async () => {
     const { getCapabilitiesForModel } = await import("../../open-sse/providers/capabilities.js");
-    expect(getCapabilitiesForModel("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")).toMatchObject({ audioInput: false, videoInput: false, imageOutput: false, audioOutput: false });
+    expect(getCapabilitiesForModel("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")).toMatchObject({ audioInput: false, videoInput: true, imageOutput: false, audioOutput: false, contextWindow: null, maxInput: null, maxOutput: 131072 });
   });
 
   it.each([
-    ["nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"],
     ["tokenrouter", "openai/gpt-6.1-sol"],
     ["opencode", "minimax-m3.1-flash-free"],
   ])("does not manufacture %s/%s route limits from another vendor's model name", async (provider, model) => {

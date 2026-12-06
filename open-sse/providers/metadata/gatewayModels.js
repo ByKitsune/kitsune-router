@@ -8144,4 +8144,24 @@ for (const [id, maxOutput] of Object.entries({
   };
 }
 
+const superVlId = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+const superVl = gatewayModels.nvidia[superVlId];
+const superVlSource = `https://build.nvidia.com/${superVlId}/apireference.md`;
+Object.assign(superVl.capabilities, { maxOutput: 131072, vision: true, videoInput: true });
+superVl.sources = [...new Set([...superVl.sources, superVlSource])];
+superVl.limits = {
+  ...superVl.limits, reviewedAt: "2026-12-06",
+  unverifiedCapabilityFields: superVl.limits.unverifiedCapabilityFields.filter(field => field !== "maxOutput"),
+  fieldSources: { ...superVl.limits.fieldSources, maxOutput: superVlSource, vision: superVlSource, videoInput: superVlSource },
+  videoInputScope: "Native Chat accepts video_url with an H.264-encoded MP4 or MOV URL or data URI.",
+};
+
+const togetherVideoSource = "https://docs.together.ai/docs/inference/vision/inputs.md";
+for (const id of ["meta-models/Muse-Spark-Open-816B-A42B", "Qwen/Qwen3.8-Flash"]) {
+  const record = gatewayModels.together[id];
+  record.sources = [...new Set([...record.sources, togetherVideoSource])];
+  record.limits = { ...record.limits, fieldSources: { ...record.limits.fieldSources, videoInput: togetherVideoSource },
+    videoInputScope: "Together documents Chat video understanding on select dedicated endpoints." };
+}
+
 export default gatewayModels;

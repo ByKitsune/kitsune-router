@@ -50,7 +50,14 @@ describe("new documented native text routes", () => {
     expect(getPricingForModel("kimi", id)).toMatchObject({ input: null, output: null, cached: null });
   });
 
-  it("uses Qwen4 Max's published Studio mode limits and keeps Token Plan prices and caps independent", () => {
+  it.each(["alicode", "alicode-intl"])("uses the publisher's documented output budgets for %s", provider => {
+    for (const [id, maxOutput] of [["qwen3.7-plus", 65536], ["kimi-k2.5", 98304], ["MiniMax-M2.5", 32768]]) {
+      expect(getCapabilitiesForModel(provider, id).maxOutput).toBe(maxOutput);
+      expect(getReviewedModelMetadata(provider, id).limits.fieldSources.maxOutput).toMatch(/\/opencode$/);
+    }
+  });
+
+  it("keeps the published Qwen4 Max Token Plan and Studio limits and pricing separate", () => {
     const id = "qwen4-max";
     for (const provider of ["alims-intl", "alitp-intl"]) expect(isValidModel(provider, id)).toBe(true);
     expect(getModelUpstreamId("alitp-intl", "qwen4-max-preview")).toBe(id);
@@ -60,7 +67,8 @@ describe("new documented native text routes", () => {
     });
     expect(getPricingForModel("alims-intl", id)).toMatchObject({ input: 1.5, output: 4.5, cached: null, cache_creation: null });
     for (const model of [id, "qwen4-max-preview"]) {
-      expect(getCapabilitiesForModel("alitp-intl", model)).toMatchObject({ contextWindow: null, maxInput: null, maxOutput: null });
+      expect(getCapabilitiesForModel("alitp-intl", model)).toMatchObject({ contextWindow: 1000000, maxInput: null, maxOutput: 262144 });
+      expect(getReviewedModelMetadata("alitp-intl", model).limits.nonThinkingMaxOutput).toBe(131072);
       expect(getPricingForModel("alitp-intl", model)).toMatchObject({ input: null, output: null, cached: null });
     }
   });
@@ -69,7 +77,7 @@ describe("new documented native text routes", () => {
     const id = "kimi-k3.1-pro";
     expect(isValidModel("alims-intl", id)).toBe(true);
     expect(getModelUpstreamId("alims-intl", id)).toBe(id);
-    expect(getCapabilitiesForModel("alims-intl", id)).toMatchObject({ contextWindow: 1048576, maxOutput: null });
+    expect(getCapabilitiesForModel("alims-intl", id)).toMatchObject({ contextWindow: 1048576, maxInput: 1048576, maxOutput: 1048576, vision: true, videoInput: false, structuredOutput: true });
     expect(getPricingForModel("alims-intl", id)).toMatchObject({ input: 2, output: 10, cached: 0.2, cache_creation: 2, cache_creation_1h: 4 });
   });
 

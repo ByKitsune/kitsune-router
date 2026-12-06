@@ -81,7 +81,7 @@ export function applyVertexCatalog(metadata) {
       sources: [card, VERTEX_PRICING_SOURCE, "https://models.dev/api.json"],
       capabilities: { contextWindow: 1048576, maxOutput: nonStreamMaxOutput },
       pricing: getVertexGemini4Pricing(id, { timestamp: tariff.from }),
-      limits: { scope: "vertex-generate-content-rest-api", authenticatedRouteVerified: false,
+      limits: { scope: "vertex-generate-content-rest-api", authenticatedRouteVerified: false, fieldSources: { maxOutput: card },
         unverifiedCapabilityFields: ["maxInput"], contextWindowStatus: "Input, reasoning and output share one context window.",
         nonStreamMaxOutput, streamMaxOutput: 65536, longDecodeMaxOutput: 1048576, continuationImplemented: false },
       billing: { kind: "global-endpoint-reference", currency: "USD", unit: "1M tokens", effectiveFrom: tariff.from, reviewedAt: "2026-12-03",

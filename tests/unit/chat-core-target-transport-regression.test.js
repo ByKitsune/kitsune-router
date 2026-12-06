@@ -58,6 +58,22 @@ beforeEach(() => {
 });
 
 describe("chatCore target-format transport dispatch", () => {
+  it("preserves native image and H.264 video content on NVIDIA Super VL Chat requests", async () => {
+    proxyAwareFetch.mockImplementation(async () => Response.json(chatReply));
+    const content = [
+      { type: "text", text: "Compare the still image with the clip." },
+      { type: "image_url", image_url: { url: "https://example.org/frame.png" } },
+      { type: "video_url", video_url: { url: "https://example.org/clip.mp4" } },
+    ];
+    const { url, sent, result } = await dispatch("openai", {
+      provider: "nvidia", model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      extra: { messages: [{ role: "user", content }] },
+    });
+    expect(result.success).toBe(true);
+    expect(url).toBe("https://integrate.api.nvidia.com/v1/chat/completions");
+    expect(sent.messages[0].content).toEqual(content);
+  });
+
   it.each(["openai", "claude"])("translates %s input for a Responses-only model and dispatches to /responses", async (sourceFormat) => {
     const { url, sent, result } = await dispatch(sourceFormat);
     expect(url).toBe("https://api.openai.com/v1/responses");
