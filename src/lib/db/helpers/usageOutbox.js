@@ -223,6 +223,26 @@ export function queueOutboxAcceptance(db, payload) {
   });
 }
 
+function visitProjectionRows(rows, started, apply) {
+  let bytes = 0;
+  let visited = 0;
+  for (const row of rows) {
+    if (bytes && (bytes + row.bytes > BATCH_BYTES || performance.now() - started >= BATCH_WRITE_MS)) break;
+    bytes += row.bytes;
+    visited++;
+    if (apply(row) === false) break;
+  }
+  return visited;
+}
+
+function hasWriterLock(db) {
+  return db.raw?.inTransaction ?? db.raw?.isTransaction;
+}
+
+function deleteProjectedRow(db, row) {
+  db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]);
+}
+
 export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
   const state = outboxState(db);
   const now = Date.now();
@@ -232,7 +252,7 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
   const params = [now, ...(force ? [] : [now]), ...(eventId ? [eventId] : [])];
   if (!db.get(`SELECT 1 AS ready FROM usageOutbox WHERE ${eligible} LIMIT 1`, params)) return 0;
 
-  const results = [];
+  let projected = 0;
   let processed = 0;
   let retries = 0;
   let projectionError;
@@ -245,43 +265,60 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
     const source = eventId ? "usageOutbox" : "usageOutbox INDEXED BY idx_uo_fifo";
     const rows = db.all(`SELECT eventId, payload, bytes, attempts FROM ${source} WHERE ${eligible} ORDER BY acceptedAt, rowid LIMIT ?`,
       [...params, BATCH_SIZE]);
-    moreReady = rows.length === BATCH_SIZE;
-    let bytes = 0;
-    for (const row of rows) {
-      if (bytes && (bytes + row.bytes > BATCH_BYTES || performance.now() - started >= BATCH_WRITE_MS)) {
-        moreReady = true;
-        break;
+    if (rows.length > 1 && hasWriterLock(db) === true) {
+      // Most events complete together. Accumulate the daily totals while the
+      // writer owns this batch and flush one summary per touched day.
+      try {
+        const group = db.transaction(() => state.project(db, project => {
+          let updated = 0;
+          const visited = visitProjectionRows(rows, started, row => {
+            if (project(JSON.parse(row.payload))) updated++;
+            deleteProjectedRow(db, row);
+          });
+          return { updated, visited };
+        }));
+        projected = group.updated;
+        processed = group.visited;
+        moreReady = processed < rows.length || rows.length === BATCH_SIZE;
+        return;
+      } catch (error) {
+        // A failed savepoint leaves its siblings queued. An engine rollback
+        // can release the outer lock too; that requires retrying the batch.
+        if (!hasWriterLock(db)) throw error;
       }
-      bytes += row.bytes;
+    }
+
+    const visited = visitProjectionRows(rows, performance.now(), row => {
       try {
         // One bad event rolls back to its savepoint without dropping the
         // queued event or losing successfully projected siblings.
         const result = db.transaction(() => {
-          const projected = state.project(db, JSON.parse(row.payload));
-          db.run("DELETE FROM usageOutbox WHERE eventId = ?", [row.eventId]);
-          return projected;
+          const updated = state.project(db, project => project(JSON.parse(row.payload)));
+          deleteProjectedRow(db, row);
+          return updated;
         });
-        if (result) results.push(result);
+        if (result) projected++;
         processed++;
       } catch (error) {
         // SQLite may roll back the entire transaction on an engine failure.
         // In particular, never continue writing outside the writer lock.
-        if (db.raw?.inTransaction === false || db.raw?.isTransaction === false) throw error;
+        if (hasWriterLock(db) === false) throw error;
         retries++;
         const attempts = row.attempts + 1;
         db.run("UPDATE usageOutbox SET attempts = ?, nextAttemptAt = ?, leaseOwner = NULL, leaseUntil = 0, lastError = ? WHERE eventId = ?",
           [attempts, Date.now() + Math.min(60_000, 250 * 2 ** Math.min(attempts, 8)), String(error.code || error.name || "Error").slice(0, 80), row.eventId]);
-        if (eventId) { projectionError = error; break; }
+        if (eventId) { projectionError = error; return false; }
       }
-    }
+    });
+    moreReady = visited < rows.length || rows.length === BATCH_SIZE;
   });
 
   if (processed || retries) {
     db.flushDurable?.();
-    state.projected += results.length;
+    state.projected += projected;
     state.retries += retries;
-    for (const result of results) {
-      try { state.onProjected(result); } catch { state.errors++; }
+    if (projected) {
+      try { state.onProjected(); } catch { state.errors++; }
     }
     scheduleOutbox(db, moreReady ? 0 : 25);
   }

@@ -223,6 +223,42 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
   });
 
+  it("loads and writes each daily summary once while counting only newly projected events", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    await usage.saveRequestUsage(request({ eventId: "from-older-writer" }));
+    // An older writer left a durable copy after already materializing history.
+    const oldPayload = JSON.stringify(frozenRequest("from-older-writer"));
+    adapter.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
+      ["from-older-writer", oldPayload, Buffer.byteLength(oldPayload), Date.now()]);
+    for (const [eventId, timestamp] of [["second", "2026-10-25T12:00:00Z"], ["third", "2026-10-26T12:00:00Z"], ["fourth", "2026-10-25T12:00:00Z"]]) {
+      await usage.enqueueRequestUsage(request({ eventId, timestamp }));
+    }
+    const reads = vi.spyOn(adapter, "get");
+    const writes = vi.spyOn(adapter, "run");
+    const before = (await usage.getUsageQueueMetrics()).projected;
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(4);
+    expect(reads.mock.calls.filter(([sql]) => sql.startsWith("SELECT data FROM usageDaily"))).toHaveLength(2);
+    expect(writes.mock.calls.filter(([sql]) => sql.startsWith("INSERT INTO usageDaily"))).toHaveLength(2);
+    expect(writes.mock.calls.filter(([sql]) => sql.includes("VALUES('totalRequestsLifetime'"))).toHaveLength(1);
+    const days = adapter.all("SELECT data FROM usageDaily ORDER BY dateKey").map(row => JSON.parse(row.data));
+    for (const day of days) expect(day).toMatchObject({ requests: 2, promptTokens: 2000, completionTokens: 1000, cachedTokens: 200 });
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("4");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 0, projected: before + 3 });
+  });
+
+  it("rolls a failed summary flush back before retrying each row", async () => {
+    const { projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    await usage.enqueueRequestUsage(request({ eventId: "accepted-day" }));
+    await usage.enqueueRequestUsage(request({ eventId: "rejected-day", timestamp: "2026-10-25T12:00:00Z" }));
+    adapter.exec(`CREATE TRIGGER block_daily_date BEFORE INSERT ON usageDaily
+      WHEN NEW.dateKey = '2026-10-25' BEGIN SELECT RAISE(ABORT, 'fixture rejected one date'); END`);
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(1);
+    expect(adapter.all("SELECT eventId FROM usageHistory")).toEqual([{ eventId: "accepted-day" }]);
+    expect(adapter.all("SELECT dateKey FROM usageDaily")).toEqual([{ dateKey: "2026-10-26" }]);
+    expect(adapter.get("SELECT eventId, attempts FROM usageOutbox")).toEqual({ eventId: "rejected-day", attempts: 1 });
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("1");
+  });
+
   it("durably admits concurrent pricing waves and coalesces a waiting duplicate", async () => {
     vi.useRealTimers();
     const state = usage.initializeUsagePersistence(adapter);

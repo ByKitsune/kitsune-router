@@ -1,4 +1,4 @@
-// bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usage.mjs accounting 100000 2048
+// bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usage.mjs accounting 100000 2048 [account-count]
 // bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usage.mjs chat 2048 1024
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -8,12 +8,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Database } from "bun:sqlite";
 
-const [mode = "accounting", countArg = "1024", concurrencyArg = "128"] = process.argv.slice(2);
+const [mode = "accounting", countArg = "1024", concurrencyArg = "128", accountsArg = "1"] = process.argv.slice(2);
 const count = Number(countArg);
 const concurrency = Number(concurrencyArg);
+const accounts = Number(accountsArg);
 assert(["accounting", "chat"].includes(mode), "Expected accounting or chat");
 assert(Number.isSafeInteger(count) && count > 0 && count <= 100000);
 assert(Number.isSafeInteger(concurrency) && concurrency > 0 && concurrency <= Math.min(count, mode === "chat" ? 4096 : 100000));
+assert(Number.isSafeInteger(accounts) && accounts > 0 && accounts <= count && (mode === "accounting" || accounts === 1));
 
 // Import the real application only after selecting a new, private DATA_DIR.
 const root = await mkdtemp(join(tmpdir(), "kitsune-native-usage-load-"));
@@ -30,7 +32,7 @@ const { getAdapter, closeDb } = await import("../src/lib/db/driver.js");
 const { enqueueRequestUsage, flushUsageQueue } = await import("../src/lib/db/repos/usageRepo.js");
 
 const report = {
-  mode, count, concurrency, bun: process.versions.bun,
+  mode, count, concurrency, accounts, bun: process.versions.bun,
   admissionEventsEnv: process.env.USAGE_ADMISSION_MAX_EVENTS ?? null,
   admissionBytesEnv: process.env.USAGE_ADMISSION_MAX_BYTES ?? null,
   busyRefusals: 0, fullRefusals: 0, firstAttemptRefusals: 0, peakOutboxSample: 0,
@@ -39,7 +41,7 @@ const latencies = [];
 const cleanup = [];
 const entry = (i) => ({
   eventId: "load-" + i, timestamp: "2026-01-01T12:00:00Z", provider: "openai", model: "gpt-5",
-  connectionId: "load-fixture", endpoint: "/v1/chat/completions", tokens: { prompt_tokens: 7, completion_tokens: 3 },
+  connectionId: "load-fixture-" + (i % accounts), endpoint: "/v1/chat/completions", tokens: { prompt_tokens: 7, completion_tokens: 3 },
 });
 
 async function attemptAdmission(ids, started) {
@@ -161,6 +163,15 @@ function verifyReopened() {
     if (mode === "accounting") {
       const known = new Set(raw.query("SELECT eventId FROM usageHistory").all().map((r) => r.eventId));
       for (let i = 0; i < count; i++) assert(known.has("load-" + i), "Missing event " + i);
+      const buckets = Object.values(JSON.parse(sql("SELECT data FROM usageDaily").data).byAccount);
+      assert.equal(buckets.length, accounts);
+      for (const bucket of buckets) {
+        const account = Number(bucket.connectionId.slice("load-fixture-".length));
+        const requests = Math.ceil((count - account) / accounts);
+        assert.equal(bucket.requests, requests);
+        assert.equal(bucket.promptTokens, requests * 7);
+        assert.equal(bucket.completionTokens, requests * 3);
+      }
     }
     const daily = sql("SELECT sum(json_extract(data, '$.requests')) AS n, sum(json_extract(data, '$.promptTokens')) AS input, sum(json_extract(data, '$.completionTokens')) AS output FROM usageDaily");
     assert.deepEqual(daily, { n: count, input: count * 7, output: count * 3 });

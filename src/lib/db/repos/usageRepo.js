@@ -50,6 +50,7 @@ const PRICING_RECOVERY_BATCH_SIZE = 128;
 const acceptedQuoteTimestamp = Symbol.for("kitsunerouter.usage.acceptedQuoteTimestamp");
 const pricingRecoveries = globalThis[Symbol.for("kitsunerouter.db.pricingRecoveries")] ||= new WeakMap();
 const committedUsageWatches = globalThis[Symbol.for("kitsunerouter.db.committedUsageWatches")] ||= new WeakMap();
+const pendingStatsReads = globalThis[Symbol.for("kitsunerouter.db.pendingStatsReads")] ||= new WeakMap();
 const COMMITTED_USAGE_POLL_MS = 1000;
 const COMMITTED_USAGE_DEBOUNCE_MS = 250;
 
@@ -412,10 +413,26 @@ export async function getActiveRequests() {
 }
 
 export function initializeUsagePersistence(db) {
-  return initializeOutbox(db, projectUsageEvent, () => scheduleStatsEvent("update", COMMITTED_USAGE_DEBOUNCE_MS, db));
+  return initializeOutbox(db, projectUsageTransaction, () => scheduleStatsEvent("update", COMMITTED_USAGE_DEBOUNCE_MS, db));
 }
 
-function projectUsageEvent(db, entry) {
+function projectUsageTransaction(db, project) {
+  const days = new Map();
+  let requests = 0;
+  const result = project(entry => {
+    if (recordProjectedUsage(db, entry, days)) { requests++; return true; }
+    return false;
+  });
+  for (const [dateKey, day] of days) {
+    db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
+  }
+  if (requests) {
+    db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [String(requests)]);
+  }
+  return result;
+}
+
+function recordProjectedUsage(db, entry, days) {
   if (db.get(`SELECT id FROM usageHistory WHERE eventId = ?`, [entry.eventId])) return null;
   const tokens = entry.tokens || {};
   const projectedCachedTokens = reportedCachedTokens(tokens);
@@ -431,16 +448,18 @@ function projectUsageEvent(db, entry) {
       Number.isFinite(entry.latency?.total) && entry.latency.total > 0 ? Math.round(entry.latency.total) : null]);
   const dateKey = entry.dateKey || (canonical !== null ? getLocalDateKey(timestamp) : null);
   if (dateKey !== null) {
-    const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
-    const day = row ? parseJson(row.data, {}) : {
-      requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
-      costCoverage: requestCostCoverage({ cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 }),
-      byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
-    };
+    let day = days.get(dateKey);
+    if (day === undefined) {
+      const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
+      day = row ? parseJson(row.data, {}) : {
+        requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
+        costCoverage: requestCostCoverage({ cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 }),
+        byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
+      };
+      days.set(dateKey, day);
+    }
     aggregateEntryToDay(day, entry, projectedCachedTokens);
-    db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
   }
-  db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`);
   return true;
 }
 
@@ -737,7 +756,10 @@ export async function flushUsageQueue({ deadline = Date.now() + 5000, stop = fal
         const metrics = usageOutboxMetrics(db);
         if (!metrics.depth) return { ...metrics, drained: true };
       }
-      await new Promise(resolve => setTimeout(resolve, processed ? 0 : 5));
+      // Keep draining while progress is possible. Yield to other I/O without
+      // imposing one timer tick on every committed writer batch.
+      if (processed) await yieldToEventLoop();
+      else await new Promise(resolve => setTimeout(resolve, 5));
     }
     return { ...usageOutboxMetrics(db), drained: false };
   } finally {
