@@ -36,13 +36,20 @@ describe("OpenCode Go model catalog", () => {
       "hy4-preview", "hy3", "space-bunny",
       // First-party Go catalog rows not already covered by a legacy declaration.
       "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
-      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4",
+      "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4", "subq-savant-1.4-free",
       "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
 });
 
 describe("OpenCode Go per-model supportedFormats", () => {
+  it("selects the Go Responses endpoint for SubQ Savant's literal Go model ID", () => {
+    const model = "subq-savant-1.4-free";
+    expect(getModelSupportedFormats("opencode-go", model)).toEqual(["openai-responses"]);
+    expect(resolveTransport("opencode-go", "openai-responses", model)?.baseUrl)
+      .toBe("https://opencode.ai/inference/go/openai/v1/responses");
+  });
+
   it("declares [openai, claude] for MiniMax + Qwen models", () => {
     for (const m of CLAUDE_CAPABLE) {
       expect(getModelSupportedFormats("opencode-go", m)).toEqual(["openai", "claude"]);
