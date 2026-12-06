@@ -1,6 +1,6 @@
 // OpenAI-compatible adapter (used by openai, minimax, openrouter, recraft)
 import { PROVIDER_MEDIA } from "../../providers/index.js";
-import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../../config/clientVersions.js";
+import { openAIKeyMediaHeaders } from "../../config/clientVersions.js";
 import { MAX_OPENAI_IMAGE_COUNT } from "../../config/mediaConfig.js";
 
 const imageCfg = (id) => PROVIDER_MEDIA[id]?.imageConfig || {};
@@ -35,10 +35,7 @@ export default function createOpenAIAdapter(providerId) {
       const headers = { "Content-Type": "application/json", ...(cfg.headers || {}) };
       const key = creds?.apiKey || creds?.accessToken;
       if (key) headers["Authorization"] = `Bearer ${key}`;
-      if (providerId === "openai" && creds?.apiKey && cfg.baseUrl === `${PUBLIC_API_ORIGINS.openai}/v1/images/generations`) {
-        headers["User-Agent"] = KITSUNE_API_USER_AGENT;
-      }
-      return headers;
+      return { ...headers, ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
     },
     buildBody: (model, body) => {
       const gptImage = providerId === "openai" && model.startsWith("gpt-image-");

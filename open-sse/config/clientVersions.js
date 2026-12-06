@@ -5,7 +5,8 @@
 // docs/audit/37-client-compatibility-completion-2026-11-12.md
 // docs/audit/data/client-refresh-20261112-*.json
 // docs/audit/2026-12-02-provider-contracts.md records current publisher releases
-// separately from the established wire profiles below.
+// separately from the established wire profiles below. Current publisher releases
+// and official source URLs for the dashboard are in clientReleases.json.
 // Publisher release/tag and integrity-checked artifact evidence must back each
 // changed pin. Keep OAuth, model discovery, validation and execution aligned.
 // Host/runtime metadata describes the executing gateway where upstream derives
@@ -23,6 +24,14 @@ export const PUBLIC_API_ORIGINS = Object.freeze({
   gemini: "https://generativelanguage.googleapis.com",
   xai: "https://api.x.ai",
 });
+
+// Only the built-in OpenAI API-key media adapters use this identity.
+export function openAIKeyMediaHeaders(provider, credentials, url) {
+  if (provider === "openai" && credentials?.apiKey && URL.parse(url)?.origin === PUBLIC_API_ORIGINS.openai) {
+    return { "User-Agent": KITSUNE_API_USER_AGENT };
+  }
+  return {};
+}
 
 // ─── Claude Code (claude-cli) ──────────────────────────────────────────
 // npm latest/next and public release 2.1.322; delayed stable remains 2.1.311.

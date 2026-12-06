@@ -1,4 +1,5 @@
 // OpenAI TTS — model format: "tts-model/voice"
+import { openAIKeyMediaHeaders, PUBLIC_API_ORIGINS } from "../../config/clientVersions.js";
 import { Buffer } from "node:buffer";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 import { createErrorResult } from "../../utils/error.js";
@@ -24,11 +25,12 @@ export default {
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Select an explicit OpenAI TTS model and voice; this Speech endpoint has no active default model.");
     }
 
-    const baseUrl = (credentials.baseUrl || "https://api.openai.com").replace(/\/+$/, "");
-    const res = await fetch(`${baseUrl}/v1/audio/speech`, {
+    const baseUrl = (credentials.baseUrl || PUBLIC_API_ORIGINS.openai).replace(/\/+$/, "");
+    const url = `${baseUrl}/v1/audio/speech`;
+    const res = await fetch(url, {
       signal,
       method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${credentials.apiKey}` },
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${credentials.apiKey}`, ...openAIKeyMediaHeaders("openai", credentials, url) },
       body: JSON.stringify({ model: ttsModel, voice, input: text }),
     });
     if (!res.ok) {

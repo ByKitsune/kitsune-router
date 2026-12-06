@@ -1,4 +1,5 @@
 // OpenAI-compatible embeddings adapter (most providers)
+import { openAIKeyMediaHeaders } from "../../config/clientVersions.js";
 import { bearerAuth } from "./_base.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
@@ -15,7 +16,7 @@ export default function createOpenAIEmbeddingAdapter(providerId) {
   return {
     buildUrl: () => embedUrl(providerId),
     buildHeaders: (creds) => {
-      return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}) };
+      return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}), ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
     },
     buildBody: (model, { input, encoding_format, dimensions }) => {
       const body = { model, input };

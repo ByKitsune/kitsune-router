@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
 import { createErrorResult, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
-import { KITSUNE_API_USER_AGENT } from "../config/clientVersions.js";
+import { KITSUNE_API_USER_AGENT, openAIKeyMediaHeaders } from "../config/clientVersions.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../config/mediaConfig.js";
 import { MediaBodyError, readMediaBody } from "../utils/mediaBody.js";
@@ -175,7 +175,7 @@ async function transcribeHuggingFace(cfg, file, model, token, transport) {
 }
 
 // Default: OpenAI/Groq/Whisper-compatible multipart
-async function transcribeOpenAICompatible(cfg, file, model, token, formData, transport) {
+async function transcribeOpenAICompatible(cfg, file, model, headers, formData, transport) {
   const fd = new MultipartFormData();
   fd.append("file", file, file.name || "audio.wav");
   fd.append("model", model);
@@ -190,7 +190,7 @@ async function transcribeOpenAICompatible(cfg, file, model, token, formData, tra
       fd.append("timestamp_granularities[]", value);
     }
   }
-  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, buildAuthHeaders(cfg, token)));
+  const res = await transport.fetch(cfg.baseUrl, multipartOptions(cfg.baseUrl, fd, headers));
   if (!res.ok) return upstreamError(res, transport.signal);
   const ct = res.headers.get("content-type") || "application/json";
   const txt = await readTranscriptText(res, transport.signal);
@@ -242,7 +242,10 @@ export async function handleSttCore({ provider, model, formData, credentials, st
       case "nvidia-asr":      result = await transcribeNvidia(cfg, file, model, token, transport); break;
       case "huggingface-asr": result = await transcribeHuggingFace(cfg, file, model, token, transport); break;
       case "gemini-stt":      result = await transcribeGemini(cfg, file, model, token, formData, transport); break;
-      default:                result = await transcribeOpenAICompatible(cfg, file, model, token, formData, transport);
+      default: {
+        const headers = { ...buildAuthHeaders(cfg, token), ...openAIKeyMediaHeaders(provider, credentials, cfg.baseUrl) };
+        result = await transcribeOpenAICompatible(cfg, file, model, headers, formData, transport);
+      }
     }
     return signal?.aborted ? cancelled() : result;
   } catch (err) {

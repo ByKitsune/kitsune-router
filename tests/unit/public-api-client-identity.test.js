@@ -11,6 +11,11 @@ import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import { POST } from "../../src/app/api/providers/validate/route.js";
 import { testApiKeyConnection } from "../../src/app/api/providers/[id]/test/testUtils.js";
 
+import openaiTts from "../../open-sse/handlers/ttsProviders/openai.js";
+import { getEmbeddingAdapter } from "../../open-sse/handlers/embeddingProviders/index.js";
+import { handleSttCore } from "../../open-sse/handlers/sttCore.js";
+import { PROVIDER_MEDIA } from "../../open-sse/providers/index.js";
+
 const apiKey = "public-api-fixture";
 const clientHeaders = { "user-agent": "some-sdk/1.2.3", "x-goog-api-client": "other-sdk/3.2.1", "x-stainless-package-version": "7.3.1" };
 
@@ -89,5 +94,36 @@ describe("public API executor product identity", () => {
       ...authorization, rawHeaders: clientHeaders, runtimeTransport: { headers: {} },
     }, false, endpoint, "gpt-6.2-sol"));
     expect(headers.has("user-agent")).toBe(false);
+  });
+});
+
+describe("OpenAI API-key audio and embedding identity", () => {
+  const userAgent = `${BRAND.binary}/${appPackage.version}`;
+
+  it.each([
+    ["https://api.openai.com", true], ["https://api.openai.com:443", true],
+    ["https://api.openai.com.other.example", false], ["http://api.openai.com", false],
+  ])("uses the resolved speech and transcription destination %s", async (baseUrl, branded) => {
+    const credentials = { apiKey, baseUrl };
+    const speechFetch = vi.fn().mockResolvedValue(new Response(Uint8Array.of(1, 2)));
+    await openaiTts.synthesize("sample", "tts-1/alloy", credentials, "json", { fetch: speechFetch });
+    expect(new Headers(speechFetch.mock.calls[0][1].headers).get("user-agent")).toBe(branded ? userAgent : null);
+
+    const formData = new FormData();
+    formData.set("file", new File(["audio"], "fixture.wav", { type: "audio/wav" }));
+    const result = await handleSttCore({
+      provider: "openai", model: "whisper-1", formData,
+      credentials: { apiKey, providerSpecificData: { baseUrl: `${baseUrl}/v1/audio/transcriptions` } },
+      sttConfig: PROVIDER_MEDIA.openai.sttConfig,
+    });
+    expect(result.success).toBe(true);
+    expect(new Headers(proxyAwareFetch.mock.calls[0][1].headers).get("user-agent")).toBe(branded ? userAgent : null);
+  });
+
+  it("identifies direct API-key embeddings while preserving compatible and OAuth headers", () => {
+    const openai = getEmbeddingAdapter("openai");
+    expect(new Headers(openai.buildHeaders({ apiKey })).get("user-agent")).toBe(userAgent);
+    expect(new Headers(openai.buildHeaders({ accessToken: "fixture" })).has("user-agent")).toBe(false);
+    expect(new Headers(getEmbeddingAdapter("nvidia").buildHeaders({ apiKey })).has("user-agent")).toBe(false);
   });
 });
