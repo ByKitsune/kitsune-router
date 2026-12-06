@@ -1,0 +1,100 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { normalizeClaudeCodeBaseUrl } from "../../open-sse/utils/providerNodeUrl.js";
+
+vi.mock("next/server", () => ({ NextResponse: { json: (body, init) => Response.json(body, init) } }));
+const getApiKeys = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeys }));
+import { GET, POST } from "../../src/app/api/cli-tools/claude-settings/route.js";
+
+let home, file;
+const request = (env) => POST(new Request("http://dashboard.example/settings", {
+  method: "POST", body: JSON.stringify({ env }),
+}));
+const read = async () => JSON.parse(await readFile(file, "utf8"));
+
+beforeEach(async () => {
+  home = await mkdtemp(path.join(os.tmpdir(), "kitsune-claude-settings-"));
+  file = path.join(home, ".claude", "settings.json");
+  vi.spyOn(os, "homedir").mockReturnValue(home);
+  vi.stubEnv("BASE_URL", "https://dashboard.example/proxy/gateway");
+  vi.stubEnv("NEXT_PUBLIC_BASE_URL", "");
+  vi.stubEnv("PORT", "20128");
+  getApiKeys.mockReset().mockResolvedValue([{ isActive: true, key: "fixture-local-key" }]);
+});
+afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
+
+describe("Claude Code gateway settings", () => {
+  it.each([
+    ["https://v1", "https://v1"],
+    ["https://v1/team/v1", "https://v1/team"],
+    ["https://gateway.example/team/v1/v1/messages", "https://gateway.example/team/v1"],
+    ["http://127.0.0.1:20128/", "http://127.0.0.1:20128"],
+    ["https://gateway.example/proxy/team/v1/", "https://gateway.example/proxy/team"],
+    ["https://gateway.example/proxy/team/v1/messages/", "https://gateway.example/proxy/team"],
+    ["https://gateway.example/v1/services/team/", "https://gateway.example/v1/services/team"],
+  ])("writes the SDK base for %s and preserves its prefix", async (input, expected) => {
+    expect(normalizeClaudeCodeBaseUrl(input)).toBe(expected);
+    const res = await request({ ANTHROPIC_BASE_URL: input, ANTHROPIC_AUTH_TOKEN: "fixture-explicit" });
+    expect(res.status).toBe(200);
+    expect((await read()).env).toEqual({ ANTHROPIC_BASE_URL: expected, ANTHROPIC_AUTH_TOKEN: "fixture-explicit" });
+    expect(getApiKeys).not.toHaveBeenCalled();
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+  });
+  it.each(["https://name:pass@gateway.example", "https://gateway.example?key=x", "https://gateway.example/#token", "file:///no", "", null])(
+    "rejects a non-base URL before writing or selecting a key", async (value) => {
+      expect((await request({ ANTHROPIC_BASE_URL: value })).status).toBe(400);
+      await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(getApiKeys).not.toHaveBeenCalled();
+    }
+  );
+
+  it("limits status to visible settings and keeps unrelated fields and the old token at the same destination", async () => {
+    const remote = "https://gateway.example/mount";
+    const old = {
+      hooks: { hidden: "hook-secret" },
+      env: {
+        ANTHROPIC_BASE_URL: remote + "/v1", ANTHROPIC_AUTH_TOKEN: "fixture-saved",
+        ANTHROPIC_DEFAULT_FABLE_MODEL: "cc/fixture", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "198000",
+        CLOUD_TOKEN: "other-secret",
+      },
+    };
+    await mkdir(path.dirname(file));
+    await writeFile(file, JSON.stringify(old));
+    await writeFile(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: { exa: { headers: { Authorization: "mcp-secret" } } } }));
+    const res = await GET();
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      installed: true, settingsPath: file, hasKitsuneRouter: true, hasAuthToken: true, exaMcpEnabled: true,
+      settings: { env: { ANTHROPIC_BASE_URL: remote + "/v1", ANTHROPIC_DEFAULT_FABLE_MODEL: "cc/fixture", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "198000" } },
+    });
+    expect((await request({ ANTHROPIC_BASE_URL: remote, ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/opus" })).status).toBe(200);
+    expect(await read()).toMatchObject({ ...old, env: { ...old.env, ANTHROPIC_BASE_URL: remote, ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/opus" } });
+    expect(JSON.parse(await readFile(path.join(home, ".claude.json"), "utf8")).mcpServers.exa.headers.Authorization).toBe("mcp-secret");
+    expect(getApiKeys).not.toHaveBeenCalled();
+  });
+
+  it("selects a database key only for its approved endpoint and requires explicit selection for other gateways", async () => {
+    const local = "https://dashboard.example/proxy/gateway";
+    const other = "https://other.example/team/gateway";
+    expect((await request({ ANTHROPIC_BASE_URL: local + "/v1" })).status).toBe(200);
+    expect((await read()).env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-local-key");
+    getApiKeys.mockClear();
+    expect((await request({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "sk_kitsunerouter" })).status).toBe(400);
+    expect((await read()).env.ANTHROPIC_BASE_URL).toBe(local);
+    expect((await request({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "fixture-destination-key" })).status).toBe(200);
+    expect((await read()).env).toEqual({ ANTHROPIC_BASE_URL: other, ANTHROPIC_AUTH_TOKEN: "fixture-destination-key" });
+    expect(getApiKeys).not.toHaveBeenCalled();
+  });
+
+  it("preserves an independent API credential and hides legacy URL credentials from status", async () => {
+    await mkdir(path.dirname(file));
+    const content = JSON.stringify({ env: { ANTHROPIC_API_KEY: "fixture-private", ANTHROPIC_BASE_URL: "https://user:pass@example.test?api_key=abc" } });
+    await writeFile(file, content);
+    expect((await (await GET()).json()).settings).toEqual({ env: {} });
+    expect((await request({ ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_AUTH_TOKEN: "fixture-explicit" })).status).toBe(409);
+    expect(await readFile(file, "utf8")).toBe(content);
+  });
+});

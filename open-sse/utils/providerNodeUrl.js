@@ -18,6 +18,15 @@ export function normalizeV1BaseUrl(value) {
   return base ? base + "/v1" : null;
 }
 
+// Claude Code appends /v1/messages to its configured gateway base.
+export function normalizeClaudeCodeBaseUrl(value) {
+  const base = normalizeProviderNodeBaseUrl(value);
+  if (!base) return null;
+  const url = new URL(base);
+  const prefix = url.pathname.replace(/\/v1(?:\/messages)?$/, "").replace(/\/$/, "");
+  return url.origin + prefix;
+}
+
 export function providerNodeEndpoint(baseUrl, endpoint, endpointSuffix = "") {
   const base = normalizeProviderNodeBaseUrl(baseUrl, endpointSuffix);
   if (!base) throw new Error(`[ProxyFetch] ${PROVIDER_NODE_URL_ERROR}`);

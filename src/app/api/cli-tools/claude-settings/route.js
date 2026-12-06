@@ -6,9 +6,17 @@ import { promisify } from "util";
 import fs from "fs/promises";
 import path from "path";
 import os from "os";
+import { normalizeClaudeCodeBaseUrl, normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
+import { CLI_TOOLS } from "@/shared/constants/cliTools.js";
 import { DEFAULT_PLUGINS } from "@/shared/constants/coworkPlugins";
 
 const execAsync = promisify(exec);
+const STATUS_MODEL_KEYS = [
+  ...CLI_TOOLS.claude.defaultModels.map(({ envKey }) => envKey),
+  CLI_TOOLS.claude.envVars.model,
+  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+];
 
 // Exa MCP def — reuse from coworkPlugins (DRY).
 const EXA_PLUGIN = DEFAULT_PLUGINS.find((p) => p.name === "exa");
@@ -101,18 +109,23 @@ export async function GET() {
     }
 
     const settings = await readSettings();
-    const hasKitsuneRouter = !!(settings?.env?.ANTHROPIC_BASE_URL);
+    const env = settings?.env || {};
+    const safeBaseUrl = normalizeProviderNodeBaseUrl(env.ANTHROPIC_BASE_URL);
+    const publicEnv = Object.fromEntries(STATUS_MODEL_KEYS
+      .filter((key) => typeof env[key] === "string").map((key) => [key, env[key]]));
+    if (safeBaseUrl) publicEnv.ANTHROPIC_BASE_URL = safeBaseUrl;
     const claudeJson = await readClaudeJson();
 
     return NextResponse.json({
       installed: true,
-      settings: settings,
-      hasKitsuneRouter: hasKitsuneRouter,
+      settings: settings ? { env: publicEnv } : null,
+      hasKitsuneRouter: Boolean(safeBaseUrl),
+      hasAuthToken: Boolean(env.ANTHROPIC_AUTH_TOKEN),
       exaMcpEnabled: !!claudeJson?.mcpServers?.exa,
       settingsPath: getClaudeSettingsPath(),
-    });
+    }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    console.log("Error checking claude settings:", error);
+    console.log("Error checking claude settings:", error.code || error.name);
     return NextResponse.json(
       { error: "Failed to check claude settings" },
       { status: 500 }
@@ -125,11 +138,18 @@ export async function POST(request) {
   try {
     const { env, exaMcpEnabled, autoCompactWindow } = await request.json();
     
-    if (!env || typeof env !== "object") {
+    if (!env || typeof env !== "object" || Array.isArray(env)) {
       return NextResponse.json(
         { error: "Invalid settings format" },
         { status: 400 }
       );
+    }
+
+    const hasEndpoint = Object.hasOwn(env, "ANTHROPIC_BASE_URL");
+    if (hasEndpoint) {
+      const endpoint = normalizeClaudeCodeBaseUrl(env.ANTHROPIC_BASE_URL);
+      if (!endpoint) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
+      env.ANTHROPIC_BASE_URL = endpoint;
     }
 
     const settingsPath = getClaudeSettingsPath();
@@ -149,16 +169,25 @@ export async function POST(request) {
       }
     }
 
-    // Normalize ANTHROPIC_BASE_URL to ensure /v1 suffix
-    if (env.ANTHROPIC_BASE_URL) {
-      env.ANTHROPIC_BASE_URL = env.ANTHROPIC_BASE_URL.endsWith("/v1")
-        ? env.ANTHROPIC_BASE_URL
-        : `${env.ANTHROPIC_BASE_URL}/v1`;
-    }
-
-    // Keep an existing token (real key or earlier config); only add when absent — Reset clears it.
-    if (currentSettings.env?.ANTHROPIC_AUTH_TOKEN) {
-      delete env.ANTHROPIC_AUTH_TOKEN;
+    if (hasEndpoint) {
+      const saved = currentSettings.env || {};
+      const previous = saved.ANTHROPIC_BASE_URL || "https://api.anthropic.com";
+      const sameEndpoint = normalizeProviderNodeBaseUrl(previous) === env.ANTHROPIC_BASE_URL ||
+        normalizeClaudeCodeBaseUrl(previous) === env.ANTHROPIC_BASE_URL;
+      if (!sameEndpoint && (saved.ANTHROPIC_API_KEY || saved.ANTHROPIC_CUSTOM_HEADERS)) {
+        return NextResponse.json({ error: "Claude settings contain an API key or custom headers for the previous endpoint. Use a separate Claude profile for this gateway." }, { status: 409 });
+      }
+      const token = typeof env.ANTHROPIC_AUTH_TOKEN === "string" ? env.ANTHROPIC_AUTH_TOKEN.trim() : "";
+      if (token && token !== "sk_kitsunerouter" && token !== "sk_9router") {
+        env.ANTHROPIC_AUTH_TOKEN = token;
+      } else if (sameEndpoint && saved.ANTHROPIC_AUTH_TOKEN) {
+        delete env.ANTHROPIC_AUTH_TOKEN;
+      } else if (isTrustedGatewayEndpoint(env.ANTHROPIC_BASE_URL)) {
+        const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
+        env.ANTHROPIC_AUTH_TOKEN = (await getApiKeys()).find((key) => key.isActive)?.key || "sk_kitsunerouter";
+      } else {
+        return NextResponse.json({ error: "Select a gateway token for this Claude endpoint." }, { status: 400 });
+      }
     }
 
     // Merge new env with existing settings
@@ -176,15 +205,15 @@ export async function POST(request) {
     // the key so Claude Code derives the window from the model.
     if (autoCompactWindow) {
       newSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(autoCompactWindow);
-    } else {
+    } else if (autoCompactWindow !== undefined) {
       delete newSettings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     }
 
     // Write new settings
-    await fs.writeFile(settingsPath, JSON.stringify(newSettings, null, 2));
+    await fs.writeFile(settingsPath, JSON.stringify(newSettings, null, 2), { mode: 0o600 });
 
     // Exa MCP toggle — write to ~/.claude.json (CLI reads mcpServers from here).
-    if (EXA_PLUGIN) {
+    if (EXA_PLUGIN && typeof exaMcpEnabled === "boolean") {
       await writeClaudeJsonMcp(exaMcpEnabled ? { exa: buildExaMcpEntry() } : null);
     }
 
@@ -193,7 +222,7 @@ export async function POST(request) {
       message: "Settings updated successfully",
     });
   } catch (error) {
-    console.log("Error updating claude settings:", error);
+    console.log("Error updating claude settings:", error.code || error.name);
     return NextResponse.json(
       { error: "Failed to update claude settings" },
       { status: 500 }
@@ -205,9 +234,7 @@ export async function POST(request) {
 const RESET_ENV_KEYS = [
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_DEFAULT_OPUS_MODEL",
-  "ANTHROPIC_DEFAULT_SONNET_MODEL",
-  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  ...CLI_TOOLS.claude.defaultModels.map(({ envKey }) => envKey),
   "API_TIMEOUT_MS",
   "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 ];
@@ -255,7 +282,7 @@ export async function DELETE() {
       message: "Settings reset successfully",
     });
   } catch (error) {
-    console.log("Error resetting claude settings:", error);
+    console.log("Error resetting claude settings:", error.code || error.name);
     return NextResponse.json(
       { error: "Failed to reset claude settings" },
       { status: 500 }

@@ -74,7 +74,7 @@ Codex 0.174.0 automatically probes compatible HTTPS gateways for a native model-
 
 ## Claude Code
 
-Claude Code appends `/v1/messages` itself, so its base URL is the **origin**, without a second `/v1`:
+Claude Code appends `/v1/messages` to the gateway base URL. Configure the origin and any reverse-proxy path prefix.
 
 ```bash
 export ANTHROPIC_BASE_URL="http://localhost:20128"
@@ -82,7 +82,9 @@ export ANTHROPIC_AUTH_TOKEN="$KITSUNE_ROUTER_API_KEY"
 claude --model my-route
 ```
 
-Use a route you have configured and verified for Messages. Shell variables affect that process; do not globally overwrite a working provider setup without review. The dashboard writes Claude settings under `env` in `~/.claude/settings.json`, not top-level `baseUrl`/`defaultModel` properties. Claude Desktop is a separate product; an arbitrary `~/.claude/config.json` is not a supported universal desktop routing recipe.
+Select a configured Messages route. The dashboard’s **Apply** and **Manual Config** remove a terminal `/v1` or `/v1/messages` from the supplied HTTP(S) base URL. For example, `https://router.example.com/team/v1` is saved as `https://router.example.com/team`. Existing clients using the gateway’s `/v1/v1/messages` compatibility route continue to work. Claude Code 2.1.337 completed streaming turns against a loopback fixture at the root, at a reverse-proxy mount, and with the historical repeated-version path. [Claude Code gateway configuration](https://code.claude.com/docs/en/llm-gateway) · [Claude Code 2.1.337](https://github.com/anthropics/claude-code/releases/tag/v2.1.337)
+
+The dashboard merges Claude Code settings into the `env` object in `~/.claude/settings.json`. Its status response contains the endpoint, configured model names, compaction setting and credential-presence flag. Saving the same endpoint can reuse its stored token. Select a token explicitly for a custom endpoint. If the existing profile supplies another destination’s independent Anthropic API key or custom headers, use a separate Claude profile. Claude Desktop uses its own configuration.
 
 For a route using a first-party Anthropic API key, a Messages client can send `anthropic-version: 2026-10-21` to opt into the current public API contract. Requests without that header use `2023-06-01`. The newer contract rejects `temperature`, `top_p`, and `top_k` on all models and adds content restrictions. Claude OAuth and compatible routes use their configured API versions. [Anthropic migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21)
 
@@ -151,6 +153,27 @@ formats of newly added chat models. For a custom route or combo it leaves these
 fields to OpenCode. Existing model definitions, adapter packages, agent options
 and JSONC comments are preserved. If both `opencode.json` and `opencode.jsonc` exist, it reports
 the two paths so you can choose the file you want to edit.
+
+## Google Antigravity CLI
+
+Antigravity CLI supports a custom Gemini-compatible endpoint in API-key mode. Set the `modelProvider` field in `~/.gemini/antigravity-cli/settings.json`, preserving any other settings. [Google authentication guide](https://antigravity.google/docs/install#using-a-gemini-api-key)
+
+```json
+{
+  "modelProvider": "gemini"
+}
+```
+
+Point the CLI at the Kitsune origin and supply your issued gateway key. Pick a model available on your gateway. Antigravity adds the Gemini API version and method to the base URL. [Custom endpoint configuration](https://antigravity.google/docs/install#point-the-cli-to-a-custom-endpoint) · [Headless CLI](https://antigravity.google/docs/cli/headless)
+
+```bash
+export GOOGLE_GEMINI_BASE_URL="http://localhost:20128"
+export GEMINI_API_KEY="$KITSUNE_ROUTER_API_KEY"
+agy models
+agy --model gemini-3.8-flash-low -p "Reply with hello" --output-format json
+```
+
+The published Linux CLI 1.5.25 completed that model selection through Kitsune on Bun 1.4.5 in a loopback test with a synthetic upstream. It sent one `POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse` with the gateway key in `x-goog-api-key`, then reported a successful turn. This configuration uses the Gemini Developer API wire format. [Publisher manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
 
 ## Command Code
 
