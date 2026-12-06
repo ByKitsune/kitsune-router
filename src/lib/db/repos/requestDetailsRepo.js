@@ -26,25 +26,28 @@ function explicitEnvFlag(env, name) {
   return raw.trim().toLowerCase() === "true";
 }
 
-export function resolveObservabilityState(settings, env = process.env) {
+function observabilityOverride(env) {
   const featureFlag = explicitEnvFlag(env, "OBSERVABILITY_ENABLED");
   if (featureFlag !== null) return { enabled: featureFlag, source: "OBSERVABILITY_ENABLED" };
 
   const requestLogsFlag = explicitEnvFlag(env, "ENABLE_REQUEST_LOGS");
   if (requestLogsFlag !== null) return { enabled: requestLogsFlag, source: "ENABLE_REQUEST_LOGS" };
 
-  return { enabled: settings?.enableObservability === true, source: "settings" };
+  return null;
+}
+
+export function resolveObservabilityState(settings, env = process.env) {
+  return observabilityOverride(env) ?? { enabled: settings?.enableObservability === true, source: "settings" };
 }
 
 export function resolveObservabilityEnabled(settings, env = process.env) {
   return resolveObservabilityState(settings, env).enabled;
 }
 
-async function getObservabilityConfig() {
-  const db = await getAdapter();
+async function getObservabilityConfig(db) {
   const revision = readScopeRevision(db, ["settings"]);
   const envKey = JSON.stringify([process.env.OBSERVABILITY_ENABLED, process.env.ENABLE_REQUEST_LOGS]);
-  if (cachedConfig?.revision === revision && cachedConfig.envKey === envKey && (Date.now() - cachedConfigTs) < CONFIG_CACHE_TTL_MS) return cachedConfig;
+  if (cachedConfig?.adapter === db && cachedConfig.revision === revision && cachedConfig.envKey === envKey && (Date.now() - cachedConfigTs) < CONFIG_CACHE_TTL_MS) return cachedConfig;
   const generation = configGeneration;
   let config;
   try {
@@ -67,13 +70,13 @@ async function getObservabilityConfig() {
     };
   }
   // Do not publish settings read before a committed import.
-  if (generation !== configGeneration || readScopeRevision(db, ["settings"]) !== revision) return getObservabilityConfig();
+  if (generation !== configGeneration || readScopeRevision(db, ["settings"]) !== revision) return getObservabilityConfig(db);
   const bounded = (value, fallback, min, max) => Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.floor(Number(value)))) : fallback;
   config.maxRecords = bounded(config.maxRecords, DEFAULT_MAX_RECORDS, 1, 100_000);
   config.batchSize = bounded(config.batchSize, DEFAULT_BATCH_SIZE, 1, 50);
   config.flushIntervalMs = bounded(config.flushIntervalMs, DEFAULT_FLUSH_INTERVAL_MS, 1, 60_000);
   config.maxJsonSize = bounded(config.maxJsonSize, DEFAULT_MAX_JSON_SIZE, 1024, 64 * 1024);
-  cachedConfig = { ...config, revision, envKey };
+  cachedConfig = { ...config, adapter: db, revision, envKey };
   cachedConfigTs = Date.now();
   return cachedConfig;
 }
@@ -84,7 +87,7 @@ const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 
 function queueFor(db) {
   if (queues.has(db)) return queues.get(db);
-  const queue = { items: [], bytes: 0, timer: null, pending: null, accepted: 0, written: 0, dropped: 0, retries: 0, closed: false };
+  const queue = { items: [], bytes: 0, timer: null, flushAt: 0, retryAt: 0, pending: null, accepted: 0, written: 0, dropped: 0, retries: 0, closed: false };
   queues.set(db, queue);
   const close = db.close.bind(db);
   db.close = () => {
@@ -137,11 +140,16 @@ function projectDetail(detail) {
 export const __test__ = { sanitizeHeaders, projectDetail };
 
 function scheduleDetailFlush(db, queue, delayMs) {
-  if (queue.timer || queue.closed) return;
+  if (queue.closed || queue.pending) return;
+  const now = performance.now();
+  const flushAt = Math.max(now + delayMs, queue.retryAt);
+  if (queue.timer && queue.flushAt <= flushAt) return;
+  if (queue.timer) clearTimeout(queue.timer);
+  queue.flushAt = flushAt;
   queue.timer = setTimeout(() => {
     queue.timer = null;
     flushDetailBatch(db).catch(() => {});
-  }, delayMs);
+  }, flushAt - now);
   queue.timer.unref?.();
 }
 
@@ -150,15 +158,15 @@ async function flushDetailBatch(db) {
   if (queue.pending) return queue.pending;
   if (!queue.items.length || queue.closed) return;
   queue.pending = (async () => {
-    const config = await getObservabilityConfig();
-    const items = [];
-    let batchBytes = 0;
-    for (const item of queue.items) {
-      if (items.length >= 50 || (items.length && batchBytes + item.bytes > 256 * 1024)) break;
-      items.push(item);
-      batchBytes += item.bytes;
-    }
     try {
+      const config = await getObservabilityConfig(db);
+      const items = [];
+      let batchBytes = 0;
+      for (const item of queue.items) {
+        if (items.length >= 50 || (items.length && batchBytes + item.bytes > 256 * 1024)) break;
+        items.push(item);
+        batchBytes += item.bytes;
+      }
       db.transaction(() => {
         for (const item of items) {
           const record = item.record;
@@ -170,25 +178,28 @@ async function flushDetailBatch(db) {
       });
       db.flushDurable?.();
       queue.items.splice(0, items.length);
-      queue.bytes -= items.reduce((sum, item) => sum + item.bytes, 0);
+      queue.bytes -= batchBytes;
       queue.written += items.length;
+      queue.retryAt = 0;
     } catch (error) {
       queue.retries++;
+      queue.retryAt = performance.now() + 1000;
       throw error;
     }
   })();
   try { return await queue.pending; }
   finally {
     queue.pending = null;
-    if (queue.items.length) scheduleDetailFlush(db, queue, queue.retries ? 1000 : 10);
+    if (queue.items.length) scheduleDetailFlush(db, queue, 10);
   }
 }
 
 export async function saveRequestDetail(detail) {
-  const record = projectDetail(detail);
-  const config = await getObservabilityConfig();
-  if (!config.enabled) return { accepted: false, disabled: true };
+  if (observabilityOverride(process.env)?.enabled === false) return { accepted: false, disabled: true };
   const db = await getAdapter();
+  const config = await getObservabilityConfig(db);
+  if (!config.enabled) return { accepted: false, disabled: true };
+  const record = projectDetail(detail);
   const queue = queueFor(db);
   const json = stringifyJson(record);
   const bytes = Buffer.byteLength(json);
@@ -199,11 +210,7 @@ export async function saveRequestDetail(detail) {
   queue.items.push({ record, json, bytes });
   queue.bytes += bytes;
   queue.accepted++;
-  if (queue.items.length >= config.batchSize) {
-    if (queue.timer) clearTimeout(queue.timer);
-    queue.timer = null;
-    scheduleDetailFlush(db, queue, 0);
-  } else scheduleDetailFlush(db, queue, config.flushIntervalMs);
+  scheduleDetailFlush(db, queue, queue.items.length >= config.batchSize ? 0 : config.flushIntervalMs);
   return { accepted: true };
 }
 

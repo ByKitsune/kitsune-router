@@ -73,6 +73,29 @@ afterAll(async () => {
 });
 
 describe("request details — tab crash-risk cases", () => {
+  it("resumes the normal batch interval after a transient write failure", async () => {
+    const { getRequestDetailQueueMetrics } = await import("@/lib/db/repos/requestDetailsRepo.js");
+    const baseline = await getRequestDetailQueueMetrics();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const writer = vi.spyOn(adapter, "transaction").mockImplementationOnce(() => {
+      throw new Error("transient test write failure");
+    });
+    try {
+      const records = Array.from({ length: 101 }, (_, i) => ({ id: `retry-batch-${i}` }));
+      await Promise.all(records.map(record => db.saveRequestDetail(record)));
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await getRequestDetailQueueMetrics()).toMatchObject({ depth: 101, retries: baseline.retries + 1 });
+      await db.saveRequestDetail({ id: "during-backoff" });
+      await vi.advanceTimersByTimeAsync(990);
+      expect(await getRequestDetailQueueMetrics()).toMatchObject({ depth: 102, retries: baseline.retries + 1 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await getRequestDetailQueueMetrics()).toMatchObject({ depth: 0, written: baseline.written + 102 });
+    } finally {
+      writer.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("corrupt data column → parseJson fallback {}, no throw", async () => {
     // Inject a row with invalid JSON directly, bypassing save path
     adapter.run(

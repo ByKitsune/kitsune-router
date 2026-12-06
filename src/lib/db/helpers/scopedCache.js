@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 const registry = globalThis[Symbol.for("kitsunerouter.db.scopedCaches")] ||= { adapters: new WeakMap(), counters: {} };
 
 export function readScopeRevision(db, scopes) {
+  if (scopes.length === 1) {
+    const row = db.get("SELECT value FROM _meta WHERE key = ?", [`cacheRevision:${scopes[0]}`]);
+    return String(row?.value || "0");
+  }
   const keys = [...new Set(scopes)].sort().map(scope => `cacheRevision:${scope}`);
   if (!keys.length) return "";
   const rows = db.all(`SELECT key, value FROM _meta WHERE key IN (${keys.map(() => "?").join(",")})`, keys);
