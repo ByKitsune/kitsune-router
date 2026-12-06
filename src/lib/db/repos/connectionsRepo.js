@@ -150,6 +150,39 @@ export async function getProviderConnections(filter = {}) {
   });
 }
 
+export async function getProviderConnectionHealth() {
+  const db = await getAdapter();
+  // Last-used timestamps and round-robin counters do not change readiness.
+  // Retain only the fields needed by the public probe and evaluate lock expiry
+  // on every call, including when the connection configuration stays warm.
+  const summary = await getScopedCache(db, "connectionHealth").get(
+    ["providerConnectionHealth"], ["connectionImport", "connections"], () => {
+      const rows = db.all("SELECT data FROM providerConnections");
+      const lockDeadlines = [];
+      let needsReauth = 0;
+      for (const row of rows) {
+        const data = parseJson(row.data);
+        if (!data || typeof data !== "object") continue;
+        if (data.testStatus === "needs_reauth") needsReauth++;
+        let deadline = -Infinity;
+        for (const [field, value] of Object.entries(data)) {
+          if (!field.startsWith(MODEL_LOCK_PREFIX) || (typeof value !== "number" && typeof value !== "string")) continue;
+          const until = new Date(value).getTime();
+          if (Number.isFinite(until) && until > deadline) deadline = until;
+        }
+        if (deadline > -Infinity) lockDeadlines.push(deadline);
+      }
+      return { accounts: rows.length, needsReauth, lockDeadlines };
+    },
+  );
+  const now = Date.now();
+  let locked = 0;
+  for (const deadline of summary.lockDeadlines) {
+    if (deadline > now) locked++;
+  }
+  return { accounts: summary.accounts, needsReauth: summary.needsReauth, locked };
+}
+
 function withRuntime(connection, runtime) {
   return { ...connection, ...parseJson(runtime.data, {}),
     updatedAt: !connection.updatedAt || runtime.updatedAt > connection.updatedAt ? runtime.updatedAt : connection.updatedAt };

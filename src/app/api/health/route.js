@@ -11,8 +11,7 @@
 // and booleans only. Per-connection diagnostics stay in the authenticated
 // dashboard API.
 import { NextResponse } from "next/server";
-import { getProviderConnections } from "@/lib/localDb";
-import { isModelLockActive } from "open-sse/services/accountFallback.js";
+import { getProviderConnectionHealth } from "@/lib/db/repos/connectionsRepo.js";
 import { APP_CONFIG } from "@/shared/constants/config.js";
 import { corsHeaders } from "@/shared/utils/cors.js";
 
@@ -21,37 +20,16 @@ const startedAt = Date.now();
 async function checkDatabase() {
   const t0 = Date.now();
   try {
-    // A real read, not just a connection handle: this is what proves the
-    // storage layer answers.
-    const connections = await getProviderConnections({});
-    return { ok: true, latencyMs: Date.now() - t0, accounts: connections.length };
-  } catch (error) {
-    return { ok: false, latencyMs: Date.now() - t0, error: error?.name || "Error" };
+    // The scoped summary reads the committed SQLite revision on every probe.
+    const accounts = await getProviderConnectionHealth();
+    return { ok: true, latencyMs: Date.now() - t0, ...accounts };
+  } catch {
+    return { ok: false, latencyMs: Date.now() - t0 };
   }
 }
 
 export async function GET() {
   const db = await checkDatabase();
-
-  // Cooldown accounting: how many connections are locked right now and how many
-  // need a human to re-authenticate. Counts only — never the identities.
-  let lockedNow = 0;
-  let needsReauth = 0;
-  if (db.ok) {
-    try {
-      const connections = await getProviderConnections({});
-      const now = Date.now();
-      for (const conn of connections) {
-        const hasActiveLock = Object.entries(conn).some(([k, v]) =>
-          k.startsWith("modelLock_") && v && new Date(v).getTime() > now,
-        ) || isModelLockActive(conn, "__all");
-        if (hasActiveLock) lockedNow += 1;
-        if (conn.testStatus === "needs_reauth") needsReauth += 1;
-      }
-    } catch {
-      // Counting is best-effort; a failure here must not fail the probe.
-    }
-  }
 
   const body = {
     ok: db.ok,
@@ -63,8 +41,8 @@ export async function GET() {
       ...(db.ok ? { accounts: db.accounts } : {}),
     },
     accounts: {
-      locked: lockedNow,
-      needsReauth,
+      locked: db.locked ?? 0,
+      needsReauth: db.needsReauth ?? 0,
     },
     latency: { databaseMs: db.latencyMs },
     timestamp: new Date().toISOString(),
