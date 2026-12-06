@@ -6,6 +6,7 @@ vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: 
 vi.mock("@/lib/network/proxyTest", () => ({ testProxyUrl: vi.fn() }));
 
 import * as versions from "../../open-sse/config/clientVersions.js";
+import releases from "../../open-sse/config/clientReleases.json";
 import { PROVIDERS } from "../../open-sse/config/providers.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { CommandCodeExecutor } from "../../open-sse/executors/commandcode.js";
@@ -56,6 +57,15 @@ describe("verified client release migrations", () => {
     await refreshKiroToken("fixture-service-kiro", { profileArn: "fixture-profile" });
     expect(lastHeaders(proxyAwareFetch).get("user-agent")).toBe("kiro-cli/3.2.1");
     expect(versions.KIRO_IDE_VERSION).toBe("1.4.154");
+  });
+
+  it("identifies the documented international desktop release independently of the CN CLI and the account protocol", () => {
+    expect(releases["codebuddy-intl"]).toEqual({
+      version: "5.0.0", channel: "IDE release notes",
+      source: "https://www.codebuddy.ai/docs/ide/release-notes/release-notes#_5-0-0",
+    });
+    expect(releases["codebuddy-cn"].version).toBe("2.189.0");
+    expect(versions.CODEBUDDY_INTL_WIRE_VERSION).toBe("2.161.1");
   });
 
   it.each([

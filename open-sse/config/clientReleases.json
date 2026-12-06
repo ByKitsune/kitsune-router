@@ -27,6 +27,11 @@
     "version": "2.189.0",
     "source": "https://registry.npmjs.org/@tencent-ai%2fcodebuddy-code/2.189.0"
   },
+  "codebuddy-intl": {
+    "version": "5.0.0",
+    "source": "https://www.codebuddy.ai/docs/ide/release-notes/release-notes#_5-0-0",
+    "channel": "IDE release notes"
+  },
   "codex": {
     "version": "0.174.0",
     "source": "https://github.com/openai/codex/releases/tag/rust-v0.174.0"
