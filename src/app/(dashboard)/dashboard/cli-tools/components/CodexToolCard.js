@@ -19,6 +19,7 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
   const [restoring, setRestoring] = useState(false);
   const [message, setMessage] = useState(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const [changeCredential, setChangeCredential] = useState(false);
   const [apiKeyDraft, setSelectedApiKey] = useState("");
   const selectedApiKey = apiKeyDraft && apiKeyDraft !== "sk_kitsunerouter" && apiKeyDraft !== "sk_9router"
     ? apiKeyDraft
@@ -42,6 +43,7 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
   const config = codexStatus?.config;
   if (config !== previousConfig) {
     setPreviousConfig(config);
+    setChangeCredential(false);
     if (config) {
       const saved = getCurrentCodexProviderSettings(config);
       setCustomBaseUrl(saved.baseUrl);
@@ -108,6 +110,8 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
 
   const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl);
   const getDisplayUrl = () => getEffectiveBaseUrl() || customBaseUrl;
+  const reuseCredential = !changeCredential && codexStatus?.hasSavedCredential
+    && currentBaseUrl === getEffectiveBaseUrl();
   const handleApplySettings = async () => {
     setApplying(true);
     setMessage(null);
@@ -121,7 +125,8 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
+          apiKey: reuseCredential ? undefined : keyToUse,
+          preserveCredential: Boolean(reuseCredential),
           model: selectedModel,
           subagentModel: subagentModel || selectedModel
         }),
@@ -188,7 +193,7 @@ base_url = ${JSON.stringify(getEffectiveBaseUrl() || "<gateway-base-url>/v1")}
 wire_api = "responses"
 
 [model_providers.kitsunerouter.http_headers]
-Authorization = ${JSON.stringify(`Bearer ${keyToUse}`)}
+Authorization = ${JSON.stringify(`Bearer ${reuseCredential ? "<EXISTING_GATEWAY_KEY>" : keyToUse}`)}
 
 [agents]
 default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
@@ -309,7 +314,11 @@ default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  {reuseCredential ? (
+                    <button type="button" className="w-fit text-sm text-primary" onClick={() => setChangeCredential(true)}>
+                      Change saved credential
+                    </button>
+                  ) : <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />}
                 </div>
 
                 {/* Model */}
@@ -363,7 +372,7 @@ default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
               )}
 
               <div className="grid grid-cols-1 gap-2 sm:flex sm:items-center">
-                <Button variant="primary" size="sm" onClick={handleApplySettings} disabled={(!selectedApiKey && (cloudEnabled && apiKeys.length > 0)) || !selectedModel} loading={applying}>
+                <Button variant="primary" size="sm" onClick={handleApplySettings} disabled={(!reuseCredential && !selectedApiKey && (cloudEnabled && apiKeys.length > 0)) || !selectedModel} loading={applying}>
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
                 <Button variant="outline" size="sm" onClick={handleResetSettings} disabled={restoring} loading={restoring}>

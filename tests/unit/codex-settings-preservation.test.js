@@ -8,9 +8,9 @@ import { DELETE, GET, POST } from "@/app/api/cli-tools/codex-settings/route";
 let home;
 let config;
 let auth;
-const apply = (baseUrl = "https://gateway.test/prefix/v1/") => POST(new Request("http://localhost/settings", {
+const apply = (baseUrl = "https://gateway.test/prefix/v1/", fields = {}) => POST(new Request("http://localhost/settings", {
   method: "POST",
-  body: JSON.stringify({ model: "my-route", subagentModel: "sub-route", baseUrl, apiKey: "test-gateway-key" }),
+  body: JSON.stringify({ model: "my-route", subagentModel: "sub-route", baseUrl, apiKey: "test-gateway-key", ...fields }),
 }));
 
 beforeEach(async () => {
@@ -42,7 +42,9 @@ description = "User-defined role"
     expect((await apply()).status).toBe(200);
     const status = await (await GET()).json();
     expect(status).toMatchObject({ installed: true, hasKitsuneRouter: true, configPath: config });
-    const updated = parseTOML(status.config);
+    expect(status.hasSavedCredential).toBe(true);
+    expect(status.config).not.toContain("test-gateway-key");
+    const updated = parseTOML(await fs.readFile(config, "utf8"));
     expect(updated).toMatchObject({
       model_provider: "kitsunerouter", model: "my-route",
       agents: { default_subagent_model: "sub-route", subagent: { description: "User-defined role" } },
@@ -60,6 +62,49 @@ description = "User-defined role"
       model_providers: { other: { name: "Other" } },
     });
     expect(await fs.readFile(auth, "utf8")).toBe(credentials);
+  });
+
+  it("redacts other providers, MCP and gateway credentials, and retains the credential only at its saved destination", async () => {
+    const existing = `model_provider = "kitsunerouter"
+model = "old"
+[model_providers.kitsunerouter]
+base_url = "https://gateway.test/prefix/v1"
+[model_providers.kitsunerouter.http_headers]
+Authorization = "Bearer saved-key-fixture"
+[model_providers.unrelated.http_headers]
+Authorization = "Bearer unrelated-key-fixture"
+[mcp_servers.example.env]
+SECRET = "private-mcp-fixture"
+`;
+    const target = path.join(home, "operator.toml");
+    await fs.writeFile(target, existing, { mode: 0o644 });
+    await fs.symlink(target, config);
+    const response = await GET();
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = await response.json();
+    expect(body.hasSavedCredential).toBe(true);
+    expect(parseTOML(body.config)).toEqual({
+      model_provider: "kitsunerouter", model: "old",
+      model_providers: { kitsunerouter: { base_url: "https://gateway.test/prefix/v1" } },
+    });
+    for (const secret of ["saved-key-fixture", "unrelated-key-fixture", "private-mcp-fixture"]) {
+      expect(JSON.stringify(body)).not.toContain(secret);
+    }
+    const retain = { apiKey: undefined, preserveCredential: true };
+    expect((await apply("https://other.test/v1", retain)).status).toBe(409);
+    expect((await apply("https://gateway.test/different/v1", retain)).status).toBe(409);
+    expect(await fs.readFile(config, "utf8")).toBe(existing);
+    expect((await apply(undefined, retain)).status).toBe(200);
+    expect((await fs.lstat(config)).isSymbolicLink()).toBe(true);
+    if (process.platform !== "win32") expect((await fs.stat(target)).mode & 0o777).toBe(0o600);
+    const updated = parseTOML(await fs.readFile(config, "utf8"));
+    expect(updated.model).toBe("my-route");
+    expect(updated.model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer saved-key-fixture");
+    expect(updated.model_providers.unrelated.http_headers.Authorization).toBe("Bearer unrelated-key-fixture");
+    expect(updated.mcp_servers.example.env.SECRET).toBe("private-mcp-fixture");
+    expect((await apply(undefined, { apiKey: "replacement-fixture" })).status).toBe(200);
+    const replaced = parseTOML(await fs.readFile(config, "utf8"));
+    expect(replaced.model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer replacement-fixture");
   });
 
   it("replaces the old gateway's model-only subagent role with the supported scalar", async () => {
