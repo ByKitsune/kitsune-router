@@ -54,8 +54,8 @@ export async function GET() {
       configPath,
       opencode: {
         models: Object.keys(modelMap),
-        activeModel: kitsuneModelId(config?.model),
-        subagentModel: kitsuneModelId(config?.[fields.agents]?.explorer?.model),
+        activeModel: kitsuneModelId(config?.model, fields),
+        subagentModel: kitsuneModelId(config?.[fields.agents]?.explorer?.model, fields),
         baseURL: providerConfig?.[fields.settings]?.baseURL || null,
       },
     });
@@ -112,7 +112,7 @@ export async function PATCH(request) {
     const { clearActiveModel } = await request.json();
     const { config } = await updateOpenCodeConfig((config) => {
       // Clear active model but keep models in the list
-      if (clearActiveModel === true && kitsuneModelId(config.model)) {
+      if (clearActiveModel === true && kitsuneModelId(config.model, openCodeFields(config))) {
         delete config.model;
       }
     });
@@ -142,7 +142,7 @@ export async function DELETE(request) {
       if (modelToRemove && models) delete models[modelToRemove];
       const remaining = modelToRemove ? Object.keys(models || {}) : [];
       if (!remaining.length && providers) delete providers.kitsunerouter;
-      const active = kitsuneModelId(config.model);
+      const active = kitsuneModelId(config.model, fields);
       if (active && (!remaining.length || active === modelToRemove)) {
         if (remaining.length) config.model = `kitsunerouter/${remaining[0]}`;
         else delete config.model;
@@ -150,7 +150,7 @@ export async function DELETE(request) {
 
       const agents = config[fields.agents];
       const explorer = agents?.explorer;
-      const explorerId = kitsuneModelId(explorer?.model);
+      const explorerId = kitsuneModelId(explorer?.model, fields);
       if (explorerId && (!remaining.length || explorerId === modelToRemove)) {
         delete explorer.model;
         // Remove generated defaults, but retain user-defined agent settings.

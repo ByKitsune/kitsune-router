@@ -13,6 +13,11 @@ export function normalizeProviderNodeBaseUrl(value, endpointSuffix = "") {
   return url.origin + path;
 }
 
+export function normalizeV1BaseUrl(value) {
+  const base = normalizeProviderNodeBaseUrl(value, "/v1");
+  return base ? base + "/v1" : null;
+}
+
 export function providerNodeEndpoint(baseUrl, endpoint, endpointSuffix = "") {
   const base = normalizeProviderNodeBaseUrl(baseUrl, endpointSuffix);
   if (!base) throw new Error(`[ProxyFetch] ${PROVIDER_NODE_URL_ERROR}`);

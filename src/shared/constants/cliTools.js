@@ -342,13 +342,13 @@ amp --model "{{model}}"
   },
   "deepseek-tui": {
     id: "deepseek-tui",
-    name: "DeepSeek TUI",
+    name: "Codewhale / DeepSeek TUI",
     image: "/providers/deepseek-tui.png",
     color: "#4D6BFE",
-    description: "DeepSeek Terminal Coding Agent (Rust TUI)",
-    docsUrl: "https://github.com/DeepSeek-TUI/DeepSeek-TUI",
+    description: "Codewhale terminal coding agent",
+    docsUrl: "https://github.com/codewhale-hq/Codewhale",
     configType: "custom",
-    defaultCommand: "deepseek",
+    defaultCommand: "codewhale",
     modelAliases: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-flash"],
     defaultModels: [
       { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", alias: "deepseek-v4-pro" },
@@ -356,8 +356,7 @@ amp --model "{{model}}"
       { id: "deepseek-flash", name: "DeepSeek V4.1 Flash", alias: "deepseek-flash" },
     ],
     notes: [
-      { type: "info", text: "DeepSeek TUI uses ~/.deepseek/config.toml for configuration. Kitsune Router will update the provider to 'openai' mode with your base_url, api_key, and model." },
-      { type: "warning", text: "Config path: Linux/macOS ~/.deepseek/config.toml • Windows %USERPROFILE%\\.deepseek\\config.toml" },
+      { type: "info", text: "Launch Codewhale with codewhale --config <profile-path> using the profile shown below. Older DeepSeek TUI installations use ~/.deepseek/config.toml." },
     ],
   },
   jcode: {

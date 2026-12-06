@@ -1,0 +1,142 @@
+{
+  "amp": {
+    "version": "0.0.1796544052-gbc7ca7",
+    "source": "https://registry.npmjs.org/@sourcegraph%2famp/0.0.1796544052-gbc7ca7"
+  },
+  "antigravity-cli": {
+    "version": "1.5.25",
+    "source": "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+  },
+  "antigravity-hub": {
+    "version": "2.38.0",
+    "source": "https://antigravity.google/releases?tab=hub&version=2.38.0"
+  },
+  "antigravity-ide": {
+    "version": "2.10.0",
+    "source": "https://antigravity.google/releases?tab=ide&version=2.10.0"
+  },
+  "claude": {
+    "version": "2.1.337",
+    "source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.337"
+  },
+  "cline": {
+    "version": "3.0.76",
+    "source": "https://registry.npmjs.org/cline/3.0.76"
+  },
+  "codebuddy-cn": {
+    "version": "2.189.0",
+    "source": "https://registry.npmjs.org/@tencent-ai%2fcodebuddy-code/2.189.0"
+  },
+  "codex": {
+    "version": "0.174.0",
+    "source": "https://github.com/openai/codex/releases/tag/rust-v0.174.0"
+  },
+  "commandcode": {
+    "version": "1.95.0",
+    "source": "https://registry.npmjs.org/command-code/1.95.0"
+  },
+  "continue": {
+    "version": "2.0.0",
+    "source": "https://github.com/continuedev/continue/releases/tag/v2.0.0-vscode"
+  },
+  "copilot-chat": {
+    "version": "0.77.0",
+    "source": "https://github.com/microsoft/vscode/blob/fd90a6deb021003d28f232fd2199a70348aa3d28/extensions/copilot/package.json"
+  },
+  "copilot-cli": {
+    "version": "1.0.121",
+    "source": "https://github.com/github/copilot-cli/releases/tag/v1.0.121"
+  },
+  "cowork": {
+    "version": "18.35363.2",
+    "source": "https://downloads.claude.ai/releases/darwin/universal/RELEASES.json"
+  },
+  "cursor": {
+    "version": "3.33.23",
+    "source": "https://cursor.com/api/download?platform=linux-x64&releaseTrack=stable"
+  },
+  "deepseek-tui": {
+    "version": "0.10.4",
+    "source": "https://github.com/codewhale-hq/Codewhale/releases/tag/v0.10.4"
+  },
+  "devin": {
+    "version": "3000.16.16",
+    "source": "https://docs.devin.ai/cli/changelog/stable.md"
+  },
+  "droid": {
+    "version": "1.28.0",
+    "source": "https://docs.factory.com/changelog/release-notes"
+  },
+  "gemini-cli": {
+    "version": "0.72.0",
+    "source": "https://github.com/google-gemini/gemini-cli/releases/tag/v0.72.0"
+  },
+  "grok-build": {
+    "version": "1.0.104",
+    "source": "https://x.ai/cli/stable"
+  },
+  "hermes": {
+    "version": "0.23.6",
+    "source": "https://github.com/NousResearch/hermes-agent/releases/tag/v0.23.6"
+  },
+  "jcode": {
+    "version": "1.4.0",
+    "source": "https://github.com/1jehuang/jcode/releases/tag/v1.4.0"
+  },
+  "kilo": {
+    "version": "7.8.40",
+    "source": "https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40"
+  },
+  "kimchi": {
+    "version": "1.47.1",
+    "source": "https://github.com/getkimchi/kimchi/releases/tag/v1.47.1"
+  },
+  "kiro": {
+    "version": "1.6.42",
+    "source": "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json"
+  },
+  "kiro-cli": {
+    "version": "3.8.2",
+    "source": "https://prod.download.cli.kiro.dev/stable/latest/manifest.json"
+  },
+  "openclaw": {
+    "version": "2026.12.3",
+    "source": "https://github.com/openclaw/openclaw/releases/tag/v2026.12.3"
+  },
+  "opencode": {
+    "version": "2.4.5",
+    "source": "https://github.com/anomalyco/opencode/releases/tag/v2.4.5"
+  },
+  "opendesign": {
+    "version": "0.3.1",
+    "source": "https://github.com/manalkaff/opendesign/releases/tag/v0.3.1"
+  },
+  "qoder-cli": {
+    "version": "1.1.106",
+    "source": "https://registry.npmjs.org/@qoder-ai%2fqodercli/1.1.106"
+  },
+  "qwen": {
+    "version": "0.29.4",
+    "source": "https://registry.npmjs.org/@qwen-code%2fqwen-code/0.29.4"
+  },
+  "roo": {
+    "version": "3.54.0",
+    "source": "https://github.com/RooCodeInc/Roo-Code/releases/tag/v3.54.0"
+  },
+  "trae": {
+    "version": "3.6.24",
+    "source": "https://icube-normal.trae.ai/icube/api/v1/native/version/trae/latest"
+  },
+  "vscode": {
+    "version": "1.149.0",
+    "source": "https://update.code.visualstudio.com/api/update/linux-x64/stable/latest"
+  },
+  "windsurf": {
+    "version": "3.16.16",
+    "source": "https://docs.devin.ai/desktop/changelog"
+  },
+  "zed": {
+    "version": "1.31.0",
+    "source": "https://github.com/zed-industries/zed/releases/tag/v1.31.0"
+  }
+}

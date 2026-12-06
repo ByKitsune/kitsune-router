@@ -1,10 +1,4 @@
-import { normalizeProviderNodeBaseUrl } from "open-sse/utils/providerNodeUrl.js";
-
-export function openCodeBaseUrl(value) {
-  const base = normalizeProviderNodeBaseUrl(value);
-  if (!base) return null;
-  return base.endsWith("/v1") ? base : `${base}/v1`;
-}
+export { normalizeV1BaseUrl as openCodeBaseUrl } from "open-sse/utils/providerNodeUrl.js";
 
 const legacy = { providers: "provider", settings: "options", agents: "agent", modalities: "modalities", adapter: { npm: "@ai-sdk/openai-compatible" } };
 const native = { providers: "providers", settings: "settings", agents: "agents", modalities: "capabilities", adapter: { package: "@opencode/ai/providers/openai-compatible" } };
@@ -16,9 +10,21 @@ export function openCodeFields(config) {
   return config?.providers || config?.agents ? native : legacy;
 }
 
-export function kitsuneModelId(ref) {
-  if (typeof ref === "string" && ref.startsWith("kitsunerouter/")) return ref.slice("kitsunerouter/".length);
+export function kitsuneModelId(ref, fields) {
+  if (typeof ref === "string" && ref.startsWith("kitsunerouter/")) {
+    const id = ref.slice("kitsunerouter/".length);
+    return fields === native ? id.split("#", 1)[0] : id;
+  }
   return ref?.providerID === "kitsunerouter" && typeof ref.model === "string" ? ref.model : null;
+}
+
+function retainSelectedVariant(previous, selected, fields) {
+  // The dashboard selects a model. A native file can additionally select its variant.
+  const previousId = kitsuneModelId(previous, fields);
+  if (fields === native && previousId && selected === `kitsunerouter/${previousId}`) {
+    return previous;
+  }
+  return selected;
 }
 
 export function openCodeModelSelection(models, activeModel, subagentModel) {
@@ -45,10 +51,13 @@ export function applyOpenCodeSelection(config, selection, baseURL, apiKey, resol
     return [id, { name: id, ...(modalities && { [fields.modalities]: modalities }) }];
   });
   provider.models = { ...provider.models, ...Object.fromEntries(additions) };
-  if (selection.model) config.model = selection.model;
+  if (selection.model) config.model = retainSelectedVariant(config.model, selection.model, fields);
   else delete config.model;
   const agents = config[fields.agents] ??= {};
-  agents.explorer = { ...explorerDefaults, ...agents.explorer, model: selection.explorerModel };
+  agents.explorer = {
+    ...explorerDefaults, ...agents.explorer,
+    model: retainSelectedVariant(agents.explorer?.model, selection.explorerModel, fields),
+  };
 }
 
 export const explorerDefaults = {

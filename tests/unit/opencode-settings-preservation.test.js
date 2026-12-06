@@ -280,6 +280,27 @@ describe("OpenCode settings preserve existing JSONC", () => {
     expect(config.model).toBeUndefined();
   });
 
+  it.each([
+    ["kitsunerouter/team/primary#fast", { providerID: "kitsunerouter", model: "team/primary", variant: "high" }],
+    [{ providerID: "kitsunerouter", model: "team/primary", variant: "fast" }, "kitsunerouter/team/primary#high"],
+  ])("preserves native V2 variant selections when applying a model and clears them when it is removed", async (main, explorer) => {
+    const file = await seed(JSON.stringify({
+      providers: { kitsunerouter: { models: { "team/primary": {}, other: {} } } },
+      agents: { explorer: { model: explorer, description: "My explorer" } },
+      model: main,
+    }));
+    const status = await (await GET()).json();
+    expect(status.opencode).toMatchObject({ activeModel: "team/primary", subagentModel: "team/primary" });
+    expect((await POST(request("POST", {
+      ...applyBody, models: ["team/primary", "other"], activeModel: "team/primary", subagentModel: "team/primary",
+    }))).status).toBe(200);
+    expect(await readConfig(file)).toMatchObject({ model: main, agents: { explorer: { model: explorer } } });
+    expect((await DELETE(request("DELETE", undefined, "?model=team%2Fprimary"))).status).toBe(200);
+    const updated = await readConfig(file);
+    expect(updated.model).toBe("kitsunerouter/other");
+    expect(updated.agents.explorer).toEqual({ description: "My explorer", mode: "subagent" });
+  });
+
   it.each(["/gateway/", "/gateway/v1", "/gateway/v1///"])("POST keeps the gateway prefix and only one version suffix for %s", async (suffix) => {
     const response = await POST(request("POST", {
       ...applyBody,

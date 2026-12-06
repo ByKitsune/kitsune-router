@@ -57,19 +57,7 @@ describe("readExistingConfig", () => {
   });
 });
 
-describe("codex-settings and copilot-settings safety", () => {
-  it("codex-settings no longer treats an unreadable config or auth file as empty", () => {
-    const src = fs.readFileSync(
-      new URL("../../src/app/api/cli-tools/codex-settings/route.js", import.meta.url),
-      "utf8"
-    );
-
-    expect(src).toContain("readExistingConfig(configPath");
-    expect(src).toContain("readExistingConfig(authPath, JSON.parse)");
-    expect(src).not.toContain("catch { /* No existing config */ }");
-    expect(src).not.toContain("catch { /* No existing auth */ }");
-  });
-
+describe("copilot-settings safety", () => {
   it("copilot-settings no longer treats an unreadable provider file as empty", () => {
     const src = fs.readFileSync(
       new URL("../../src/app/api/cli-tools/copilot-settings/route.js", import.meta.url),

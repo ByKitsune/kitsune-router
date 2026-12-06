@@ -6,6 +6,8 @@ import Image from "next/image";
 import BaseUrlSelect from "./BaseUrlSelect";
 import { rememberEndpoint } from "./cliEndpointPresets";
 import ApiKeySelect from "./ApiKeySelect";
+import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
+import { buildCodewhaleProfile } from "@/shared/utils/codewhaleConfig.js";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
 
 const ENDPOINT = "/api/cli-tools/deepseek-tui-settings";
@@ -148,10 +150,7 @@ export default function DeepSeekTuiToolCard({
     return "http://127.0.0.1:20128";
   };
 
-  const getEffectiveBaseUrl = () => {
-    const url = customBaseUrl || getLocalBaseUrl();
-    return url.endsWith("/v1") ? url : `${url}/v1`;
-  };
+  const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl || getLocalBaseUrl());
 
   const handleApply = async () => {
     setApplying(true);
@@ -216,15 +215,12 @@ export default function DeepSeekTuiToolCard({
       ? selectedApiKey
       : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>");
 
-    const tomlContent = `[providers.openai]
-base_url = "${getEffectiveBaseUrl()}"
-api_key = "${keyToUse}"
-model = "${selectedModel || "provider/model-id"}"
-`;
-
-    return [
-      { filename: "~/.deepseek/config.toml", content: tomlContent },
-    ];
+    const legacy = deepseekStatus?.client === "deepseek";
+    const filename = legacy ? "~/.deepseek/config.toml" : "~/.codewhale/kitsune-router.toml";
+    return [{
+      filename: deepseekStatus?.installed ? deepseekStatus.configPath : filename,
+      content: buildCodewhaleProfile(getEffectiveBaseUrl(), keyToUse, selectedModel || "provider/model-id") || "",
+    }];
   };
 
   return (
@@ -252,7 +248,7 @@ model = "${selectedModel || "provider/model-id"}"
           {checking && (
             <div className="flex items-center gap-2 text-text-muted">
               <span className="material-symbols-outlined animate-spin">progress_activity</span>
-              <span>Checking DeepSeek TUI...</span>
+              <span>Checking coding client...</span>
             </div>
           )}
 
@@ -262,10 +258,10 @@ model = "${selectedModel || "provider/model-id"}"
                 <div className="flex items-start gap-3">
                   <span className="material-symbols-outlined text-yellow-500">warning</span>
                   <div className="flex-1">
-                    <p className="font-medium text-yellow-600 dark:text-yellow-400">DeepSeek TUI not detected locally</p>
-                    <p className="text-sm text-text-muted mt-1">Install via npm:</p>
-                    <code className="block mt-2 p-2 bg-black/20 rounded text-xs font-mono">npm install -g deepseek-tui</code>
-                    <p className="text-sm text-text-muted mt-2">Manual configuration is still available if kitsunerouter is deployed on a remote server.</p>
+                    <p className="font-medium text-yellow-600 dark:text-yellow-400">Codewhale and DeepSeek TUI were not found locally</p>
+                    <p className="text-sm text-text-muted mt-1">Install Codewhale with npm</p>
+                    <code className="block mt-2 p-2 bg-black/20 rounded text-xs font-mono">npm install -g codewhale</code>
+                    <p className="text-sm text-text-muted mt-2">Save the manual profile on the computer running Codewhale, then launch <code>codewhale --config ~/.codewhale/kitsune-router.toml</code>.</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 pl-9">
@@ -297,6 +293,8 @@ model = "${selectedModel || "provider/model-id"}"
                     ))}
                   </div>
                 )}
+
+                <code className="break-all text-xs text-text-muted">{deepseekStatus.configPath}</code>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">Select Endpoint</span>
@@ -348,7 +346,7 @@ model = "${selectedModel || "provider/model-id"}"
               )}
 
               <div className="grid grid-cols-1 gap-2 sm:flex sm:items-center">
-                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel} loading={applying}>
+                <Button variant="primary" size="sm" onClick={handleApply} disabled={!selectedModel || !getEffectiveBaseUrl()} loading={applying}>
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
                 <Button variant="outline" size="sm" onClick={handleReset} disabled={!deepseekStatus?.hasKitsuneRouter} loading={restoring}>
@@ -371,14 +369,14 @@ model = "${selectedModel || "provider/model-id"}"
           selectedModel={selectedModel}
           activeProviders={activeProviders}
           modelAliases={modelAliases}
-          title="Select Model for DeepSeek TUI"
+          title="Select Model for Codewhale / DeepSeek TUI"
         />
       )}
 
       <ManualConfigModal
         isOpen={showManualConfigModal}
         onClose={() => setShowManualConfigModal(false)}
-        title="DeepSeek TUI - Manual Configuration"
+        title="Codewhale / DeepSeek TUI configuration"
         configs={getManualConfigs()}
       />
     </Card>

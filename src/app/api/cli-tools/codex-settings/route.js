@@ -6,14 +6,18 @@ import fs from "fs/promises";
 import path from "path";
 import os from "os";
 import { parseTOML, stringifyTOML } from "confbox";
+import { normalizeV1BaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 
 export const dynamic = "force-dynamic";
 
 const execAsync = promisify(exec);
 
-const getCodexDir = () => path.join(os.homedir(), ".codex");
-const getCodexConfigPath = () => path.join(getCodexDir(), "config.toml");
-const getCodexAuthPath = () => path.join(getCodexDir(), "auth.json");
+async function getCodexConfigPath() {
+  if (!process.env.CODEX_HOME) return path.join(os.homedir(), ".codex", "config.toml");
+  const dir = await fs.realpath(process.env.CODEX_HOME);
+  if (!(await fs.stat(dir)).isDirectory()) throw new Error("CODEX_HOME must point to a directory");
+  return path.join(dir, "config.toml");
+}
 
 // Flatten confbox-parsed TOML into a writable object, preserving nested tables
 const parsedToWritable = (obj) => obj ?? {};
@@ -42,8 +46,17 @@ const deleteNestedSection = (obj, dottedKey) => {
   delete cur[keys[keys.length - 1]];
 };
 
+// Old gateway versions wrote exactly { model: "..." } here. Modern Codex
+// accepts named role definitions at this same path, so preserve real roles.
+function removeLegacySubagent(parsed) {
+  const role = parsed.agents?.subagent;
+  if (typeof role?.model === "string" && Object.keys(role).length === 1) {
+    delete parsed.agents.subagent;
+  }
+}
+
 // Check if codex CLI is installed (via which/where or config file exists)
-const checkCodexInstalled = async () => {
+const checkCodexInstalled = async (configPath) => {
   try {
     const isWindows = os.platform() === "win32";
     const command = isWindows ? "where codex" : "which codex";
@@ -54,7 +67,7 @@ const checkCodexInstalled = async () => {
     return true;
   } catch {
     try {
-      await fs.access(getCodexConfigPath());
+      await fs.access(configPath);
       return true;
     } catch {
       return false;
@@ -63,9 +76,8 @@ const checkCodexInstalled = async () => {
 };
 
 // Read current config.toml
-const readConfig = async () => {
+const readConfig = async (configPath) => {
   try {
-    const configPath = getCodexConfigPath();
     const content = await fs.readFile(configPath, "utf-8");
     return content;
   } catch (error) {
@@ -77,13 +89,18 @@ const readConfig = async () => {
 // Check if config has Kitsune Router settings
 const hasKitsuneRouterConfig = (config) => {
   if (!config) return false;
-  return config.includes("model_provider = \"kitsunerouter\"") || config.includes("[model_providers.kitsunerouter]");
+  try {
+    return parseTOML(config)?.model_provider === "kitsunerouter";
+  } catch {
+    return false;
+  }
 };
 
 // GET - Check codex CLI and read current settings
 export async function GET() {
   try {
-    const isInstalled = await checkCodexInstalled();
+    const configPath = await getCodexConfigPath();
+    const isInstalled = await checkCodexInstalled(configPath);
     
     if (!isInstalled) {
       return NextResponse.json({
@@ -93,13 +110,13 @@ export async function GET() {
       });
     }
 
-    const config = await readConfig();
+    const config = await readConfig(configPath);
 
     return NextResponse.json({
       installed: true,
       config,
       hasKitsuneRouter: hasKitsuneRouterConfig(config),
-      configPath: getCodexConfigPath(),
+      configPath,
     });
   } catch (error) {
     console.log("Error checking codex settings:", error);
@@ -116,6 +133,9 @@ export async function POST(request) {
       return NextResponse.json({ error: "baseUrl and model are required" }, { status: 400 });
     }
 
+    const normalizedBaseUrl = normalizeV1BaseUrl(baseUrl);
+    if (!normalizedBaseUrl) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
+
     if (!apiKey || apiKey === "sk_kitsunerouter" || apiKey === "sk_9router") {
       try {
         const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
@@ -130,11 +150,10 @@ export async function POST(request) {
         apiKey = apiKey || "sk_kitsunerouter";
       }
     }
-    const codexDir = getCodexDir();
-    const configPath = getCodexConfigPath();
+    const configPath = await getCodexConfigPath();
 
     // Ensure directory exists
-    await fs.mkdir(codexDir, { recursive: true });
+    await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
 
     // Read and parse existing config. A file that exists but cannot be read or
     // parsed must NOT be treated as empty: the merge below writes the result back,
@@ -142,26 +161,30 @@ export async function POST(request) {
     const existingConfig = await readExistingConfig(configPath, (raw) => parsedToWritable(parseTOML(raw)));
     const parsed = existingConfig ?? {};
 
-    // Update only Kitsune Router related fields (api_key goes to auth.json, not config.toml)
+    // The custom provider stores its gateway credential in its own headers.
     parsed.model = model;
     parsed.model_provider = "kitsunerouter";
 
-    // Custom providers ignore auth.json - the key must travel as a static header
-    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
+    // Retry and timeout settings are independent of the destination and credentials.
+    const previous = parsed.model_providers?.kitsunerouter || {};
+    const transport = {};
+    for (const key of ["request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "websocket_connect_timeout_ms"]) {
+      if (previous[key] !== undefined) transport[key] = previous[key];
+    }
     setNestedSection(parsed, "model_providers.kitsunerouter", {
+      ...transport,
       name: "Kitsune Router",
       base_url: normalizedBaseUrl,
       wire_api: "responses",
       http_headers: { Authorization: `Bearer ${apiKey}` },
     });
 
-    // Subagent model is a scalar under [agents]; agents.<role> now means a custom role
-    deleteNestedSection(parsed, "agents.subagent");
+    removeLegacySubagent(parsed);
     setNestedSection(parsed, "agents.default_subagent_model", subagentModel || model);
 
     // Write merged config
     const configContent = stringifyTOML(parsed);
-    await fs.writeFile(configPath, configContent);
+    await fs.writeFile(configPath, configContent, { mode: 0o600 });
 
     return NextResponse.json({
       success: true,
@@ -183,7 +206,7 @@ export async function POST(request) {
 // DELETE - Remove Kitsune Router settings only (keep other settings)
 export async function DELETE() {
   try {
-    const configPath = getCodexConfigPath();
+    const configPath = await getCodexConfigPath();
 
     // Read and parse existing config
     let parsed = {};
@@ -202,6 +225,8 @@ export async function DELETE() {
 
     // Remove Kitsune Router related root fields only if they point to kitsunerouter
     if (parsed.model_provider === "kitsunerouter") {
+      removeLegacySubagent(parsed);
+      deleteNestedSection(parsed, "agents.default_subagent_model");
       delete parsed.model;
       delete parsed.model_provider;
     }
@@ -209,26 +234,9 @@ export async function DELETE() {
     // Remove kitsunerouter provider section
     deleteNestedSection(parsed, "model_providers.kitsunerouter");
 
-    // Remove subagent configuration (both the current key and the legacy role form)
-    deleteNestedSection(parsed, "agents.default_subagent_model");
-    deleteNestedSection(parsed, "agents.subagent");
-
-    // Write updated config
+    // Auth for this integration lives entirely in its provider table.
     const configContent = stringifyTOML(parsed);
-    await fs.writeFile(configPath, configContent);
-
-    // Remove OPENAI_API_KEY from auth.json
-    const authPath = getCodexAuthPath();
-    const authData = (await readExistingConfig(authPath, JSON.parse)) ?? {};
-    delete authData.OPENAI_API_KEY;
-    delete authData.auth_mode;
-
-    // Write back or delete if empty
-    if (Object.keys(authData).length === 0) {
-      await fs.unlink(authPath).catch(() => {});
-    } else {
-      await fs.writeFile(authPath, JSON.stringify(authData, null, 2));
-    }
+    await fs.writeFile(configPath, configContent, { mode: 0o600 });
 
     return NextResponse.json({
       success: true,

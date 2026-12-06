@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
+import clientReleases from "open-sse/config/clientReleases.json";
 import { CardSkeleton } from "@/shared/components";
 import { CLI_TOOLS } from "@/shared/constants/cliTools";
 import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS, filterAdvertisedModels } from "@/shared/constants/models";
@@ -18,6 +19,7 @@ const CLOUD_URL = process.env.NEXT_PUBLIC_CLOUD_URL;
 
 export default function ToolDetailClient({ toolId, machineId }) {
   const tool = CLI_TOOLS[toolId];
+  const release = clientReleases[toolId];
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modelMappings, setModelMappings] = useState({});
@@ -198,6 +200,11 @@ export default function ToolDetailClient({ toolId, machineId }) {
         <div className="min-w-0">
           <h1 className="page-title">{tool.name}</h1>
           <p className="page-description">{tool.description}</p>
+          {release && (
+            <a className="text-sm text-primary hover:underline" href={release.source} target="_blank" rel="noreferrer">
+              Reviewed publisher release <span data-i18n-skip="true">{release.version}</span>
+            </a>
+          )}
         </div>
       </div>
       <div className="integration-detail-config min-w-0" aria-busy={loading}>

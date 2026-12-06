@@ -7,6 +7,7 @@ import BaseUrlSelect from "./BaseUrlSelect";
 import ApiKeySelect from "./ApiKeySelect";
 import { matchKnownEndpoint } from "./cliEndpointMatch";
 import { rememberEndpoint } from "./cliEndpointPresets";
+import { normalizeV1BaseUrl } from "open-sse/utils/providerNodeUrl.js";
 import { getCurrentCodexProviderSettings } from "./codexConfig";
 
 export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, apiKeys, activeProviders, cloudEnabled, initialStatus, tunnelEnabled, tunnelPublicUrl, tailscaleEnabled, tailscaleUrl }) {
@@ -105,13 +106,8 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
 
   const configStatus = getConfigStatus();
 
-  const getEffectiveBaseUrl = () => {
-    const url = (customBaseUrl || `${baseUrl}/v1`).replace(/\/+$/, "");
-    // Ensure URL ends with /v1
-    return url.endsWith("/v1") ? url : `${url}/v1`;
-  };
-
-  const getDisplayUrl = () => customBaseUrl || `${baseUrl}/v1`;
+  const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl);
+  const getDisplayUrl = () => getEffectiveBaseUrl() || customBaseUrl;
   const handleApplySettings = async () => {
     setApplying(true);
     setMessage(null);
@@ -183,24 +179,24 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
     const effectiveSubagentModel = subagentModel || selectedModel;
 
     const configContent = `# Kitsune Router Configuration for Codex CLI
-model = "${selectedModel}"
+model = ${JSON.stringify(selectedModel)}
 model_provider = "kitsunerouter"
 
 [model_providers.kitsunerouter]
 name = "Kitsune Router"
-base_url = "${getEffectiveBaseUrl()}"
+base_url = ${JSON.stringify(getEffectiveBaseUrl() || "<gateway-base-url>/v1")}
 wire_api = "responses"
 
 [model_providers.kitsunerouter.http_headers]
-Authorization = "Bearer ${keyToUse}"
+Authorization = ${JSON.stringify(`Bearer ${keyToUse}`)}
 
 [agents]
-default_subagent_model = "${effectiveSubagentModel}"
+default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
 `;
 
     return [
       {
-        filename: "~/.codex/config.toml",
+        filename: codexStatus?.configPath || "~/.codex/config.toml",
         content: configContent,
       },
     ];
