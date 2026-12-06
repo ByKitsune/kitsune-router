@@ -133,14 +133,13 @@ export async function readRequestJson(request) {
   const signal = request?.signal;
   const encoding = (request?.headers?.get?.("content-encoding") || "identity").trim().toLowerCase() || "identity";
   const startedAt = performance.now();
-  const controller = new AbortController();
-  let reader, source, decoder, timeout, interruptedError, rejectInterrupted;
+  let reader, source, decoder, controller, timeout, interruptedError, rejectInterrupted;
   const interrupted = new Promise((_, reject) => { rejectInterrupted = reject; });
 
   function interrupt(error) {
     if (interruptedError) return;
     interruptedError = error;
-    controller.abort(error);
+    controller?.abort(error);
     rejectInterrupted(error);
   }
   const onAbort = () => interrupt(clientAborted());
@@ -191,79 +190,101 @@ export async function readRequestJson(request) {
         if (["ERR_NOT_IMPLEMENTED", "ERR_METHOD_NOT_IMPLEMENTED", "ERR_NOT_SUPPORTED"].includes(error?.code)) throw unsupported();
         throw error;
       }
+      controller = new AbortController();
     }
     reader = request.body.getReader();
     let wireBytes = 0, decodedBytes = 0, policyError, slab, slabUsed = 0;
-    const framing = decoder ? zstdFraming(limits.maxDecodedBytes) : null;
     const chunks = [];
-    source = Readable.from((async function* () {
-      try {
-        while (true) {
-          checkBudget();
-          const { value, done } = await reader.read();
-          checkBudget();
-          if (done) { framing?.finish(); return; }
-          if (!(value instanceof Uint8Array)) throw invalidJson();
-          wireBytes += value.byteLength;
-          if (wireBytes > limits.maxWireBytes) throw tooLarge();
-          for (let offset = 0; offset < value.byteLength; offset += REQUEST_BODY_STREAM.wireChunkBytes) {
-            checkBudget();
-            const chunk = value.subarray(offset, offset + REQUEST_BODY_STREAM.wireChunkBytes);
-            const ends = framing?.push(chunk) || [];
-            let start = 0;
-            for (const end of ends) {
-              yield chunk.subarray(start, end);
-              start = end;
-            }
-            if (start < chunk.byteLength) yield chunk.subarray(start);
-          }
-        }
-      } catch (error) {
-        if (error instanceof RequestBodyError) policyError ||= error;
-        throw error;
+    function addDecoded(chunk) {
+      decodedBytes += chunk.byteLength;
+      if (decodedBytes > limits.maxDecodedBytes) {
+        policyError = tooLarge();
+        throw policyError;
       }
-    })(), { objectMode: false, highWaterMark: REQUEST_BODY_STREAM.wireChunkBytes });
-
-    try {
-      await pipeline(source, ...(decoder ? [decoder] : []), async output => {
-        for await (const chunk of output) {
-          checkBudget();
-          decodedBytes += chunk.byteLength;
-          if (decodedBytes > limits.maxDecodedBytes) {
-            policyError = tooLarge();
-            throw policyError;
-          }
-          // Coalesce tiny client chunks into fixed slabs, so bounded payload
-          // bytes cannot hide millions of retained Buffer/array entries.
-          let offset = 0;
-          while (offset < chunk.byteLength) {
-            if (!slab) {
-              slab = Buffer.allocUnsafe(REQUEST_BODY_STREAM.decodedChunkBytes);
-              slabUsed = 0;
-              chunks.push(slab);
-            }
-            const size = Math.min(slab.byteLength - slabUsed, chunk.byteLength - offset);
-            slab.set(chunk.subarray(offset, offset + size), slabUsed);
-            offset += size;
-            slabUsed += size;
-            if (slabUsed === slab.byteLength) slab = null;
-          }
+      // Coalesce tiny client chunks into fixed slabs, including for identity
+      // bodies. Copy before reading the next chunk so borrowed views are safe.
+      for (let offset = 0; offset < chunk.byteLength;) {
+        checkBudget();
+        if (!slab) {
+          slab = Buffer.allocUnsafe(REQUEST_BODY_STREAM.decodedChunkBytes);
+          slabUsed = 0;
+          chunks.push(slab);
         }
-      }, { signal: controller.signal });
-    } catch (error) {
-      checkBudget();
-      // Node 22's async iterator can surface ABORT_ERR instead of the original
-      // source/sink error during pipeline destruction. Preserve our diagnosis.
-      if (policyError) throw policyError;
-      if (error instanceof RequestBodyError) throw error;
-      if (error?.code === "ZSTD_error_frameParameter_windowTooLarge") throw tooLarge();
-      throw encoding === "zstd" ? invalidCompressed() : invalidJson();
+        const size = Math.min(slab.byteLength - slabUsed, chunk.byteLength - offset);
+        slab.set(chunk.subarray(offset, offset + size), slabUsed);
+        offset += size;
+        slabUsed += size;
+        if (slabUsed === slab.byteLength) slab = null;
+      }
+    }
+
+    function countWireChunk(value) {
+      if (!(value instanceof Uint8Array)) throw invalidJson();
+      wireBytes += value.byteLength;
+      if (wireBytes > limits.maxWireBytes) throw tooLarge();
+    }
+
+    if (!decoder) {
+      // Fetch already provides a byte stream. Only compressed requests need
+      // the Node Readable/pipeline bridge into the native decoder.
+      while (true) {
+        checkBudget();
+        const { value, done } = await reader.read();
+        checkBudget();
+        if (done) break;
+        countWireChunk(value);
+        addDecoded(value);
+      }
+    } else {
+      const framing = zstdFraming(limits.maxDecodedBytes);
+      source = Readable.from((async function* () {
+        try {
+          while (true) {
+            checkBudget();
+            const { value, done } = await reader.read();
+            checkBudget();
+            if (done) break;
+            countWireChunk(value);
+            for (let offset = 0; offset < value.byteLength; offset += REQUEST_BODY_STREAM.wireChunkBytes) {
+              checkBudget();
+              const chunk = value.subarray(offset, offset + REQUEST_BODY_STREAM.wireChunkBytes);
+              let start = 0;
+              for (const end of framing.push(chunk)) {
+                yield chunk.subarray(start, end);
+                start = end;
+              }
+              if (start < chunk.byteLength) yield chunk.subarray(start);
+            }
+          }
+          framing.finish();
+        } catch (error) {
+          if (error instanceof RequestBodyError) policyError ||= error;
+          throw error;
+        }
+      })(), { objectMode: false, highWaterMark: REQUEST_BODY_STREAM.wireChunkBytes });
+
+      try {
+        await pipeline(source, decoder, async output => {
+          for await (const chunk of output) {
+            checkBudget();
+            addDecoded(chunk);
+          }
+        }, { signal: controller.signal });
+      } catch (error) {
+        checkBudget();
+        // Node 22 can surface ABORT_ERR instead of the source/sink policy error.
+        if (policyError) throw policyError;
+        if (error instanceof RequestBodyError) throw error;
+        if (error?.code === "ZSTD_error_frameParameter_windowTooLarge") throw tooLarge();
+        throw invalidCompressed();
+      }
     }
 
     checkBudget();
     let body;
     try {
-      body = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks, decodedBytes)));
+      const bytes = chunks.length === 1 ? chunks[0].subarray(0, decodedBytes) : Buffer.concat(chunks, decodedBytes);
+      body = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
       throw invalidJson();
     }

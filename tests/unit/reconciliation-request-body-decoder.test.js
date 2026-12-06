@@ -45,11 +45,18 @@ describe("G07 bounded request JSON reader", () => {
         controller.enqueue(bytes.subarray(offset, ++offset));
       },
     }, { highWaterMark: 0 }));
-    // Observe the real final allocation boundary, without replacing concat or
-    // the parser: tiny uploads must not retain one Buffer/array entry per byte.
-    const allocations = vi.spyOn(Buffer, "concat");
+    // Observe the decoder's slab allocation. A small upload can decode from
+    // the first slab without concatenating any buffers.
+    const allocations = vi.spyOn(Buffer, "allocUnsafe");
     expect(await readRequestJson(inbound)).toEqual({ text: "a".repeat(200) });
-    expect(allocations.mock.calls.at(-1)[0].length).toBeLessThanOrEqual(8);
+    expect(allocations.mock.calls.filter(([size]) => size === 16 * 1024)).toHaveLength(1);
+  });
+
+  it("reassembles an identity body across slab boundaries without trailing bytes", async () => {
+    const expected = { text: "猫".repeat(16 * 1024 + 10) };
+    const bytes = Buffer.from(JSON.stringify(expected));
+    fixture.limits.maxWireBytes = fixture.limits.maxDecodedBytes = bytes.length;
+    expect(await readRequestJson(request(fragmented(bytes, 1001)))).toEqual(expected);
   });
 
   it("decodes a real checksummed frame split at every byte", async () => {
