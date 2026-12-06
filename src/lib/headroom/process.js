@@ -27,8 +27,24 @@ function writePid(pid) {
   fs.writeFileSync(PID_FILE, String(pid));
 }
 
-function clearPid() {
-  try { if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
+function clearPid(pid) {
+  try { if (pid && readPid() === pid) fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
+}
+
+function spawnWithLog(binary, args, logFile, mode, options = {}) {
+  const fd = fs.openSync(logFile, mode);
+  try {
+    return spawn(binary, args, {
+      ...options,
+      stdio: ["ignore", fd, fd],
+      windowsHide: true,
+      env: { ...process.env },
+    });
+  } finally {
+    // spawn duplicates these descriptors for the child. Close the parent's
+    // copy exactly once, including when spawn throws before returning.
+    fs.closeSync(fd);
+  }
 }
 
 // process.kill throws if pid is dead — use this to probe.
@@ -52,6 +68,10 @@ function extrasProxyArgs({ codeAware, kompress } = {}) {
   return args;
 }
 
+function proxySpawnError(cause) {
+  return Object.assign(new Error("Failed to spawn headroom proxy", { cause }), { code: "SPAWN_FAILED" });
+}
+
 export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = false, kompress = true } = {}) {
   const safePort = Number(port) > 0 && Number(port) < 65536 ? Number(port) : DEFAULT_PORT;
   const binary = findHeadroomBinary();
@@ -65,48 +85,40 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
   if (existing) return { pid: existing, alreadyRunning: true };
 
   ensureDir();
-  // spawn stdio requires fd numbers, not WriteStream objects.
-  const outFd = fs.openSync(LOG_FILE, "a");
-
   const args = ["proxy", "--port", String(safePort), ...extrasProxyArgs({ codeAware, kompress })];
-  const child = spawn(binary, args, {
-    stdio: ["ignore", outFd, outFd],
-    detached: true,
-    windowsHide: true,
-    env: { ...process.env },
-  });
-
-  if (!child.pid) {
-    fs.closeSync(outFd);
-    const err = new Error("Failed to spawn headroom proxy");
-    err.code = "SPAWN_FAILED";
-    throw err;
-  }
-
-  child.unref();
-  writePid(child.pid);
-
-  // Wait until the process either stays alive briefly (success) or exits fast (failure).
+  let child;
+  try { child = spawnWithLog(binary, args, LOG_FILE, "a", { detached: true }); }
+  catch (cause) { throw proxySpawnError(cause); }
+  const pid = child.pid;
   await new Promise((resolve, reject) => {
+    const failed = (error) => {
+      clearTimeout(startupTimer);
+      clearPid(pid);
+      reject(error);
+    };
     const startupTimer = setTimeout(() => {
-      if (isPidAlive(child.pid)) resolve();
-      else reject(new Error("headroom proxy exited during startup — see proxy.log"));
+      if (!pid) failed(proxySpawnError());
+      else if (isPidAlive(pid)) resolve();
+      else failed(Object.assign(new Error("headroom proxy exited during startup — see proxy.log"), { code: "EARLY_EXIT" }));
     }, STARTUP_TIMEOUT_MS);
 
+    // An unsuccessful spawn can provide no PID and emit error on the next
+    // turn. Keep a handler attached for the lifetime of the detached child.
+    child.once("error", cause => failed(proxySpawnError(cause)));
     child.once("exit", (code) => {
-      clearTimeout(startupTimer);
-      clearPid();
-      fs.closeSync(outFd);
-      const e = new Error(`headroom proxy exited early (code=${code}) — see proxy.log`);
-      e.code = "EARLY_EXIT";
-      reject(e);
+      failed(Object.assign(new Error(`headroom proxy exited early (code=${code}) — see proxy.log`), { code: "EARLY_EXIT" }));
     });
+    if (!pid) return;
+    try { writePid(pid); }
+    catch (error) {
+      try { child.kill(); } catch { /* already gone */ }
+      failed(error);
+      return;
+    }
+    child.unref();
   });
 
-  // Close parent's copy of the fd; child retains its own after unref.
-  fs.closeSync(outFd);
-
-  return { pid: child.pid, alreadyRunning: false };
+  return { pid, alreadyRunning: false };
 }
 
 export function stopHeadroomProxy() {
@@ -120,10 +132,10 @@ export function stopHeadroomProxy() {
         try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
       }
     }, 2000);
-    clearPid();
+    clearPid(pid);
     return { stopped: true, pid };
   } catch (e) {
-    clearPid();
+    clearPid(pid);
     const err = new Error(`Failed to stop headroom proxy: ${e.message}`);
     err.code = "STOP_FAILED";
     throw err;
@@ -144,7 +156,7 @@ export async function restartHeadroomProxy(opts = {}) {
       try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
       await new Promise((r) => setTimeout(r, 300));
     }
-    clearPid();
+    clearPid(pid);
   }
   return startHeadroomProxy(opts);
 }
@@ -190,17 +202,11 @@ export async function installHeadroomExtras(extras = []) {
 
   ensureDir();
   // Truncate ("w") so the log reflects only the current install for live progress.
-  const outFd = fs.openSync(INSTALL_LOG_FILE, "w");
-  const child = spawn(py, args, {
-    stdio: ["ignore", outFd, outFd],
-    windowsHide: true,
-    env: { ...process.env },
-  });
+  const child = spawnWithLog(py, args, INSTALL_LOG_FILE, "w");
 
   return new Promise((resolve, reject) => {
-    child.once("error", (e) => { fs.closeSync(outFd); reject(e); });
+    child.once("error", reject);
     child.once("exit", (code) => {
-      fs.closeSync(outFd);
       if (code === 0) {
         const status = getInstalledHeadroomExtras(py);
         resolve({ success: true, code, spec, extras: requested, ...status });
@@ -232,17 +238,11 @@ export async function uninstallHeadroomExtras(extras = []) {
   const args = ["-m", "pip", "uninstall", "-y", ...pkgs];
 
   ensureDir();
-  const outFd = fs.openSync(INSTALL_LOG_FILE, "w");
-  const child = spawn(py, args, {
-    stdio: ["ignore", outFd, outFd],
-    windowsHide: true,
-    env: { ...process.env },
-  });
+  const child = spawnWithLog(py, args, INSTALL_LOG_FILE, "w");
 
   return new Promise((resolve, reject) => {
-    child.once("error", (e) => { fs.closeSync(outFd); reject(e); });
+    child.once("error", reject);
     child.once("exit", (code) => {
-      fs.closeSync(outFd);
       if (code === 0) {
         const status = getInstalledHeadroomExtras(py);
         resolve({ success: true, code, removed: pkgs, extras: requested, ...status });
