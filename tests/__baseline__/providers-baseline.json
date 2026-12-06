@@ -774,6 +774,10 @@
     "format": "ollama"
   },
   "openai": {
+    "honorClientStreamFor": [
+      "gpt-audio-1.5",
+      "gpt-5-search-api"
+    ],
     "baseUrl": "https://api.openai.com/v1/chat/completions",
     "forceStream": true,
     "quirks": {
