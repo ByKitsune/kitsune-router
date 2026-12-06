@@ -72,10 +72,14 @@ export const GOOGLE_QUOTA_RESET_HINTS = {
   statuses: new Set([403, 409, 429]),
   errorInfoType: "type.googleapis.com/google.rpc.ErrorInfo",
   retryInfoType: "type.googleapis.com/google.rpc.RetryInfo",
+  localizedMessageType: "type.googleapis.com/google.rpc.LocalizedMessage",
+  retryMessageBudgetMs: 1000,
   domains: new Set(["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "googleapis.com"]),
   reasons: new Set(["QUOTA_EXHAUSTED", "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"]),
   maxDetails: 32,
 };
+
+export const GROQ_REQUEST_TOKEN_BUDGET_CODE = "request_token_budget_exceeded";
 
 export const ANTIGRAVITY_TOS_DENIAL = {
   domains: new Set([...GOOGLE_QUOTA_RESET_HINTS.domains, "aicode.googleapis.com"]),

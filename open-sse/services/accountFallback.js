@@ -1,11 +1,11 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS, FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES } from "../config/errorConfig.js";
+import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS, FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES, REQUEST_SAFETY_ERROR_CODES, GROQ_REQUEST_TOKEN_BUDGET_CODE } from "../config/errorConfig.js";
 import { getModelUpstreamId, getModelQuotaFamily, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 
 const QUOTA_CODES = new Set(["rate_limit", "rate_limit_exceeded", "quota_exceeded", "quota_exhausted", "insufficient_quota", "usage_limit_reached", "resource_exhausted", "too_many_requests"]);
 const QUOTA_TYPES = new Set(["rate_limit_error", "quota_error", "resource_exhausted"]);
 const BILLING_CODES = new Set(["insufficient_credits", "insufficient_credit", "insufficient_balance", "insufficient_funds", "credit_balance_exhausted", "balance_zero", "payment_required"]);
 const REQUEST_VALIDATION_CODES = new Set([...REQUEST_SAFETY_ERROR_CODES, "invalid_parameter", "invalid_value", "invalid_argument", "invalid_role", "invalid_type", "invalid_enum", "missing_parameter", "validation_error", "malformed_request", "unsupported_parameter", "invalid_thinking_budget", "invalid_output_budget", "context_length_exceeded", "context_window_exceeded"]);
-const DESTINATION_VALIDATION_CODES = new Set(["unsupported_parameter", "context_length_exceeded", "context_window_exceeded"]);
+const DESTINATION_VALIDATION_CODES = new Set(["unsupported_parameter", "context_length_exceeded", "context_window_exceeded", GROQ_REQUEST_TOKEN_BUDGET_CODE]);
 
 function unquotedDiagnostic(message) {
   return message.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g, "");
@@ -26,6 +26,7 @@ function errorEvidence(value, diagnostics = {}) {
 }
 
 export function isRequestValidationError(status, errorText, diagnostics = {}) {
+  if (Number(status) === 413) return errorEvidence(errorText, diagnostics).code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
   if (Number(status) !== 400 && Number(status) !== 422) return false;
   const evidence = errorEvidence(errorText, diagnostics);
   if (REQUEST_VALIDATION_CODES.has(evidence.code)) return true;
@@ -354,19 +355,39 @@ export function getModelLockIdentity(provider, model) {
   return alias && model ? `${getModelQuotaFamily(alias, model) || "normal"}:${getModelUpstreamId(alias, model)}` : model;
 }
 
-export function getModelLockUntil(connection, model, provider = connection?.provider) {
+function readModelLockUntil(connection, model, equivalentModel) {
   if (!connection) return null;
   const now = Date.now();
-  const target = getModelLockIdentity(provider, model);
   let latest = null;
-  for (const [key, value] of Object.entries(connection)) {
-    if (!key.startsWith(MODEL_LOCK_PREFIX) || !value) continue;
-    const lockedModel = key.slice(MODEL_LOCK_PREFIX.length);
-    if (key !== MODEL_LOCK_ALL && lockedModel !== model && (!provider || getModelLockIdentity(provider, lockedModel) !== target)) continue;
+  for (const key of Object.keys(connection)) {
+    if (!key.startsWith(MODEL_LOCK_PREFIX) || !connection[key]) continue;
+    const value = connection[key];
     const until = new Date(value).getTime();
-    if (Number.isFinite(until) && until > now && (latest === null || until > latest)) latest = until;
+    if (!Number.isFinite(until) || until <= now || (latest !== null && until <= latest)) continue;
+    const lockedModel = key.slice(MODEL_LOCK_PREFIX.length);
+    if (key === MODEL_LOCK_ALL || lockedModel === model || equivalentModel?.(lockedModel)) latest = until;
   }
   return latest === null ? null : new Date(latest).toISOString();
+}
+
+export function getModelLockUntil(connection, model, provider = connection?.provider) {
+  return readModelLockUntil(connection, model, provider
+    ? lockedModel => getModelLockIdentity(provider, lockedModel) === getModelLockIdentity(provider, model) : null);
+}
+
+// One selector checks a single requested model across many accounts. Canonical
+// aliases only need resolving once per distinct active lock in that selection.
+export function createModelLockReader(provider, model) {
+  let target;
+  const matchingModels = new Map();
+  const equivalentModel = provider ? lockedModel => {
+    if (!matchingModels.has(lockedModel)) {
+      target ??= getModelLockIdentity(provider, model);
+      matchingModels.set(lockedModel, getModelLockIdentity(provider, lockedModel) === target);
+    }
+    return matchingModels.get(lockedModel);
+  } : null;
+  return connection => readModelLockUntil(connection, model, equivalentModel);
 }
 
 export function isModelLockActive(connection, model, provider = connection?.provider) {

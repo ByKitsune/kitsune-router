@@ -2,7 +2,7 @@ import { getProviderConnections, getProviderConnectionById, validateApiKey, upda
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, isModelLockActive, getModelLockUntil, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth } from "open-sse/services/accountFallback.js";
+import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, createModelLockReader, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, CODEX_ENTITLEMENT_DENIAL_MS, CODEX_ENTITLEMENT_DENIAL_TEXT, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedaction.js";
@@ -359,9 +359,10 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     let codexScope;
     const readConnections = async () => {
       codexScope = providerId === "codex" ? Object.freeze({ database: codexDatabaseScope, generation: getDbImportGeneration() }) : null;
-      const rows = structuredClone(await getProviderConnections({ provider: providerId, isActive: true }));
+      const rows = await getProviderConnections({ provider: providerId, isActive: true });
       return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
     };
+    const readModelLock = createModelLockReader(providerId, model);
     let connections = await readConnections();
     let selectionSettings;
     let quotaScopes;
@@ -369,7 +370,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       selectionSettings = await getSettings();
       const ttlMs = getQuotaTtl(selectionSettings, providerId);
       const candidates = ttlMs === null ? [] : connections.filter(conn =>
-        conn.accessToken && !excludeSet.has(conn.id) && !isModelLockActive(conn, model, providerId));
+        conn.accessToken && !excludeSet.has(conn.id) && !readModelLock(conn));
       quotaScopes = new Map();
       const targets = [];
       for (const connection of candidates) {
@@ -407,8 +408,12 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
-      if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model, providerId)) return false;
+      const excluded = excludeSet.has(c.id);
+      const lockUntil = readModelLock(c);
+      if (excluded || lockUntil) {
+        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${lockUntil ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
+        return false;
+      }
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
         const quota = getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model);
@@ -421,14 +426,6 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       return true;
     });
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
-    connections.forEach(c => {
-      const excluded = excludeSet.has(c.id);
-      const locked = isModelLockActive(c, model, providerId);
-      if (excluded || locked) {
-        const lockUntil = getModelLockUntil(c, model, providerId);
-        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
-      }
-    });
 
     const recoverIfExhausted = async unavailable => {
       if (!mayRecoverCodexQuota || providerId !== "codex") return unavailable;
@@ -457,7 +454,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       // Each account must outlast every applicable lock/quota window; across
       // accounts the first truly selectable one determines the retry deadline.
       const blocked = connections.map(c => {
-        const lock = getModelLockUntil(c, model, providerId);
+        const lock = readModelLock(c);
         const quota = isAntigravity && model && antigravityQuotaCache
           ? getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model) : null;
         const quotaUntil = quota?.remainingPercentage === 0 ? Date.parse(quota.resetAt) : NaN;
@@ -625,6 +622,9 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       connection = selectable[0];
     }
 
+    // All candidates are read-only. Give the caller only its own selected row
+    // and nested metadata, isolated from SQLite's shared snapshot.
+    connection = structuredClone(connection);
     const resolvedProxy = quotaScopes?.get(connection.id)?.proxy ?? await resolveConnectionProxyConfig(connection.providerSpecificData || {});
 
     const selected = {

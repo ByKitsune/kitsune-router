@@ -1,4 +1,4 @@
-import { ANTIGRAVITY_TOS_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { ANTIGRAVITY_TOS_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
@@ -204,6 +204,17 @@ function isAntigravityPolicyDenied(body) {
       ANTIGRAVITY_TOS_DENIAL.domains.has(detail.domain) && ANTIGRAVITY_TOS_DENIAL.reasons.has(detail.reason)));
 }
 
+function isGroqRequestOverTokenBudget({ message, code, type }) {
+  if (code !== "rate_limit_exceeded" || type !== "tokens" || typeof message !== "string") return false;
+  // This request exceeds a model/tier's entire TPM ceiling. A reset does not
+  // make it fit, but another combo destination may fit it.
+  const budget = /^Request too large for model .*?\bon tokens per minute \(TPM\): Limit (\d+), Requested (\d+)(?=[,.\s]|$)/is.exec(message);
+  if (!budget) return false;
+  const limit = Number(budget[1]);
+  const requested = Number(budget[2]);
+  return Number.isSafeInteger(limit) && Number.isSafeInteger(requested) && limit > 0 && requested > limit;
+}
+
 /**
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
@@ -232,6 +243,10 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
       isCopilotContextOverflow(response, executor, bodyText)) {
     generic.code = "context_length_exceeded";
   }
+  if (executor?.provider === "groq" && response.status === 413 && capture.complete && !capture.truncated &&
+      !signal?.aborted && isGroqRequestOverTokenBudget(generic)) {
+    generic.code = GROQ_REQUEST_TOKEN_BUDGET_CODE;
+  }
   const { message, ...diagnostics } = generic;
   // Validation diagnostics are authoritative even when rejected input contains
   // quoted quota/reset phrases or a provider-specific parser would expand them.
@@ -245,9 +260,14 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   let structuredReset = null;
   if (GOOGLE_QUOTA_RESET_HINTS.providers.has(executor?.provider)
       && capture.complete && !capture.truncated && capture.body === bodyText && !signal?.aborted) {
-    try { structuredReset = parseGoogleRetryDeadline(response.status, JSON.parse(bodyText)?.error); } catch { /* Non-JSON error. */ }
+    try {
+      const error = JSON.parse(bodyText)?.error;
+      structuredReset = (executor.provider === "antigravity" && parseAntigravityIndividualQuotaDeadline(response.status, error))
+        || parseGoogleRetryDeadline(response.status, error);
+    } catch { /* Non-JSON error. */ }
   }
-  const structuredHeaderReset = structuredReset ? retryAfterDateMs(response.headers.get("retry-after")) : null;
+  let structuredHeaderReset = structuredReset ? retryAfterDateMs(response.headers.get("retry-after")) : null;
+  if (structuredReset?.individualQuota && structuredHeaderReset <= structuredReset.resetsAtMs) structuredHeaderReset = null;
   const quotaEvidence = structuredReset?.googleQuota ? { type: "quota_error", googleQuota: true } : null;
 
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
@@ -285,7 +305,9 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   const finalMessage = withLocationGateHint(messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`);
   if (structuredReset) return {
     statusCode: response.status, message: finalMessage, ...diagnostics,
-    ...(structuredHeaderReset == null ? structuredReset : { resetsAtMs: structuredHeaderReset }), ...quotaEvidence,
+    ...(structuredHeaderReset == null
+      ? { resetsAtMs: structuredReset.resetsAtMs, resetsAtSource: structuredReset.resetsAtSource }
+      : { resetsAtMs: structuredHeaderReset }), ...quotaEvidence,
   };
 
   // Provider-reported precise reset time (Retry-After header or "reset at/in"
@@ -314,6 +336,35 @@ function parsePositiveGoogleDuration(value) {
   const seconds = Number(match[1]);
   const nanos = Number((match[2] || "").padEnd(9, "0"));
   return seconds <= 315576000000 ? seconds * 1000 + Math.ceil(nanos / 1000000) : 0;
+}
+
+function parseIndividualQuotaMessage(message) {
+  if (typeof message !== "string" || message.length > 256) return 0;
+  const values = /^Individual quota reached\.\s+Resets? (?:in|after) (?:(\d{1,12}(?:\.\d{1,9})?)h)?(?:(\d{1,12}(?:\.\d{1,9})?)m)?(?:(\d{1,12}(?:\.\d{1,9})?)s)?\.?$/i.exec(message.trim());
+  if (!values) return 0;
+  return Math.ceil((Number(values[1] || 0) * 3600 + Number(values[2] || 0) * 60 + Number(values[3] || 0)) * 1000);
+}
+
+export function parseAntigravityIndividualQuotaDeadline(status, error, now = Date.now()) {
+  if (status !== 429 || error?.code !== 429 || error.status !== "RESOURCE_EXHAUSTED") return null;
+  let delay = parseIndividualQuotaMessage(error.message);
+  let resetsAtSource = "google.rpc.Status.message";
+  const policy = GOOGLE_QUOTA_RESET_HINTS;
+  for (const detail of Array.isArray(error.details) ? error.details.slice(0, policy.maxDetails) : []) {
+    if (detail?.["@type"] !== policy.localizedMessageType) continue;
+    const localized = parseIndividualQuotaMessage(detail.message);
+    if (localized <= delay) continue;
+    delay = localized;
+    resetsAtSource = "google.rpc.LocalizedMessage.message";
+  }
+  if (!delay) return null;
+  // A structured quota reset can be later still. Honor both explicit windows.
+  const structured = parseGoogleRetryDeadline(status, error, now);
+  const resetsAtMs = now + Math.min(delay, MAX_RATE_LIMIT_COOLDOWN_MS);
+  return {
+    ...(structured?.resetsAtMs > resetsAtMs ? structured : { resetsAtMs, resetsAtSource, googleQuota: true }),
+    individualQuota: true,
+  };
 }
 
 // Only typed Google errors on known routes can affect the retry deadline.

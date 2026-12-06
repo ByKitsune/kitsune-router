@@ -4,6 +4,8 @@
 // must still stop the combo (the request itself is broken).
 import { describe, expect, it, vi } from "vitest";
 import { handleComboChat } from "../../open-sse/services/combo.js";
+import { checkFallbackError } from "../../open-sse/services/accountFallback.js";
+import { createErrorResult, parseUpstreamError } from "../../open-sse/utils/error.js";
 
 describe("combo credit fallback (#4715)", () => {
   it.each([
@@ -37,6 +39,34 @@ describe("combo credit fallback (#4715)", () => {
 });
 
 describe("model-dependent request failures in a combo", () => {
+  it("advances past Groq's per-request TPM ceiling without tripping account fallback", async () => {
+    const rejection = {
+      message: "Request too large for model `openai/gpt-oss-120b` in organization `org_test` service tier\n `on_demand` on tokens per minute (TPM): Limit 8000, Requested 21039, please reduce your message size and try again.",
+      code: "rate_limit_exceeded", type: "tokens",
+    };
+    const diagnostics = await parseUpstreamError(Response.json({ error: rejection }, { status: 413 }), { provider: "groq" });
+    expect(diagnostics).toMatchObject({ statusCode: 413, code: "request_token_budget_exceeded" });
+    expect(checkFallbackError(413, diagnostics)).toEqual({ shouldFallback: false, cooldownMs: 0 });
+    expect((await parseUpstreamError(Response.json({ error: { ...rejection, message: rejection.message.replace("21039", "1000") } }, { status: 413 }), { provider: "groq" })).code).toBe("rate_limit_exceeded");
+    expect((await parseUpstreamError(Response.json({ error: rejection }, { status: 429 }), { provider: "groq" })).code).toBe("rate_limit_exceeded");
+    const failure = createErrorResult(diagnostics.statusCode, diagnostics.message, null, diagnostics).response;
+    const attempted = [];
+    const response = await handleComboChat({
+      body: { messages: [{ role: "user", content: "Keep all history" }] },
+      models: ["groq/openai/gpt-oss-120b", "openai/gpt-5.6-sol"],
+      comboName: "groq-budget-fixture",
+      autoSwitch: false,
+      log: { info() {}, warn() {}, debug() {} },
+      handleSingleModel: async (body, model) => {
+        attempted.push({ body, model });
+        return attempted.length === 1 ? failure : Response.json({ choices: [{ message: { role: "assistant", content: "Complete" }, finish_reason: "stop" }] });
+      },
+    });
+    expect(response.ok).toBe(true);
+    expect(attempted.map(attempt => attempt.model)).toEqual(["groq/openai/gpt-oss-120b", "openai/gpt-5.6-sol"]);
+    expect(attempted[1].body.messages).toEqual(attempted[0].body.messages);
+  });
+
   it.each([
     { message: "maximum context length exceeded" },
     { message: "The input token count exceeds the maximum number of tokens allowed 1048576." },

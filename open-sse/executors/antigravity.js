@@ -10,6 +10,7 @@ import {
 } from "../config/appConstants.js";
 import { CLAUDE_MIN_THINKING_BUDGET, FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS } from "../config/runtimeConfig.js";
 import { ANTIGRAVITY_MAX_OUTPUT_TOKENS } from "../config/antigravity.js";
+import { GOOGLE_QUOTA_RESET_HINTS } from "../config/errorConfig.js";
 import { isGemini4Model } from "../config/models.js";
 import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
@@ -23,7 +24,7 @@ import { validateSupportedParams } from "../translator/concerns/paramSupport.js"
 import { sanitizeAntigravitySystemPrompt } from "../translator/request/openai-to-gemini.js";
 import { normalizeThoughtSignaturePart, validateGoogleThoughtSignatures } from "../translator/concerns/thoughtSignature.js";
 import { retryAfterDateMs } from "../services/accountFallback.js";
-import { MAX_UPSTREAM_ERROR_BYTES, parseGoogleRetryDeadline } from "../utils/error.js";
+import { MAX_UPSTREAM_ERROR_BYTES, parseAntigravityIndividualQuotaDeadline, parseGoogleRetryDeadline } from "../utils/error.js";
 import { readMediaBody } from "../utils/mediaBody.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
@@ -533,9 +534,12 @@ export class AntigravityExecutor extends BaseExecutor {
   parseError(response, bodyText, generic, structuredReset) {
     const parsed = super.parseError(response, bodyText, generic);
     if (![HTTP_STATUS.RATE_LIMITED, HTTP_STATUS.CONFLICT, HTTP_STATUS.FORBIDDEN, HTTP_STATUS.SERVICE_UNAVAILABLE].includes(response.status)) return parsed;
-    const retryMs = this.parseRetryHeaders(response.headers)
+    const now = Date.now();
+    const headerDelay = this.parseRetryHeaders(response.headers);
+    if (structuredReset?.individualQuota && (headerDelay === null || now + headerDelay <= structuredReset.resetsAtMs)) return parsed;
+    const retryMs = headerDelay
       || (!structuredReset && this.parseRetryFromErrorMessage(parsed.message));
-    return retryMs ? { ...parsed, resetsAtMs: Date.now() + retryMs } : parsed;
+    return retryMs ? { ...parsed, resetsAtMs: now + retryMs } : parsed;
   }
 
   // BaseExecutor waits for short explicit delays. Longer deadlines are
@@ -546,22 +550,30 @@ export class AntigravityExecutor extends BaseExecutor {
     // repeating the rejected request. Preserve the provider's explicit failure.
     if (response.status >= 400 && response.status < 500 && response.status !== HTTP_STATUS.RATE_LIMITED) return false;
     const headerDelay = this.parseRetryHeaders(response.headers);
-    if (headerDelay) return withinBudget && headerDelay <= MAX_RETRY_AFTER_MS ? headerDelay : DEFER_RETRY_TO_ROUTER;
+    if (headerDelay && (!withinBudget || headerDelay > MAX_RETRY_AFTER_MS)) return DEFER_RETRY_TO_ROUTER;
+    if (headerDelay && response.status !== HTTP_STATUS.RATE_LIMITED) return headerDelay;
 
     let bodyText;
     try {
       bodyText = (await readMediaBody(response.clone(), {
-        signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: FETCH_CONNECT_TIMEOUT_MS,
+        signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES,
+        timeoutMs: headerDelay ? GOOGLE_QUOTA_RESET_HINTS.retryMessageBudgetMs : FETCH_CONNECT_TIMEOUT_MS,
       })).toString("utf8");
     } catch {
       signal?.throwIfAborted();
-      return false;
+      return headerDelay || false;
     }
     let errorJson = null;
     try { errorJson = JSON.parse(bodyText); } catch { /* Keep plain text errors. */ }
 
-    const errorMessage = this.extractErrorMessage(errorJson, bodyText);
     const now = Date.now();
+    const individualQuota = parseAntigravityIndividualQuotaDeadline(response.status, errorJson?.error, now);
+    if (individualQuota) {
+      const quotaDelay = Math.max(headerDelay || 0, individualQuota.resetsAtMs - now);
+      return withinBudget && quotaDelay <= MAX_RETRY_AFTER_MS ? quotaDelay : DEFER_RETRY_TO_ROUTER;
+    }
+    if (headerDelay) return headerDelay;
+    const errorMessage = this.extractErrorMessage(errorJson, bodyText);
     const structuredReset = parseGoogleRetryDeadline(response.status, errorJson?.error, now);
     const retryMs = structuredReset ? structuredReset.resetsAtMs - now : this.parseRetryFromErrorMessage(errorMessage);
     if (retryMs) return withinBudget && retryMs <= MAX_RETRY_AFTER_MS ? retryMs : DEFER_RETRY_TO_ROUTER;

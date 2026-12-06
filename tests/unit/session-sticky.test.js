@@ -74,4 +74,17 @@ describe("session-sticky account strategy (9router #4297)", () => {
     const second = await getProviderCredentials("openai", excluded, null, { sessionKey: "sess-abc" });
     expect(second.connectionId).not.toBe(first.connectionId);
   });
+
+  it("keeps the selected credential metadata isolated from the cached account", async () => {
+    const nested = Object.freeze({ accessMode: "stored" });
+    const data = Object.freeze({ limits: nested });
+    const cached = Object.freeze({ ...conn("a1"), providerSpecificData: data });
+    mocks.getProviderConnections.mockResolvedValue(Object.freeze([cached]));
+    const selected = await getProviderCredentials("openai");
+    selected.providerSpecificData.limits.accessMode = "request";
+    expect(selected._connection.providerSpecificData.limits.accessMode).toBe("request");
+    const next = await getProviderCredentials("openai");
+    expect(next.providerSpecificData.limits.accessMode).toBe("stored");
+    expect(cached.providerSpecificData.limits.accessMode).toBe("stored");
+  });
 });

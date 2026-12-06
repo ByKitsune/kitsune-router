@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createErrorResult, parseUpstreamError } from "../../open-sse/utils/error.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
+import { DEFER_RETRY_TO_ROUTER } from "../../open-sse/executors/base.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { GeminiCLIExecutor } from "../../open-sse/executors/gemini-cli.js";
 
@@ -20,6 +21,34 @@ beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe("Antigravity structured reset metadata through public error parsing", () => {
+  it.each([false, true])("honors an individual quota window with or without a LocalizedMessage (%s)", async localized => {
+    const message = "Individual quota reached. Resets in 1h19m6s.";
+    const detail = { "@type": "type.googleapis.com/google.rpc.LocalizedMessage", locale: "en-US", message, private: "unpublished" };
+    const upstream = response(localized ? [detail] : undefined, 429, localized ? {} : { message });
+    upstream.headers.set("retry-after", "8");
+    expect(await executor.computeRetryDelay(upstream, 1, 0)).toBe(DEFER_RETRY_TO_ROUTER);
+    const parsed = await parseUpstreamError(upstream, executor);
+    expect(parsed).toMatchObject({
+      statusCode: 429, resetsAtMs: now + 4746000, googleQuota: true,
+      resetsAtSource: localized ? "google.rpc.LocalizedMessage.message" : "google.rpc.Status.message",
+    });
+    expect(parsed.message).toBe(localized ? "Resource exhausted" : message);
+    expect(createErrorResult(parsed.statusCode, parsed.message, parsed.resetsAtMs, parsed).response.headers.get("Retry-After")).toBe("4746");
+    expect(JSON.stringify(parsed)).not.toContain("unpublished");
+  });
+
+  it("keeps a later header and ignores a quota phrase from unrelated details", async () => {
+    const message = "Individual quota reached. Resets in 5s.";
+    const header = response([], 429, { message });
+    header.headers.set("retry-after", "8");
+    expect(await executor.computeRetryDelay(header, 1, 0)).toBe(8000);
+    expect((await parseUpstreamError(header, executor)).resetsAtMs).toBe(now + 8000);
+    const invalid = response([{ "@type": "type.googleapis.com/google.rpc.DebugInfo", message: "Individual quota reached. Resets in 2h." }]);
+    invalid.headers.set("retry-after", "8");
+    expect(await executor.computeRetryDelay(invalid, 1, 0)).toBe(8000);
+    expect((await parseUpstreamError(invalid, executor)).resetsAtMs).toBe(now + 8000);
+  });
+
   it.each([403, 409, 429])("preserves typed ErrorInfo reset instants on HTTP %i without serializing private metadata", async status => {
     const parsed = await parseUpstreamError(response([timestamp(undefined, { metadata: { quotaResetTimeStamp: "2026-10-21T01:30:00Z", secret: "private-reset-fixture" } })], status), executor);
     expect(parsed).toMatchObject({ statusCode: status, resetsAtMs: now + 5400000, resetsAtSource: "google.rpc.ErrorInfo.metadata.quotaResetTimeStamp" });
