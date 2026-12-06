@@ -358,6 +358,7 @@ const PROVIDER_MODELS_CONFIG = {
               // surfaces the same identifier the chat router expects.
               id: `qoder/${m.id}`,
               name: m.name,
+              deprecated: m.deprecated,
               contextLength: m.contextLength,
               maxInputTokens: m.maxInputTokens,
               isVL: m.isVL,
@@ -558,7 +559,7 @@ export async function GET(request, { params }) {
     const result = await fetchSavedCatalog(config.url, fetchOptions, proxyOptions, request.signal);
     if (result.error) return NextResponse.json({ error: result.error }, { status: result.status });
     const data = result.data;
-    const models = config.parseResponse(data).map((model) => normalizeLiveModel(connection.provider, model));
+    const models = config.parseResponse(data).map((model) => normalizeLiveModel(connection.provider, model)).filter(Boolean);
 
     return NextResponse.json({
       provider: connection.provider,

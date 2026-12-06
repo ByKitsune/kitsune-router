@@ -1,3 +1,5 @@
+import { qoderLifecycle } from "../models/qoderLifecycle.js";
+
 export default {
   id: "qoder",
   priority: 30,
@@ -40,7 +42,7 @@ export default {
     { id: "dmodel", name: "DeepSeek-V4-Pro" },
     { id: "dfmodel", name: "DeepSeek-V4-Flash" },
     { id: "mmodel", name: "MiniMax-M3" },
-  ],
+  ].map(model => ({ ...model, ...qoderLifecycle(model.id, model.name) })),
   oauth: {
     openApiBaseUrl: "https://openapi.qoder.sh",
     centerBaseUrl: "https://center.qoder.sh",

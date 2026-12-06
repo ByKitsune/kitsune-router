@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "morph",
   alias: "morph",
@@ -18,7 +20,7 @@ export default {
     baseUrl: "https://api.morphllm.com/v1/chat/completions",
     validateUrl: "https://api.morphllm.com/v1/models",
   },
-  models: [
+  models: withGatewayChatModels("morph", [
     { id: "morph-v3-large", name: "Morph v3 Large" },
     { id: "morph-ergo", name: "Morph: Amazon Ergo", supportedFormats: ["openai"] },
     { id: "morph-dsv41flash-1017-fast", name: "Morph: DeepSeek V4.1 Flash 1017 Ultrafast", supportedFormats: ["openai"] },
@@ -37,5 +39,5 @@ export default {
     { id: "morph-glm53-744b", name: "GLM-5.3 744B (Morph)", targetFormat: "openai", supportedFormats: ["openai"] },
     { id: "morph-glm53flash", name: "GLM-5.3 Flash (Morph)", targetFormat: "openai", supportedFormats: ["openai"] },
     { id: "morph-dsv41flash", name: "DeepSeek V4.1 Flash (Morph)", targetFormat: "openai", supportedFormats: ["openai"] },
-  ],
+  ]),
 };

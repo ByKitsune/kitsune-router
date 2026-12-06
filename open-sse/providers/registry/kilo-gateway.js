@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "kilo-gateway",
   alias: "kgw",
@@ -23,7 +25,7 @@ export default {
     baseUrl: "https://api.kilo.ai/api/gateway/chat/completions",
     validateUrl: "https://api.kilo.ai/api/gateway/models",
   },
-  models: [
+  models: withGatewayChatModels("kilo-gateway", [
     { id: "kilo-auto/free", name: "Kilo Auto Free", contextLength: 256000 },
     { id: "deepseek/deepseek-v4.1-flash-1017:tee", name: "DeepSeek: DeepSeek V4.1 Flash 1017 (TEE)", supportedFormats: ["openai"] },
     { id: "particle-ai/particle-1:free", name: "Particle AI: Particle-1 (free)", supportedFormats: ["openai"] },
@@ -50,5 +52,5 @@ export default {
     {id: "google/gemini-4-argon", name: "Gemini 4 Argon", targetFormat: "openai", supportedFormats: ["openai"]},
     {id: "openai/gpt-6-astra", name: "GPT-6 Astra", targetFormat: "openai", supportedFormats: ["openai"]},
     {id: "anthropic/claude-opus-5.5", name: "Claude Opus 5.5", targetFormat: "openai", supportedFormats: ["openai"]},
-  ],
+  ]),
 };

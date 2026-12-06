@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "venice",
   priority: 115,
@@ -23,9 +25,7 @@ export default {
     validateUrl: "https://api.venice.ai/api/v1/models",
     thinkingFormat: "openai",
   },
-  // Curated seed; the full live catalogue (90+ text models) is fetched via
-  // modelsFetcher and any other id is accepted via passthroughModels.
-  models: [
+  models: withGatewayChatModels("venice", [
     { id: "venice-uncensored-1-2", name: "Venice Uncensored 1.2" },
     { id: "amazon-ergo-1-0", name: "Amazon Ergo 1.0", supportedFormats: ["openai"] },
     { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash (1017)", supportedFormats: ["openai"] },
@@ -47,7 +47,7 @@ export default {
     { id: "venice-sd35", name: "Venice SD3.5", params: ["n", "size"], kind: "image" },
     { id: "flux-2-pro", name: "FLUX.2 Pro", params: ["n", "size"], kind: "image" },
     { id: "gpt-image-2", name: "GPT Image 2 (via Venice)", params: ["n", "size", "quality"], kind: "image" },
-  ],
+  ]),
   serviceKinds: ["llm", "embedding", "image"],
   embeddingConfig: {
     baseUrl: "https://api.venice.ai/api/v1/embeddings",

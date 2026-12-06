@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "ollama",
   priority: 30,
@@ -22,7 +24,7 @@ export default {
     validateUrl: "https://ollama.com/api/tags",
     format: "ollama",
   },
-  models: [
+  models: withGatewayChatModels("ollama", [
     { id: "gpt-oss:120b", name: "GPT OSS 120B" },
     { id: "glm-5.4", name: "GLM 5.4" },
     { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" },
@@ -56,7 +58,7 @@ export default {
     { id: "qwen3.5", name: "Qwen3.5" },
     { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash" },
     { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
-  ],
+  ]),
   serviceKinds: ["llm", "webFetch"],
   fetchConfig: {
     baseUrl: "https://ollama.com/api/web_fetch",

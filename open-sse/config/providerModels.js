@@ -8,6 +8,12 @@ import { modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats,
 import { CODEX_REVIEW_SUFFIX } from "../providers/models/helpers.js";
 export { PROVIDER_MODELS };
 
+const deprecatedModels = new Map();
+for (const provider of REGISTRY) {
+  const rows = new Map((provider.models || []).filter(row => row.deprecated).map(row => [row.id, row]));
+  deprecatedModels.set(provider.id, rows);
+}
+
 
 // Helper functions
 export function getProviderModels(aliasOrId) {
@@ -15,7 +21,7 @@ export function getProviderModels(aliasOrId) {
 }
 
 export function getDefaultModel(aliasOrId) {
-  const models = PROVIDER_MODELS[aliasOrId];
+  const models = getProviderModels(aliasOrId);
   return models?.find((model) => isAdvertisedModel(aliasOrId, model))?.id || null;
 }
 
@@ -25,10 +31,9 @@ export function getDefaultModel(aliasOrId) {
 export function isAdvertisedModel(aliasOrId, model) {
   if (!model || model.deprecated === true) return false;
   if (model.isCustom === true) return true;
-  const provider = REGISTRY.find((entry) => entry.id === aliasOrId
-    || entry.alias === aliasOrId || entry.uiAlias === aliasOrId
-    || entry.aliases?.includes(aliasOrId));
-  return !provider?.models?.some((entry) => entry.id === model.id && entry.deprecated === true)
+  const deprecated = deprecatedModels.get(canonicalizeProviderId(aliasOrId))?.get(model.id);
+  // Qoder reuses opaque keys. A fresh account name can supersede the stored name.
+  return (!deprecated || (deprecated.deprecationScope === "model-name" && model.deprecated === false))
     && getReviewedModelMetadata(aliasOrId, model.id)?.limits?.routeAvailable !== false;
 }
 

@@ -1,3 +1,4 @@
+import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/models/publisherCatalog.js";
 import { isFreeOpenCodeModel, normalizeOpenCodeModel } from "open-sse/config/opencodeCatalog.js";
 
 const legacyFreeIds = new Set(["big-pickle"]);
@@ -13,7 +14,7 @@ function openCodeFree(models) {
       && (legacyFreeIds.has(id) || id.endsWith("-free"))).map(id => ({ id, name: id }));
   }
   return models.map(row => normalizeOpenCodeModel(row, "zen"))
-    .filter(model => model?.targetFormat === "openai" && !unavailableFreeIds.has(model.id) && isFreeOpenCodeModel(model))
+    .filter(model => model && ["openai", "openai-responses"].includes(model.targetFormat) && !unavailableFreeIds.has(model.id) && isFreeOpenCodeModel(model))
     .map(({ id, name, capabilities }) => ({ id, name, contextLength: capabilities.contextWindow }));
 }
 
@@ -22,6 +23,7 @@ export const FILTERS = {
     models
       .filter(
         (m) =>
+          publisherModelKind("openrouter", m) !== null && !publisherRetirementDate("openrouter", m) &&
           m.pricing?.prompt === "0" &&
           m.pricing?.completion === "0" &&
           m.context_length >= 200000

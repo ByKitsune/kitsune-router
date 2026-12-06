@@ -1,14 +1,15 @@
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
+import { isFreeOpenCodeModel, openCodeTransports } from "../config/opencodeCatalog.js";
+import { openCodeZenCatalog } from "../providers/metadata/opencodeCatalogData.js";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 
-// Models served by /zen/v1/responses; every other model stays on /chat/completions.
-const RESPONSES_MODELS = new Set([
-  "muse-spark-1.2-contributor-free",
-  "muse-spark-1.3-contributor-free",
-]);
+const publishedResponsesModels = new Set(openCodeZenCatalog.models
+  .filter(model => model.targetFormat === "openai-responses" && isFreeOpenCodeModel(model))
+  .map(model => model.id));
+const publishedResponsesUrl = openCodeTransports("zen").find(transport => transport.format === "openai-responses").baseUrl;
 
 // Strip the thinking suffix "model(level)" so registry lookups hit the base id.
 function baseModelId(model) {
@@ -17,7 +18,7 @@ function baseModelId(model) {
 
 function isResponsesModel(model) {
   const base = baseModelId(model);
-  return /muse/i.test(base) || RESPONSES_MODELS.has(base);
+  return /muse/i.test(base) || publishedResponsesModels.has(base);
 }
 
 function normalizeOpencodeReasoning(model, body) {
@@ -77,6 +78,7 @@ export class OpenCodeExecutor extends BaseExecutor {
   }
 
   buildUrl(model) {
+    if (publishedResponsesModels.has(baseModelId(model))) return publishedResponsesUrl;
     const base = this.config.baseUrl;
     return isResponsesModel(model)
       ? `${base}/zen/v1/responses`

@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "chutes",
   priority: 70,
@@ -21,9 +23,7 @@ export default {
     baseUrl: "https://llm.chutes.ai/v1/chat/completions",
     validateUrl: "https://llm.chutes.ai/v1/models",
   },
-  // Curated confidential-compute (-TEE) seeds (chutes.ai/app catalog, 2026-08-20).
-  // Passthrough covers the rest.
-  models: [
+  models: withGatewayChatModels("chutes", [
     { id: "moonshotai/Kimi-K3-TEE", name: "Kimi K3 (TEE)" },
     { id: "Amazon-FMR/Ergo-TEE", name: "Ergo TEE", supportedFormats: ["openai"] },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
@@ -48,5 +48,5 @@ export default {
     { id: "Qwen/Qwen3-32B-TEE", name: "Qwen3 32B (TEE)" },
     { id: "Qwen/Qwen3-235B-A22B-Thinking-2507-TEE", name: "Qwen3 235B Thinking (TEE)" },
     { id: "unsloth/Mistral-Nemo-Instruct-2407-TEE", name: "Mistral Nemo (TEE)" },
-  ],
+  ]),
 };

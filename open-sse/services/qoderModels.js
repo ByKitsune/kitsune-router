@@ -1,3 +1,4 @@
+import { qoderLifecycle } from "../providers/models/qoderLifecycle.js";
 /**
  * Qoder model catalog fetcher.
  *
@@ -378,6 +379,7 @@ async function fetchQoderCatalogRaw(credentials, signal, proxyOptions = null) {
       models.push({
         id: key,
         name: `${display}`,
+        ...qoderLifecycle(key, display),
         // These are directional limits, not a verified total context window.
         ...(maxInputTokens === undefined ? {} : { maxInputTokens }),
         ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),

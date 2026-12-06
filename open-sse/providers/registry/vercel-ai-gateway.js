@@ -1,3 +1,5 @@
+import { withGatewayChatModels } from "../models/gatewayChatModels.js";
+
 export default {
   id: "vercel-ai-gateway",
   priority: 160,
@@ -28,10 +30,10 @@ export default {
       url: "https://ai-gateway.vercel.sh/v1/credits",
     },
   },
-  models: [
+  models: withGatewayChatModels("vercel-ai-gateway", [
     { id: "recursive/flint-v1.1", name: "Flint v1.1", supportedFormats: ["openai"] },
     { id: "subquadratic/subq-savant-1.4", name: "SubQ Savant 1.4", supportedFormats: ["openai"] },
-  ],
+  ]),
   serviceKinds: ["llm","embedding","image","imageToText","webSearch"],
   embeddingConfig: { baseUrl: "https://ai-gateway.vercel.sh/v1/embeddings" },
   imageConfig: { baseUrl: "https://ai-gateway.vercel.sh/v1/images/generations" },

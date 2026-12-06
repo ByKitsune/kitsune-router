@@ -75,6 +75,17 @@ describe("OpenCode muse end-to-end (#3509 regression)", () => {
     expect(wire.messages).toHaveLength(1);
   });
 
+  it.each(["tinsel-alpha-free", "subq-savant-1.4-free"])("sends %s to its published free Responses endpoint", async model => {
+    const executor = new OpenCodeExecutor();
+    const input = [{ role: "user", content: "fixture" }];
+    await executor.execute({ model, stream: false, credentials: {}, body: { model, input, max_tokens: 1234 } });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://opencode.ai/inference/openai/v1/responses");
+    expect(JSON.parse(init.body)).toMatchObject({ model, input, max_output_tokens: 1234 });
+    expect(JSON.parse(init.body)).not.toHaveProperty("max_tokens");
+    expect(init.headers).not.toHaveProperty("Authorization");
+  });
+
   it("execute() keeps max_tokens on the wire for non-muse models", async () => {
     const executor = new OpenCodeExecutor();
     await executor.execute({

@@ -1,4 +1,4 @@
-import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind, getModelsByProviderId } from "@/shared/constants/models";
+import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind, getModelsByProviderId, isAdvertisedModel } from "@/shared/constants/models";
 import {
   AI_PROVIDERS,
   getProviderAlias,
@@ -401,9 +401,13 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       conn?.apiKey
     ) {
       try {
-        const live = await fetchProviderLiveModels(providerId, conn.apiKey, { proxyOptions });
-        if (live?.length) {
-          rawModelIds = Array.from(new Set([...live.map((m) => m.id), ...rawModelIds]));
+        const hasCatalogFallback = providerModels.some(model => model.catalogFallback);
+        const live = await fetchProviderLiveModels(providerId, conn.apiKey, { proxyOptions, ...(hasCatalogFallback && { allowEmptyCatalog: true }) });
+        if (Array.isArray(live)) {
+          // A complete provider list supersedes offline catalog additions. Keep
+          // curated seeds for service kinds the provider does not enumerate.
+          const seeds = hasCatalogFallback ? providerModels.filter(model => !model.catalogFallback).map(model => model.id) : rawModelIds;
+          rawModelIds = Array.from(new Set([...live.map((m) => m.id), ...seeds]));
           liveRows = indexModelRows(live, staticRows);
         }
       } catch (err) {
@@ -481,11 +485,9 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       const customRow = customRows.get(modelId)?.get(kind)
         || (kind === LLM_KIND ? customRows.get(modelId)?.get("imageToText") : null);
       const isCustomDeclared = Boolean(customRow);
-      const isDeprecated = [staticRows.get(modelId), liveRows.get(modelId)]
-        .some((byKind) => byKind && [...byKind.values()].some((row) => row?.deprecated === true));
-      if (isDeprecated && !isCustomDeclared) continue;
+      const listing = liveRows.get(modelId)?.get(kind) || staticRows.get(modelId)?.get(kind) || { id: modelId };
+      if (!isCustomDeclared && !isAdvertisedModel(providerId, listing)) continue;
       const reviewed = getReviewedModelMetadata(providerId, modelId);
-      if (reviewed?.limits?.routeAvailable === false && !isCustomDeclared) continue;
 
       const model = {
         id: `${outputAlias}/${modelId}`,

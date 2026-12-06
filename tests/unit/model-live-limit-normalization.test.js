@@ -87,6 +87,26 @@ describe("native live catalog fields reach effective public model metadata", () 
     expect((await buildModelsList(["llm"])).some(model => model.id === "cx/gpt-6.1-sol")).toBe(true);
     expect(fixture.requests).toHaveLength(0);
   });
+  it("uses current gateway chat membership and native ceilings before offline gateway rows", async () => {
+    fixture.provider = "vercel-ai-gateway";
+    fixture.body = { data: [
+      { id: "provider/new-chat", type: "language", context_window: 98304, max_tokens: 4096 },
+      { id: "provider/new-judge", type: "evaluation" },
+    ] };
+    const rows = await buildModelsList(["llm"]);
+    expect(rows.find(model => model.id === "vercel/provider/new-chat")).toMatchObject({
+      context_length: 98304, max_completion_tokens: 4096,
+    });
+    expect(rows.some(model => model.id === "vercel/provider/new-judge")).toBe(false);
+    expect(rows.some(model => model.id === "vercel/alibaba/qwen4-35b-a3b")).toBe(false);
+    clearProviderLiveModelsCache();
+    fixture.body = { data: [] };
+    expect((await buildModelsList(["llm"])).some(model => model.id === "vercel/alibaba/qwen4-35b-a3b")).toBe(false);
+    clearProviderLiveModelsCache();
+    fixture.body = { error: "No valid model list" };
+    expect((await buildModelsList(["llm"])).some(model => model.id === "vercel/alibaba/qwen4-35b-a3b")).toBe(true);
+  });
+
   it("publishes native Gemini chat and embedding IDs only under their supported service kinds", async () => {
     fixture.provider = "gemini";
     fixture.body = { models: [

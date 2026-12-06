@@ -9,6 +9,7 @@
  */
 
 import REGISTRY from "open-sse/providers/registry/index.js";
+import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/models/publisherCatalog.js";
 import { inferModelKind, modelKind } from "open-sse/providers/models/schema.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { createHash } from "node:crypto";
@@ -24,7 +25,7 @@ import {
   MODEL_CATALOG_MAX_CACHE_BYTES as MAX_CACHE_BYTES,
 } from "open-sse/config/modelCatalog.js";
 
-export function normalizeLiveModel(providerId, model) {
+export function normalizeLiveModel(providerId, model, native = model) {
   // Native Models APIs use type:"model" / type:"base" as object discriminators,
   // not as a gateway service kind. Keeping it would hide new native IDs from
   // the LLM catalog even after a successful authenticated discovery.
@@ -32,10 +33,13 @@ export function normalizeLiveModel(providerId, model) {
     const { type: _type, ...fields } = model;
     model = fields;
   }
+  const publishedKind = publisherModelKind(providerId, native);
+  if (publishedKind === null) return null;
+  const retirementDate = publisherRetirementDate(providerId, native);
   const entry = REGISTRY.find((r) => r.id === providerId);
   const registered = entry?.models?.find((m) => m.id === model.id);
-  const kind = registered ? modelKind(registered) : (model.kind || model.type || inferModelKind(model));
-  return { ...model, ...(kind ? { kind } : {}) };
+  const kind = registered ? modelKind(registered) : (publishedKind || model.kind || model.type || inferModelKind(model));
+  return { ...model, ...(kind ? { kind } : {}), ...(retirementDate ? { deprecated: true, deprecationDate: retirementDate } : {}) };
 }
 
 const KNOWN_URL_SUFFIXES = ["/chat/completions", "/completions", "/messages"];
@@ -238,7 +242,7 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
       .map((m) => {
         const nativeId = m?.id || m?.name;
         const id = fetcher.type === "gemini" && typeof nativeId === "string" ? nativeId.replace(/^models\//, "") : nativeId;
-        const name = m?.display_name || m?.displayName || m?.name || m?.id;
+        const name = m?.display_name || m?.displayName || m?.model_spec?.name || m?.name || m?.id;
         const contextWindow = tokenLimit(
           (providerId === "kimi" ? m?.limit?.context : undefined)
           ?? m?.context_length ?? m?.context_window ?? m?.contextWindow ?? m?.max_context_length ?? m?.max_context_tokens ?? m?.top_provider?.context_length
@@ -247,6 +251,8 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
           ?? (fetcher.type === "gemini" ? m?.inputTokenLimit : undefined));
         const maxOutput = tokenLimit(
           m?.max_completion_tokens ?? m?.max_output_tokens ?? m?.maxOutput ?? m?.maxOutputTokens ?? m?.max_tokens ?? m?.top_provider?.max_completion_tokens ?? m?.per_request_limits?.completion_tokens
+          ?? (providerId === "chutes" ? m?.max_output_length : undefined)
+          ?? (providerId === "venice" ? m?.model_spec?.maxCompletionTokens : undefined)
           ?? (fetcher.type === "gemini" ? m?.outputTokenLimit : undefined)
         );
         const caps = {};
@@ -281,6 +287,7 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
           id,
           name,
           ...(fetcher.type === "gemini" ? { kind: googleApiKind(m, provider) } : m?.kind ? { kind: m.kind } : {}),
+          ...(m.deprecated === true ? { deprecated: true } : {}),
           ...(m?.type ? { type: m.type } : {}),
           ...(m?.architecture ? { architecture: m.architecture } : {}),
           ...(m?.input_modalities ? { input_modalities: m.input_modalities } : {}),
@@ -289,9 +296,9 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
           ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { context_length: contextWindow } : {}),
           ...(Number.isFinite(maxInput) && maxInput > 0 ? { max_input_tokens: maxInput } : {}),
           ...(Number.isFinite(maxOutput) && maxOutput > 0 ? { max_completion_tokens: maxOutput } : {}),
-        });
+        }, m);
       })
-      .filter((m) => typeof m.id === "string" && m.id.trim() !== "")
+      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
       .filter(model => {
         const key = JSON.stringify([model.id, model.kind || null]);
         if (seenModels.has(key)) return false;
