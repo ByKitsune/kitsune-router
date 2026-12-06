@@ -542,6 +542,7 @@
   "Failed to load changelog:": "Gagal memuat catatan perubahan:",
   "Failed to load usage statistics.": "Gagal memuat statistik penggunaan.",
   "Failed to reset settings": "Gagal mengatur ulang pengaturan",
+  "Failed to save models": "Gagal menyimpan model",
   "Failed to set alias": "Gagal mengatur alias",
   "Failed to start server": "Gagal memulai server",
   "Failed to stop server": "Gagal menghentikan server",

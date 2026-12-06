@@ -656,6 +656,7 @@
   "Failed to save": "Failed to save",
   "Failed to save pricing": "Failed to save pricing",
   "Failed to save pricing: {error}": "Failed to save pricing: {error}",
+  "Failed to save models": "Failed to save models",
   "Failed to set alias": "Failed to set alias",
   "Failed to set password": "Failed to set password",
   "Failed to start": "Failed to start",
