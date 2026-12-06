@@ -1,4 +1,8 @@
 const gptImage26Params = ["n", "size", "quality", "background", "output_format", "complexity", "frame_count", "frame_duration_ms"];
+const nativeChatModels = [
+  { id: "gpt-audio-1.5", name: "GPT Audio 1.5" },
+  { id: "gpt-5-search-api", name: "GPT-5 Search API" },
+].map(model => ({ ...model, targetFormat: "openai", supportedFormats: ["openai"] }));
 
 export default {
   id: "openai",
@@ -28,6 +32,9 @@ export default {
   transport: {
     baseUrl: "https://api.openai.com/v1/chat/completions",
     forceStream: true,
+    // Native JSON includes audio IDs and bytes or search citation annotations.
+    // Honor the caller's mode so these fields survive a non-streaming request.
+    honorClientStreamFor: nativeChatModels.map(model => model.id),
     quirks: { preservePromptCacheKey: true },
   },
   // A model's targetFormat is the translation fallback; supportedFormats prevents
@@ -65,6 +72,7 @@ export default {
     // Responses-only API models; API availability does not establish Codex entitlement.
     { id: "gpt-5.6-cyber", name: "GPT-5.6 Cyber", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
     { id: "chat-latest", name: "Chat Latest" },
+    ...nativeChatModels,
     { id: "gpt-5.3-codex", deprecated: true, name: "GPT-5.3 Codex", targetFormat: "openai-responses", supportedFormats: ["openai-responses"], deprecationDate: "2027-04-01", deprecationNotice: "Scheduled API shutdown April 1, 2027. Migrate to GPT-6.2 Sol." },
     { id: "gpt-5.5", name: "GPT 5.5" },
     { id: "gpt-5.5-pro", name: "GPT 5.5 Pro", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },

@@ -242,7 +242,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const upstreamModel = getModelUpstreamId(alias, model, extractThinking(body));
 
   const clientWantsStream = clientRequestedStreaming(body, sourceFormat);
-  const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
+  const transportConfig = PROVIDERS[provider];
+  const providerRequiresStreaming = transportConfig?.forceStream === true
+    && !transportConfig.honorClientStreamFor?.includes(upstreamModel);
   // OpenAI Chat Completions defines an omitted `stream` field as false.
   // Providers that only expose SSE still stream upstream and are aggregated
   // back to JSON below when the client did not explicitly request streaming.

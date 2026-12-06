@@ -1,5 +1,7 @@
 // Native OpenAI model cards and API guides. A context-window total, an
 // independent input allowance, and an output maximum are separate facts.
+import { PRICING_RATE_FIELDS } from "../../config/pricingConfig.js";
+import { OPENAI_STANDARD_TOKEN_PRICING } from "../../config/processingSpeedPricing.js";
 const docs = "https://developers.openai.com/api/docs";
 const catalog = "https://models.dev/api.json";
 const cacheGuide = `${docs}/guides/prompt-caching#summary-of-model-differences`;
@@ -121,5 +123,30 @@ export function applyOpenAIModelFacts(models) {
     inputThreshold: 272000,
     serviceTier: "default",
     source: `${docs}/guides/latest-model?model=gpt-5.4`,
+  };
+  const audioCard = `${docs}/models/gpt-audio-1.5.md`;
+  models["gpt-audio-1.5"] = {
+    sources: [audioCard, `${docs}/pricing.md`],
+    capabilities: { contextWindow: 128000, maxInput: null, maxOutput: 16384, audioInput: true, audioOutput: true,
+      tools: true, reasoning: false, search: false, structuredOutput: false, vision: false, pdf: false, videoInput: false, imageOutput: false },
+    limits: { scope: "openai-chat-completions", authenticatedRouteVerified: false, unverifiedCapabilityFields: ["maxInput"],
+      fieldSources: { contextWindow: audioCard, maxOutput: audioCard } },
+    pricing: Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null])),
+    billing: { kind: "api", currency: "USD", unit: "million_tokens_by_modality", reviewedAt: "2026-12-06",
+      rates: { text_input: 2.5, text_output: 10, audio_input: 32, audio_output: 64 },
+      note: "Text and audio tokens have separate rates. A monetary estimate requires the measured counts for each modality." },
+  };
+  const searchGuide = `${docs}/guides/tools-web-search.md`;
+  const catalogV2 = "https://models.dev/experimental/v2.0/providers/openai.json";
+  models["gpt-5-search-api"] = {
+    sources: [searchGuide, `${docs}/pricing.md`, catalogV2],
+    capabilities: { contextWindow: 200000, maxInput: null, maxOutput: 100000, search: true, tools: false, reasoning: false,
+      structuredOutput: true, audioInput: false, audioOutput: false, vision: false, pdf: false, videoInput: false, imageOutput: false },
+    limits: { scope: "openai-chat-completions", authenticatedRouteVerified: false, unverifiedCapabilityFields: ["maxInput"],
+      fieldSources: { contextWindow: searchGuide, maxOutput: catalogV2 } },
+    pricing: OPENAI_STANDARD_TOKEN_PRICING["gpt-5-search-api"],
+    billing: { kind: "api", currency: "USD", unit: "million_tokens_and_search_calls", reviewedAt: "2026-12-06",
+      rates: OPENAI_STANDARD_TOKEN_PRICING["gpt-5-search-api"],
+      note: "Chat Completions searches before responding. The provider meters search calls separately from token charges." },
   };
 }
