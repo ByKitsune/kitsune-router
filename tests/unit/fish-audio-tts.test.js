@@ -23,8 +23,8 @@ describe("Fish Audio TTS provider", () => {
     expect(PROVIDER_MEDIA["fish-audio"]?.ttsConfig?.baseUrl).toBe("https://api.fish.audio/v1/tts");
   });
 
-  it("is visible to the generic dispatcher, which reads AI_PROVIDERS", () => {
-    // synthesizeViaConfig() looks the provider up here, not in PROVIDER_MEDIA.
+  it("uses the same generic format in dashboard settings and the transport registry", () => {
+    // Gateway settings and the transport registry must agree on the format.
     expect(AI_PROVIDERS["fish-audio"]?.ttsConfig?.format).toBe("fish-audio");
     expect(typeof FORMAT_HANDLERS["fish-audio"]).toBe("function");
   });

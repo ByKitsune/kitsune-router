@@ -69,7 +69,7 @@ export async function handleTtsCore({ provider, model, input, credentials, respo
     }
 
     // Generic config-driven (hyperbolic, deepgram, nvidia, huggingface, inworld, cartesia, playht, coqui, tortoise, qwen, ...)
-    const result = await synthesizeViaConfig(provider, input.trim(), model, credentials, { ...transport, responseFormat });
+    const result = await synthesizeViaConfig(provider, input.trim(), model, credentials, { ...transport, responseFormat, voice });
     signal?.throwIfAborted();
     if (result?.success !== undefined) return result;
     if (result) return createTtsResponse(result.base64, result.format, responseFormat);

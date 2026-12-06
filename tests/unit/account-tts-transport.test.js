@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { fetch as directFetch } from "undici/index.js";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ credentials: null, health: [], selections: 0, pool: null, poolCalls: 0 }));
+const state = vi.hoisted(() => ({ credentials: null, health: [], clearError: vi.fn(), selections: 0, pool: null, poolCalls: 0 }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({}), isApiKeyRequired: () => false,
   getProviderConnections: async () => state.credentials ? [state.credentials] : [],
@@ -13,6 +13,7 @@ vi.mock("@/sse/services/auth.js", () => ({
   extractApiKey: () => null, isValidApiKey: async () => true,
   getProviderCredentials: async (_provider, excluded) => { state.selections++; return excluded.size ? null : state.credentials; },
   markAccountUnavailable: async (...args) => { state.health.push(args); return { shouldFallback: true }; },
+  clearAccountError: state.clearError,
 }));
 vi.mock("@/sse/services/model.js", () => ({
   getModelInfo: async value => { const index = value.indexOf("/"); return { provider: value.slice(0, index), model: value.slice(index + 1) }; },
@@ -87,7 +88,9 @@ const request = (provider, model, signal, fields = {}) => new Request("http://lo
   body: JSON.stringify({ model: `${provider}/${model}`, input: "Synthetic speech fixture", ...fields }),
 });
 
-beforeEach(() => { state.credentials = null; state.health = []; state.selections = 0; state.pool = null; state.poolCalls = 0; });
+beforeEach(() => {
+  state.credentials = null; state.health = []; state.clearError.mockReset(); state.selections = 0; state.pool = null; state.poolCalls = 0;
+});
 afterEach(async () => {
   vi.useRealTimers();
   for (const source of sources.splice(0)) { try { source.close(); } catch {} }
@@ -101,6 +104,45 @@ afterEach(async () => {
 afterAll(() => closeUpstreamPools({ timeoutMs: 1000 }));
 
 describe("TTS account transport", () => {
+  it.each([
+    ["s2.1-pro-free", {}, undefined],
+    ["s2.1-pro-free", { voice: " library-voice " }, "library-voice"],
+    ["s2.1-pro-free/route-voice", { voice: "body-voice" }, "route-voice"],
+  ])("routes Fish Audio model %s with an optional reference voice", async (model, fields, referenceId) => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/mpeg" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("fish-audio", model, undefined, fields));
+    expect(response.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledOnce();
+    const [, init] = dispatch.mock.calls[0];
+    expect(new Headers(init.headers).get("model")).toBe("s2.1-pro-free");
+    expect(JSON.parse(init.body).reference_id).toBe(referenceId);
+  });
+
+  it.each([400, 404, 422])("keeps a Fish Audio HTTP %i parameter rejection local to its request", async status => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => Response.json({ detail: "Invalid reference voice" }, { status }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("fish-audio", "s2.1-pro-free", undefined, { voice: "unknown-voice" }));
+    expect(response.status).toBe(400);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(state.health).toEqual([]);
+    expect(state.clearError).not.toHaveBeenCalled();
+  });
+
+  it("clears old TTS errors after success using the observed account snapshot", async () => {
+    state.credentials = { ...credentials({}), testStatus: "unavailable", lastError: "Old error" };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/mpeg" } })));
+    const response = await handleTts(request("fish-audio", "s2.1-pro-free/route-voice"));
+    expect(response.status).toBe(200);
+    expect(state.clearError).toHaveBeenCalledOnce();
+    expect(state.clearError).toHaveBeenCalledWith(
+      "synthetic-account", state.credentials, "s2.1-pro-free/route-voice", null, { preserveNewerHealth: true }
+    );
+    expect(state.health).toEqual([]);
+  });
+
   it.each([
     ["eleven_multilingual_v2", "selected-voice", "eleven_multilingual_v2", "selected-voice"],
     ["eleven_multilingual_v2/route-voice", "ignored-voice", "eleven_multilingual_v2", "route-voice"],

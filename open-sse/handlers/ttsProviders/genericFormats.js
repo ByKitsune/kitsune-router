@@ -1,7 +1,8 @@
 // Generic config-driven TTS handlers — dispatched by ttsConfig.format.
 // Each handler accepts { baseUrl, apiKey, text, modelId, voiceId } and returns { base64, format }.
-import { readTtsJson, responseToBase64, throwUpstreamError } from "./_base.js";
+import { discardTtsBody, readTtsJson, responseToBase64, throwUpstreamError } from "./_base.js";
 import minimaxTts from "./minimax.js";
+import { createErrorResult } from "../../utils/error.js";
 
 // Hyperbolic: POST { text } → { audio: base64 }
 async function hyperbolic({ baseUrl, apiKey, text, fetch = globalThis.fetch, signal }) {
@@ -71,6 +72,10 @@ async function fishAudio({ baseUrl, apiKey, text, modelId, voiceId, fetch = glob
       ...(voiceId ? { reference_id: voiceId } : {}),
     }),
   });
+  if ([400, 404, 422].includes(res.status)) {
+    discardTtsBody(res);
+    return { ...createErrorResult(400, "Fish Audio rejected the requested speech parameters"), localFailure: true };
+  }
   if (!res.ok) await throwUpstreamError(res, signal);
   return responseToBase64(res, "mp3", signal, responseFormat);
 }

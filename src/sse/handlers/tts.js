@@ -1,6 +1,6 @@
 import {
   extractApiKey, isValidApiKey,
-  getProviderCredentials, markAccountUnavailable,
+  getProviderCredentials, markAccountUnavailable, clearAccountError,
 } from "../services/auth.js";
 import { getSettings, isApiKeyRequired } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
@@ -54,7 +54,7 @@ export async function handleTts(request) {
   return withInferenceLimit(request, apiKey, async () => {
     if (request.signal?.aborted) return cancelled();
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
-    if (!body.input) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
+    if (typeof body.input !== "string" || !body.input.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
 
     // Combo expansion: model may be a combo name → run fallback/round-robin across models
     const comboModels = await getComboModels(modelStr);
@@ -99,8 +99,10 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
-  const voice = provider === "elevenlabs" ? body.voice : undefined;
-  if (voice !== undefined && /^eleven_[^/]+$/.test(model) && (typeof voice !== "string" || !voice.trim())) {
+  const voice = body.voice;
+  const usesBodyVoice = provider === "fish-audio" && !model.includes("/")
+    || provider === "elevenlabs" && /^eleven_[^/]+$/.test(model);
+  if (usesBodyVoice && voice !== undefined && (typeof voice !== "string" || !voice.trim())) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
   }
   // Preserve existing providers' format behavior. Ollama accepts only wav/pcm;
@@ -112,7 +114,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
 
   // noAuth providers — no credential needed
   if (!CREDENTIALED_PROVIDERS.has(provider)) {
-    const result = await handleTtsCore({ provider, model, input: body.input, responseFormat: format, language, style, signal });
+    const result = await handleTtsCore({ provider, model, input: body.input, responseFormat: format, language, style, signal, voice });
     if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
     if (result.success) return result.response;
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "TTS failed");
@@ -149,7 +151,16 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
       : await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat: format, language, style, signal, voice });
 
     if (signal?.aborted || result.status === 499) { discardTtsBody(result.response); return cancelled(); }
-    if (result.success || result.localFailure) return result.response;
+    if (result.localFailure) return result.response;
+    if (result.success) {
+      try {
+        await clearAccountError(credentials.connectionId, credentials, model, null, { preserveNewerHealth: true });
+      } catch {
+        log.warn("TTS", "Failed to update account health after successful synthesis");
+      }
+      if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
+      return result.response;
+    }
 
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
     if (signal?.aborted) return cancelled();

@@ -12,6 +12,7 @@ vi.mock("@/sse/services/auth.js", () => ({
   isValidApiKey: async () => true,
   getProviderCredentials: async (_provider, excluded) => excluded.size ? null : state.credentials,
   markAccountUnavailable: async (...args) => { state.health.push(args); return { shouldFallback: false }; },
+  clearAccountError: async () => {},
 }));
 vi.mock("@/sse/services/model.js", () => ({
   getModelInfo: async (value) => {

@@ -11,6 +11,8 @@ import selfhostedTts from "./selfhostedTts.js";
 import ollamaLocal from "./ollamaLocal.js";
 import { FORMAT_HANDLERS } from "./genericFormats.js";
 import { getTtsTransport, parseModelVoice } from "./_base.js";
+import { getProviderModels } from "../../config/providerModels.js";
+import { PROVIDER_MEDIA } from "../../providers/index.js";
 
 // Special providers with custom synthesize() logic
 const SPECIAL_ADAPTERS = {
@@ -32,17 +34,17 @@ export function getTtsAdapter(provider) {
 
 // Generic config-driven dispatcher (uses ttsConfig.format)
 export async function synthesizeViaConfig(provider, text, model, credentials, options = {}) {
-  const { AI_PROVIDERS } = await import("@/shared/constants/providers");
-  const cfg = AI_PROVIDERS[provider]?.ttsConfig;
+  const cfg = PROVIDER_MEDIA[provider]?.ttsConfig;
   if (!cfg) return null;
   const handler = FORMAT_HANDLERS[cfg.format];
   if (!handler) return null;
   const apiKey = credentials?.apiKey;
   if (cfg.authType !== "none" && !apiKey) throw new Error(`${provider} API key required`);
-  const { PROVIDER_MODELS } = await import("open-sse/config/providerModels.js");
-  const ttsModels = (PROVIDER_MODELS[provider] || []).filter(m => (m.kind || m.type) === "tts");
+  const registeredModels = (getProviderModels(provider) || []).filter(m => (m.kind || m.type) === "tts");
+  const ttsModels = registeredModels.length > 0 ? registeredModels : cfg.models || [];
   const defaultModel = ttsModels[0]?.id || "";
-  const { modelId, voiceId } = parseModelVoice(model, defaultModel, "", ttsModels);
+  const defaultVoice = typeof options.voice === "string" ? options.voice.trim() : "";
+  const { modelId, voiceId } = parseModelVoice(model, defaultModel, defaultVoice, ttsModels);
   return handler({ baseUrl: cfg.baseUrl, apiKey, text, modelId, voiceId, ...getTtsTransport(credentials, options) });
 }
 
