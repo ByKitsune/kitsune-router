@@ -6,7 +6,7 @@ import { readKeyPresets, upsertKeyPreset, deleteKeyPreset, subscribeKeyPresets }
 const CUSTOM_VALUE = "__custom__";
 const SAVE_VALUE = "__save_key__";
 
-export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabled = false, className = "" }) {
+export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabled = false, autoSelectFirst = true, className = "" }) {
   const [savedKeys, setSavedKeys] = useState([]);
   // Custom mode is sticky once the user types, so an emptied input doesn't jump back to a dropdown option
   const [customMode, setCustomMode] = useState(false);
@@ -19,10 +19,10 @@ export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabl
   }, []);
 
   useEffect(() => {
-    if (!value && !customMode && apiKeys?.length > 0 && onChange) {
+    if (autoSelectFirst && !value && !customMode && apiKeys?.length > 0 && onChange) {
       onChange(apiKeys[0].key);
     }
-  }, [value, customMode, apiKeys, onChange]);
+  }, [value, customMode, apiKeys, onChange, autoSelectFirst]);
   const options = useMemo(
     () => [
       ...apiKeys.map((k) => ({ value: k.key, label: k.key })),
@@ -34,7 +34,7 @@ export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabl
 
   // Derive the active option from value — no sync effects needed when the parent updates it
   const matched = value ? options.find((o) => o.value === value || o.url === value) : null;
-  const mode = matched ? matched.value : (customMode || value ? CUSTOM_VALUE : (options[0]?.value ?? CUSTOM_VALUE));
+  const mode = matched ? matched.value : (customMode || value ? CUSTOM_VALUE : (autoSelectFirst ? options[0]?.value ?? CUSTOM_VALUE : ""));
   const inputValue = customMode ? customInput : (value || "");
   const isSaved = typeof mode === "string" && mode.startsWith("saved:");
   const isCustom = mode === CUSTOM_VALUE;
@@ -56,7 +56,7 @@ export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabl
     setCustomMode(false);
     setCustomInput("");
     const opt = options.find((o) => o.value === next);
-    if (opt) onChange(opt.url ?? opt.value);
+    onChange(opt ? opt.url ?? opt.value : "");
   };
 
   const handleCustomInput = (e) => {
@@ -72,10 +72,10 @@ export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabl
     setCustomMode(false);
     setCustomInput("");
     const fallback = options.find((o) => o.value !== CUSTOM_VALUE && o.value !== mode);
-    onChange(fallback ? (fallback.url ?? fallback.value) : "");
+    onChange(autoSelectFirst && fallback ? (fallback.url ?? fallback.value) : "");
   };
 
-  if (noKeys) {
+  if (noKeys && autoSelectFirst) {
     return (
       <span className={`min-w-0 rounded bg-surface/40 px-2 py-2 text-xs text-text-muted sm:py-1.5 ${className}`}>
         {cloudEnabled ? "No API keys - Create one in Keys page" : "sk_kitsunerouter (default)"}
@@ -91,6 +91,7 @@ export default function ApiKeySelect({ value, onChange, apiKeys = [], cloudEnabl
           onChange={handleSelect}
           className="flex-1 min-w-0 px-2 py-2 bg-surface rounded text-xs border border-border focus:outline-none focus:ring-1 focus:ring-primary/50 sm:py-1.5"
         >
+          {!autoSelectFirst && <option value="">Select API key</option>}
           {options.map((o) => (
             <option key={o.value} value={o.value}>{o.label}</option>
           ))}

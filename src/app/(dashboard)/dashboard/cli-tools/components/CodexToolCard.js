@@ -20,10 +20,7 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
   const [message, setMessage] = useState(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [changeCredential, setChangeCredential] = useState(false);
-  const [apiKeyDraft, setSelectedApiKey] = useState("");
-  const selectedApiKey = apiKeyDraft && apiKeyDraft !== "sk_kitsunerouter" && apiKeyDraft !== "sk_9router"
-    ? apiKeyDraft
-    : (apiKeys?.[0]?.key || apiKeyDraft);
+  const [keyChoice, setKeyChoice] = useState(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [subagentModel, setSubagentModel] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
@@ -47,7 +44,7 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
     if (config) {
       const saved = getCurrentCodexProviderSettings(config);
       setCustomBaseUrl(saved.baseUrl);
-      setSelectedApiKey(saved.apiKey);
+      setKeyChoice(null);
       const modelMatch = config.match(/^model\s*=\s*"([^"]+)"/m);
       if (modelMatch) setSelectedModel(modelMatch[1]);
       const subagentMatch = config.match(/^default_subagent_model\s*=\s*"([^"]+)"/m);
@@ -110,22 +107,21 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
 
   const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl);
   const getDisplayUrl = () => getEffectiveBaseUrl() || customBaseUrl;
+  const endpoint = getEffectiveBaseUrl();
+  const selectedApiKey = keyChoice?.endpoint === endpoint ? keyChoice.key : "";
+  const selectKey = (key) => setKeyChoice({ endpoint, key });
   const reuseCredential = !changeCredential && codexStatus?.hasSavedCredential
     && currentBaseUrl === getEffectiveBaseUrl();
   const handleApplySettings = async () => {
     setApplying(true);
     setMessage(null);
     try {
-      // Use selected key, fallback to first active dashboard key if available, otherwise sk_kitsunerouter
-      const keyToUse = (selectedApiKey && selectedApiKey.trim() && selectedApiKey !== "sk_kitsunerouter" && selectedApiKey !== "sk_9router")
-        ? selectedApiKey
-        : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : selectedApiKey));
       const res = await fetch("/api/cli-tools/codex-settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: reuseCredential ? undefined : keyToUse,
+          apiKey: reuseCredential ? undefined : selectedApiKey.trim() || undefined,
           preserveCredential: Boolean(reuseCredential),
           model: selectedModel,
           subagentModel: subagentModel || selectedModel
@@ -178,9 +174,7 @@ export default function CodexToolCard({ tool, isExpanded, onToggle, baseUrl, api
   };
 
   const getManualConfigs = () => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim() && selectedApiKey !== "sk_kitsunerouter" && selectedApiKey !== "sk_9router")
-      ? selectedApiKey
-      : (apiKeys?.length > 0 ? apiKeys[0].key : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>"));
+    const keyToUse = selectedApiKey.trim() || "<API_KEY_FROM_DASHBOARD>";
     const effectiveSubagentModel = subagentModel || selectedModel;
 
     const configContent = `# Kitsune Router Configuration for Codex CLI
@@ -287,7 +281,7 @@ default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
                     value={customBaseUrl || getDisplayUrl()}
-                    onChange={setCustomBaseUrl}
+                    onChange={(url) => { setKeyChoice(null); setCustomBaseUrl(url); }}
                     requiresExternalUrl={tool.requiresExternalUrl}
                     tunnelEnabled={tunnelEnabled}
                     tunnelPublicUrl={tunnelPublicUrl}
@@ -318,7 +312,7 @@ default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
                     <button type="button" className="w-fit text-sm text-primary" onClick={() => setChangeCredential(true)}>
                       Change saved credential
                     </button>
-                  ) : <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />}
+                  ) : <ApiKeySelect key={endpoint} autoSelectFirst={false} value={selectedApiKey} onChange={selectKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />}
                 </div>
 
                 {/* Model */}
@@ -372,7 +366,7 @@ default_subagent_model = ${JSON.stringify(effectiveSubagentModel)}
               )}
 
               <div className="grid grid-cols-1 gap-2 sm:flex sm:items-center">
-                <Button variant="primary" size="sm" onClick={handleApplySettings} disabled={(!reuseCredential && !selectedApiKey && (cloudEnabled && apiKeys.length > 0)) || !selectedModel} loading={applying}>
+                <Button variant="primary" size="sm" onClick={handleApplySettings} disabled={!selectedModel || !endpoint} loading={applying}>
                   <span className="material-symbols-outlined text-[14px] mr-1">save</span>Apply
                 </Button>
                 <Button variant="outline" size="sm" onClick={handleResetSettings} disabled={restoring} loading={restoring}>

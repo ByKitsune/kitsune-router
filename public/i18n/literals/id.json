@@ -8,6 +8,7 @@
   "Install Codewhale with npm": "Instal Codewhale dengan npm",
   "Open ~/.continue/config.yaml": "Buka ~/.continue/config.yaml",
   "Save the manual profile on the computer running Codewhale, then launch": "Simpan profil manual di komputer yang menjalankan Codewhale, lalu jalankan",
+  "Select API key": "Pilih kunci API",
   "Select Model for Codewhale / DeepSeek TUI": "Pilih model untuk Codewhale / DeepSeek TUI",
   "— queries all models in parallel, then a judge synthesizes one answer. Best quality, but costs the most: every request bills all panel models + the judge (N+1 calls)": "— menanyakan semua model secara paralel, lalu juri mensintesis satu jawaban. Kualitas terbaik, tetapi biaya paling mahal: setiap permintaan menagih semua model panel + juri (N+1 panggilan)",
   "— rotates models across requests to spread load": "— merotasi model melintasi permintaan untuk mendistribusikan beban",

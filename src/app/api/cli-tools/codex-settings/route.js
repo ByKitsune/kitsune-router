@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
 import { readExistingConfig } from "@/lib/cliTools/readExistingConfig";
 import { exec } from "child_process";
 import { randomUUID } from "node:crypto";
@@ -146,10 +147,11 @@ export async function POST(request) {
   try {
     let { baseUrl, apiKey, model, subagentModel, preserveCredential } = await request.json();
     
-    if (!baseUrl || !model) {
+    if (!baseUrl || typeof model !== "string" || !model.trim() || (apiKey != null && typeof apiKey !== "string")) {
       return NextResponse.json({ error: "baseUrl and model are required" }, { status: 400 });
     }
 
+    apiKey = apiKey?.trim();
     const normalizedBaseUrl = normalizeV1BaseUrl(baseUrl);
     if (!normalizedBaseUrl) return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
 
@@ -171,6 +173,9 @@ export async function POST(request) {
     }
 
     if (!reuse && (!apiKey || apiKey === "sk_kitsunerouter" || apiKey === "sk_9router")) {
+      if (!isTrustedGatewayEndpoint(normalizedBaseUrl)) {
+        return NextResponse.json({ error: "Select an API key for this gateway endpoint." }, { status: 400 });
+      }
       try {
         const { getApiKeys } = await import("@/lib/db/repos/apiKeysRepo.js");
         const keys = await getApiKeys();

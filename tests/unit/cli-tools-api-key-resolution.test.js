@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { isTrustedGatewayEndpoint } from "@/lib/cliTools/trustedGatewayEndpoint.js";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -6,12 +7,18 @@ const readSource = (relativePath) =>
   readFile(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
 
 describe("CLI Tools API key resolution (#4399)", () => {
-  it("CodexToolCard prefers real dashboard key over placeholder sk_kitsunerouter", async () => {
-    const cardSource = await readSource("../../src/app/(dashboard)/dashboard/cli-tools/components/CodexToolCard.js");
-    // The stored draft and its effective selection are now separate; the
-    // render/event regression suite also exercises this placeholder fallback.
-    expect(cardSource).toContain('apiKeyDraft !== "sk_kitsunerouter"');
-    expect(cardSource).toContain("apiKeys?.length > 0 ? apiKeys[0].key");
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("matches the actual local port and exact configured gateway routes independently of the caller", () => {
+    vi.stubEnv("PORT", "30130");
+    vi.stubEnv("BASE_URL", "https://gateway.example/prefix/");
+    vi.stubEnv("NEXT_PUBLIC_BASE_URL", "https://alternate.example:4444");
+    for (const base of ["http://localhost:30130", "http://127.0.0.1:30130/api/v1", "http://[::1]:30130/v1",
+      "https://gateway.example/prefix/v1", "https://alternate.example:4444/v1"]) expect(isTrustedGatewayEndpoint(base)).toBe(true);
+    for (const base of ["http://localhost:20128", "http://gateway.example/prefix", "https://gateway.example/other",
+      "http://localhost:30130/other", "https://name@alternate.example:4444/v1", "https://alternate.example/v1"]) {
+      expect(isTrustedGatewayEndpoint(base)).toBe(false);
+    }
   });
 
   it("ApiKeySelect initializes parent state with first active key", async () => {

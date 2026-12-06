@@ -5,6 +5,9 @@ import { parseTOML } from "confbox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DELETE, GET, POST } from "@/app/api/cli-tools/codex-settings/route";
 
+const db = vi.hoisted(() => ({ getApiKeys: vi.fn() }));
+vi.mock("@/lib/db/repos/apiKeysRepo.js", () => db);
+
 let home;
 let config;
 let auth;
@@ -16,6 +19,10 @@ const apply = (baseUrl = "https://gateway.test/prefix/v1/", fields = {}) => POST
 beforeEach(async () => {
   home = await fs.mkdtemp(path.join(os.tmpdir(), "kitsune-codex-home-"));
   vi.stubEnv("CODEX_HOME", home);
+  vi.stubEnv("PORT", "20128");
+  vi.stubEnv("BASE_URL", "https://operator.example/gateway");
+  vi.stubEnv("NEXT_PUBLIC_BASE_URL", "");
+  db.getApiKeys.mockReset().mockResolvedValue([{ isActive: true, key: "local-db-fixture" }]);
   config = path.join(home, "config.toml");
   auth = path.join(home, "auth.json");
 });
@@ -105,6 +112,19 @@ SECRET = "private-mcp-fixture"
     expect((await apply(undefined, { apiKey: "replacement-fixture" })).status).toBe(200);
     const replaced = parseTOML(await fs.readFile(config, "utf8"));
     expect(replaced.model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer replacement-fixture");
+  });
+
+  it("looks up a dashboard key only for a known listener or configured gateway endpoint", async () => {
+    for (const [base, key] of [["https://outside.example", "sk_kitsunerouter"], ["http://localhost:9999", undefined],
+      ["https://operator.example/other", "sk_9router"], ["http://localhost/settings", undefined]]) {
+      expect((await apply(base, { apiKey: key })).status).toBe(400);
+    }
+    expect(db.getApiKeys).not.toHaveBeenCalled();
+    for (const base of ["http://localhost:20128/", "https://operator.example/gateway/v1/"]) {
+      expect((await apply(base, { apiKey: undefined })).status).toBe(200);
+      expect(parseTOML(await fs.readFile(config, "utf8")).model_providers.kitsunerouter.http_headers.Authorization).toBe("Bearer local-db-fixture");
+    }
+    expect(db.getApiKeys).toHaveBeenCalledTimes(2);
   });
 
   it("replaces the old gateway's model-only subagent role with the supported scalar", async () => {

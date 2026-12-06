@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { buildCodewhaleProfile } from "@/shared/utils/codewhaleConfig.js";
 
 // Exercise actual component render/event code with deterministic hook storage.
 // External UI widgets and network effects are seams; React hydration is also
@@ -34,6 +35,7 @@ function fixture(relative) {
     useRef(initial) { const slot = cursor++; if (!(slot in state)) state[slot] = { current: initial }; return state[slot]; },
     useEffect() {},
     useCallback(callback) { return callback; },
+    useMemo(create) { return create(); },
     useSyncExternalStore(_subscribe, _client, server) { return server(); },
   };
   const jsx = (type, props) => ({ type, props: props || {} });
@@ -47,6 +49,7 @@ function fixture(relative) {
       if (id === "@/shared/components") return ui;
       if (id === "next/image") return { __esModule: true, default: "Image" };
       if (id === "./codexConfig") return codexConfig;
+      if (id === "@/shared/utils/codewhaleConfig.js") return { buildCodewhaleProfile };
       if (id === "open-sse/utils/providerNodeUrl.js") return require("../../open-sse/utils/providerNodeUrl.js");
       if (["./BaseUrlSelect", "./ApiKeySelect"].includes(id)) return { __esModule: true, default: id.slice(2) };
       if (id === "./cliEndpointMatch") return { matchKnownEndpoint: () => null };
@@ -90,7 +93,7 @@ describe("React warning cleanup behavior", () => {
     const card = fixture(prefix + "CodexToolCard.js");
     const tree = card.render({ ...baseProps, initialStatus: { installed: true, config: config("fixture/saved") } });
     expect(inputs(tree).some((input) => input.props.value === "fixture/saved")).toBe(true);
-    expect(widget(tree, "ApiKeySelect").props.value).toBe("fixture-key");
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("");
   });
 
   it("keeps a saved credential selected until the operator chooses to change it", () => {
@@ -102,7 +105,7 @@ describe("React warning cleanup behavior", () => {
     const change = nodes(tree).find((node) => node.type === "button" && node.props.children === "Change saved credential");
     change.props.onClick();
     tree = card.render(props);
-    expect(widget(tree, "ApiKeySelect").props.value).toBe("other-gateway-key");
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("");
   });
 
   it("preserves Codex drafts across unrelated props/key-list updates and accepts new config", () => {
@@ -118,13 +121,64 @@ describe("React warning cleanup behavior", () => {
     props = { ...props, initialStatus: { installed: true, config: config("fixture/refreshed", "fixture-refreshed-key") } };
     tree = card.render(props);
     expect(inputs(tree).some((input) => input.props.value === "fixture/refreshed")).toBe(true);
-    expect(widget(tree, "ApiKeySelect").props.value).toBe("fixture-refreshed-key");
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("");
   });
 
-  it("uses the first dashboard key when Codex config contains a placeholder", () => {
+  it("leaves the key empty on a placeholder and clears an explicit selection on destination change", () => {
     const card = fixture(prefix + "CodexToolCard.js");
-    const tree = card.render({ ...baseProps, apiKeys: [{ key: "fixture-dashboard-key" }], initialStatus: { installed: true, config: config("fixture/saved", "sk_kitsunerouter") } });
-    expect(widget(tree, "ApiKeySelect").props.value).toBe("fixture-dashboard-key");
+    const props = { ...baseProps, apiKeys: [{ key: "fixture-dashboard-key" }], initialStatus: { installed: true, config: config("fixture/saved", "sk_kitsunerouter") } };
+    let tree = card.render(props);
+    expect(widget(tree, "ApiKeySelect").props).toMatchObject({ autoSelectFirst: false, value: "" });
+    widget(tree, "ApiKeySelect").props.onChange("explicit-fixture");
+    tree = card.render(props);
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("explicit-fixture");
+    widget(tree, "BaseUrlSelect").props.onChange("https://outside.example/v1");
+    tree = card.render(props);
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("");
+  });
+
+  it("previews one Claude gateway base without implicitly exporting a dashboard key", () => {
+    const card = fixture(prefix + "ClaudeToolCard.js");
+    const props = { ...baseProps, baseUrl: "https://gateway.example/team/v1/",
+      apiKeys: [{ key: "fixture-local-key" }], initialStatus: { installed: true, settings: { env: {} } } };
+    const tree = card.render(props);
+    const env = JSON.parse(widget(tree, "ManualConfigModal").props.configs[0].content).env;
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://gateway.example/team");
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe("<API_KEY_FROM_DASHBOARD>");
+    expect(widget(tree, "BaseUrlSelect").props.withV1).toBe(false);
+    widget(tree, "ApiKeySelect").props.onChange("fixture-chosen-key");
+    const next = card.render(props);
+    expect(JSON.parse(widget(next, "ManualConfigModal").props.configs[0].content).env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-chosen-key");
+    const changed = card.render({ ...props, baseUrl: "https://another.example/other/v1" });
+    expect(JSON.parse(widget(changed, "ManualConfigModal").props.configs[0].content).env.ANTHROPIC_AUTH_TOKEN).toBe("<API_KEY_FROM_DASHBOARD>");
+  });
+
+  it("offers an empty selector and custom entry when an operator must choose a key", () => {
+    const select = fixture(prefix + "ApiKeySelect.js");
+    const changes = [];
+    const props = { value: "", onChange: (value) => changes.push(value), autoSelectFirst: false, apiKeys: [] };
+    let tree = select.render(props);
+    expect(widget(tree, "select").props.value).toBe("");
+    widget(tree, "select").props.onChange({ target: { value: "__custom__" } });
+    tree = select.render(props);
+    widget(tree, "input").props.onChange({ target: { value: "operator-choice" } });
+    expect(changes).toEqual(["", "operator-choice"]);
+  });
+
+  it("includes only an explicit Codewhale key in the manual profile and clears it when the endpoint changes", () => {
+    const card = fixture(prefix + "DeepSeekTuiToolCard.js");
+    const props = { ...baseProps, apiKeys: [{ key: "dashboard-key-fixture" }], initialStatus: { installed: true, client: "codewhale" } };
+    let tree = card.render(props);
+    const preview = () => widget(tree, "ManualConfigModal").props.configs[0].content;
+    expect(preview()).not.toContain("dashboard-key-fixture");
+    expect(widget(tree, "ApiKeySelect").props).toMatchObject({ autoSelectFirst: false, value: "" });
+    widget(tree, "ApiKeySelect").props.onChange("explicit-profile-key");
+    tree = card.render(props);
+    expect(preview()).toContain("explicit-profile-key");
+    widget(tree, "BaseUrlSelect").props.onChange("https://outside.example/v1");
+    tree = card.render(props);
+    expect(preview()).toContain("https://outside.example/v1");
+    expect(preview()).not.toContain("explicit-profile-key");
   });
 
   it("derives Claude 1M setting immediately while preserving a local toggle draft", () => {

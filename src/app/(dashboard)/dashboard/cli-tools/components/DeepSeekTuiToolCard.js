@@ -32,7 +32,7 @@ export default function DeepSeekTuiToolCard({
   const [applying, setApplying] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [message, setMessage] = useState(null);
-  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const [keyChoice, setKeyChoice] = useState(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [modelAliases, setModelAliases] = useState({});
@@ -74,17 +74,6 @@ export default function DeepSeekTuiToolCard({
       setChecking(false);
     }
   };
-
-  useEffect(() => {
-    let cancelled = false;
-    if (apiKeys?.length > 0 && !selectedApiKey) {
-      const nextApiKey = apiKeys[0].key;
-      (async () => {
-        if (!cancelled) setSelectedApiKey(nextApiKey);
-      })();
-    }
-    return () => { cancelled = true; };
-  }, [apiKeys, selectedApiKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -134,7 +123,10 @@ export default function DeepSeekTuiToolCard({
       if (openaiSection?.model) {
         const nextModel = openaiSection.model;
         (async () => {
-          if (!cancelled) setSelectedModel(nextModel);
+          if (!cancelled) {
+            setSelectedModel(nextModel);
+            if (deepseekStatus.hasKitsuneRouter && openaiSection.base_url) setCustomBaseUrl(openaiSection.base_url);
+          }
         })();
       }
     }
@@ -152,20 +144,19 @@ export default function DeepSeekTuiToolCard({
 
   const getEffectiveBaseUrl = () => normalizeV1BaseUrl(customBaseUrl || baseUrl || getLocalBaseUrl());
 
+  const endpoint = getEffectiveBaseUrl();
+  const selectedApiKey = keyChoice?.endpoint === endpoint ? keyChoice.key : "";
+  const selectKey = (key) => setKeyChoice({ endpoint, key });
   const handleApply = async () => {
     setApplying(true);
     setMessage(null);
     try {
-      const keyToUse = selectedApiKey?.trim()
-        || (apiKeys?.length > 0 ? apiKeys[0].key : null)
-        || (!cloudEnabled ? "sk_kitsunerouter" : null);
-
       const res = await fetch(ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: keyToUse,
+          apiKey: selectedApiKey.trim() || undefined,
           model: selectedModel,
         }),
       });
@@ -211,9 +202,7 @@ export default function DeepSeekTuiToolCard({
   };
 
   const getManualConfigs = () => {
-    const keyToUse = (selectedApiKey && selectedApiKey.trim())
-      ? selectedApiKey
-      : (!cloudEnabled ? "sk_kitsunerouter" : "<API_KEY_FROM_DASHBOARD>");
+    const keyToUse = selectedApiKey.trim() || "<API_KEY_FROM_DASHBOARD>";
 
     const legacy = deepseekStatus?.client === "deepseek";
     const filename = legacy ? "~/.deepseek/config.toml" : "~/.codewhale/kitsune-router.toml";
@@ -301,7 +290,7 @@ export default function DeepSeekTuiToolCard({
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
                   <BaseUrlSelect
                     value={customBaseUrl || getEffectiveBaseUrl()}
-                    onChange={setCustomBaseUrl}
+                    onChange={(url) => { setKeyChoice(null); setCustomBaseUrl(url); }}
                     requiresExternalUrl={tool.requiresExternalUrl}
                     tunnelEnabled={tunnelEnabled}
                     tunnelPublicUrl={tunnelPublicUrl}
@@ -324,7 +313,7 @@ export default function DeepSeekTuiToolCard({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
                   <span className="text-xs font-semibold text-text-main sm:text-right sm:text-sm">API Key</span>
                   <span className="material-symbols-outlined hidden text-text-muted text-[14px] sm:inline">arrow_forward</span>
-                  <ApiKeySelect value={selectedApiKey} onChange={setSelectedApiKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
+                  <ApiKeySelect key={endpoint} autoSelectFirst={false} value={selectedApiKey} onChange={selectKey} apiKeys={apiKeys} cloudEnabled={cloudEnabled} />
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[8rem_auto_1fr_auto] sm:items-center sm:gap-2">
