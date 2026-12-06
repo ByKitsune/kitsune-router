@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import dns from "node:dns";
 import http from "node:http";
+import appPackage from "../../package.json" with { type: "json" };
 
 const transport = vi.hoisted(() => ({ lookups: [], agents: [] }));
 vi.mock("next/server", () => ({
@@ -52,7 +53,54 @@ beforeAll(async () => {
     for await (const chunk of request) chunks.push(chunk);
     received.push({ path: request.url, method: request.method, headers: request.headers, body: Buffer.concat(chunks).toString() });
     if (request.url.startsWith("/mcp")) {
+      if (request.method === "DELETE") {
+        response.writeHead(204).end();
+        return;
+      }
       const message = JSON.parse(Buffer.concat(chunks).toString());
+      const rpc = (status, body, headers = {}) => {
+        response.writeHead(status, { "content-type": "application/json", ...headers });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...body }));
+      };
+      if (request.url === "/mcp-canonical") {
+        if (message.method === "initialize") response.writeHead(307, { location: "/mcp-legacy" }).end();
+        else response.writeHead(400).end("Initialize required");
+        return;
+      }
+      if (request.url === "/mcp-auth") {
+        response.writeHead(403).end();
+        return;
+      }
+      if (request.url === "/mcp-metadata-error") {
+        rpc(400, { error: { code: -32020, message: "Metadata mismatch" } });
+        return;
+      }
+      if (request.url === "/mcp-version-error") {
+        rpc(400, { error: { code: -32022, data: { supported: ["2030-01-01"] } } });
+        return;
+      }
+      if (["/mcp-notification-redirect", "/mcp-list-redirect", "/mcp-legacy", "/mcp-legacy-march"].includes(request.url)) {
+        if (message.params?._meta) {
+          if (request.url === "/mcp-legacy") {
+            rpc(400, { error: { code: -32022, data: { supported: ["2025-11-25"] } } });
+          } else {
+            response.writeHead(400).end("Initialize required");
+          }
+          return;
+        }
+        if (message.method === "initialize") {
+          const protocolVersion = request.url === "/mcp-legacy-march" ? "2025-03-26" : "2025-06-18";
+          rpc(200, { result: { protocolVersion, capabilities: { tools: {} } } }, { "mcp-session-id": "session" });
+          return;
+        }
+      }
+      if (request.url === "/mcp-sse") {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write('data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n');
+        response.write(`data: {"jsonrpc":"2.0","id":${message.id},\r\ndata: "result":{"resultType":"complete","tools":[]}}\r\n\r\n`);
+        // A server may keep the HTTP stream alive after the matching reply.
+        return;
+      }
       if (request.url === "/mcp-metadata-redirect") {
         response.writeHead(302, { location: "http://169.254.169.254/latest/meta-data" });
         response.end();
@@ -64,8 +112,8 @@ beforeAll(async () => {
         response.writeHead(307, { location: `http://private.example:${server.address().port}/secret` });
         response.end();
       } else {
-        response.writeHead(200, { "content-type": "application/json", "mcp-session-id": "session" });
-        response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "safe_tool", description: "Public tool" }] } }));
+        if (message.method === "notifications/initialized") response.writeHead(202).end();
+        else rpc(200, { result: { resultType: "complete", tools: [{ name: "safe_tool", description: "Public tool" }] } });
       }
       return;
     }
@@ -227,13 +275,55 @@ describe("MCP public network boundary", () => {
     expect(received.some((entry) => entry.path === "/secret")).toBe(false);
   });
 
-  it("pins every handshake and returns public tools", async () => {
+  it("lists tools in one pinned request with matching modern metadata and the running app version", async () => {
     const response = await POST(mcpRequest(`${base}/mcp`));
     expect(await response.json()).toEqual({ tools: [{ name: "safe_tool", description: "Public tool" }] });
-    expect(received.map((entry) => JSON.parse(entry.body).method)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
-    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(received).toHaveLength(1);
+    const [request] = received;
+    expect(request.headers["mcp-protocol-version"]).toBe("2026-07-28");
+    expect(request.headers["mcp-method"]).toBe("tools/list");
+    expect(request.headers["mcp-session-id"]).toBeUndefined();
+    expect(JSON.parse(request.body).params._meta).toEqual({
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "kitsune-router", version: appPackage.version },
+    });
+    expect(lookup).toHaveBeenCalledOnce();
     expect(transport.agents.every((agent) => agent.closed)).toBe(true);
     expect(globalFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([["/mcp-legacy", "2025-06-18"], ["/mcp-legacy-march", undefined]])("uses the negotiated headers for %s and closes its session", async (path, protocolHeader) => {
+    const response = await POST(mcpRequest(`${base}${path}`));
+    expect((await response.json()).tools[0].name).toBe("safe_tool");
+    expect(received.map((entry) => entry.body ? JSON.parse(entry.body).method : entry.method))
+      .toEqual(["tools/list", "initialize", "notifications/initialized", "tools/list", "DELETE"]);
+    const init = JSON.parse(received[1].body).params;
+    expect(init.clientInfo).toEqual({ name: "kitsune-router", version: appPackage.version });
+    expect(init.protocolVersion).toBe("2025-11-25");
+    for (const message of received.slice(2)) {
+      expect(message.headers["mcp-protocol-version"]).toBe(protocolHeader);
+      expect(message.headers["mcp-session-id"]).toBe("session");
+      expect(message.headers["mcp-method"]).toBeUndefined();
+    }
+  });
+
+  it("binds legacy session requests and cleanup to the canonical same-origin endpoint", async () => {
+    const response = await POST(mcpRequest(`${base}/mcp-canonical`));
+    expect((await response.json()).tools[0].name).toBe("safe_tool");
+    expect(received.filter((entry) => entry.headers["mcp-session-id"]).map((entry) => [entry.method, entry.path]))
+      .toEqual([["POST", "/mcp-legacy"], ["POST", "/mcp-legacy"], ["DELETE", "/mcp-legacy"]]);
+  });
+
+  it.each([
+    ["/mcp-auth", { requiresAuth: true, tools: [] }],
+    ["/mcp-metadata-error", { error: "Metadata mismatch", tools: [] }],
+    ["/mcp-version-error", { error: "No mutually supported MCP protocol version", tools: [] }],
+    ["/mcp-sse", { tools: [] }],
+  ])("handles %s without a second request", async (path, expected) => {
+    const response = await POST(mcpRequest(`${base}${path}`));
+    expect(await response.json()).toEqual(expected);
+    expect(received).toHaveLength(1);
   });
 
   it("preserves private MCP access for a trusted local peer", async () => {
@@ -241,7 +331,7 @@ describe("MCP public network boundary", () => {
     try {
       const response = await POST(mcpRequest(`http://127.0.0.1:${server.address().port}/mcp`, true));
       expect(await response.json()).toEqual({ tools: [{ name: "safe_tool", description: "Public tool" }] });
-      expect(received.map((entry) => JSON.parse(entry.body).method)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+      expect(received.map((entry) => JSON.parse(entry.body).method)).toEqual(["tools/list"]);
       expect(lookup).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
@@ -300,6 +390,6 @@ describe("MCP public network boundary", () => {
     vi.stubEnv("NO_PROXY", "private.example");
     const response = await POST(mcpRequest(`http://private.example:${server.address().port}/mcp`, true));
     expect(await response.json()).toEqual({ tools: [{ name: "safe_tool", description: "Public tool" }] });
-    expect(received.map((entry) => JSON.parse(entry.body).method)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+    expect(received.map((entry) => JSON.parse(entry.body).method)).toEqual(["tools/list"]);
   });
 });
