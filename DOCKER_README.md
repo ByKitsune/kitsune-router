@@ -16,6 +16,7 @@ docker run -d --name kitsune-router \
   -p 127.0.0.1:20128:20128 \
   -v kitsune-router-data:/app/data \
   -e DATA_DIR=/app/data -e INITIAL_PASSWORD \
+  --stop-timeout 20 \
   --restart unless-stopped \
   ghcr.io/bykitsune/kitsune-router:1.1.1
 ```

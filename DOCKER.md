@@ -15,6 +15,7 @@ docker run -d --name kitsune-router \
   -v kitsune-router-data:/app/data \
   -e DATA_DIR=/app/data \
   -e INITIAL_PASSWORD \
+  --stop-timeout 20 \
   --restart unless-stopped \
   ghcr.io/bykitsune/kitsune-router:1.1.1
 ```
@@ -39,6 +40,7 @@ services:
     image: ghcr.io/bykitsune/kitsune-router:1.1.1
     platform: linux/amd64
     restart: unless-stopped
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:20128:20128"
     volumes:
@@ -83,11 +85,13 @@ When overriding the source image's command, retain the preload with `bun --no-en
 
 ```bash
 docker logs --tail 100 kitsune-router
-docker stop kitsune-router
+docker stop --timeout 20 kitsune-router
 docker start kitsune-router
 ```
 
 Redact credentials and private payloads before sharing logs. To upgrade, stop and back up first, pull the verified new version, and recreate the service with **the same mount and secrets**. Do not delete volumes. Rollback requires stopping the new writer and using the original state; new activity is not automatically merged back.
+
+The gateway has up to 15 seconds to drain active HTTP requests and pending accounting before closing SQLite. The supplied Compose configuration gives Docker 20 seconds. If you raise `KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS`, set `KITSUNE_ROUTER_STOP_GRACE_PERIOD` in Compose or `--stop-timeout` for Docker to the application deadline rounded up to seconds plus at least five seconds. Docker returns as soon as the process exits.
 
 Project-specific variables use `KITSUNE_ROUTER_*`; `DATA_DIR`, `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and other unprefixed settings retain their meanings. Keep existing values. Consult [.env.example](.env.example) for supported settings rather than reusing a historical environment matrix.
 
@@ -111,7 +115,7 @@ docker run --rm -p 127.0.0.1:20128:20128 \
 
 Compose and `./start.sh` publish the gateway on `127.0.0.1:20128` by default. Set `KITSUNE_ROUTER_BIND_ADDRESS` and `KITSUNE_ROUTER_PORT` for a different host interface or port. The container keeps internal port 20128.
 
-The update script retains the stopped previous container until the replacement passes a local `/api/health` check. On failure it removes the replacement and restores the previous container's name. It restarts a previously running container only when the SQLite schema and migration stamps match the readback taken before startup. If that generation changed or cannot be verified, both the stopped container and current persistent state are available for recovery from your verified full-state backup.
+The update script waits for the previous container using its own configured application shutdown deadline and preserves any longer Docker stop timeout. The replacement takes its deadline from the invoking environment or selected environment file and gets a matching Docker stop timeout. The script retains the stopped previous container until the replacement passes a local `/api/health` check. On failure it removes the replacement and restores the previous container's name. It restarts a previously running container only when the SQLite schema and migration stamps match the readback taken before startup. If that generation changed or cannot be verified, both the stopped container and current persistent state are available for recovery from your verified full-state backup.
 
 If recovery leaves a stopped container with a `-previous-` suffix, inspect its mount and the replacement's health before removing the stopped container by name. Use `docker container rm <previous-container>` to keep the persistent volume. If the update detected a changed SQLite generation, preserve a separate copy of the current stopped volume and restore a verified backup compatible with the old image before starting it.
 

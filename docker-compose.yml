@@ -3,6 +3,7 @@ services:
     image: ghcr.io/bykitsune/kitsune-router:latest
     container_name: kitsune-router
     restart: unless-stopped
+    stop_grace_period: ${KITSUNE_ROUTER_STOP_GRACE_PERIOD:-20s}
     ports:
       - "${KITSUNE_ROUTER_BIND_ADDRESS:-127.0.0.1}:${KITSUNE_ROUTER_PORT:-20128}:20128"
     volumes:

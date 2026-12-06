@@ -12,6 +12,25 @@ BIND_ADDRESS="${KITSUNE_ROUTER_BIND_ADDRESS:-127.0.0.1}"
 ENV_FILE="${KITSUNE_ROUTER_ENV_FILE:-$PROJECT_DIR/.env}"
 CREATE_ARGS=(create --name "$CONTAINER" -p "$BIND_ADDRESS:$PORT:20128")
 CONTAINER_DATA_DIR=/app/data
+CONTAINER_SHUTDOWN_DEADLINE_MS=
+
+# Match the server's default and round a custom millisecond deadline up to
+# whole seconds. Keep five seconds for the process to exit before Docker kills it.
+stop_timeout_seconds() {
+  local deadline=$1 existing=${2:-null} timeout
+  timeout=$(printf '%s\n' "$deadline" | awk '
+    BEGIN { seconds = 20 }
+    /^[[:space:]]*[+]?[0-9]+([.][0-9]*)?([eE][+-]?[0-9]+)?[[:space:]]*$/ {
+      ms = $0 + 0
+      if (ms > 15000 && ms <= 2147483647 && ms == int(ms)) seconds = int((ms + 999) / 1000) + 5
+    }
+    END { print seconds }
+  ')
+  if [[ "$existing" == -1 ]] || { [[ "$existing" =~ ^[1-9][0-9]{0,9}$ ]] && (( existing > timeout )); }; then
+    timeout=$existing
+  fi
+  printf '%s\n' "$timeout"
+}
 
 if [[ -f "$ENV_FILE" ]]; then
   # Docker --env-file is literal, not shell/dotenv syntax: no quote removal,
@@ -31,6 +50,9 @@ if [[ -f "$ENV_FILE" ]]; then
     if [[ "$key" == DATA_DIR ]]; then
       if [[ "$line" == *=* ]]; then CONTAINER_DATA_DIR="${line#*=}"
       else CONTAINER_DATA_DIR="${DATA_DIR:-/app/data}"; fi
+    elif [[ "$key" == KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS ]]; then
+      if [[ "$line" == *=* ]]; then CONTAINER_SHUTDOWN_DEADLINE_MS="${line#*=}"
+      else CONTAINER_SHUTDOWN_DEADLINE_MS="${KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS:-}"; fi
     fi
   done < "$ENV_FILE"
   CREATE_ARGS+=(--env-file "$ENV_FILE")
@@ -56,6 +78,11 @@ if [[ "$CONTAINER_DATA_DIR" == / || "$CONTAINER_DATA_DIR" == /app || "$CONTAINER
   exit 1
 fi
 CREATE_ARGS+=(-e "DATA_DIR=$CONTAINER_DATA_DIR" -e PORT=20128 -e HOSTNAME=0.0.0.0)
+if [[ ${KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS+x} ]]; then
+  CONTAINER_SHUTDOWN_DEADLINE_MS="$KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS"
+  CREATE_ARGS+=(-e "KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS=$CONTAINER_SHUTDOWN_DEADLINE_MS")
+fi
+CREATE_ARGS+=(--stop-timeout "$(stop_timeout_seconds "$CONTAINER_SHUTDOWN_DEADLINE_MS")")
 if [[ ! "$CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]]; then
   printf '%s\n' 'KITSUNE_ROUTER_CONTAINER must be a valid Docker container name.' >&2
   exit 1
@@ -130,10 +157,11 @@ trap 'exit 143' TERM
 
 docker build -t "$IMAGE" "$PROJECT_DIR"
 IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-if existing=$(docker container inspect --format '{{.Id}} {{.State.Running}}' "$CONTAINER" 2>/dev/null); then
-  read -r previous_id previous_running <<< "$existing"
+# Select only lifecycle fields from the running container and leave credentials private.
+if existing=$(docker container inspect --format '{{.Id}} {{.State.Running}} {{json .Config.StopTimeout}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS"}} {{index (split . "=") 1}}{{end}}{{end}}' "$CONTAINER" 2>/dev/null); then
+  read -r previous_id previous_running previous_timeout previous_deadline <<< "$existing"
   if [[ "$previous_running" == true ]]; then
-    docker stop "$previous_id"
+    docker stop --timeout "$(stop_timeout_seconds "$previous_deadline" "$previous_timeout")" "$previous_id"
     previous_schema=$(state_generation)
     if [[ -z "$previous_schema" ]]; then
       printf '%s\n' 'Could not verify the stopped SQLite generation.' >&2

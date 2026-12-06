@@ -265,7 +265,8 @@ describe("container preload without wrapper processes or secret output", () => {
 });
 
 describe.skipIf(process.platform === "win32")("start.sh uses one validated persistent container path", () => {
-  function runStart({ content, dataDir, existing = true, previousRunning = true, noEnvFile = false, failure } = {}) {
+  function runStart({ content, dataDir, shutdownDeadline, previousDeadline = "", previousTimeout = "null",
+    existing = true, previousRunning = true, noEnvFile = false, failure } = {}) {
     const f = fixture();
     const script = path.join(f.directory, "start.sh");
     const envFile = path.join(f.directory, ".env");
@@ -288,9 +289,9 @@ describe.skipIf(process.platform === "win32")("start.sh uses one validated persi
         console.log(process.env.FIXTURE_FAILURE === 'health-mutated' && previousCalls.includes('["exec"') ? 'schema-after' : 'schema-before');
       }
       if (args[0] === 'container' && args[1] === 'inspect') {
-        if (args[3] === '{{.Id}} {{.State.Running}}') {
+        if (args[3].startsWith('{{.Id}} {{.State.Running}}')) {
           if (process.env.FIXTURE_EXISTING !== '1') process.exit(1);
-          console.log('previous-id ' + process.env.FIXTURE_PREVIOUS_RUNNING);
+          console.log(['previous-id', process.env.FIXTURE_PREVIOUS_RUNNING, process.env.FIXTURE_PREVIOUS_TIMEOUT, process.env.FIXTURE_PREVIOUS_DEADLINE].join(' '));
         } else if (args[3] === '{{.Name}}') {
           console.log('/retained-existing-container-previous');
         } else if (args[3] === '{{.State.Running}}') {
@@ -310,7 +311,9 @@ describe.skipIf(process.platform === "win32")("start.sh uses one validated persi
         KITSUNE_ROUTER_DATA_VOLUME: "retained-existing-volume", KITSUNE_ROUTER_CONTAINER: "retained-existing-container",
         FIXTURE_DOCKER_LOG: log, FIXTURE_EXISTING: existing ? "1" : "0", TMPDIR: f.directory,
         FIXTURE_PREVIOUS_RUNNING: String(previousRunning), FIXTURE_FAILURE: failure || "",
+        FIXTURE_PREVIOUS_DEADLINE: previousDeadline, FIXTURE_PREVIOUS_TIMEOUT: previousTimeout,
         ...(dataDir === undefined ? {} : { DATA_DIR: dataDir }),
+        ...(shutdownDeadline === undefined ? {} : { KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: shutdownDeadline }),
       },
     });
     expect(result.error).toBeUndefined();
@@ -335,6 +338,40 @@ describe.skipIf(process.platform === "win32")("start.sh uses one validated persi
 
   it("uses /app/data with no env file rather than an unmounted default", () => {
     expectMount(runStart({ noEnvFile: true }), "/app/data");
+  });
+
+  it("gives both legacy and replacement containers time to drain the default application deadline", () => {
+    const f = runStart();
+    expect(f.result.status, f.result.stderr).toBe(0);
+    expect(f.calls).toContainEqual(["stop", "--timeout", "20", "previous-id"]);
+    const creation = f.calls.find(args => args[0] === "create");
+    expect(creation[creation.indexOf("--stop-timeout") + 1]).toBe("20");
+  });
+
+  it("rounds each container's application deadline up and respects an explicit longer stop window", () => {
+    const f = runStart({
+      content: "KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS=17001\n",
+      previousDeadline: "32701",
+      previousTimeout: "40",
+    });
+    expect(f.result.status, f.result.stderr).toBe(0);
+    expect(f.calls).toContainEqual(["stop", "--timeout", "40", "previous-id"]);
+    const creation = f.calls.find(args => args[0] === "create");
+    expect(creation[creation.indexOf("--stop-timeout") + 1]).toBe("23");
+  });
+
+  it("derives each stop window from its own deadline, including an exported override for the replacement", () => {
+    const f = runStart({
+      content: "KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS=17001\n",
+      shutdownDeadline: "41001",
+      previousDeadline: "30501",
+      previousTimeout: "10",
+    });
+    expect(f.result.status, f.result.stderr).toBe(0);
+    expect(f.calls).toContainEqual(["stop", "--timeout", "36", "previous-id"]);
+    const creation = f.calls.find(args => args[0] === "create");
+    expect(creation).toContain("KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS=41001");
+    expect(creation[creation.indexOf("--stop-timeout") + 1]).toBe("47");
   });
 
   it("mounts the absolute DATA_DIR from a source-style env file", () => {
