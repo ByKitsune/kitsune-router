@@ -8,13 +8,13 @@ import vm from "node:vm";
 
 const io = vi.hoisted(() => ({
   manager: null, directory: "", children: [], admin: true, sudo: false, elevated: vi.fn(),
-  exec: vi.fn(), execFile: vi.fn(), execAsync: vi.fn(), execSync: vi.fn(), spawn: vi.fn(),
+  exec: vi.fn(), execFile: vi.fn(), execFileSync: vi.fn(), execAsync: vi.fn(), execSync: vi.fn(), spawn: vi.fn(),
   fetch: vi.fn(), get: vi.fn(), request: vi.fn(), dns: vi.fn(), osDns: vi.fn(),
   settings: vi.fn(), update: vi.fn(), addDns: vi.fn(), removeDns: vi.fn(), removeAll: vi.fn(), removeSync: vi.fn(),
   generate: vi.fn(), trust: vi.fn(), install: vi.fn(), uninstall: vi.fn(), passwordCommand: vi.fn(),
   port: vi.fn(), usage: vi.fn(), details: vi.fn(), logs: vi.fn(), pools: vi.fn(), close: vi.fn(), catalog: vi.fn(),
 }));
-vi.mock("child_process", () => ({ exec: io.exec, execFile: io.execFile, execSync: io.execSync, spawn: io.spawn }));
+vi.mock("child_process", () => ({ exec: io.exec, execFile: io.execFile, execFileSync: io.execFileSync, execSync: io.execSync, spawn: io.spawn }));
 vi.mock("https", () => ({ default: { get: io.get, request: io.request } }));
 vi.mock("@/lib/dataDir.mjs", () => ({ get DATA_DIR() { return io.directory; } }));
 vi.mock("@/lib/localDb", () => ({ getSettings: io.settings, updateSettings: io.update }));
@@ -219,8 +219,12 @@ beforeEach(async () => {
     return { stdout: JSON.stringify({ BackendState: "Running", Self: { Online: true, DNSName: "synthetic.ts.net." } }), stderr: "" };
   });
   io.exec[Symbol.for("nodejs.util.promisify.custom")] = (...args) => io.execAsync(...args);
+  io.execFileSync.mockImplementation(command => {
+    if (command === "pgrep") return "81000\n";
+    if (command === "ps") return `/synthetic/tailscaled --socket=${io.directory}/tailscale/tailscaled.sock --tun=userspace-networking\n`;
+    throw new Error(`Unexpected command ${command}`);
+  });
   io.execSync.mockImplementation(command => {
-    if (/pgrep -af/.test(command)) return "synthetic tailscaled --tun=userspace-networking";
     if (/status --json/.test(command)) return JSON.stringify({ Self: { DNSName: "synthetic.ts.net." } });
     return "";
   });
@@ -435,6 +439,7 @@ describe("Tailscale actual helper continuations", () => {
   it("waits for the actual kill/ownership operation and prevents a detached late daemon spawn", async () => {
     const gate = held(); io.passwordCommand.mockImplementation(() => gate.promise);
     io.execSync.mockImplementation(() => { throw new Error("synthetic no daemon"); });
+    io.execFileSync.mockImplementation(() => { throw new Error("synthetic no daemon"); });
     const tailscale = await import("../../src/lib/tunnel/tailscale/tailscale.js");
     const active = tailscale.startDaemonWithPassword("synthetic-password"); active.catch(() => {});
     await microtasks(); expect(io.passwordCommand).toHaveBeenCalledTimes(1);
@@ -446,11 +451,26 @@ describe("Tailscale actual helper continuations", () => {
 
   it("wakes a daemon settle delay and does not spawn in its cancelled generation", async () => {
     io.execSync.mockImplementation(() => { throw new Error("synthetic no daemon"); });
+    io.execFileSync.mockImplementation(() => { throw new Error("synthetic no daemon"); });
     const tailscale = await import("../../src/lib/tunnel/tailscale/tailscale.js");
     const active = tailscale.startDaemonWithPassword(""); active.catch(() => {});
     await microtasks(); expect(lifecycle.scope("tailscale").wakes.size).toBe(1);
     const stop = lifecycle.stop(); await expect(active).rejects.toMatchObject({ code: "HELPER_STOPPED" }); await stop;
     expect(io.spawn).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("looks up the daemon by executable and requires the managed socket as a full argument", async () => {
+    const tailscale = await import("../../src/lib/tunnel/tailscale/tailscale.js");
+    const socket = tailscale.TAILSCALE_SOCKET;
+    io.execFileSync.mockImplementation(command => command === "pgrep" ? "83\n84\n" :
+      `tailscaled --socket=${socket}.different --tun=userspace-networking\ntailscaled --socket=/run/tailscale/tailscaled.sock\n`);
+    expect(tailscale.isDaemonAlive()).toBe(false);
+    expect(io.execFileSync.mock.calls.map(([name, argv]) => [name, argv])).toEqual([
+      ["pgrep", ["-x", "tailscaled"]], ["ps", ["-ww", "-p", "83,84", "-o", "args="]],
+    ]);
+    io.execFileSync.mockImplementation(command => command === "pgrep" ? "84\n" : `tailscaled --socket ${socket}\n`);
+    expect(tailscale.isDaemonAlive()).toBe(true);
+    expect(io.execSync).not.toHaveBeenCalled();
   });
 
   it("prevents a second status-socket probe after the first held probe fails during shutdown", async () => {

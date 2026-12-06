@@ -2,7 +2,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
-import { execSync, exec, spawn as spawnProcess } from "child_process";
+import { execSync, execFileSync, exec, spawn as spawnProcess } from "child_process";
 import { promisify } from "util";
 import { execWithPassword } from "@/mitm/dns/dnsConfig";
 import { DATA_DIR } from "@/lib/dataDir.mjs";
@@ -467,10 +467,17 @@ async function ensureUserOwnedDir(dir, check) {
 
 /** Check if running daemon uses TUN mode (Funnel TLS requires TUN). */
 function isDaemonTunMode() {
+  if (IS_WINDOWS) return null;
   try {
-    const ps = execSync(`pgrep -af "tailscaled.*${TAILSCALE_SOCKET}"`, { encoding: "utf8", timeout: 2000 }).trim();
-    if (!ps) return null;
-    return !ps.includes("--tun=userspace-networking");
+    const options = { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] };
+    // Use the executable name first. Searching full command lines can match
+    // shells that happen to contain the daemon name and socket in their args.
+    const pids = execFileSync("pgrep", ["-x", "tailscaled"], options).trim().split(/\s+/).filter(pid => /^\d+$/.test(pid));
+    if (pids.length === 0) return null;
+    const argv = execFileSync("ps", ["-ww", "-p", pids.join(","), "-o", "args="], options);
+    const socket = new RegExp(`(?:^|\\s)--socket(?:=|\\s+)${RegExp.escape(TAILSCALE_SOCKET)}(?=\\s|$)`);
+    const managed = argv.split("\n").find(line => socket.test(line));
+    return managed === undefined ? null : !/(?:^|\s)--tun(?:=|\s+)userspace-networking(?=\s|$)/.test(managed);
   } catch { return null; }
 }
 
