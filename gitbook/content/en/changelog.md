@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+The CLI Tools dashboard shows the reviewed publisher version. Model discovery includes additional Chat routes, provider retirement notices and updated input, output and cache pricing. [Client versions](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Models and prices](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## Kitsune Router 1.1.1
 
 New Cloudflare, Deno and Vercel relays can use Kitsune’s provider catalog for API and OAuth refresh requests. The gateway authorizes each catalog request for its HTTP method, origin and path. Relay diagnostics distinguish local policy errors from upstream responses.

@@ -1,5 +1,9 @@
 # 更新日志
 
+## 尚未发布
+
+CLI 工具页面显示经发行方核实的客户端版本。模型目录新增聊天端点和退役通知，并更新了输入、输出和缓存价格。 [客户端版本](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [模型和价格](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## Kitsune Router 1.1.1
 
 新部署到 Cloudflare、Deno 或 Vercel 的中继可以使用 Kitsune 的提供商目录来发送 API 请求和刷新 OAuth 令牌。网关按 HTTP 方法、源和路径为每个目录请求授权。诊断信息会区分中继策略错误和上游响应。

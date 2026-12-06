@@ -1,5 +1,9 @@
 # Registro de cambios
 
+## Sin publicar
+
+El panel de herramientas CLI muestra la versión verificada del editor de cada cliente. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## Kitsune Router 1.1.1
 
 Los nuevos relés de Cloudflare, Deno y Vercel pueden usar el catálogo de Kitsune para las llamadas a la API y la renovación de tokens OAuth. El gateway autoriza cada solicitud del catálogo según su método HTTP, origen y ruta. Los diagnósticos distinguen los errores de la política del relé de las respuestas del proveedor.

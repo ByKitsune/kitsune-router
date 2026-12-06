@@ -1,5 +1,9 @@
 # Nhật ký thay đổi
 
+## Chưa phát hành
+
+Bảng công cụ CLI hiển thị phiên bản đã xác minh từ nhà phát hành. Danh mục bổ sung các tuyến chat, lịch ngừng cung cấp và cập nhật giá đầu vào, đầu ra và bộ nhớ đệm. [Phiên bản ứng dụng](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Danh mục và giá](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## Kitsune Router 1.1.1
 
 Relay mới trên Cloudflare, Deno và Vercel có thể dùng danh mục nhà cung cấp của Kitsune để gọi API và làm mới token OAuth. Gateway cấp quyền cho từng yêu cầu trong danh mục theo phương thức HTTP, nguồn và đường dẫn. Thông báo chẩn đoán phân biệt lỗi chính sách của relay với phản hồi từ nhà cung cấp.

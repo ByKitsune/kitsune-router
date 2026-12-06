@@ -6,6 +6,8 @@
 
 [English](README.md) · [仓库](https://github.com/ByKitsune/kitsune-router) · [更新日志](CHANGELOG.md) · [迁移指南](docs/MIGRATION.md)
 
+当前源码包含各客户端发布版本对照、模型上下文与输出限制、价格及退役信息。[客户端版本](docs/audit/2026-12-06-client-release-inventory.md) · [模型清单](docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## 2026 年 11 月源码维护记录
 
 [11 月 17 日依赖与运行时审计](docs/audit/2026-11-17-dependency-runtime-audit.md)

@@ -4,6 +4,8 @@ The executable is **`kitsune-router`**; the custom provider identifier in new to
 
 Use dashboard presets where supported, then review the proposed changes. Preserve unrelated providers, agents, comments and MCP settings. Back up client files; do not replace a complete configuration with a small example. Old provider keys are not silently rewritten or required as compatibility aliases. See [migration](MIGRATION.md).
 
+In **CLI Tools**, open a client to see its reviewed publisher version and release source. The installed client determines the version used on your machine. [Release comparison](audit/2026-12-06-client-release-inventory.md)
+
 ## Discover a model
 
 ```bash
@@ -53,7 +55,7 @@ For Cursor, Cline, Roo and Continue, use their installed version's custom OpenAI
 
 ## Codex CLI
 
-Merge into `~/.codex/config.toml`, not an invented `config.json`. This manual environment-key example selects the Responses wire:
+Merge the following provider into `config.toml` in your Codex home. The default directory is `~/.codex`. If you set `CODEX_HOME`, point both Codex and the local router process at the same existing directory.
 
 ```toml
 model_provider = "kitsunerouter"
@@ -66,7 +68,9 @@ wire_api = "responses"
 env_key = "KITSUNE_ROUTER_API_KEY"
 ```
 
-Provide the gateway key in the process environment. The dashboard preset can instead write an Authorization header in the provider table; treat the generated file as a secret. Neither path requires replacing unrelated Codex settings or using an upstream login token as the gateway key.
+Provide the gateway key in the process environment. The dashboard preset reads only the active model and gateway settings into the form. Applying a model to the same gateway reuses the saved credential unless you select a replacement. The preset saves the config with owner-only permissions. Applying or resetting the preset preserves the native sign-in in `auth.json`, other providers, and named agent roles.
+
+Codex 0.174.0 automatically probes compatible HTTPS gateways for a native model-picker catalog. Kitsune serves its OpenAI-compatible model list at `/v1/models`, so Codex retains its bundled picker. Select an enabled route with `model = "my-route"` in the config or `codex --model my-route` on the command line. [Codex 0.174.0](https://github.com/openai/codex/releases/tag/rust-v0.174.0) · [Upstream gateway catalog test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/tests/suite/v2/model_list.rs)
 
 ## Claude Code
 
@@ -111,7 +115,9 @@ For Responses and processing-speed variants, see the [V2 example](PROCESSING-SPE
 
 In the dashboard, open **CLI Tools → OpenCode**, select the gateway endpoint and key,
 and choose the models. The preset registers the primary model and the explorer's
-model under the same provider. Existing V2 provider configurations use
+model under the same provider. Applying an existing V2 model preserves its configured
+variant, including an explorer selection such as `kitsunerouter/my-route#fast`.
+Removing the model also clears its explorer selection. Existing V2 provider configurations use
 `providers.kitsunerouter.settings`. For a new file the dashboard writes the
 following V1-compatible form, which the V2 loader also accepts.
 
@@ -146,8 +152,20 @@ fields to OpenCode. Existing model definitions, adapter packages, agent options
 and JSONC comments are preserved. If both `opencode.json` and `opencode.jsonc` exist, it reports
 the two paths so you can choose the file you want to edit.
 
+## Command Code
+
+To use the installed Command Code CLI through Kitsune Router, open `/connect` in the CLI and add a custom provider. Choose the OpenAI-compatible Chat wire, enter the Kitsune base URL ending in `/v1`, supply a Kitsune API key, and add the exact route ID from the gateway's model list. Choose the resulting provider/model in `/model`. Command Code also accepts the Responses wire for routes that implement it. [Command Code BYOK guide](https://commandcode.ai/docs/byok)
+
+To use Command Code as an upstream, its public Provider API supports third-party clients. In Kitsune's **Providers** page, select **Add OpenAI Compatible**, choose **Chat Completions** or **Responses API** for the desired model, and set the base URL to `https://api.commandcode.ai/provider/v1`. Connect a Command Code Studio key with API access. For a model served through Messages, select **Add Anthropic Compatible** and use the same base URL. The provider documents the endpoint choices per model and bills requests against the applicable API allowance or credits. [Command Code Provider API](https://commandcode.ai/docs/provider)
+
 ## Remote endpoints and errors
 
 Use an **operator-managed** HTTPS origin such as `https://router.example.com/v1` for OpenAI-compatible clients; this is a placeholder, not a hosted Kitsune service. Claude Code uses that origin without `/v1`. No ByKitsune account or provider ordering is required.
 
 Respect 429/503 retry metadata and cancellation. Do not retry malformed/unsupported requests indefinitely or treat partial output as successful replay permission. Cost estimates and synthetic protocol checks are not proof of account entitlement, delivered speed or billing. Use [troubleshooting and operations](OPERATIONS.md) for safe diagnostics.
+
+## Codewhale and Cowork
+
+Codewhale 0.10.4 accepts a named Kitsune TOML file with `codewhale --config <path>`. The dashboard uses the current profile directory and supports existing DeepSeek TUI installations. Its settings screen shows the profile path. [Codewhale configuration](https://github.com/codewhale-hq/Codewhale/blob/v0.10.4/docs/CONFIGURATION.md#custom-openai-compatible-gateways)
+
+Cowork's MCP tool listing supports the July 2026 stateless HTTP protocol. For older Streamable HTTP servers it negotiates the protocol revision, keeps the assigned session for the listing, and closes it afterward. [MCP release](https://github.com/modelcontextprotocol/modelcontextprotocol/releases/tag/2026-07-28)

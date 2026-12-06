@@ -1,4 +1,6 @@
-# Provider client releases on December 5, 2026
+# Provider client release inventory
+
+Public feed observations run through December 6, 2026 UTC. Individual publishers use their own release dates and channels.
 
 The release inventory adds 35 publisher versions. Previously the gateway held application version literals for 18 of those products. Those literals are part of established account protocols. An application release alone does not verify companion SDK revisions, authentication contracts, or an installed executable. The new publisher inventory supplies dashboard references. The existing account profiles retain their previous values. Verification used public sources and local fixtures. [Published versions and sources](../../open-sse/config/clientReleases.json) · [Account profiles](../../open-sse/config/clientVersions.js)
 

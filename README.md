@@ -10,6 +10,8 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 ## Version 1.1.1
 
+The source branch includes a publisher-by-publisher client version comparison and a model inventory with limits, tariffs and retirement notices. [Client releases](docs/audit/2026-12-06-client-release-inventory.md) · [Model inventory](docs/audit/2026-12-06-modelsdev-observations.md)
+
 Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provider endpoint catalog. Leave additional origins empty for built-in endpoints or add an exact HTTPS origin for a custom host. To enable automatic routing on an existing installation, deploy a new relay and move its provider connections. [Release notes](releases/RELEASE_NOTES_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ## Quick start

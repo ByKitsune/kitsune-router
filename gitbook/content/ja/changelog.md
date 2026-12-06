@@ -1,5 +1,9 @@
 # 変更履歴
 
+## 未リリース
+
+CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+
 ## Kitsune Router 1.1.1
 
 Cloudflare、Deno、Vercel に新しくデプロイするリレーは、API 呼び出しと OAuth トークンの更新に Kitsune のプロバイダーカタログを利用できます。ゲートウェイはカタログ経由の各リクエストを HTTP メソッド、オリジン、パスに基づいて認可します。診断では、リレーのポリシーによるエラーとプロバイダーからの応答を区別できます。

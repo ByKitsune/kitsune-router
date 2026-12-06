@@ -1,6 +1,6 @@
 # Client and model catalog reconciliation
 
-The catalog counts, source versions and validation below describe the October 6 review. The December inventory includes the later provider-scoped limits, costs and discovery coverage. [December model inventory](audit/2026-12-03-model-inventory.md) · [Installation](INSTALLATION.md) · [Release history](../CHANGELOG.md) · [Migration](MIGRATION.md)
+For the current source tree, use the [client release comparison](audit/2026-12-06-client-release-inventory.md), [catalog observations](audit/2026-12-06-modelsdev-observations.md), [gateway registration changes](audit/2026-12-06-gateway-models.md) and [hosted provider changes](audit/2026-12-06-hosted-provider-routes.md). The counts and source versions below describe the October 6 review.
 
 Research date: 2026-10-06 (Asia/Jakarta). Source baseline: `ff469a0768a854ebe7d6d5936702c669c5cd91f5`.
 
