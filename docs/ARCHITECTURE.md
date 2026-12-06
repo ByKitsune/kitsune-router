@@ -197,9 +197,9 @@ The process-isolated regression harness does not relax this production boundary:
 
 Startup recognizes legacy-prefixed operator settings at the migration boundary without rewriting environment files; explicit current names win. Process-only trusted-peer proof tokens are never imported. An existing implicit legacy SAML entity ID is persisted when no custom issuer was saved; fresh installations use `urn:kitsunerouter:sp`. Do not replace an existing IdP configuration to make its name look new.
 
-Primary state is **SQLite** under `src/lib/db/`. Bun prefers its built-in
-`bun:sqlite` driver and can fall back to the optional N-API `better-sqlite3`
-addon. Node prefers that addon and can fall back to `node:sqlite`. SQLite
+Primary state is **SQLite** under `src/lib/db/`. Bun requires its built-in
+`bun:sqlite` driver. Node prefers the optional `better-sqlite3` addon and
+can fall back to `node:sqlite`. SQLite
 state retains the same schema across these engines. Pure-JS `sql.js` requires
 `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and sole access to the database.
 The ownership markers coordinate participating Kitsune adapters. SQLite's
@@ -236,7 +236,17 @@ projection. Ties use SQLite rowids. A partial index covers previously failed
 events. One SQLite snapshot reads the trigger-maintained queue depth and bytes,
 the oldest acceptance time, and the failure count. The projector yields after
 20 items, 256 KiB or approximately eight milliseconds of work, then resumes
-on the next event-loop turn when a ready backlog remains.
+on the next event-loop turn when a ready backlog remains. Each batch reads and
+writes one daily summary per affected date and increments the lifetime counter
+once. History, summaries, and removal from the outbox commit in the same write.
+If the grouped savepoint fails, the projector retries individual events in
+savepoints while it still holds the write transaction.
+
+Usage stats aggregate recent requests by minute in SQLite and compute exact
+latency ranks from grouped counts. Concurrent requests for the same period can
+share a read before its SQLite snapshot begins. A subsequent call opens a fresh
+snapshot. Health probes use account counts and cooldown timestamps, so routine
+rotation activity does not rebuild the dashboard's full account list.
 
 Per adapter, up to 256 admissions can obtain pricing and await persistence.
 SQLite serializes their write transactions.
