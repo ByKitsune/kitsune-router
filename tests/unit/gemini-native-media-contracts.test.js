@@ -128,7 +128,11 @@ describe.each(routes)("$name legacy typed result media", (route) => {
     const body = wrap(route, request);
     const before = structuredClone(body);
     const first = await dispatch(route, body);
-    const second = await dispatch(route, first);
+    // Re-enter the same generateContent route. Its URL selects nonstreaming on
+    // every request, including a replay of the already-normalized public JSON.
+    if (!route.envelope) expect(first).not.toHaveProperty("stream");
+    const replay = route.envelope ? first : { ...first, model, stream: false };
+    const second = await dispatch(route, replay);
     for (const wire of [first, second]) {
       expect(responsesOf(wire).map((result) => result.id)).toEqual(["call_capture", "call_second"]);
       expect(responsesOf(wire).map((result) => result.response)).toEqual([
