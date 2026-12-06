@@ -11,6 +11,7 @@ import {
   setModelsDevPricingObservationSource, validateModelsDevPricingObservation,
 } from "../../open-sse/providers/metadata/modelsDevPricing.js";
 import current from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
+import december3 from "../../open-sse/providers/metadata/modelsDevPricing20261203.js";
 import december2 from "../../open-sse/providers/metadata/modelsDevPricing20261202.js";
 import november17 from "../../open-sse/providers/metadata/modelsDevPricing20261117.js";
 import october29 from "../../open-sse/providers/metadata/modelsDevPricing20261029.js";
@@ -44,6 +45,9 @@ describe("versioned models.dev pricing observations", () => {
     });
     expect(getModelsDevPricingReference("openrouter", model, october30At).retrieval).toMatch(/not an HTTP API (?:response )?capture/);
     expect(getModelsDevPricingReference("openrouter", model)).toMatchObject({
+      retrieval: "validated-https-response", sha256: "afc3b2fba9ee5025ad6f7e5646f786e8194ae8d102d97fe2b0c39dbb5bf576d6",
+    });
+    expect(getModelsDevPricingReference("openrouter", model, { timestamp: december3.source.verifiedAtUtc })).toMatchObject({
       retrieval: "validated-https-response", sha256: "a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a",
     });
     expect(getModelsDevPricingReference("openrouter", model, { timestamp: december2.source.verifiedAtUtc })?.sha256)
@@ -61,8 +65,10 @@ describe("versioned models.dev pricing observations", () => {
     expect(Object.values(november17.estimates).flat()).toHaveLength(508);
     expect(Object.values(december2.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2184);
     expect(Object.values(december2.estimates).flat()).toHaveLength(456);
-    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2212);
-    expect(Object.values(current.estimates).flat()).toHaveLength(453);
+    expect(Object.values(december3.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2212);
+    expect(Object.values(december3.estimates).flat()).toHaveLength(453);
+    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2231);
+    expect(Object.values(current.estimates).flat()).toHaveLength(442);
     expect(getPricingForModel("mistral", "devstral-2512", after)).toMatchObject({ input: 0.4, output: 2 });
     expect(getPricingForModel("unknown-host", "devstral-2512", after)).toBeNull();
     expect(getPricingForModel("openrouter", model, after).input).toBe(0.3);

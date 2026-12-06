@@ -35,6 +35,13 @@ if (!extractionOnly) {
 let references = 0, estimates = 0, registeredRows = 0, referencedRegistryRows = 0;
 const registeredPairs = new Set(), referencedRegistryPairs = new Set(), currentRegistryPairs = new Set();
 const verifiedSnapshotPairs = catalog ? new Set() : null;
+// A later router can register thousands of additional models. Only the
+// registry at the original extraction commit can establish its completeness.
+const historicalRegistryBytes = readFileSync(new URL("../docs/audit/data/2026-10-29-pricing-registry.json", import.meta.url));
+if (createHash("sha256").update(historicalRegistryBytes).digest("hex") !== "b07bfdaba0fb4bc52737b3edf427a61d04a7c85a61f376de7df83b1fb09f8036") {
+  throw new Error("Historical registry membership differs from the extraction commit");
+}
+const historicalRegistry = JSON.parse(historicalRegistryBytes);
 for (const [provider, models] of Object.entries(MODELS_DEV_PRICING_REFERENCES)) {
   const product = MODELS_DEV_PRICING_PRODUCTS[provider];
   if (!product || (catalog && !Object.hasOwn(catalog, product))) throw new Error(`No catalog product for ${provider}`);
@@ -53,7 +60,6 @@ for (const [provider, models] of Object.entries(MODELS_DEV_PRICING_REFERENCES)) 
 // same-named model from another product.
 for (const provider of registry) {
   if (!Object.hasOwn(MODELS_DEV_PRICING_PRODUCTS, provider.id)) continue;
-  const product = MODELS_DEV_PRICING_PRODUCTS[provider.id];
   for (const model of provider.models || []) {
     const id = model.id;
     if (typeof id !== "string") continue;
@@ -63,16 +69,19 @@ for (const provider of registry) {
       referencedRegistryRows++;
       referencedRegistryPairs.add(key);
     }
-    if (catalog) {
-      const records = catalog[product]?.models;
-      if (!records || !Object.hasOwn(records, id) || !records[id]?.cost) continue;
-      if (records[id].id !== id) throw new Error(`Catalog model ID differs from registry literal: ${provider.id}/${id}`);
+  }
+}
+if (catalog) {
+  for (const [provider, ids] of Object.entries(historicalRegistry.providerModels)) {
+    const records = catalog[MODELS_DEV_PRICING_PRODUCTS[provider]]?.models || {};
+    for (const id of ids) {
+      if (!Object.hasOwn(records, id) || !records[id]?.cost) continue;
+      const key = JSON.stringify([provider, id]);
+      if (records[id].id !== id || !verifiedSnapshotPairs.has(key)) {
+        throw new Error(`Missing exact historical registry catalog reference: ${provider}/${id}`);
+      }
       registeredRows++;
       registeredPairs.add(key);
-      if (!Object.hasOwn(MODELS_DEV_PRICING_REFERENCES[provider.id] || {}, id)
-        || !isDeepStrictEqual(MODELS_DEV_PRICING_REFERENCES[provider.id][id], records[id].cost)) {
-        throw new Error(`Missing exact registry catalog reference: ${provider.id}/${id}`);
-      }
     }
   }
 }
@@ -100,6 +109,7 @@ console.log(JSON.stringify({
   mode: extractionOnly ? "extraction-only" : "full-snapshot",
   snapshotDate: MODELS_DEV_PRICING_SOURCE.snapshotDate, verifiedAtUtc: MODELS_DEV_PRICING_SOURCE.verifiedAtUtc,
   expectedSnapshotSha256: MODELS_DEV_PRICING_SOURCE.sha256, extractionSha256: extractionHash,
+  registryAtExtraction: historicalRegistry.commit,
   upstreamProvenance: "not independently established by either hash",
   snapshotVerification: extractionOnly ? "unavailable without the original full snapshot" : "verified against supplied full snapshot",
   snapshotRegistryCompleteness: extractionOnly ? "not independently verified without the original full snapshot" : "verified against supplied full snapshot",

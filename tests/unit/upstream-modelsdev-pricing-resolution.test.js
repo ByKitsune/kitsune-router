@@ -64,8 +64,8 @@ describe("models.dev exact-product pricing references", () => {
     // counts above stay unchanged; the full-payload verifier checks omissions.
     const covered = REGISTRY.flatMap(provider => (provider.models || []).filter(entry => Object.hasOwn(MODELS_DEV_PRICING_REFERENCES[provider.id] || {}, entry.id))
       .map(entry => pair(provider.id, entry.id)));
-    expect(covered).toHaveLength(142);
-    expect(new Set(covered).size).toBe(139);
+    expect(covered).toHaveLength(157);
+    expect(new Set(covered).size).toBe(154);
     expect(Object.isFrozen(MODELS_DEV_REGISTRY_PRICING_REFERENCES)).toBe(true);
     const tiered = MODELS_DEV_REGISTRY_PRICING_REFERENCES.find(([provider, id]) => provider === "github" && id === "gpt-5.6-luna");
     expect(Object.isFrozen(tiered)).toBe(true);

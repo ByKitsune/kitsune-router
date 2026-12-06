@@ -29,6 +29,7 @@ export const MODELS_DEV_PROVIDER_IDS = Object.freeze({
   "volcengine-ark": "volcengine-coding-plan",
   "vercel-ai-gateway": "vercel",
   "kilo-gateway": "kilo",
+  "opencode-zen": "opencode",
   iflow: "iflowcn",
   ollama: "ollama-cloud",
   github: "github-copilot",

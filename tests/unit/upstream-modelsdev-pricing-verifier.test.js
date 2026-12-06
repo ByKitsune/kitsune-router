@@ -43,7 +43,8 @@ describe("offline models.dev extraction verification", () => {
       snapshotVerification: "unavailable without the original full snapshot",
       snapshotRegistryCompleteness: "not independently verified without the original full snapshot",
       snapshotEstimateEligibility: "modalities not independently verified without the original full snapshot",
-      referencedRegistryRows: 142, referencedRegistryPairs: 139, historicalRetiredRegistryPairs: 5,
+      registryAtExtraction: "0b1b5d6d828fa30201513fe1d29d4013c7590f5f",
+      referencedRegistryRows: 157, referencedRegistryPairs: 154, historicalRetiredRegistryPairs: 5,
       extractedRegistryPairs: 123, references: 163, estimates: 16,
     });
     expect(JSON.parse(result.stdout)).not.toHaveProperty("verifiedSnapshotSha256");

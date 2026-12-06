@@ -1,0 +1,164 @@
+{
+  "sourceUrl": "https://models.dev/api.json",
+  "repository": "https://github.com/anomalyco/models.dev",
+  "retrievedAtUtc": "2026-12-06T09:22:33.193Z",
+  "sha256": "afc3b2fba9ee5025ad6f7e5646f786e8194ae8d102d97fe2b0c39dbb5bf576d6",
+  "retrieval": "validated-https-response",
+  "products": 327,
+  "modelRows": 9887,
+  "deltaFrom": {
+    "sha256": "a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a",
+    "added": 141,
+    "removed": 67,
+    "changed": 548,
+    "priceObjectChanged": 117,
+    "limitObjectChanged": 101,
+    "newlyDeprecated": 46,
+    "deprecationFlagCleared": 11
+  },
+  "allTypes": {
+    "url": "https://models.dev/api.json?type=all",
+    "responseDateUtc": "2026-12-06T09:27:46Z",
+    "bytes": 6835511,
+    "sha256": "f532ed83f9c3d7207a9753d486402e282adb46425d16bf4382edbb65f67ecd96",
+    "products": 329,
+    "modelRows": 9983,
+    "additionalTypes": {
+      "decision": 96
+    }
+  },
+  "optInV2": {
+    "index": {
+      "url": "https://models.dev/experimental/v2.0/index.json?include=openai-codex,openai-chatgpt,google-ai-plan",
+      "responseDateUtc": "2026-12-06T09:27:23Z",
+      "bytes": 69621,
+      "sha256": "ca6ec0c068193f5d4f418dc1ae3b05e49fd5bc30f58c868269cb7d524807123e"
+    },
+    "shards": {
+      "openai-codex": {
+        "url": "https://models.dev/experimental/v2.0/providers/openai-codex.json",
+        "responseDateUtc": "2026-12-06T09:27:23Z",
+        "bytes": 11584,
+        "sha256": "345399c160d7018dda70f0799f43f853d185d0f8058c1a1f283ca7ecebcb7446",
+        "numberOfModels": 9,
+        "groups": [
+          {
+            "models": [
+              "gpt-5.6-luna",
+              "gpt-6-astra",
+              "gpt-6-luna",
+              "gpt-6-sol",
+              "gpt-6.1-sol",
+              "gpt-6.1-terra",
+              "gpt-6.2-astra",
+              "gpt-6.2-sol"
+            ],
+            "type": "chat",
+            "api": "responses",
+            "baseUrl": "https://chatgpt.com/backend-api/codex",
+            "limit": {
+              "context": 1050000,
+              "input": 922000,
+              "output": 128000
+            }
+          },
+          {
+            "models": [
+              "gpt-image-2"
+            ],
+            "type": "image",
+            "api": "images",
+            "baseUrl": "https://chatgpt.com/backend-api/codex",
+            "limit": {
+              "context": 0,
+              "output": 0
+            }
+          }
+        ]
+      },
+      "openai-chatgpt": {
+        "url": "https://models.dev/experimental/v2.0/providers/openai-chatgpt.json",
+        "responseDateUtc": "2026-12-06T09:27:23Z",
+        "bytes": 10889,
+        "sha256": "a62c9a06de4eb8c40f62a90ba5394cec44a9f67e86e3eed69dee1eb105984c66",
+        "numberOfModels": 8,
+        "groups": [
+          {
+            "models": [
+              "gpt-5.6-luna",
+              "gpt-6-astra",
+              "gpt-6-luna",
+              "gpt-6-sol",
+              "gpt-6.1-sol",
+              "gpt-6.1-terra",
+              "gpt-6.2-astra",
+              "gpt-6.2-sol"
+            ],
+            "type": "chat",
+            "api": "responses",
+            "baseUrl": "https://api.openai.com/v1",
+            "limit": {
+              "context": 1050000,
+              "input": 922000,
+              "output": 128000
+            }
+          }
+        ]
+      },
+      "google-ai-plan": {
+        "url": "https://models.dev/experimental/v2.0/providers/google-ai-plan.json",
+        "responseDateUtc": "2026-12-06T09:27:23Z",
+        "bytes": 7915,
+        "sha256": "e4a9f28168bdc43915fcf9d7c7b523dc761afa3b09ae51ec08c267efee33b2d1",
+        "numberOfModels": 5,
+        "groups": [
+          {
+            "models": [
+              "gemini-3.5-flash-lite",
+              "gemini-4-hydrogen",
+              "gemini-4-neon",
+              "gemini-flash-lite-latest"
+            ],
+            "type": "chat",
+            "api": "interactions",
+            "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+            "path": "/interactions:createPerUserQuota",
+            "limit": {
+              "context": 1048576,
+              "output": 65536
+            }
+          },
+          {
+            "models": [
+              "gemini-4-carbon"
+            ],
+            "type": "chat",
+            "api": "interactions",
+            "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+            "path": "/interactions:createPerUserQuota",
+            "limit": {
+              "context": 1048576,
+              "output": 32768
+            }
+          }
+        ]
+      }
+    }
+  },
+  "nativeV2": {
+    "anthropic": {
+      "url": "https://models.dev/experimental/v2.0/providers/anthropic.json",
+      "sha256": "d407889ef5d0fdbd2ac6295bcdcf556ddf54e9885fc133121ff6891745549036",
+      "bytes": 27569,
+      "v1Rows": 16,
+      "v2Rows": 16
+    },
+    "openai": {
+      "url": "https://models.dev/experimental/v2.0/providers/openai.json",
+      "sha256": "c40dd745c4dbe4542768ef6137f8f92136c06fb6c79398ca3334b36a2fd9000f",
+      "bytes": 109179,
+      "v1Rows": 43,
+      "v2Rows": 74
+    }
+  }
+}
