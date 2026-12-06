@@ -6,6 +6,7 @@ import vm from "node:vm";
 import { getProviderIdentityTokens } from "../../open-sse/providers/identity.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getModelsDevPricingReference } from "../../open-sse/providers/metadata/modelsDevPricing.js";
+import currentObservation from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
 import * as pricingConfig from "../../open-sse/config/pricingConfig.js";
 import { translate } from "../../src/i18n/runtime.js";
 
@@ -18,7 +19,7 @@ const code = babel.transformSync(readFileSync(filename, "utf8"), {
   plugins: [require("next/dist/compiled/babel/plugin-transform-modules-commonjs")],
 }).code;
 
-function fixture(data, overrides = {}) {
+function fixture(data, overrides = {}, referenceFor = getModelsDevPricingReference) {
   const slots = [], effects = [];
   let cursor = 0;
   const hooks = {
@@ -26,7 +27,11 @@ function fixture(data, overrides = {}) {
     useRef(initial) { const slot = cursor++; if (!(slot in slots)) slots[slot] = { current: initial }; return slots[slot]; },
     useEffect(effect, deps) { const slot = cursor++; if (!slots[slot] || deps.some((dep, index) => !Object.is(dep, slots[slot][index]))) { slots[slot] = deps; effects.push(effect); } },
   };
-  const fetch = vi.fn(async (url, options) => ({ ok: true, json: async () => options?.method ? {} : url.includes("view=overrides") ? overrides : data }));
+  const providers = Object.fromEntries(Object.entries(data).map(([provider, models]) => [
+    provider, Object.fromEntries(Object.keys(models).map(model => [model, { catalog: { reference: referenceFor(provider, model) } }])),
+  ]));
+  const fetch = vi.fn(async (url, options) => ({ ok: true, json: async () => options?.method ? {} : url.includes("view=overrides") ? overrides
+    : url.includes("view=diagnostics") ? { providers, summary: {} } : data }));
   const jsx = (type, props) => ({ type, props: props || {} });
   const mod = { exports: {} };
   vm.runInNewContext(code, {
@@ -35,7 +40,6 @@ function fixture(data, overrides = {}) {
       if (id === "react") return hooks;
       if (id === "@/i18n/runtime") return { translate };
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
-      if (id === "open-sse/providers/pricing.js") return { getModelsDevPricingReference };
       if (id === "open-sse/providers/metadata/reviewed.js") return { getReviewedModelMetadata };
       if (id === "open-sse/providers/identity.js") return { getProviderIdentityTokens };
       if (id === "open-sse/config/pricingConfig.js") return pricingConfig;
@@ -68,12 +72,21 @@ describe("models.dev reference attribution in the pricing editor", () => {
     const inputs = nodes(target).filter(node => node.type === "input");
     expect(inputs[0].props.value).toBe("");
     expect(inputs[1].props.placeholder).toBe("Not specified");
-    expect(text(target)).toContain("models.dev catalog reference · 2026-12-03");
+    expect(text(target)).toContain(`models.dev catalog reference · ${currentObservation.source.snapshotDate}`);
     expect(text(target)).toContain("Reference only, not an invoice");
     expect(text(target)).toContain('"input":0.59');
-    expect(text(target)).toContain("a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a");
+    expect(text(target)).toContain(currentObservation.source.sha256);
     await modal.save();
     expect(modal.fetch.mock.calls.some(([, options]) => options?.method === "PATCH")).toBe(false);
+  });
+
+  it("displays the worker's refreshed rates and honors removal from that observation", async () => {
+    const data = { openrouter: { "new-live-id": {}, "nvidia/nemotron-3-super-120b-a12b": {} } };
+    const reference = { ...currentObservation.source, cost: { input: 3.25, output: 7 }, model: "new-live-id", product: "openrouter" };
+    const modal = fixture(data, {}, (_provider, id) => id === reference.model ? reference : null);
+    const tree = await modal.mount();
+    expect(text(row(tree, "new-live-id"))).toContain('"input":3.25');
+    expect(text(row(tree, "nvidia/nemotron-3-super-120b-a12b"))).not.toContain("models.dev catalog reference");
   });
 
   it("saves an edited zero without persisting the public reference or unknown fields", async () => {

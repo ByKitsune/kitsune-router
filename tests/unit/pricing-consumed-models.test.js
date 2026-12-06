@@ -140,4 +140,21 @@ describe("literal annotated catalog identity follows the usage timestamp", () =>
     expect(quote).toMatchObject({ input: 3, output: 6 });
     expect(quote.provenance.model).toBe(model);
   });
+
+  it("describes the same worker observation for a consumed effort suffix as its accepted quote", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(at));
+      consume("openrouter", literal);
+      await observations(false, true);
+      const diagnostic = (await repo.getConfiguredPricing({ diagnostics: true })).providers.openrouter[literal];
+      expect(diagnostic).toMatchObject({
+        source: "catalog-estimate", catalog: { status: "estimate", reference: {
+          model, product: "openrouter", cost: { input: 3, output: 6 }, sha256: "a".repeat(64),
+        } },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

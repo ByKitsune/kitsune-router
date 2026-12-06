@@ -47,6 +47,7 @@ function fixture(relative) {
       if (id === "@/shared/components") return ui;
       if (id === "next/image") return { __esModule: true, default: "Image" };
       if (id === "./codexConfig") return codexConfig;
+      if (id === "open-sse/utils/providerNodeUrl.js") return require("../../open-sse/utils/providerNodeUrl.js");
       if (["./BaseUrlSelect", "./ApiKeySelect"].includes(id)) return { __esModule: true, default: id.slice(2) };
       if (id === "./cliEndpointMatch") return { matchKnownEndpoint: () => null };
       if (id === "./cliEndpointPresets") return { rememberEndpoint() {} };
@@ -90,6 +91,18 @@ describe("React warning cleanup behavior", () => {
     const tree = card.render({ ...baseProps, initialStatus: { installed: true, config: config("fixture/saved") } });
     expect(inputs(tree).some((input) => input.props.value === "fixture/saved")).toBe(true);
     expect(widget(tree, "ApiKeySelect").props.value).toBe("fixture-key");
+  });
+
+  it("keeps a saved credential selected until the operator chooses to change it", () => {
+    const card = fixture(prefix + "CodexToolCard.js");
+    const props = { ...baseProps, apiKeys: [{ key: "other-gateway-key" }],
+      initialStatus: { installed: true, hasSavedCredential: true, config: config("fixture/saved").split("[model_providers.kitsunerouter.http_headers]")[0] } };
+    let tree = card.render(props);
+    expect(widget(tree, "ApiKeySelect")).toBeUndefined();
+    const change = nodes(tree).find((node) => node.type === "button" && node.props.children === "Change saved credential");
+    change.props.onClick();
+    tree = card.render(props);
+    expect(widget(tree, "ApiKeySelect").props.value).toBe("other-gateway-key");
   });
 
   it("preserves Codex drafts across unrelated props/key-list updates and accepts new config", () => {

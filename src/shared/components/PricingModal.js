@@ -2,12 +2,21 @@
 
 import { useState, useEffect, useRef } from "react";
 import { getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
-import { getModelsDevPricingReference } from "open-sse/providers/pricing.js";
 import { getProviderIdentityTokens } from "open-sse/providers/identity.js";
 import { PRICING_RATE_FIELDS } from "open-sse/config/pricingConfig.js";
 import { translate } from "@/i18n/runtime";
 
 const PRICING_PAGE_SIZE = 40;
+
+async function loadPricingDiagnostics() {
+  try {
+    const response = await fetch("/api/pricing?view=diagnostics");
+    const data = response.ok ? await response.json() : null;
+    return data?.providers && data?.summary ? data : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function PricingModal({ isOpen, onClose, onSave }) {
   const [pricingData, setPricingData] = useState({});
@@ -40,20 +49,19 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
       setSaveError("");
       setDiagnostics(null);
       try {
-        const [effectiveResponse, savedResponse, diagnosticResponse] = await Promise.all([
+        const [effectiveResponse, savedResponse, diagnosticData] = await Promise.all([
           fetch("/api/pricing"), fetch("/api/pricing?view=overrides"),
-          fetch("/api/pricing?view=diagnostics").catch(() => null),
+          loadPricingDiagnostics(),
         ]);
         if (!effectiveResponse.ok || !savedResponse.ok) throw new Error("Pricing could not be loaded");
-        const [data, overrides, diagnosticData] = await Promise.all([effectiveResponse.json(), savedResponse.json(),
-          diagnosticResponse?.ok ? diagnosticResponse.json().catch(() => null) : null]);
+        const [data, overrides] = await Promise.all([effectiveResponse.json(), savedResponse.json()]);
         if (cancelled) return;
         initialPricing.current = data;
         savedPricing.current = overrides;
         changes.current = {};
         setEditedModels({});
         setPricingData(data);
-        setDiagnostics(diagnosticData?.providers && diagnosticData?.summary ? diagnosticData : null);
+        setDiagnostics(diagnosticData);
       } catch (error) {
         console.error("Failed to load pricing:", error);
         if (!cancelled) setLoadError("Failed to load pricing. Close and reopen to retry.");
@@ -150,7 +158,7 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
         changes.current = {};
         setEditedModels({});
         setLoadError("");
-        setDiagnostics(null);
+        setDiagnostics(await loadPricingDiagnostics());
         await onSave?.();
       } else setSaveError(translate("Failed to reset pricing"));
     } catch (error) {
@@ -273,8 +281,8 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                           {models.map(model => {
                             const reviewed = getReviewedModelMetadata(provider, model);
                             const billing = reviewed?.billing;
-                            const catalog = typeof getModelsDevPricingReference === "function" ? getModelsDevPricingReference(provider, model) : null;
                             const diagnostic = diagnostics?.providers?.[provider]?.[model];
+                            const catalog = diagnostic?.catalog?.reference;
                             const edited = Boolean(editedModels[JSON.stringify([provider, model])]);
                             const sourceLabel = edited ? "Unsaved override" : diagnostic?.source === "operator-override" ? "Operator override" : diagnostic?.source === "catalog-estimate" ? "Catalog estimate" : diagnostic?.source === "built-in-estimate" ? "Built-in estimate" : diagnostic?.source === "unpriced" ? "No effective token tariff" : null;
                             return (

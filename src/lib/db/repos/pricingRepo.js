@@ -319,7 +319,10 @@ function describeConfiguredQuote({ provider, model, quote, userPricing, stripThi
   }
   const overriddenFields = [...fields, "tier", "service_tiers"].filter(field => Object.hasOwn(saved || {}, field));
   const status = knownFields.includes("input") && knownFields.includes("output") ? "priced" : knownFields.length ? "partial" : "unknown";
-  const catalogStatus = typeof getModelsDevPricingStatus === "function" ? getModelsDevPricingStatus(referenceProvider, model, { timestamp }) : null;
+  let catalogStatus = typeof getModelsDevPricingStatus === "function" ? getModelsDevPricingStatus(referenceProvider, model, { timestamp }) : null;
+  if (catalogStatus?.status === "unmapped" && model !== base && !hasLiteral(provider, model)) {
+    catalogStatus = getModelsDevPricingStatus(referenceProvider, base, { timestamp });
+  }
   const billing = getReviewedModelMetadata(provider, model)?.billing;
   return {
     status,
@@ -329,7 +332,9 @@ function describeConfiguredQuote({ provider, model, quote, userPricing, stripThi
     overriddenFields,
     // Diagnostic metadata is read-only and is never accepted by PATCH.
     ...(quote?.provenance ? { provenance: quote.provenance } : {}),
-    ...(catalogStatus ? { catalog: { status: catalogStatus.status, eligible: catalogStatus.eligible, observedAtUtc: catalogStatus.observedAtUtc, expiresAtUtc: catalogStatus.expiresAtUtc } } : {}),
+    ...(catalogStatus ? { catalog: { status: catalogStatus.status, eligible: catalogStatus.eligible,
+      observedAtUtc: catalogStatus.observedAtUtc, expiresAtUtc: catalogStatus.expiresAtUtc,
+      reference: catalogStatus.reference } } : {}),
     ...(billing ? { billing: { kind: billing.kind, unit: billing.unit, currency: billing.currency } } : {}),
   };
 }

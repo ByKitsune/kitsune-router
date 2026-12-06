@@ -873,12 +873,18 @@ token rates where Google publishes them. Output includes thinking. Billed cache
 storage uses token-hours, which are displayed as billing metadata. The estimator
 selects the Argon, Carbon, and Flash promotion by request date. Quote displays
 show unknown rates during the possible cutover interval when the publisher gives
-only a civil date. [Google Gemini pricing](https://aistudio.google.com/docs/pricing).
+only a civil date and the rates differ. From December 15, 2026, Google routes
+the Argon API ID to Carbon. Google confirms identical Standard, Batch, Flex,
+and Priority rates at that transition. Explicit Argon requests retain their
+original model ID. [Google Gemini pricing](https://aistudio.google.com/docs/pricing) ·
+[December 1 release notes](https://aistudio.google.com/docs/changelog#12-01-2026)
 
 The pricing editor explains effective sources and reference-only, expired and
-unmapped states. `GET /api/pricing?view=diagnostics` is a read-only view of known
-and missing fields, override fields and provenance; it is separate from writable
-rates and rejected by PATCH. Missing or invalid displayed costs remain unknown,
+unmapped states. `GET /api/pricing?view=diagnostics` returns known and missing
+fields, operator overrides, and the worker's exact models.dev reference for the
+displayed provider and model. The editor uses this observation for the raw rates,
+timestamp and source hash, including after a scheduled refresh or pricing reset.
+PATCH accepts only writable pricing fields. Missing or invalid displayed costs remain unknown,
 and known subtotals retain explicit unpriced coverage. The
 [all-registry follow-up](audit/22-pricing-capability-localization-2026-10.md)
 records the source pin, exact coverage and validation boundaries.
