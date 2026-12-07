@@ -9,6 +9,9 @@ data/
 **/secrets.json
 **/secrets.env
 **/machine-id
+**/cli-secret
+**/.machine-id.*.tmp
+**/.cli-secret.*.tmp
 **/.runtime-secrets.lock
 **/.kitsune-router-migration.lock
 **/.kitsune-router-migration-incomplete

@@ -22,13 +22,14 @@ const RUNTIME_STATE_NAMES = new Set([
   ".build-home", ".git", ".npmrc", ".aws", ".ssh", ".kitsune-router", ".zenrouter", ".9router",
   ".verification", "verification",
   ".sqljs-owner", "data.sqlite.sqljs-owner", "data.sqlite.native-owners",
-  "secrets.json", "secrets.env", "machine-id", "db.json",
+  "secrets.json", "secrets.env", "machine-id", "cli-secret", "db.json",
   ".runtime-secrets.lock", ".kitsune-router-migration.lock", ".kitsune-router-migration-incomplete",
 ]);
 
 export function excludeRuntimeState(source) {
   const name = basename(source);
   return !RUNTIME_STATE_NAMES.has(name)
+    && !/^\.(?:machine-id|cli-secret)\..+\.tmp$/.test(name)
     && !/^\.env(?:\.|$)/.test(name)
     && !/\.(?:sqlite(?:-(?:wal|shm|journal))?|key|pem|p12|pfx|pid)$/.test(name);
 }

@@ -54,7 +54,8 @@ const nextConfig = {
       "./**/.sqljs-owner", "./**/.sqljs-owner/**/*",
       "./**/data.sqlite.sqljs-owner", "./**/data.sqlite.sqljs-owner/**/*",
       "./**/data.sqlite.native-owners", "./**/data.sqlite.native-owners/**/*",
-      "./**/secrets.json", "./**/secrets.env", "./**/machine-id", "./**/.npmrc",
+      "./**/secrets.json", "./**/secrets.env", "./**/machine-id", "./**/cli-secret",
+      "./**/.machine-id.*.tmp", "./**/.cli-secret.*.tmp", "./**/.npmrc",
     ]
   },
   images: {

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { timingSafeEqual } from "node:crypto";
 import { getSettings, validateApiKey } from "@/lib/localDb";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
@@ -17,7 +18,13 @@ async function getCliToken() {
 export async function hasValidCliToken(request) {
   const token = request.headers.get(CLI_TOKEN_HEADER);
   if (!token) return false;
-  return token === await getCliToken();
+  try {
+    const expected = await getCliToken();
+    if (!expected) return false;
+    const suppliedBytes = Buffer.from(token);
+    const expectedBytes = Buffer.from(expected);
+    return suppliedBytes.length === expectedBytes.length && timingSafeEqual(suppliedBytes, expectedBytes);
+  } catch { return false; }
 }
 
 // Public API endpoints outside of the inference and dashboard auth flows.

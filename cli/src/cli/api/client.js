@@ -1,10 +1,7 @@
 const http = require("http");
 const https = require("https");
-const crypto = require("crypto");
-const fs = require("node:fs");
-const path = require("node:path");
-const { machineIdSync } = require("node-machine-id");
 const { resolveDataDirectory } = require("../../../hooks/dataDirectory");
+const { createInstallationIdentity } = require("../../../hooks/installationIdentity");
 
 // Default configuration
 const DEFAULT_CONFIG = {
@@ -14,60 +11,8 @@ const DEFAULT_CONFIG = {
 };
 
 const CLI_TOKEN_HEADER = "x-kitsune-router-cli-token";
-const CLI_TOKEN_SALT = "zen-cli-auth";
-function getDataDir() {
-  return resolveDataDirectory();
-}
-
-const MACHINE_ID_FILE = path.join(getDataDir(), "machine-id");
-const AUTH_DIR = path.join(getDataDir(), "auth");
-const CLI_SECRET_FILE = path.join(AUTH_DIR, "cli-secret");
-
 let config = { ...DEFAULT_CONFIG };
-let cachedCliToken = null;
-let cachedCliSecret = null;
-
-// Read raw machineId from shared file (written by server) → guarantees token match
-function loadRawMachineId() {
-  try {
-    const raw = fs.readFileSync(MACHINE_ID_FILE, "utf8").trim();
-    if (raw) return raw;
-  } catch {}
-  try { return machineIdSync(); } catch { return ""; }
-}
-
-// Random secret shared with server via file → token unpredictable from machineId alone.
-function loadCliSecret() {
-  if (cachedCliSecret) return cachedCliSecret;
-  try {
-    const stat = fs.lstatSync(CLI_SECRET_FILE);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw new Error("CLI authentication secret must be a private regular file");
-    cachedCliSecret = fs.readFileSync(CLI_SECRET_FILE, "utf8").trim();
-    if (cachedCliSecret) return cachedCliSecret;
-    throw new Error("Existing CLI authentication secret is empty; refusing replacement");
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
-  const generated = crypto.randomBytes(32).toString("hex");
-  try {
-    fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
-    if (!fs.lstatSync(AUTH_DIR).isDirectory()) throw new Error("Unsafe CLI authentication directory");
-    // Another startup may have just created the shared secret. Never truncate
-    // its value or keep a private in-memory replacement on persistence failure.
-    fs.writeFileSync(CLI_SECRET_FILE, generated, { flag: "wx", mode: 0o600 });
-    cachedCliSecret = generated;
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    return loadCliSecret();
-  }
-  return cachedCliSecret;
-}
-
-function getCliToken() {
-  if (cachedCliToken !== null) return cachedCliToken;
-  const raw = loadRawMachineId();
-  const secret = loadCliSecret();
-  cachedCliToken = raw ? crypto.createHash("sha256").update(raw + CLI_TOKEN_SALT + secret).digest("hex").substring(0, 16) : "";
-  return cachedCliToken;
-}
+let identity;
 
 /**
  * Configure API client
@@ -96,6 +41,15 @@ function makeRequest(method, path, body = null) {
       resolve(result);
     };
 
+    let cliToken;
+    try {
+      identity ??= createInstallationIdentity(resolveDataDirectory());
+      cliToken = identity.getCliToken();
+    } catch {
+      settle({ success: false, error: "Could not initialize local CLI authentication. Check the installation data directory." });
+      return;
+    }
+
     const httpModule = config.protocol === "https:" ? https : http;
     
     const options = {
@@ -105,7 +59,7 @@ function makeRequest(method, path, body = null) {
       method: method,
       headers: {
         "Content-Type": "application/json",
-        [CLI_TOKEN_HEADER]: getCliToken(),
+        [CLI_TOKEN_HEADER]: cliToken,
       },
     };
 

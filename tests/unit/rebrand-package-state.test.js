@@ -8,18 +8,18 @@ describe("rebrand packaging does not trace installation state", () => {
     expect(exclusions).toEqual(expect.arrayContaining([
       "./.verification/**/*", "./verification/**/*", "./cli/.build-home/**/*",
       "./data/**/*", "./.data/**/*", "./**/secrets.json", "./**/secrets.env",
-      "./**/machine-id", "./.env", "./.env.*",
+      "./**/machine-id", "./**/cli-secret", "./**/.machine-id.*.tmp", "./**/.cli-secret.*.tmp", "./.env", "./.env.*",
       "./**/.sqljs-owner", "./**/.sqljs-owner/**/*",
       "./**/data.sqlite.sqljs-owner", "./**/data.sqlite.sqljs-owner/**/*",
       "./**/data.sqlite.native-owners", "./**/data.sqlite.native-owners/**/*",
     ]));
   });
 
-  it.each([".verification", "verification", "secrets.json", "secrets.env", "machine-id", ".env", ".env.production", ".npmrc", ".aws", ".ssh", "state.sqlite", "state.sqlite-wal", "rootCA.key"])("rejects %s at the final package boundary", (name) => {
+  it.each([".verification", "verification", "secrets.json", "secrets.env", "machine-id", "cli-secret", ".machine-id.fixture.tmp", ".cli-secret.fixture.tmp", ".env", ".env.production", ".npmrc", ".aws", ".ssh", "state.sqlite", "state.sqlite-wal", "rootCA.key"])("rejects %s at the final package boundary", (name) => {
     expect(excludeRuntimeState(`/synthetic/package/${name}`)).toBe(false);
   });
 
-  it.each(["identity.mjs", "dataDirectory.js", "runtimeSecrets.js", "icon-192.png", "rootCA.js"])("keeps required source/artwork %s", (name) => {
+  it.each(["identity.mjs", "dataDirectory.js", "runtimeSecrets.js", "installationIdentity.js", "icon-192.png", "rootCA.js"])("keeps required source/artwork %s", (name) => {
     expect(excludeRuntimeState(`/synthetic/package/${name}`)).toBe(true);
   });
 });

@@ -104,6 +104,7 @@ function loadClient(port, { onResponse = () => {}, timeoutMs } = {}) {
     process: { env: { HOME: home, DATA_DIR: path.join(home, ".kitsune-router") }, platform: process.platform },
     require(name) {
       if (name === "../../../hooks/dataDirectory") return { resolveDataDirectory: () => path.join(home, ".kitsune-router") };
+      if (name === "../../../hooks/installationIdentity") return require("../../cli/hooks/installationIdentity.js");
       if (name === "http") return transport;
       if (name === "node:os") return { ...os, homedir: () => home };
       if (name === "node-machine-id") return { machineIdSync() { throw new Error("Host machine ID access forbidden"); } };
@@ -174,6 +175,20 @@ describe("reconciliation G06: actual CLI API client response lifecycle (#4832)",
     expect(seen.headers["x-kitsune-router-cli-token"]).toBe("658f6080f5e9bc03");
     expect(seen.headers.authorization).toBeUndefined();
     expect(fs.readFileSync(path.join(home, ".kitsune-router", "auth", "cli-secret"), "utf8")).toBe(CLI_SECRET);
+  });
+
+  it("returns a local setup error without sending a request or replacing existing files", async () => {
+    let requests = 0;
+    const port = await listen((_req, res) => { requests++; res.end("{}"); });
+    const target = path.join(home, ".kitsune-router", "auth", "cli-secret");
+    fs.writeFileSync(target, "");
+    const fixture = loadClient(port);
+    expect(await promptly(fixture.api.getProviders())).toEqual({
+      success: false, error: "Could not initialize local CLI authentication. Check the installation data directory.",
+    });
+    expect(requests).toBe(0);
+    expect(fs.statSync(target).size).toBe(0);
+    expect(fixture.settlements).toHaveLength(1);
   });
 
   it.each([
