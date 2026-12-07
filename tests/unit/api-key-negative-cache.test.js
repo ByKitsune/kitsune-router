@@ -81,7 +81,13 @@ describe("API key validation after rejected credentials", () => {
   });
 
   it("preserves rejection, rotation, reactivation, revocation and deletion behavior", async () => {
-    const created = await createApiKey("Lifecycle test", "test-machine");
+    const created = await createApiKey("Lifecycle test", "0123456789abcdef");
+    const { parseApiKey } = await import("@/shared/utils/apiKey.js");
+    expect(parseApiKey(created.key)).toEqual({
+      machineId: created.machineId,
+      keyId: expect.stringMatching(/^[a-f0-9]{32}$/),
+      isNewFormat: true,
+    });
     expect(await validateApiKey(created.key)).toBe(true);
     expect(await validateApiKey("sk-test-unconfigured")).toBe(false);
 

@@ -3,15 +3,10 @@ import crypto from "crypto";
 const API_KEY_SECRET = process.env.API_KEY_SECRET || "endpoint-proxy-api-key-secret";
 
 /**
- * Generate 6-char random keyId
+ * Generate a cryptographically random 128-bit key ID.
  */
 function generateKeyId() {
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let result = "";
-  for (let i = 0; i < 6; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
+  return crypto.randomBytes(16).toString("hex");
 }
 
 /**
@@ -41,7 +36,7 @@ export function generateApiKeyWithMachine(machineId) {
 /**
  * Parse API key and extract machineId + keyId
  * Supports both formats:
- * - New: sk-{machineId}-{keyId}-{crc8}
+ * - Machine-bound: sk-{machineId}-{keyId}-{crc8}, including existing short IDs
  * - Old: sk-{random8}
  * @param {string} apiKey
  * @returns {{ machineId: string, keyId: string, isNewFormat: boolean } | null}
