@@ -54,6 +54,7 @@ const { kiroToClaudeResponse, kiroToClaudeNonStreaming } = await import(
 const { validateKiroConversation, canonicalizeKiroConversation } = await import(
   "../../open-sse/translator/concerns/kiroConversation.js"
 );
+const { convertSSEToOpenAIResponse } = await import("../../open-sse/handlers/chatCore/sseToJsonHandler.js");
 
 const encoder = new TextEncoder();
 const credentials = {
@@ -208,6 +209,46 @@ describe("A: tool-call bytes count as output tokens", () => {
       ...METERED
     ]);
     expect(usageFrom(body).completion_tokens).toBe(100);
+  });
+});
+
+describe("Kiro measured usage on tool turns", () => {
+  const frames = () => [
+    frame("toolUseEvent", { toolUseId: "usage-call", name: "read_file", input: { path: "README.md" } }),
+    frame("metricsEvent", { metricsEvent: { inputTokens: 2064, cacheReadInputTokens: 1920 } }),
+    frame("metadataEvent", { stopReason: "tool_use" }),
+    frame("metricsEvent", { outputTokens: 12 }),
+    frame("metricsEvent", { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0 }),
+    ...METERED,
+  ];
+
+  it("merges measured input and output across frames without losing credits or cache counts", async () => {
+    const body = await run(frames());
+    expect(body).toContain('"finish_reason":"tool_calls"');
+    expect(usageFrom(body)).toMatchObject({
+      prompt_tokens: 2064, completion_tokens: 12, total_tokens: 2076,
+      cache_read_input_tokens: 1920, kiro_credits: 2,
+    });
+  });
+
+  it("keeps the same measured counts when the gateway aggregates SSE into JSON", async () => {
+    fetchMock.mockResolvedValueOnce(response(frames()));
+    const { response: upstream } = await execute(new KiroExecutor(), { stream: false });
+    const result = await convertSSEToOpenAIResponse(upstream.body, "kr/claude-opus-4.8");
+    expect(result.choices[0].message.tool_calls).toHaveLength(1);
+    expect(result.usage).toMatchObject({ prompt_tokens: 2064, completion_tokens: 12, total_tokens: 2076 });
+  });
+
+  it("does not fabricate an input count when only output was measured", async () => {
+    const body = await run([
+      frame("assistantResponseEvent", { content: "A measured answer." }),
+      frame("metadataEvent", { stopReason: "end_turn" }),
+      frame("metricsEvent", { inputTokens: "", outputTokens: 12 }),
+      ...METERED,
+    ]);
+    expect(usageFrom(body)).toMatchObject({ completion_tokens: 12, kiro_credits: 2 });
+    expect(usageFrom(body)).not.toHaveProperty("prompt_tokens");
+    expect(usageFrom(body)).not.toHaveProperty("total_tokens");
   });
 });
 

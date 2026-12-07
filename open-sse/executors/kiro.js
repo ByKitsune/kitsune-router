@@ -69,6 +69,34 @@ function envPositiveInt(name, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function metricCount(value) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return undefined;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+
+function mergeKiroMetrics(usage, metrics) {
+  const prompt = metricCount(metrics.inputTokens);
+  const completion = metricCount(metrics.outputTokens);
+  const cacheRead = metricCount(metrics.cacheReadInputTokens ?? metrics.cache_read_input_tokens);
+  const cacheCreation = metricCount(metrics.cacheCreationInputTokens ?? metrics.cache_creation_input_tokens);
+  if (!prompt && !completion && !cacheRead && !cacheCreation) return usage;
+
+  const next = { ...usage };
+  // Counters are cumulative but individual frames can omit a counter. An
+  // all-zero token snapshot supplies no measurement for a missing counter.
+  if (prompt || completion) {
+    if (prompt !== undefined) next.prompt_tokens = Math.max(next.prompt_tokens ?? 0, prompt);
+    if (completion !== undefined) next.completion_tokens = Math.max(next.completion_tokens ?? 0, completion);
+    const total = next.prompt_tokens + next.completion_tokens;
+    if (Number.isSafeInteger(total)) next.total_tokens = total;
+    else delete next.total_tokens;
+  }
+  if (cacheRead) next.cache_read_input_tokens = Math.max(next.cache_read_input_tokens ?? 0, cacheRead);
+  if (cacheCreation) next.cache_creation_input_tokens = Math.max(next.cache_creation_input_tokens ?? 0, cacheCreation);
+  return next;
+}
+
 function concatChunks(chunks, totalBytes) {
   const output = new Uint8Array(totalBytes);
   let offset = 0;
@@ -903,20 +931,7 @@ export class KiroExecutor extends BaseExecutor {
         }
       } else if (eventType === "metricsEvent") {
         const metrics = event.payload?.metricsEvent || event.payload || {};
-        const prompt = Number(metrics.inputTokens) || 0;
-        const completion = Number(metrics.outputTokens) || 0;
-        if (prompt || completion) {
-          state.usage = {
-            ...(state.usage || {}),
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: prompt + completion
-          };
-          const cacheRead = Number(metrics.cacheReadInputTokens || metrics.cache_read_input_tokens) || 0;
-          const cacheCreate = Number(metrics.cacheCreationInputTokens || metrics.cache_creation_input_tokens) || 0;
-          if (cacheRead) state.usage.cache_read_input_tokens = cacheRead;
-          if (cacheCreate) state.usage.cache_creation_input_tokens = cacheCreate;
-        }
+        state.usage = mergeKiroMetrics(state.usage, metrics);
       }
       return true;
     };
@@ -1097,7 +1112,7 @@ export class KiroExecutor extends BaseExecutor {
         return;
       }
 
-      if (state.hasMetering && state.hasContextUsage && !state.usage?.total_tokens) {
+      if (state.hasMetering && state.hasContextUsage && !state.usage?.prompt_tokens && !state.usage?.completion_tokens) {
         const completion = state.totalContentLength
           ? Math.max(1, Math.floor(state.totalContentLength / 4))
           : 0;
