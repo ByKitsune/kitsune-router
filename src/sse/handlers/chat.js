@@ -550,6 +550,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     try {
       credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
         sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
+        surfaceClaudeAccessFailure: true,
       });
     } finally { selectionDone(); }
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);

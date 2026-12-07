@@ -52,8 +52,12 @@ beforeEach(() => {
 });
 
 describe("Claude remaining-first routing", () => {
-  it("returns a confirmed Claude access restriction before selecting a credential for inference", async () => {
-    const restricted = { id: "cl-restricted", provider: "claude", isActive: true, accessToken: "restricted-probe-token", refreshToken: "fixture-refresh" };
+  it.each([
+    ["default selector", undefined, null],
+    ["chat opt-in", { surfaceClaudeAccessFailure: true }, { claudeAccessFailure: "claude_account_on_hold" }],
+  ])("stops selection after a confirmed Claude restriction for the %s", async (_name, options, result) => {
+    const restricted = { id: `cl-restricted-${Boolean(options)}`, provider: "claude", isActive: true,
+      accessToken: "restricted-probe-token", refreshToken: "fixture-refresh" };
     const independent = { id: "cl-independent", provider: "claude", isActive: true, accessToken: "independent-probe-token" };
     mocks.getProviderConnections.mockResolvedValue([restricted, independent]);
     const expected = { importRevision: "1", connection: restricted };
@@ -63,7 +67,9 @@ describe("Claude remaining-first routing", () => {
       ? { claudeAccessFailure: "claude_account_on_hold" }
       : { quotas: { "session (5h)": { remainingPercentage: 90 } } });
 
-    await expect(getProviderCredentials("claude")).resolves.toEqual({ claudeAccessFailure: "claude_account_on_hold" });
+    await expect(getProviderCredentials("claude", null, null, options)).resolves.toEqual(result);
+    await expect(getProviderCredentials("claude", null, null, options)).resolves.toEqual(result);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledOnce();
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith(restricted.id, expect.objectContaining({
       isActive: false, claudeAccessFailure: "claude_account_on_hold",
     }), expect.objectContaining({ expected }));

@@ -284,6 +284,7 @@ export function describeProviderError(errorText) {
  * @param {string} provider - Provider name
  * @param {Set<string>|string|null} excludeConnectionIds - Connection ID(s) to exclude (for retry with next account)
  * @param {string|null} model - Model name for per-model rate limit filtering
+ * @param {object} options - Set surfaceClaudeAccessFailure to receive a typed denial instead of null
  */
 export function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Normalize to Set for consistent handling
@@ -403,7 +404,9 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         quotaScopes.set(connection.id, scope);
         const snapshot = scope.cache.get(scope.key);
         if (!snapshot || Date.now() - snapshot.fetchedAt >= ttlMs) targets.push({ ...scope, connection });
-        else if (snapshot.claudeAccessFailure) return { claudeAccessFailure: snapshot.claudeAccessFailure };
+        else if (snapshot.claudeAccessFailure) {
+          return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure: snapshot.claudeAccessFailure } : null;
+        }
       }
       if (targets.length && !options?.signal?.aborted) {
         // Snapshot selector state under the canonical mutex, then release it
@@ -412,7 +415,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         mutex = null;
         const claudeAccessFailure = await primeQuotaSnapshots(providerId, targets, options?.signal);
         if (options?.signal?.aborted) return null;
-        if (claudeAccessFailure) return { claudeAccessFailure };
+        if (claudeAccessFailure) return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure } : null;
         mutex = queueProviderSelection(providerId);
         if (!await mutex.acquire(options?.signal)) return null;
         connections = await readConnections();
