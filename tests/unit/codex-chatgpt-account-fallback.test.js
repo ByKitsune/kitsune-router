@@ -13,11 +13,10 @@ describe("Codex ChatGPT account model restriction and fallback (#4369)", () => {
     expect(res.cooldownMs).toBe(0);
   });
 
-  it("detects response.failed in SSE peek as account fallback", async () => {
+  it("detects explicit model capacity in a pre-admission SSE rejection", async () => {
     const executor = new CodexExecutor();
     const sseBody = [
-      'event: response.created\ndata: {"id":"resp_1"}\n\n',
-      'event: response.failed\ndata: {"response":{"error":{"message":"The model is at capacity"}}}\n\n',
+      'event: response.failed\ndata: {"response":{"error":{"code":"model_at_capacity","message":"The model is at capacity"}}}\n\n',
     ].join("");
 
     const response = new Response(sseBody, {
@@ -26,7 +25,7 @@ describe("Codex ChatGPT account model restriction and fallback (#4369)", () => {
     });
 
     const peek = await executor._peekSseTransientError(response);
-    expect(peek.matched).toBe("response.failed");
+    expect(peek.matched).toBe("model_at_capacity");
     expect(peek.accountFallback).toBe(true);
   });
 });

@@ -123,9 +123,8 @@ describe("Codex preheader SSE inspection", () => {
     ["credit_balance_exhausted", "error", { type: "insufficient_quota", code: "credit_balance_exhausted" }, true],
     ["insufficient_quota", "response.failed", { type: "insufficient_quota" }, false],
   ])("hands off a structured precommit %s error as billing without a same-account retry", async (code, type, error, native) => {
-    const generated = frame("response.created", { response: { id: "resp_billing", status: "in_progress" } });
     const fields = type === "error" ? { error } : { response: { status: "failed", error } };
-    const source = upstream((native ? "" : generated) + frame(type, fields));
+    const source = upstream(frame(type, fields));
     vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
     const executor = new CodexExecutor();
     const { response } = await execute(executor, undefined, native ? nativeStreaming : {});
@@ -141,6 +140,7 @@ describe("Codex preheader SSE inspection", () => {
 
   it.each([
     ["native startup", frame("response.created", { response: { id: "resp_billing", status: "in_progress" } }), {}, true],
+    ["translated chat startup", frame("response.created", { response: { id: "resp_billing", status: "in_progress" } }), {}, false],
     ["text snapshot", frame("response.output_text.done", { text: "Accepted" }), {}, false],
     ["completed output item", frame("response.output_item.done", { item: { type: "message", content: [{ type: "output_text", text: "Accepted" }] } }), {}, false],
     ["tool announcement", frame("response.output_item.added", { item: { type: "function_call", call_id: "call_once", name: "lookup" } }), {}, false],
@@ -432,5 +432,36 @@ describe("Codex preheader SSE inspection", () => {
     expect(result.response.status).toBe(503);
     const body = await result.response.json();
     expect(body.error.code).toBe("service_unavailable");
+  });
+
+  it.each(["HTTP", "SSE"])("honors an authoritative %s Retry-After before considering replay", async format => {
+    const response = format === "HTTP"
+      ? Response.json({ error: { code: "server_is_overloaded", message: "Busy" } }, { status: 503, headers: { "Retry-After": "75" } })
+      : new Response(frame("error", { error: { code: "server_is_overloaded", message: "Busy" } }), {
+        headers: { "Content-Type": "text/event-stream", "Retry-After": "75" },
+      });
+    vi.mocked(proxyAwareFetch).mockResolvedValue(response);
+    const executor = new CodexExecutor();
+    executor.config = { ...executor.config, retry: { 503: { attempts: 2, delayMs: 10 } } };
+    const { response: result } = await execute(executor);
+    expect(result.status).toBe(503);
+    expect(result.headers.get("retry-after")).toBe("75");
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["ambiguous response.failed", frame("response.failed", { response: { error: { message: "Upstream work failed" } } })],
+    ["untyped overloaded text", frame("error", { error: { message: "Unsupported diagnostic field", param: "server_is_overloaded" } })],
+    ["accepted overload", frame("response.created", { response: { id: "resp_accepted", status: "in_progress" } })
+      + frame("error", { error: { code: "server_is_overloaded", message: "Busy" } })],
+  ])("retains the original stream for %s", async (_name, wire) => {
+    const source = upstream(wire);
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValue(source.response);
+    const { response } = await execute();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(wire);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });
 });

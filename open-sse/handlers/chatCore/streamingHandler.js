@@ -257,7 +257,10 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     if (failed && streamMeta?.status !== 400 && typeof onStreamFailed === "function") {
       const logFailure = err => console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
       try {
-        Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502 })).catch(logFailure);
+        Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502,
+          ...(streamMeta.errorCode ? { errorCode: streamMeta.errorCode } : {}),
+          ...(streamMeta.resetsAtMs ? { resetsAtMs: streamMeta.resetsAtMs } : {}),
+        })).catch(logFailure);
       } catch (err) {
         logFailure(err);
       }

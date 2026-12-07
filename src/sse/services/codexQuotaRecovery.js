@@ -4,6 +4,7 @@ import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { getModelQuotaFamily, getProviderModels, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { getModelLockKey, getModelLockUntil } from "open-sse/services/accountFallback.js";
 import { CACHE_LIMITS, setBounded } from "open-sse/utils/boundedCache.js";
+import { CODEX_USAGE_LIMIT_CODE, codexQuotaCode } from "open-sse/utils/codexQuota.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { codexContextMatches, codexCredentialIdentity } from "./codexEntitlementScope.js";
 
@@ -32,7 +33,7 @@ function describeRoute(model) {
 }
 
 export async function markRecoverableCodexQuota(connectionId, model, status, evidence, resetsAtMs, lockUpdate, context) {
-  if (Number(status) !== 429 || evidence?.type !== "usage_limit_reached" || !Number.isFinite(resetsAtMs)
+  if (Number(status) !== 429 || codexQuotaCode(evidence) !== CODEX_USAGE_LIMIT_CODE || !Number.isFinite(resetsAtMs)
     || resetsAtMs <= Date.now() || !context || context.connectionId !== connectionId) return {};
   const route = describeRoute(model);
   if (!route || !lockUpdate[route.key]) return {};

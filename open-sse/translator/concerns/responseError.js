@@ -1,6 +1,7 @@
 import { FORMATS } from "../formats.js";
 import { toOpenAIUsage } from "./usage.js";
-import { CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, ERROR_TYPES } from "../../config/errorConfig.js";
+import { ERROR_TYPES } from "../../config/errorConfig.js";
+import { codexQuotaCode } from "../../utils/codexQuota.js";
 
 const STATUS_BY_TYPE = new Map();
 const STATUS_BY_CODE = new Map();
@@ -43,13 +44,14 @@ const GEMINI_ERROR_STATUSES = new Set([
 ]);
 
 function errorStatus(error) {
+  const codexQuota = codexQuotaCode(error);
   // Some SSE providers serialize the HTTP status as a string. Accept only
   // three decimal digits; malformed values still use the existing safe fallback.
   for (const raw of [error.status, error.status_code, error.statusCode, error.code]) {
     const explicit = typeof raw === "string" && /^\d{3}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
-    if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit;
+    if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit === 400 && codexQuota ? 429 : explicit;
   }
-  if (error.code === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) return 429;
+  if (codexQuota) return 429;
   if (REQUEST_ERROR_CODES.has(error.code)) return 400;
   return STATUS_BY_CODE.get(error.code) || STATUS_BY_TYPE.get(error.type) || 502;
 }

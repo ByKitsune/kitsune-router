@@ -1,4 +1,4 @@
-import { BaseExecutor } from "./base.js";
+import { BaseExecutor, DEFER_RETRY_TO_ROUTER } from "./base.js";
 import { CODEX_DEFAULT_INSTRUCTIONS } from "../config/codexInstructions.js";
 import { PROVIDERS } from "../config/providers.js";
 import { CODEX_CLI_VERSION, CODEX_PROMPT_CACHE_TTLS } from "../config/clientVersions.js";
@@ -17,7 +17,9 @@ import { getModelUpstreamId } from "../config/providerModels.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { CODEX_SSE_PEEK_TIMEOUT_MS, DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
-import { CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, ERROR_TYPES } from "../config/errorConfig.js";
+import { ERROR_TYPES } from "../config/errorConfig.js";
+import { retryAfterDateMs } from "../services/accountFallback.js";
+import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { dbg } from "../utils/debugLog.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
@@ -27,12 +29,11 @@ import { cloneRequestBody } from "../utils/requestBody.js";
 import { captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
-const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
+const CODEX_SSE_RETRY_CODES = new Set(["server_is_overloaded", "service_unavailable_error"]);
 const CODEX_SSE_BILLING_CODES = new Set(["credit_balance_exhausted", "insufficient_quota"]);
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = [
   "selected model is at capacity",
   "model_at_capacity",
-  "response.failed",
   "not supported when using codex with a chatgpt account",
 ];
 const CODEX_SSE_USER_OUTPUT_EVENTS = new Set([
@@ -207,13 +208,12 @@ function findNestedMessage(value, depth = 0) {
 }
 
 
-function codexSseErrorResponse(status, message, { billingCode = null, retryAfter = null } = {}) {
+function codexSseErrorResponse(status, message, { errorCode = null, retryAfter = null } = {}) {
   // Keep the error `code` meaningful so callers can branch on it. The previous
   // single "upstream_error" value made a context overflow indistinguishable
   // from a genuine gateway fault.
   const { type, code: defaultCode } = ERROR_TYPES[status];
-  const code = billingCode ?? (status === HTTP_STATUS.RATE_LIMITED ? CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE
-    : status === HTTP_STATUS.BAD_REQUEST ? type : defaultCode);
+  const code = errorCode ?? (status === HTTP_STATUS.BAD_REQUEST ? type : defaultCode);
   return new Response(JSON.stringify({
     error: {
       message,
@@ -355,6 +355,7 @@ export class CodexExecutor extends BaseExecutor {
         }
         return result;
       }
+      const retryAfter = result.response.headers.get("retry-after");
       // Request-scoped failure (context overflow, bad schema): surface it as a
       // 400 so the client can fix the request, and do NOT rotate accounts — the
       // credential is healthy and the identical request would fail on every one.
@@ -364,18 +365,20 @@ export class CodexExecutor extends BaseExecutor {
         return result;
       }
       if (peek.billingCode) {
-        result.response = codexSseErrorResponse(HTTP_STATUS.PAYMENT_REQUIRED, peek.message, { billingCode: peek.billingCode });
+        result.response = codexSseErrorResponse(HTTP_STATUS.PAYMENT_REQUIRED, peek.message, { errorCode: peek.billingCode, retryAfter });
         return result;
       }
-      if (peek.matched === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) {
+      if (peek.quotaCode) {
+        const reset = Math.max(peek.resetsAtMs || 0, retryAfterDateMs(retryAfter) || 0);
         result.response = codexSseErrorResponse(HTTP_STATUS.RATE_LIMITED, peek.message, {
-          retryAfter: result.response.headers.get("retry-after"),
+          errorCode: peek.quotaCode,
+          retryAfter: reset > Date.now() ? String(Math.ceil((reset - Date.now()) / 1000)) : null,
         });
         return result;
       }
-      if (peek.accountFallback || nativeResponsesStream) {
+      if (peek.accountFallback || nativeResponsesStream || retryAfterDateMs(retryAfter)) {
         args.log?.warn?.("RETRY", `CODEX | SSE account fallback "${peek.message}"`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE);
+        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE, { retryAfter });
         return result;
       }
       if (attempt >= attempts) {
@@ -414,6 +417,9 @@ export class CodexExecutor extends BaseExecutor {
     let accountFallback = false;
     let clientError = false;
     let billingCode = null;
+    let quotaCode = null;
+    let resetsAtMs = null;
+    let accepted = false;
     const reasoningState = {};
 
     const inspectFrame = () => {
@@ -425,6 +431,8 @@ export class CodexExecutor extends BaseExecutor {
       let data;
       try { data = JSON.parse(payload); } catch { return false; }
       const type = getOpenAIResponsesEventName(name, data);
+      if ((type === "response.created" || type === "response.in_progress") &&
+          typeof data?.response?.id === "string" && data.response.id) accepted = true;
       if (CODEX_SSE_USER_OUTPUT_EVENTS.has(type)
         && typeof data?.delta === "string" && data.delta.length > 0) return true;
       if ((type === "response.output_text.done" && typeof data?.text === "string" && data.text.length > 0)
@@ -445,22 +453,22 @@ export class CodexExecutor extends BaseExecutor {
         || /^response\.\w+_call\.(?:in_progress|searching|interpreting|generating|completed|done)$/.test(type)
         || ["response.completed", "response.incomplete", "response.done"].includes(type)) return true;
       if (!error && type !== "error" && type !== "response.failed") {
-        return nativeResponsesStream && (type === "response.created" || type === "response.in_progress") &&
-          typeof data?.response?.id === "string" && data.response.id.length > 0 &&
-          !isOpenAIResponsesTerminalEvent(name, data);
+        return nativeResponsesStream && accepted && !isOpenAIResponsesTerminalEvent(name, data);
       }
-      const terminal = type === "error" || type === "response.failed";
+      if (accepted || (type === "response.failed" && typeof data?.response?.id === "string" && data.response.id)) return true;
       const diagnostic = error || data;
-      if (terminal && diagnostic.code === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) {
-        matched = diagnostic.code;
-        message = findNestedMessage(diagnostic) || "Codex Subscription Sharing usage limit reached";
+      quotaCode = codexQuotaCode(diagnostic);
+      if (quotaCode) {
+        matched = quotaCode;
+        message = findNestedMessage(diagnostic) || "Codex usage limit reached";
+        resetsAtMs = codexQuotaResetAtMs(diagnostic);
         return true;
       }
-      const lowerError = JSON.stringify(diagnostic).toLowerCase();
+      const lowerError = typeof diagnostic.message === "string" ? diagnostic.message.trim().toLowerCase() : "";
       // Request-scoped failures are checked FIRST: upstream reports context
       // overflow as `response.failed` too, and matching that generic pattern
       // first is what converted a client error into a retryable 503/502.
-      const clientHit = CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => lowerError.includes(pattern));
+      const clientHit = CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => diagnostic.code === pattern || lowerError.includes(pattern));
       if (clientHit) {
         matched = clientHit;
         clientError = true;
@@ -468,19 +476,17 @@ export class CodexExecutor extends BaseExecutor {
         message = findNestedMessage(error || data) || clientHit;
         return true;
       }
-      if (terminal) {
-        billingCode = [diagnostic.code, diagnostic.type].find(value => CODEX_SSE_BILLING_CODES.has(value)) || null;
-        if (billingCode) {
-          matched = billingCode;
-          message = "The Codex account has insufficient credits.";
-          return true;
-        }
+      billingCode = [diagnostic.code, diagnostic.type].find(value => CODEX_SSE_BILLING_CODES.has(value)) || null;
+      if (billingCode) {
+        matched = billingCode;
+        message = "The Codex account has insufficient credits.";
+        return true;
       }
-      const accountHit = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find(pattern => lowerError.includes(pattern));
-      matched = accountHit || (type === "response.failed" ? "response.failed" : null);
-      accountFallback = !!matched;
-      if (!matched) matched = CODEX_SSE_RETRY_PATTERNS.find(pattern => lowerError.includes(pattern)) || null;
-      if (!matched) return false;
+      const accountHit = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find(pattern => diagnostic.code === pattern || lowerError.includes(pattern));
+      const overload = [diagnostic.code, diagnostic.type, lowerError].find(value => CODEX_SSE_RETRY_CODES.has(value));
+      matched = accountHit || overload || null;
+      if (!matched) return true;
+      accountFallback = !!accountHit || type === "response.failed";
       message = findNestedMessage(error || data) || matched;
       return true;
     };
@@ -560,7 +566,7 @@ export class CodexExecutor extends BaseExecutor {
 
     if (matched) {
       cancelReader();
-      return { matched, message, accountFallback, clientError, billingCode, replacementBody: null };
+      return { matched, message, accountFallback, clientError, billingCode, quotaCode, resetsAtMs, replacementBody: null };
     }
 
     let finished = false;
@@ -614,26 +620,22 @@ export class CodexExecutor extends BaseExecutor {
     return { matched: null, message: null, accountFallback: false, clientError: false, replacementBody };
   }
 
-  // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise
+  computeRetryDelay(response) {
+    if (retryAfterDateMs(response.headers.get("retry-after"))) return DEFER_RETRY_TO_ROUTER;
+  }
+
+  // Codex reports some specific quota failures with a generic HTTP 400.
   parseError(response, bodyText, generic) {
-    if (response.status === 429 && bodyText) {
+    if ([400, 403, 429].includes(response.status) && bodyText) {
       try {
-        const json = JSON.parse(bodyText);
-        const err = json?.error;
-        if (err?.type === "usage_limit_reached") {
-          const now = Date.now();
-          let resetsAtMs = null;
-          if (typeof err.resets_at === "number" && err.resets_at > 0) {
-            const ms = err.resets_at * 1000;
-            if (ms > now) resetsAtMs = ms;
-          }
-          if (!resetsAtMs && typeof err.resets_in_seconds === "number" && err.resets_in_seconds > 0) {
-            resetsAtMs = now + err.resets_in_seconds * 1000;
-          }
-          if (resetsAtMs) {
-            return { status: 429, message: err.message || bodyText, resetsAtMs };
-          }
-        }
+        const payload = JSON.parse(bodyText);
+        const error = payload?.error || payload?.response?.error || payload?.body?.error || payload;
+        const code = codexQuotaCode(error);
+        if (code) return {
+          status: HTTP_STATUS.RATE_LIMITED, type: "rate_limit_error", code,
+          message: error.message || "Codex usage limit reached",
+          resetsAtMs: Math.max(codexQuotaResetAtMs(error) || 0, retryAfterDateMs(response.headers.get("retry-after")) || 0) || null,
+        };
       } catch { /* fall through to default */ }
     }
     return super.parseError(response, bodyText, generic);

@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sanitizeProviderResponse } from "@/shared/utils/sanitizeProviderResponse.js";
+import { MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
 
 // Import, connection revisions, account selection, error classification, core and
 // Codex dispatch stay real. Only unrelated persistence/logging and the HTTP edge
 // are replaced; upstream responses come from the local fixture server.
 const fixture = vi.hoisted(() => ({
   origin: "", nativeFetch: null, requests: [], usageReads: [], usageAccounts: [], denied: new Set(), exhausted: new Set(),
-  quotaLimited: new Set(), recoveryUsage: null, hold: null, holdUsage: null, stream: null,
+  quotaLimited: new Set(), sharingLimited: new Set(), recoveryUsage: null, hold: null, holdUsage: null, stream: null,
 }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {},
@@ -138,6 +139,7 @@ beforeEach(async () => {
   fixture.denied = new Set([A_OLD]);
   fixture.exhausted = new Set();
   fixture.quotaLimited = new Set();
+  fixture.sharingLimited = new Set();
   fixture.recoveryUsage = null;
   fixture.hold = null;
   fixture.holdUsage = null;
@@ -172,9 +174,19 @@ beforeEach(async () => {
         const completion = answer(body.model);
         response.writeHead(200, { "Content-Type": "text/event-stream" });
         response.write(frame("response.created", { response: { ...completion, status: "in_progress", output: [], usage: null } }));
+        if (fixture.stream.error) {
+          response.end(frame("response.failed", { response: { id: completion.id, status: "failed", error: fixture.stream.error } }));
+          return;
+        }
         response.write(frame("response.output_text.delta", { item_id: "msg_fixture", output_index: 0, content_index: 0, delta: "partial" }));
         await fixture.stream.wait;
         response.end(frame("response.completed", { response: completion }));
+        return;
+      }
+      if (fixture.sharingLimited.has(token)) {
+        response.writeHead(400, { "Content-Type": "application/json", "Retry-After": "5" });
+        response.end(JSON.stringify({ error: { type: "invalid_request_error", code: "subscription_sharing_usage_limit_exceeded",
+          message: "Subscription Sharing allowance reached", resets_in_seconds: 120 } }));
         return;
       }
       let status = fixture.denied.has(token) && body.model === ASTRA ? 400 : 200;
@@ -210,6 +222,45 @@ beforeEach(async () => {
 describe("Codex quota reset recovery (#5914)", () => {
   const lock = `modelLock_${ASTRA}`;
   const evidence = `codexQuotaLock_${ASTRA}`;
+
+  it("cools the affected credential across models for the longer confirmed sharing allowance window", async () => {
+    fixture.denied.clear();
+    fixture.sharingLimited.add(A_OLD);
+    expect((await call()).status).toBe(200);
+    expect(fixture.requests.map(value => value.token)).toEqual([A_OLD, B]);
+    const account = await db.getProviderConnectionById("account-a");
+    expect(Date.parse(account[MODEL_LOCK_ALL]) - Date.now()).toBeGreaterThan(110_000);
+    expect(account[lock]).toBeFalsy();
+    expect((await call(LUNA)).status).toBe(200);
+    expect(fixture.requests.map(value => value.token)).toEqual([A_OLD, B, B]);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    errorSpy.mockClear();
+  });
+
+  it("does not resubmit an accepted generation when its buffered caller receives an upstream failure", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, error: { code: "server_is_overloaded", message: "Upstream response failed after creation" } };
+    const result = await call();
+    expect(result.status).toBeGreaterThanOrEqual(500);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(fixture.requests.map(value => value.token)).toEqual([A_OLD]);
+  });
+
+  it("reports a late sharing quota from an accepted response without invoking another account", async () => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, error: {
+      type: "invalid_request_error", code: "subscription_sharing_usage_limit_exceeded",
+      message: "Subscription Sharing allowance reached", resets_in_seconds: 120,
+    } };
+    const result = await call();
+    expect(result.status).toBe(429);
+    expect(Number(result.headers.get("retry-after"))).toBeGreaterThan(110);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(fixture.requests.map(value => value.token)).toEqual([A_OLD]);
+    await vi.waitFor(async () => expect((await db.getProviderConnectionById("account-a"))[MODEL_LOCK_ALL]).toBeTruthy());
+    expect(errorSpy).toHaveBeenCalledOnce();
+    errorSpy.mockClear();
+  });
 
   function quota(overrides = {}) {
     return { allowed: true, limit_reached: false,

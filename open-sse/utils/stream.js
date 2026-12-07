@@ -2,6 +2,7 @@ import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
+import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS } from "./sse.js";
@@ -156,6 +157,8 @@ export function createSSEStream(options = {}) {
   let streamFailed = false;
   let streamErrorMessage = null;
   let streamErrorStatus = 502;
+  let streamErrorCode = null;
+  let streamErrorResetsAtMs = null;
   let completionTimer = null;
   let completionDeadline = null;
   let processing = false;
@@ -202,11 +205,15 @@ export function createSSEStream(options = {}) {
       for (const part of captureResponsesText({ event: type, data: parsed }, responsesTextState ??= {})) append(part.text);
     }
   };
-  const markFailed = (message, status = 502) => {
+  const markFailed = (message, status = 502, error = null) => {
     if (streamFailed) return;
     streamFailed = true;
     streamErrorStatus = status;
-    streamErrorMessage = sanitizeClientError({ message: message || "Upstream stream failed" }, { providerIds: [provider] }).message;
+    const safe = sanitizeClientError({ message: message || "Upstream stream failed", code: error?.code }, { providerIds: [provider] });
+    streamErrorMessage = safe.message;
+    const quota = provider === "codex" ? codexQuotaCode(error) : null;
+    streamErrorCode = quota || (typeof error?.code === "string" ? safe.code : null);
+    if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
   };
   const publicChunk = (chunk, eventName = null) => {
     const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
@@ -265,6 +272,7 @@ export function createSSEStream(options = {}) {
       toolCalls: [...toolCallStore.values()].map(call => ({ id: call.id, name: call.names.join(""), arguments: call.arguments.join("") })).filter(call => call.name || call.arguments),
     }, finalUsage, ttftAt, { failed: streamFailed, error: streamErrorMessage,
       ...(actualServiceTier ? { actualServiceTier } : {}), ...(streamFailed ? { status: streamErrorStatus } : {}),
+      ...(streamErrorCode ? { errorCode: streamErrorCode } : {}), ...(streamErrorResetsAtMs ? { resetsAtMs: streamErrorResetsAtMs } : {}),
     }, firstTokenAt);
     trackPendingRequest(model, provider, connectionId, false);
     return completionAcceptance;
@@ -378,7 +386,7 @@ export function createSSEStream(options = {}) {
     deferredNative = null;
     deferredClientTerminals.clear();
     chatToolIdentities.clear();
-    markFailed(message, failure?.status);
+    markFailed(message, failure?.status, failure?.error);
     discardPendingTools();
     await finalizeStream();
     if (disposed) return;
@@ -518,7 +526,7 @@ export function createSSEStream(options = {}) {
     const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
       if (responsesFormat(sourceFormat) && responsesFormat(targetFormat)) {
-        markFailed(failure.error.message, failure.status);
+        markFailed(failure.error.message, failure.status, failure.error);
         await finalizeStream();
         if (disposed) return;
         emit(controller, formatClientSSE(parsed, event.event));

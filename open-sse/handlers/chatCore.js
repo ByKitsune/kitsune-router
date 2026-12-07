@@ -11,7 +11,8 @@ import { UPSTREAM_DELIVERY_UNCONFIRMED } from "../config/accountTransport.js";
 import { ManagedRelayConfigurationError, unmarkedManagedRelayDenials } from "../config/managedRelay.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
-import { isPermanentAuthDenial } from "../services/accountFallback.js";
+import { isPermanentAuthDenial, retryAfterDateMs } from "../services/accountFallback.js";
+import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
@@ -657,7 +658,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     permanentDenial ||= providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
       permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
-    const knownQuota = providerErrorDiagnostics.googleQuota === true;
+    const knownQuota = providerErrorDiagnostics.googleQuota === true ||
+      (provider === "codex" && !!codexQuotaCode(providerErrorDiagnostics));
     if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {
       if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
@@ -804,12 +806,29 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
+  const finishAcceptedCodexResult = result => {
+    if (provider !== "codex" || result.success !== false) return result;
+    // An upstream HTTP success with an invalid/failed body may already have
+    // incurred work. A buffered client still gets the failure without replay.
+    result.response.headers.set("x-should-retry", "false");
+    const errorCode = codexQuotaCode(result.diagnostics);
+    if (errorCode && result.status === HTTP_STATUS.RATE_LIMITED) {
+      const now = Date.now();
+      const resetsAtMs = Math.max(codexQuotaResetAtMs(result.diagnostics, now) || 0,
+        retryAfterDateMs(providerResponse.headers.get("retry-after"), now) || 0, result.resetsAtMs || 0);
+      if (resetsAtMs > now) result.response.headers.set("Retry-After", String(Math.ceil((resetsAtMs - now) / 1000)));
+      if (onStreamFailed) void Promise.resolve().then(() => onStreamFailed({
+        error: result.error, status: result.status, errorCode, resetsAtMs: resetsAtMs || undefined,
+      })).catch(() => log?.warn?.("CODEX", "Could not update account health after a buffered failure"));
+    }
+    return result;
+  };
 
   // Provider forced streaming but client wants JSON
   if (!clientWantsStream && providerRequiresStreaming) {
     try {
       const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, toolNameMap, customToolNames, trackDone, appendLog, signal: streamController.signal });
-      if (result) { streamController.handleComplete(); return result; }
+      if (result) { streamController.handleComplete(); return finishAcceptedCodexResult(result); }
     } catch (error) {
       streamController.handleComplete();
       if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
@@ -824,7 +843,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, signal: streamController.signal });
       if (result.response?.headers?.get("x-should-retry") === "false") return result;
       if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
-      return result;
+      return finishAcceptedCodexResult(result);
     } catch (error) {
       if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
       throw error;

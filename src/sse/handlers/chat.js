@@ -715,15 +715,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // monitoring. No byte can be un-sent at this point, so failover is not
       // possible; the account is still marked so the NEXT request uses another
       // one. A client disconnect never reaches here (it takes the abort path).
-      onStreamFailed: async ({ error: streamError, status }) => {
+      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs }) => {
         log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} mid-stream failure (${status}) — marking unavailable`);
         await markAccountUnavailable(
           credentials.connectionId,
           status || 502,
-          streamError || "upstream stream failed",
+          errorCode ? { message: streamError, code: errorCode } : streamError,
           provider,
           model,
-          null,
+          resetsAtMs,
           entitlementContext
         );
       },
