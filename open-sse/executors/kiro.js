@@ -83,17 +83,17 @@ function mergeKiroMetrics(usage, metrics) {
   if (!prompt && !completion && !cacheRead && !cacheCreation) return usage;
 
   const next = { ...usage };
-  // Counters are cumulative but individual frames can omit a counter. An
-  // all-zero token snapshot supplies no measurement for a missing counter.
+  // Partial snapshots can omit counters or carry a zero placeholder. Keep each
+  // reported count until a later measurement replaces it.
   if (prompt || completion) {
-    if (prompt !== undefined) next.prompt_tokens = Math.max(next.prompt_tokens ?? 0, prompt);
-    if (completion !== undefined) next.completion_tokens = Math.max(next.completion_tokens ?? 0, completion);
+    if (prompt !== undefined && (prompt > 0 || next.prompt_tokens === undefined)) next.prompt_tokens = prompt;
+    if (completion !== undefined && (completion > 0 || next.completion_tokens === undefined)) next.completion_tokens = completion;
     const total = next.prompt_tokens + next.completion_tokens;
     if (Number.isSafeInteger(total)) next.total_tokens = total;
     else delete next.total_tokens;
   }
-  if (cacheRead) next.cache_read_input_tokens = Math.max(next.cache_read_input_tokens ?? 0, cacheRead);
-  if (cacheCreation) next.cache_creation_input_tokens = Math.max(next.cache_creation_input_tokens ?? 0, cacheCreation);
+  if (cacheRead) next.cache_read_input_tokens = cacheRead;
+  if (cacheCreation) next.cache_creation_input_tokens = cacheCreation;
   return next;
 }
 

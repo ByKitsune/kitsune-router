@@ -213,11 +213,11 @@ describe("A: tool-call bytes count as output tokens", () => {
 });
 
 describe("Kiro measured usage on tool turns", () => {
-  const frames = () => [
+  const frames = (interimOutput) => [
     frame("toolUseEvent", { toolUseId: "usage-call", name: "read_file", input: { path: "README.md" } }),
-    frame("metricsEvent", { metricsEvent: { inputTokens: 2064, cacheReadInputTokens: 1920 } }),
+    frame("metricsEvent", { metricsEvent: { inputTokens: 2064, outputTokens: interimOutput, cacheReadInputTokens: 1920 } }),
     frame("metadataEvent", { stopReason: "tool_use" }),
-    frame("metricsEvent", { outputTokens: 12 }),
+    frame("metricsEvent", { inputTokens: 0, outputTokens: 12 }),
     frame("metricsEvent", { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0 }),
     ...METERED,
   ];
@@ -232,7 +232,7 @@ describe("Kiro measured usage on tool turns", () => {
   });
 
   it("keeps the same measured counts when the gateway aggregates SSE into JSON", async () => {
-    fetchMock.mockResolvedValueOnce(response(frames()));
+    fetchMock.mockResolvedValueOnce(response(frames(14)));
     const { response: upstream } = await execute(new KiroExecutor(), { stream: false });
     const result = await convertSSEToOpenAIResponse(upstream.body, "kr/claude-opus-4.8");
     expect(result.choices[0].message.tool_calls).toHaveLength(1);
