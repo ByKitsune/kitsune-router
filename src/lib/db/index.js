@@ -7,6 +7,7 @@ import { invalidateConnectionCache } from "./repos/connectionsRepo.js";
 import { invalidatePricingCache } from "./repos/pricingRepo.js";
 import { invalidateSettingsCache } from "./repos/settingsRepo.js";
 import { invalidateObservabilityConfigCache } from "./repos/requestDetailsRepo.js";
+import { rotateDashboardSessionEpoch } from "./repos/dashboardSessionsRepo.js";
 import { invalidateUsageConnectionCache } from "./repos/usageRepo.js";
 import { CONFIG_SCOPES, bumpScopeRevisions } from "./helpers/cacheRevisions.js";
 import { invalidateScopedCaches } from "./helpers/scopedCache.js";
@@ -189,6 +190,7 @@ export async function importDb(payload) {
       db.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('disabledModels', ?, ?)`, [provider, stringifyJson(ids)]);
     }
     db.run(`DELETE FROM connectionRuntime`);
+    rotateDashboardSessionEpoch(db);
     bumpScopeRevisions(db, [...CONFIG_SCOPES, "connectionImport", "connectionRuntime"]);
   });
   invalidateScopedCaches(db, [...CONFIG_SCOPES, "connectionImport", "connectionRuntime"]);

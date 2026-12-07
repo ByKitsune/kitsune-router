@@ -6,6 +6,11 @@ vi.mock("@/lib/localDb", () => ({
   getSettings: async () => fixture.settings,
   updateSettings: (...args) => fixture.update(...args),
 }));
+vi.mock("@/lib/db/repos/dashboardSessionsRepo.js", () => ({
+  getDashboardSessionEpoch: async () => "0",
+  isDashboardSessionCurrent: async () => true,
+  revokeDashboardSessionFingerprint: vi.fn(),
+}));
 vi.mock("next/headers", () => ({
   cookies: async () => ({ get: name => name === "auth_token" ? { value: fixture.cookie } : undefined }),
 }));

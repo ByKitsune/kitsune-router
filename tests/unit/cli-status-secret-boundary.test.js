@@ -19,6 +19,11 @@ vi.mock("@/lib/localDb", () => ({
   getSettings: async () => fixture.settings,
   validateApiKey: async () => false,
 }));
+vi.mock("@/lib/db/repos/dashboardSessionsRepo.js", () => ({
+  getDashboardSessionEpoch: async () => "0",
+  isDashboardSessionCurrent: async () => true,
+  revokeDashboardSessionFingerprint: vi.fn(),
+}));
 vi.mock("@/shared/utils/machineId", () => ({ getConsistentMachineId: async () => fixture.cliToken }));
 vi.mock("../../src/app/api/cli-tools/claude-settings/route", () => ({ GET: async () => NextResponse.json({
   installed: true, hasKitsuneRouter: true, settings: {

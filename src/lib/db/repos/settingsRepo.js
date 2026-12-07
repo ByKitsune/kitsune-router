@@ -3,6 +3,12 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions } from "../helpers/cacheRevisions.js";
 import { invalidateObservabilityConfigCache } from "./requestDetailsRepo.js";
+import { rotateDashboardSessionEpoch } from "./dashboardSessionsRepo.js";
+
+const DASHBOARD_AUTH_SETTINGS = new Set([
+  "password", "authMode", "ssoType", "oidcIssuerUrl", "oidcClientId", "oidcClientSecret", "oidcScopes",
+  "samlEntryPoint", "samlIssuer", "samlCert",
+]);
 
 // Whitelist of settings allowed to be persisted via updateSettings.
 // Only known settings keys may be written; arbitrary keys and prototype
@@ -202,7 +208,7 @@ export function isApiKeyRequired(settings) {
 }
 
 // Atomic read-merge-write inside transaction (prevents losing concurrent updates)
-export async function updateSettings(updates) {
+export async function updateSettings(updates, { revokeDashboardSessions = false } = {}) {
   const db = await getAdapter();
   let next;
   db.transaction(function () {
@@ -221,6 +227,9 @@ export async function updateSettings(updates) {
       `INSERT INTO settings(id, data) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
       [stringifyJson(next)],
     );
+    if (revokeDashboardSessions || Object.keys(filtered).some(key => DASHBOARD_AUTH_SETTINGS.has(key) && next[key] !== current[key])) {
+      rotateDashboardSessionEpoch(db);
+    }
     bumpScopeRevisions(db, ["settings"]);
   });
   invalidateSettingsCache();

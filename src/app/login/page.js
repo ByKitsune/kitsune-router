@@ -47,7 +47,8 @@ function LoginPage() {
 
         if (res.ok) {
           const data = await res.json();
-          if (data.authenticated === true || data.requireLogin === false) {
+          if (new URLSearchParams(window.location.search).get("reauth") !== "1" &&
+              (data.authenticated === true || data.requireLogin === false)) {
             // Full reload on purpose: the session cookie changed, so the
             // client-side RSC cache must be dropped rather than soft-navigated.
             // eslint-disable-next-line kitsunerouter/no-location-assign-relative-destination
@@ -119,15 +120,15 @@ function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
+      const res = await fetch("/api/auth/change-password", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ currentPassword: password, newPassword }),
       });
       if (res.ok) {
-        // Full reload on purpose: credentials rotated, session cookie reissued.
-        // eslint-disable-next-line kitsunerouter/no-location-assign-relative-destination
-        window.location.assign("/dashboard");
+        setMustChange(false);
+        setPassword("");
+        setNewPassword("");
       } else {
         const data = await res.json();
         setError(data.error || "Failed to set password");

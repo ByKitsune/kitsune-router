@@ -258,8 +258,15 @@ describe("metrics reconcile terminal events separately from usage/UI logs", () =
 
   it("continues to report actual failure events when the real SQLite usage query is unavailable", async () => {
     await usage.appendRequestLog({ status: "FAILED 502" });
+    const session = await createDashboardAuthToken();
+    const { getConsistentMachineId } = await import("@/shared/utils/machineId.js");
+    const cliToken = await getConsistentMachineId("zen-cli-auth");
     await db.close();
-    const response = await scrape();
+    const url = "http://127.0.0.1/api/metrics";
+    const cookieRequest = new NextRequest(url, { headers: { cookie: `auth_token=${session}` } });
+    expect((await metricsGet(cookieRequest)).status).toBe(401);
+    const cliRequest = new NextRequest(url, { headers: { "x-kitsune-router-cli-token": cliToken } });
+    const response = await metricsGet(cliRequest);
     const text = await response.text();
     expect(response.status).toBe(200);
     expect(text).toContain("kitsunerouter_up 1\n");

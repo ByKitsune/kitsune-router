@@ -5,7 +5,7 @@ function normalizeString(value) {
 
 const ALLOWED_PROXY_SCHEMES = ["http:", "https:", "socks5:", "socks4:", "socks5h:", "socks4a:"];
 
-function validateProxyUrl(url) {
+export function validateProxyUrl(url) {
   if (!url) return null;
   if (/[\n\r`$]/.test(url)) return null;
   try {

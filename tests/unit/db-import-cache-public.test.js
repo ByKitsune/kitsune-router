@@ -31,7 +31,6 @@ let replica;
 let projects;
 let modelsGet;
 let databasePost;
-let authToken;
 let server;
 let serve;
 let version;
@@ -102,6 +101,7 @@ function holdUpstream(matches = () => true) {
 
 async function postImport(next = payload("new")) {
   const keys = await db.getApiKeys();
+  const authToken = await (await import("@/lib/auth/dashboardSession.js")).createDashboardAuthToken();
   return databasePost(new NextRequest("http://localhost/api/settings/database", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${keys[0].key}`, Cookie: `auth_token=${authToken}` },
@@ -217,7 +217,6 @@ beforeEach(async () => {
   global.fetch = loopbackFetch;
   await db.importDb(payload("old"));
   await replica.syncToJson();
-  authToken = await (await import("@/lib/auth/dashboardSession.js")).createDashboardAuthToken();
 });
 
 afterEach(async () => {

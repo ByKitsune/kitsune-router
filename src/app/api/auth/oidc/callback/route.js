@@ -10,7 +10,7 @@ import {
   pickOidcEmail,
   verifyOidcIdToken,
 } from "@/lib/auth/oidc";
-import { setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
+import { getDashboardSessionEpoch, setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
 
 function clearOidcCookies(cookieStore) {
   cookieStore.delete("oidc_state");
@@ -42,6 +42,7 @@ export async function GET(request) {
   }
 
   try {
+    const epoch = await getDashboardSessionEpoch();
     const config = await getOidcRuntimeConfig(request);
     if (!config) {
       clearOidcCookies(cookieStore);
@@ -87,7 +88,7 @@ export async function GET(request) {
       oidcSub: payload.sub || null,
       oidcEmail: pickOidcEmail(payload) || null,
       oidcName: pickOidcDisplayName(payload),
-    });
+    }, epoch);
 
     return NextResponse.redirect(new URL("/dashboard", getPublicOrigin(request)));
   } catch (error) {

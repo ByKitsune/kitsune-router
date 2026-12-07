@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import Link from "next/link";
 import PropTypes from "prop-types";
 import { Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
@@ -30,7 +31,8 @@ export default function APIPageClient({ machineId }) {
   const [requireApiKey, setRequireApiKey] = useState(false);
   const [requireLogin, setRequireLogin] = useState(true);
   const [hasPassword, setHasPassword] = useState(true);
- const [tunnelDashboardAccess, setTunnelDashboardAccess] = useState(false);
+  const [tunnelDashboardAccess, setTunnelDashboardAccess] = useState(false);
+  const [securityError, setSecurityError] = useState(null);
 
  // Cloudflare Tunnel state
   const [tunnelChecking, setTunnelChecking] = useState(true);
@@ -183,7 +185,7 @@ export default function APIPageClient({ machineId }) {
         if (settingsRes.ok) {
           const data = await settingsRes.json();
           if (cancelled) return;
-          setRequireApiKey(data.requireApiKey || false);
+          setRequireApiKey(data.requireApiKeyEffective ?? data.requireApiKey ?? true);
           setRequireLogin(data.requireLogin !== false);
           setHasPassword(data.usesDefaultPassword === false || data.hasPassword === true);
           setTunnelDashboardAccess(data.tunnelDashboardAccess || false);
@@ -264,29 +266,23 @@ export default function APIPageClient({ machineId }) {
     return () => clearInterval(id);
   }, [tunnelEnabled, tunnelUrl, tunnelPublicUrl, tsEnabled, tsUrl, tunnelReachable, tsReachable]);
 
-  const handleTunnelDashboardAccess = async (value) => {
+  const saveSecuritySetting = async (changes) => {
+    setSecurityError(null);
     try {
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/security", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tunnelDashboardAccess: value }),
+        body: JSON.stringify(changes),
       });
-      if (res.ok) setTunnelDashboardAccess(value);
-    } catch (error) {
-      console.log("Error updating tunnelDashboardAccess:", error);
-    }
-  };
-
-  const handleRequireApiKey = async (value) => {
-    try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requireApiKey: value }),
-      });
-      if (res.ok) setRequireApiKey(value);
-    } catch (error) {
-      console.log("Error updating requireApiKey:", error);
+      const result = await res.json();
+      if (!res.ok) {
+        setSecurityError({ message: result.error || "Failed to update security settings", signIn: res.status === 401 });
+        return;
+      }
+      if (Object.hasOwn(result, "tunnelDashboardAccess")) setTunnelDashboardAccess(result.tunnelDashboardAccess);
+      setRequireApiKey(result.requireApiKeyEffective);
+    } catch {
+      setSecurityError({ message: "Failed to update security settings" });
     }
   };
 
@@ -1010,7 +1006,7 @@ export default function APIPageClient({ machineId }) {
             <Toggle
               aria-label="Allow dashboard access via tunnel"
               checked={tunnelDashboardAccess}
-              onChange={() => handleTunnelDashboardAccess(!tunnelDashboardAccess)}
+              onChange={() => saveSecuritySetting({ tunnelDashboardAccess: !tunnelDashboardAccess })}
             />
             <div className="flex items-center gap-1.5">
               <p className="font-medium text-sm">Allow dashboard access via tunnel</p>
@@ -1022,6 +1018,11 @@ export default function APIPageClient({ machineId }) {
 
       {/* API Keys */}
       <Card id="require-api-key" className="integration-keys-panel min-w-0 scroll-mt-6">
+        {securityError && (
+          <p role="alert" className="mb-3 text-sm text-red-500">
+            {securityError.message} {securityError.signIn && <Link href="/login?reauth=1" className="underline">Sign in</Link>}
+          </p>
+        )}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-semibold flex items-center gap-2">
             <span className="material-symbols-outlined text-primary">vpn_key</span>
@@ -1042,7 +1043,7 @@ export default function APIPageClient({ machineId }) {
           <Toggle
             aria-label="Require API key"
             checked={requireApiKey}
-            onChange={() => handleRequireApiKey(!requireApiKey)}
+            onChange={() => saveSecuritySetting({ requireApiKey: !requireApiKey })}
           />
         </div>
 

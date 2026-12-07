@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({ settings: {}, authorized: true, cli: false }))
 vi.mock("next/server", () => ({ NextResponse: { json: (body, init) => Response.json(body, init) } }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => state.settings,
+  isApiKeyRequired: settings => settings.requireApiKey === true,
   updateSettings: vi.fn(async updates => (state.settings = { ...state.settings, ...updates })),
 }));
 vi.mock("@/lib/db/index.js", () => ({ updateSettings: (...args) => updateSettings(...args) }));
@@ -119,8 +120,8 @@ describe("Profile shows the effective observability setting (#5285)", () => {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enableObservability: false, observabilityEnabled: false, observabilitySource: "settings" }),
     }));
-    expect(response.status).toBe(200);
-    expect(updateSettings).toHaveBeenCalledWith({});
+    expect(response.status).toBe(400);
+    expect(updateSettings).not.toHaveBeenCalled();
     expect(state.settings.enableObservability).toBe(true);
   });
 });

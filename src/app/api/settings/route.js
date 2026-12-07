@@ -1,10 +1,8 @@
 import { NextResponse } from "next/server";
 import { usesDefaultPassword } from "@/lib/auth/dashboardSession";
-import { getSettings, updateSettings } from "@/lib/localDb";
-import { applyOutboundProxyEnv } from "@/lib/network/outboundProxy";
+import { getSettings, isApiKeyRequired, updateSettings } from "@/lib/localDb";
 import { resetComboRotation } from "open-sse/services/combo.js";
 import { resolveObservabilityState } from "@/lib/db/repos/requestDetailsRepo.js";
-import bcrypt from "bcryptjs";
 import { EFFORT_LEVELS } from "open-sse/translator/concerns/thinking.js";
 import { SERVICE_TIER_OPTIONS } from "open-sse/providers/serviceTiers.js";
 
@@ -119,6 +117,7 @@ export async function GET() {
       enableTranslator,
       hasPassword: !!password,
       usesDefaultPassword: usesDefaultPassword(settings),
+      requireApiKeyEffective: isApiKeyRequired(settings),
     }, { headers: SETTINGS_RESPONSE_HEADERS });
   } catch (error) {
     console.log("Error getting settings:", error);
@@ -132,7 +131,7 @@ export async function PATCH(request) {
 
     // Whitelist enforcement: only ALLOWED_SETTING_KEYS may be mass-assigned.
     // All other keys (including PROTECTED and arbitrary __proto__/constructor)
-    // are dropped. Password is handled separately via newPassword flow.
+    // are dropped. Security-sensitive changes have dedicated endpoints.
     const body = {};
     for (const [key, value] of Object.entries(rawBody || {})) {
       if (ALLOWED_SETTING_KEYS.has(key)) {
@@ -142,6 +141,9 @@ export async function PATCH(request) {
     // Defense in depth: explicitly strip any protected key that might have
     // slipped through if ALLOWED and PROTECTED ever overlap.
     for (const key of PROTECTED_SETTING_KEYS) delete body[key];
+    if (!Object.keys(body).length && Object.keys(rawBody || {}).length) {
+      return NextResponse.json({ error: "No supported settings supplied" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+    }
 
     if (Object.hasOwn(body, "providerThinking") && !validProviderModes(body.providerThinking, THINKING_MODES)) {
       return NextResponse.json({ error: "Invalid provider thinking settings" }, { status: 400 });
@@ -150,49 +152,7 @@ export async function PATCH(request) {
       return NextResponse.json({ error: "Invalid provider processing speed settings" }, { status: 400 });
     }
 
-    // If updating password, hash it (handled outside whitelist)
-    if (rawBody.newPassword) {
-      const settings = await getSettings();
-      const currentHash = settings.password;
-
-      // Verify current password if it exists
-      if (currentHash) {
-        if (!rawBody.currentPassword) {
-          return NextResponse.json({ error: "Current password required" }, { status: 400 });
-        }
-        const isValid = await bcrypt.compare(rawBody.currentPassword, currentHash);
-        if (!isValid) {
-          return NextResponse.json({ error: "Invalid current password" }, { status: 401 });
-        }
-      } else {
-        // First time setting password, no current password needed
-        // Allow empty currentPassword or default "12345678"
-        if (rawBody.currentPassword && rawBody.currentPassword !== "12345678" && rawBody.currentPassword !== "123456") {
-           return NextResponse.json({ error: "Invalid current password" }, { status: 401 });
-        }
-      }
-
-      const salt = await bcrypt.genSalt(10);
-      body.password = await bcrypt.hash(rawBody.newPassword, salt);
-    }
-
-    // oidcClientSecret is protected and not in whitelist; it should not be
-    // mass-assigned. It is intentionally ignored here. Dedicated SSO flows
-    // should handle it via secure endpoints with re-auth.
-
     const settings = await updateSettings(body);
-
-    // Apply outbound proxy settings immediately (no restart required) — note
-    // outboundProxy* are PROTECTED and not mass-assignable via this whitelist;
-    // this block is retained for backwards compat if they are allowed via
-    // internal updates, but will not trigger for generic PATCH.
-    if (
-      Object.prototype.hasOwnProperty.call(body, "outboundProxyEnabled") ||
-      Object.prototype.hasOwnProperty.call(body, "outboundProxyUrl") ||
-      Object.prototype.hasOwnProperty.call(body, "outboundNoProxy")
-    ) {
-      applyOutboundProxyEnv(settings);
-    }
 
     // Invalidate combo rotation state when strategy settings change
     if (

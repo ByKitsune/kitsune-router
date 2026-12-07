@@ -4,6 +4,11 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 const fixture = vi.hoisted(() => ({ settings: {}, token: "", jwk: null, cookies: null, fetch: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => fixture.settings }));
+vi.mock("@/lib/db/repos/dashboardSessionsRepo.js", () => ({
+  getDashboardSessionEpoch: async () => "0",
+  isDashboardSessionCurrent: async () => true,
+  revokeDashboardSessionFingerprint: vi.fn(),
+}));
 vi.mock("next/headers", () => ({ cookies: async () => fixture.cookies }));
 vi.mock("@/shared/utils/ssrfGuard", () => ({
   assertPublicUrlAsync: vi.fn(),

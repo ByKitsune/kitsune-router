@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 
 const fixture = vi.hoisted(() => ({ settings: {} }));
-vi.mock("@/lib/localDb", () => ({ getSettings: async () => fixture.settings, updateSettings: vi.fn() }));
+vi.mock("@/lib/localDb", () => ({
+  getSettings: async () => fixture.settings,
+  isApiKeyRequired: settings => settings.requireApiKey === true,
+  updateSettings: vi.fn(),
+}));
 vi.mock("@/lib/network/outboundProxy", () => ({ applyOutboundProxyEnv: vi.fn() }));
 vi.mock("open-sse/services/combo.js", () => ({ resetComboRotation: vi.fn() }));
 vi.mock("@/lib/db/repos/requestDetailsRepo.js", () => ({

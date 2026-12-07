@@ -8,6 +8,7 @@ import { setCachedPassword } from "@/mitm/manager";
 
 const CLI_TOKEN_HEADER = "x-kitsune-router-cli-token";
 const PASSWORD_HEADER = "x-kitsune-router-password";
+const privateHeaders = { "Cache-Control": "no-store" };
 
 function extractApiKey(request) {
   const authHeader = request.headers.get("Authorization");
@@ -42,7 +43,7 @@ export async function GET(request) {
       return NextResponse.json({ error: "Unauthorized: valid auth and password required" }, { status: 401 });
     }
     const payload = await exportDb();
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, { headers: privateHeaders });
   } catch (error) {
     console.log("Error exporting database:", error);
     return NextResponse.json({ error: "Failed to export database" }, { status: 500 });
@@ -76,7 +77,7 @@ export async function POST(request) {
       console.warn("[Settings][DatabaseImport] Failed to re-apply outbound proxy env:", err);
     }
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true }, { headers: privateHeaders });
   } catch (error) {
     console.log("Error importing database:", error);
     return NextResponse.json(

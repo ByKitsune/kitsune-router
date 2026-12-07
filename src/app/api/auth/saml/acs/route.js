@@ -10,11 +10,12 @@ import {
   pickSamlEmail,
   validateSamlResponse,
 } from "@/lib/auth/saml.js";
-import { setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
+import { getDashboardSessionEpoch, setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
 import { checkLock, recordFail, recordSuccess, getClientIp } from "@/lib/auth/loginLimiter";
 import { isDashboardTunnelBlocked } from "@/dashboardGuard";
 
 export async function POST(request) {
+  const epoch = await getDashboardSessionEpoch();
   const settings = await getSettings();
   const origin = getSamlBaseUrl(request, settings);
   const ip = getClientIp(request);
@@ -65,7 +66,7 @@ export async function POST(request) {
       saml: true,
       samlEmail,
       samlName,
-    });
+    }, epoch);
 
     return NextResponse.redirect(new URL("/dashboard", origin));
   } catch (error) {

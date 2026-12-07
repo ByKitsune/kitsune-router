@@ -20,6 +20,7 @@ let list;
 let detail;
 let settings;
 let authToken;
+let sessions;
 
 function providerData() {
   return {
@@ -74,7 +75,8 @@ beforeEach(async () => {
   db = await import("@/lib/db/index.js");
   adapter = await (await import("@/lib/db/driver.js")).getAdapter();
   guard = await import("@/dashboardGuard.js");
-  authToken = await (await import("@/lib/auth/dashboardSession.js")).createDashboardAuthToken();
+  sessions = await import("@/lib/auth/dashboardSession.js");
+  authToken = await sessions.createDashboardAuthToken();
   list = await import("@/app/api/providers/route.js");
   detail = await import("@/app/api/providers/[id]/route.js");
   settings = await import("@/app/api/settings/route.js");
@@ -336,6 +338,7 @@ describe("settings secret response boundary", () => {
       oidcClientSecret: "synthetic-secret-oidc", oidcIssuerUrl: "https://issuer.example.invalid", oidcClientId: "public-client",
       mitmEnabled: true, providerThinking: { openai: { mode: "high" } },
     });
+    authToken = await sessions.createDashboardAuthToken();
     const handler = method === "GET" ? settings.GET : settings.PATCH;
     const response = await dispatch(handler, "/api/settings", method, method === "PATCH" ? { rtkEnabled: false } : undefined);
     expect(response.status).toBe(200);
@@ -348,9 +351,11 @@ describe("settings secret response boundary", () => {
 
   it("keeps verified password replacement working without returning either password hash or MITM ciphertext", async () => {
     await db.updateSettings({ password: bcrypt.hashSync("synthetic-current-password", 4), mitmSudoEncrypted: "synthetic-secret-mitm-ciphertext" });
+    authToken = await sessions.createDashboardAuthToken();
     // bcrypt schedules asynchronous work; do not drain recurring checkpoint timers.
     vi.useRealTimers();
-    const response = await dispatch(settings.PATCH, "/api/settings", "PATCH", {
+    const { POST } = await import("@/app/api/auth/change-password/route.js");
+    const response = await dispatch(POST, "/api/auth/change-password", "POST", {
       currentPassword: "synthetic-current-password", newPassword: "synthetic-new-password",
     });
     expect(response.status).toBe(200);
@@ -358,5 +363,40 @@ describe("settings secret response boundary", () => {
     expect(body).not.toHaveProperty("password");
     expect(body).not.toHaveProperty("mitmSudoEncrypted");
     expect(bcrypt.compareSync("synthetic-new-password", (await db.getSettings()).password)).toBe(true);
+    expect(await sessions.verifyDashboardAuthToken(authToken)).toBe(false);
+  });
+});
+
+describe("dashboard security operations", () => {
+  it("persists typed security controls through the authenticated route", async () => {
+    vi.stubEnv("REQUIRE_API_KEY", "false");
+    const { PATCH } = await import("@/app/api/settings/security/route.js");
+    const changes = { requireApiKey: false, requireLogin: false, tunnelDashboardAccess: false, outboundProxyUrl: "http://proxy.example.invalid:8080", outboundNoProxy: "localhost" };
+    const response = await dispatch(PATCH, "/api/settings/security", "PATCH", changes);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ ...changes, requireApiKeyEffective: false });
+    expect(await db.getSettings()).toMatchObject(changes);
+    const protectedOnly = await dispatch(settings.PATCH, "/api/settings", "PATCH", { tunnelDashboardAccess: true });
+    expect(protectedOnly.status).toBe(400);
+    expect((await db.getSettings()).tunnelDashboardAccess).toBe(false);
+  });
+
+  it("preserves an environment-enforced API key policy", async () => {
+    vi.stubEnv("REQUIRE_API_KEY", "true");
+    const { PATCH } = await import("@/app/api/settings/security/route.js");
+    expect((await dispatch(PATCH, "/api/settings/security", "PATCH", { requireApiKey: false })).status).toBe(409);
+    expect(await (await dispatch(settings.GET, "/api/settings")).json()).toMatchObject({ requireApiKeyEffective: true });
+  });
+
+  it("revokes only the current session on logout and all sessions when SSO changes", async () => {
+    const otherToken = await sessions.createDashboardAuthToken();
+    const { POST } = await import("@/app/api/auth/logout/route.js");
+    expect((await dispatch(POST, "/api/auth/logout", "POST")).status).toBe(200);
+    expect(await sessions.verifyDashboardAuthToken(authToken)).toBe(false);
+    expect(await sessions.verifyDashboardAuthToken(otherToken)).toBe(true);
+    await db.updateSettings({ authMode: "both", oidcClientId: "fixture-identity-client" });
+    expect(await sessions.verifyDashboardAuthToken(otherToken)).toBe(false);
+    expect(await sessions.verifyDashboardAuthToken(await sessions.createDashboardAuthToken())).toBe(true);
   });
 });

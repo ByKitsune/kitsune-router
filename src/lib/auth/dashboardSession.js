@@ -1,6 +1,10 @@
 import { SignJWT, jwtVerify } from "jose";
 import bcrypt from "bcryptjs";
+import { createHash, randomUUID } from "node:crypto";
 import { getSettings } from "@/lib/localDb";
+import { getDashboardSessionEpoch, isDashboardSessionCurrent, revokeDashboardSessionFingerprint } from "@/lib/db/repos/dashboardSessionsRepo.js";
+
+export { getDashboardSessionEpoch };
 
 const DEFAULT_PASSWORD = "12345678";
 const SESSION_MAX_AGE_SEC = 24 * 60 * 60;
@@ -80,32 +84,20 @@ export function shouldUseSecureCookie(request) {
   return forceSecureCookie || isHttpsRequest;
 }
 
-export async function createDashboardAuthToken(claims = {}) {
-  return new SignJWT({ authenticated: true, ...claims })
+export async function createDashboardAuthToken(claims = {}, epoch) {
+  return new SignJWT({ ...claims, authenticated: true, epoch: epoch ?? await getDashboardSessionEpoch() })
     .setProtectedHeader({ alg: "HS256" })
+    .setJti(randomUUID())
     .setIssuedAt()
     .setExpirationTime("24h")
     .sign(getPrimarySecret());
 }
 
 export async function verifyDashboardAuthToken(token) {
-  if (!token) return false;
-  let secrets;
-  try {
-    secrets = getJwtSecrets();
-  } catch {
-    return false;
-  }
-  for (const sec of secrets) {
-    try {
-      await jwtVerify(token, sec);
-      return true;
-    } catch {}
-  }
-  return false;
+  return Boolean(await getDashboardAuthSession(token));
 }
 
-export async function getDashboardAuthSession(token) {
+async function readSignedDashboardAuthToken(token) {
   if (!token) return null;
   let secrets;
   try {
@@ -115,15 +107,38 @@ export async function getDashboardAuthSession(token) {
   }
   for (const sec of secrets) {
     try {
-      const { payload } = await jwtVerify(token, sec);
-      return payload;
+      const { payload } = await jwtVerify(token, sec, { algorithms: ["HS256"], requiredClaims: ["iat", "exp"] });
+      return payload.authenticated === true ? payload : null;
     } catch {}
   }
   return null;
 }
 
-export async function setDashboardAuthCookie(cookieStore, request, claims = {}) {
-  const token = await createDashboardAuthToken(claims);
+export async function getDashboardAuthSession(token) {
+  const session = await readSignedDashboardAuthToken(token);
+  if (!session) return null;
+  try {
+    return await isDashboardSessionCurrent(session.epoch ?? "0", sessionFingerprint(token)) ? session : null;
+  } catch {
+    return null;
+  }
+}
+
+function sessionFingerprint(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export async function revokeDashboardAuthToken(token) {
+  const session = await readSignedDashboardAuthToken(token);
+  if (!session) return;
+  const fingerprint = sessionFingerprint(token);
+  if (await isDashboardSessionCurrent(session.epoch ?? "0", fingerprint)) {
+    await revokeDashboardSessionFingerprint(fingerprint, session.exp);
+  }
+}
+
+export async function setDashboardAuthCookie(cookieStore, request, claims = {}, epoch) {
+  const token = await createDashboardAuthToken(claims, epoch);
   cookieStore.set("auth_token", token, {
     httpOnly: true,
     secure: shouldUseSecureCookie(request),

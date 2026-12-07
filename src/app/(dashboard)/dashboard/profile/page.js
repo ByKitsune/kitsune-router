@@ -5,6 +5,7 @@ import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 import "./operations.css";
 
 import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+import Link from "next/link";
 import { Card, Button, Toggle, Input } from "@/shared/components";
 import Modal, { ConfirmModal } from "@/shared/components/Modal";
 import LanguageSwitcher from "@/shared/components/LanguageSwitcher";
@@ -33,7 +34,8 @@ function ProfilePage() {
   const [passLoading, setPassLoading] = useState(false);
   const [dbLoading, setDbLoading] = useState(false);
   const [dbStatus, setDbStatus] = useState({ type: "", message: "" });
-  const [dbAuth, setDbAuth] = useState({ open: false, mode: "", password: "" });
+  const [dbAuth, setDbAuth] = useState({ open: false, mode: "", password: "", apiKey: "" });
+  const [loginSettingError, setLoginSettingError] = useState(null);
   const pendingImportRef = useRef(null);
   const [oidcForm, setOidcForm] = useState({
     authMode: "password",
@@ -141,7 +143,7 @@ function ProfilePage() {
     setProxyStatus({ type: "", message: "" });
 
     try {
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/security", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -153,9 +155,10 @@ function ProfilePage() {
       const data = await res.json();
       if (res.ok) {
         setSettings((prev) => ({ ...prev, ...data }));
+        setProxyForm((prev) => ({ ...prev, outboundProxyUrl: data.outboundProxyUrl, outboundNoProxy: data.outboundNoProxy }));
         setProxyStatus({ type: "success", message: "Proxy settings applied" });
       } else {
-        setProxyStatus({ type: "error", message: data.error || "Failed to update proxy settings" });
+        setProxyStatus({ type: "error", message: data.error || "Failed to update proxy settings", signIn: res.status === 401 });
       }
     } catch (err) {
       setProxyStatus({ type: "error", message: "An error occurred" });
@@ -207,7 +210,7 @@ function ProfilePage() {
     setProxyStatus({ type: "", message: "" });
 
     try {
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/security", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ outboundProxyEnabled }),
@@ -219,10 +222,10 @@ function ProfilePage() {
         setProxyForm((prev) => ({ ...prev, outboundProxyEnabled: data?.outboundProxyEnabled === true }));
         setProxyStatus({
           type: "success",
-          message: outboundProxyEnabled ? "Proxy enabled" : "Proxy disabled",
+          message: data.outboundProxyEnabled ? "Proxy enabled" : "Proxy disabled",
         });
       } else {
-        setProxyStatus({ type: "error", message: data.error || "Failed to update proxy settings" });
+        setProxyStatus({ type: "error", message: data.error || "Failed to update proxy settings", signIn: res.status === 401 });
       }
     } catch (err) {
       setProxyStatus({ type: "error", message: "An error occurred" });
@@ -242,8 +245,8 @@ function ProfilePage() {
     setPassStatus({ type: "", message: "" });
 
     try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
+      const res = await fetch("/api/auth/change-password", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           currentPassword: passwords.current,
@@ -254,8 +257,9 @@ function ProfilePage() {
       const data = await res.json();
 
       if (res.ok) {
-        setPassStatus({ type: "success", message: "Password updated successfully" });
+        setPassStatus({ type: "success", message: "Password updated successfully", signIn: data.signInAgain === true });
         setPasswords({ current: "", new: "", confirm: "" });
+        setSettings(prev => ({ ...prev, hasPassword: true, usesDefaultPassword: false }));
       } else {
         setPassStatus({ type: "error", message: data.error || "Failed to update password" });
       }
@@ -333,17 +337,18 @@ function ProfilePage() {
   };
 
   const updateRequireLogin = async (requireLogin) => {
+    setLoginSettingError(null);
     try {
-      const res = await fetch("/api/settings", {
+      const res = await fetch("/api/settings/security", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ requireLogin }),
       });
-      if (res.ok) {
-        setSettings(prev => ({ ...prev, requireLogin }));
-      }
-    } catch (err) {
-      console.error("Failed to update require login:", err);
+      const result = await res.json();
+      if (res.ok) setSettings(prev => ({ ...prev, requireLogin: result.requireLogin }));
+      else setLoginSettingError({ message: result.error || "Failed to update login settings", signIn: res.status === 401 });
+    } catch {
+      setLoginSettingError({ message: "Failed to update login settings" });
     }
   };
 
@@ -643,23 +648,12 @@ function ProfilePage() {
     }
   };
 
-  const reloadSettings = async () => {
-    try {
-      const res = await fetch("/api/settings");
-      if (!res.ok) return;
-      const data = await res.json();
-      setSettings(data);
-    } catch (err) {
-      console.error("Failed to reload settings:", err);
-    }
-  };
-
-  const handleExportDatabase = async (password) => {
+  const handleExportDatabase = async (password, apiKey) => {
     setDbLoading(true);
     setDbStatus({ type: "", message: "" });
     try {
       const res = await fetch("/api/settings/database", {
-        headers: { "x-kitsune-router-password": password },
+        headers: { "x-api-key": apiKey, "x-kitsune-router-password": password },
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -693,10 +687,10 @@ function ProfilePage() {
     if (!file) return;
     pendingImportRef.current = file;
     setDbStatus({ type: "", message: "" });
-    setDbAuth({ open: true, mode: "import", password: "" });
+    setDbAuth({ open: true, mode: "import", password: "", apiKey: "" });
   };
 
-  const runImportDatabase = async (password) => {
+  const runImportDatabase = async (password, apiKey) => {
     const file = pendingImportRef.current;
     if (!file) return;
     setDbLoading(true);
@@ -706,7 +700,7 @@ function ProfilePage() {
 
       const res = await fetch("/api/settings/database", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-api-key": apiKey },
         body: JSON.stringify({ ...payload, password }),
       });
 
@@ -715,8 +709,7 @@ function ProfilePage() {
         throw new Error(data.error || "Failed to import database");
       }
 
-      await reloadSettings();
-      setDbStatus({ type: "success", message: "Database imported successfully" });
+      setDbStatus({ type: "success", message: "Database imported successfully", signIn: true });
     } catch (err) {
       setDbStatus({ type: "error", message: err.message || "Invalid backup file" });
     } finally {
@@ -725,12 +718,13 @@ function ProfilePage() {
     }
   };
 
-  // Confirm password modal, then run export or import.
+  // Keep recovery credentials only for this operation.
   const handleDbAuthConfirm = async () => {
-    const { mode, password } = dbAuth;
-    setDbAuth({ open: false, mode: "", password: "" });
-    if (mode === "export") await handleExportDatabase(password);
-    else if (mode === "import") await runImportDatabase(password);
+    const { mode, password, apiKey } = dbAuth;
+    if (!password || !apiKey.trim()) return;
+    setDbAuth({ open: false, mode: "", password: "", apiKey: "" });
+    if (mode === "export") await handleExportDatabase(password, apiKey.trim());
+    else if (mode === "import") await runImportDatabase(password, apiKey.trim());
   };
 
   const handleShutdown = async () => {
@@ -815,7 +809,7 @@ function ProfilePage() {
               <Button
                 variant="secondary"
                 icon="download"
-                onClick={() => setDbAuth({ open: true, mode: "export", password: "" })}
+                onClick={() => setDbAuth({ open: true, mode: "export", password: "", apiKey: "" })}
                 loading={dbLoading}
                 className="w-full sm:w-auto"
               >
@@ -840,7 +834,7 @@ function ProfilePage() {
             </div>
             {dbStatus.message && (
               <p className={`text-sm ${dbStatus.type === "error" ? "text-red-500" : "text-green-600 dark:text-green-400"}`}>
-                {dbStatus.message}
+                {dbStatus.message} {dbStatus.signIn && <Link className="underline" href="/login?reauth=1">Sign in again</Link>}
               </p>
             )}
           </div>
@@ -886,27 +880,25 @@ function ProfilePage() {
                 disabled={loading}
               />
             </div>
+            {loginSettingError && (
+              <p role="alert" className="text-sm text-red-500">
+                {loginSettingError.message} {loginSettingError.signIn && <Link className="underline" href="/login?reauth=1">Sign in</Link>}
+              </p>
+            )}
             {settings.requireLogin === true && (
               <form onSubmit={handlePasswordChange} className="flex flex-col gap-4 pt-4 border-t border-border/50">
-                {settings.hasPassword && (
-                  <div className="flex flex-col gap-2">
-                    <label className="text-xs sm:text-sm font-medium">Current Password</label>
-                    <Input
-                      type="password"
-                      placeholder="Enter current password"
-                      value={passwords.current}
-                      onChange={(e) => setPasswords({ ...passwords, current: e.target.value })}
-                      required
-                    />
-                  </div>
-                )}
-                {/* {!settings.hasPassword && (
-                  <div className="p-3 rounded-lg bg-blue-500/10 border border-blue-500/20">
-                    <p className="text-sm text-blue-600 dark:text-blue-400">
-                      Setting password for the first time. Leave current password empty or use default: <code className="bg-blue-500/20 px-1 rounded">123456</code>
-                    </p>
-                  </div>
-                )} */}
+                <div className="flex flex-col gap-2">
+                  <label className="text-xs sm:text-sm font-medium" htmlFor="dashboard-current-password">Current Password</label>
+                  <Input
+                    id="dashboard-current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Enter current password"
+                    value={passwords.current}
+                    onChange={(e) => setPasswords({ ...passwords, current: e.target.value })}
+                    required
+                  />
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="flex flex-col gap-2">
                     <label className="text-xs sm:text-sm font-medium">New Password</label>
@@ -932,7 +924,7 @@ function ProfilePage() {
 
                 {passStatus.message && (
                   <p className={`text-xs sm:text-sm ${passStatus.type === "error" ? "text-red-500" : "text-green-500"}`}>
-                    {passStatus.message}
+                    {passStatus.message} {passStatus.signIn && <Link className="underline" href="/login?reauth=1">Sign in again</Link>}
                   </p>
                 )}
 
@@ -1618,7 +1610,7 @@ function ProfilePage() {
 
             {proxyStatus.message && (
               <p className={`text-xs sm:text-sm ${proxyStatus.type === "error" ? "text-red-500" : "text-green-500"} pt-2 border-t border-border/50`}>
-                {proxyStatus.message}
+                {proxyStatus.message} {proxyStatus.signIn && <Link className="underline" href="/login?reauth=1">Sign in</Link>}
               </p>
             )}
           </div>
@@ -1688,31 +1680,42 @@ function ProfilePage() {
 
       <Modal
         isOpen={dbAuth.open}
-        onClose={() => setDbAuth({ open: false, mode: "", password: "" })}
-        title="Confirm Password"
+        onClose={() => setDbAuth({ open: false, mode: "", password: "", apiKey: "" })}
+        title="Confirm Database Access"
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDbAuth({ open: false, mode: "", password: "" })} disabled={dbLoading}>
+            <Button variant="ghost" onClick={() => setDbAuth({ open: false, mode: "", password: "", apiKey: "" })} disabled={dbLoading}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={handleDbAuthConfirm} loading={dbLoading} disabled={!dbAuth.password}>
+            <Button variant="primary" onClick={handleDbAuthConfirm} loading={dbLoading} disabled={!dbAuth.password || !dbAuth.apiKey.trim()}>
               Confirm
             </Button>
           </>
         }
       >
         <p className="text-text-muted mb-3 text-sm">
-          Enter your current password to {dbAuth.mode === "export" ? "export" : "import"} the database.
+          Enter your current password and an active API key for this router.
         </p>
         <Input
           type="password"
+          aria-label="Current password"
           value={dbAuth.password}
           onChange={(e) => setDbAuth((s) => ({ ...s, password: e.target.value }))}
-          onKeyDown={(e) => { if (e.key === "Enter" && dbAuth.password) handleDbAuthConfirm(); }}
           placeholder="Current password"
           autoFocus
         />
+        <div className="mt-3">
+          <Input
+            type="password"
+            aria-label="Gateway API key"
+            autoComplete="off"
+            value={dbAuth.apiKey}
+            onChange={(e) => setDbAuth((s) => ({ ...s, apiKey: e.target.value }))}
+            onKeyDown={(e) => { if (e.key === "Enter") handleDbAuthConfirm(); }}
+            placeholder="Gateway API key"
+          />
+        </div>
       </Modal>
     </div>
   );

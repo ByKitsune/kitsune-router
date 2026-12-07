@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSettings } from "@/lib/localDb";
 import { cookies } from "next/headers";
-import { setDashboardAuthCookie, usesDefaultPassword, verifyDashboardPassword } from "@/lib/auth/dashboardSession";
+import { getDashboardSessionEpoch, setDashboardAuthCookie, usesDefaultPassword, verifyDashboardPassword } from "@/lib/auth/dashboardSession";
 import { isOidcConfigured } from "@/lib/auth/oidc";
 import { isSamlConfigured } from "@/lib/auth/saml.js";
 import { checkLock, recordFail, recordSuccess, getClientIp } from "@/lib/auth/loginLimiter";
@@ -22,6 +22,7 @@ export async function POST(request) {
       );
     }
 
+    const epoch = await getDashboardSessionEpoch();
     const settings = await getSettings();
     if (isDashboardTunnelBlocked(request, settings)) {
       return NextResponse.json({ error: "Dashboard access via tunnel is disabled" }, { status: 403 });
@@ -49,7 +50,7 @@ export async function POST(request) {
 
       recordSuccess(ip);
       const cookieStore = await cookies();
-      await setDashboardAuthCookie(cookieStore, request);
+      await setDashboardAuthCookie(cookieStore, request, {}, epoch);
 
       return NextResponse.json({ success: true, mustChangePassword: false }, { headers: NO_STORE_HEADERS });
     }
