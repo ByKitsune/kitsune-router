@@ -324,7 +324,7 @@ export default function TokenSaverClient() {
   const handleRemoveExtra = useCallback((extra) => {
     setExtrasConfirm({
       title: `Remove [${extra}]`,
-      message: `Switch to a managed profile without [${extra}]? Restart Headroom to apply the change.`,
+      message: "Switch to a managed profile without the selected extra? Restart Headroom to apply the change.",
       confirmText: "Remove",
       variant: "danger",
       onConfirm: () => removeExtraConfirmed(extra),
@@ -649,8 +649,7 @@ export default function TokenSaverClient() {
             )}
             {headroomStatus.managedProfile && (
               <p className="text-xs text-text-muted mt-1">
-                Restart Headroom to apply a profile change. <code>[code]</code>{" "}
-                adds AST compression and <code>[ml]</code> adds Kompress-v2.
+                Restart Headroom to apply a profile change. The [code] extra adds AST compression, and [ml] adds Kompress-v2.
               </p>
             )}
           </div>
