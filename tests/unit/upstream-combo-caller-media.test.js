@@ -74,7 +74,7 @@ describe("public image combo caller cancellation", () => {
   it("preserves completed Codex image SSE and exact usage through a combo", async () => {
     io.combo = ["codex/gpt-5.6-image", "openai/gpt-image-1"];
     const wire = event("response.image_generation_call.partial_image", { partial_image_b64: "cGFydA==", partial_image_index: 0 })
-      + event("response.output_item.done", { item: { type: "image_generation_call", result: "aW1hZ2U=" } })
+      + event("response.output_item.done", { item: { type: "image_generation_call", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" } })
       + event("response.completed", { response: { usage: nativeUsage } });
     io.fetch.mockResolvedValueOnce(new Response(wire, { headers: { "content-type": "text/event-stream" } }));
     const response = await imageRoute(imageRequest(undefined, true));
@@ -84,7 +84,7 @@ describe("public image combo caller cancellation", () => {
     expect(text).toContain("event: partial_image");
     expect(text).toContain('"b64_json":"cGFydA=="');
     expect(text).toContain("event: done");
-    expect(text).toContain('"b64_json":"aW1hZ2U="');
+    expect(text).toContain('"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="');
     expect(io.enqueue).toHaveBeenCalledOnce();
     expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "success", tokens: { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 } });
     expect(io.fetch).toHaveBeenCalledOnce();

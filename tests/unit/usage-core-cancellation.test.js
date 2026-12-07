@@ -31,7 +31,7 @@ const servers = [];
 const encoder = new TextEncoder();
 const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 const usageEvent = event("response.completed", { response: { usage: nativeUsage } });
-const imageEvent = event("response.output_item.done", { item: { type: "image_generation_call", result: "aW1hZ2U=" } });
+const imageEvent = event("response.output_item.done", { item: { type: "image_generation_call", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" } });
 const imageOptions = extra => ({ body: { prompt: "fixture" }, modelInfo: { provider: "codex", model: "gpt-5.6-image" }, credentials: { accessToken: "synthetic" }, log, ...extra });
 const embeddingOptions = extra => ({ body: { input: "fixture" }, modelInfo: { provider: "openai", model: "embedding" }, credentials: { apiKey: "synthetic" }, log, ...extra });
 

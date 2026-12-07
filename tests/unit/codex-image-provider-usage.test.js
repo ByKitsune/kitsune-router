@@ -14,7 +14,7 @@ function sseResponse(events) {
 
 const imageDoneEvent = {
   event: "response.output_item.done",
-  data: { item: { type: "image_generation_call", result: "aW1hZ2U=" } },
+  data: { item: { type: "image_generation_call", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=" } },
 };
 
 describe("Codex image provider usage extraction (#4643)", () => {
@@ -53,7 +53,7 @@ describe("Codex image provider usage extraction (#4643)", () => {
       cached_tokens: 111,
       reasoning_tokens: 22,
     });
-    expect(parsed.data[0].b64_json).toBe("aW1hZ2U=");
+    expect(parsed.data[0].b64_json).toBe("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=");
   });
 
   it("does not call onUsage when the stream reports no usage", async () => {

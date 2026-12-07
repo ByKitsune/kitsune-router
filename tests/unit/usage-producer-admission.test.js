@@ -173,7 +173,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
   });
 
   it.each([false, true])("waits for the real Codex image adapter acceptance (stream=%s)", async stream => {
-    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"aW1hZ2U="}}\n\n'
+    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="}}\n\n'
       + 'event: response.completed\ndata: {"response":{"usage":{"input_tokens":3,"output_tokens":5,"input_tokens_details":{"cached_tokens":1}}}}\n\n';
     state.upstream = async () => new Response(text, { headers: { "content-type": "text/event-stream" } });
     const req = request("/v1/images/generations", { model: "cx/gpt-5.6-sol-image", prompt: "fixture" });
@@ -200,7 +200,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
   });
 
   it.each([false, true])("does not report image success after durable acceptance failure (stream=%s)", async stream => {
-    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"aW1hZ2U="}}\n\n'
+    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="}}\n\n'
       + 'event: response.completed\ndata: {"response":{"usage":{"input_tokens":3,"output_tokens":5}}}\n\n';
     state.upstream = async () => new Response(text, { headers: { "content-type": "text/event-stream" } });
     state.fail = true;
@@ -239,7 +239,7 @@ describe("direct producers acknowledge durable acceptance rather than synchronou
   });
 
   it("does not dispatch another combo model after a local image accounting failure", async () => {
-    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"aW1hZ2U="}}\n\n'
+    const text = 'event: response.output_item.done\ndata: {"item":{"type":"image_generation_call","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII="}}\n\n'
       + 'event: response.completed\ndata: {"response":{"usage":{"input_tokens":3,"output_tokens":5}}}\n\n';
     let dispatches = 0;
     state.upstream = async () => { dispatches++; return new Response(text, { headers: { "content-type": "text/event-stream" } }); };

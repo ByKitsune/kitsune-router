@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import codex from "../../open-sse/handlers/imageProviders/codex.js";
+import { IMAGE_RESPONSE_BODY_TIMEOUT_MS } from "../../open-sse/config/mediaConfig.js";
 
 // Exercise the real parser's configured event budget without allocating its
 // production 64MiB ceiling for each regression test.
@@ -11,7 +12,7 @@ vi.mock("../../open-sse/utils/sse.js", async importActual => {
 const encoder = new TextEncoder();
 const rawUsage = { input_tokens: 3, output_tokens: 5, total_tokens: 8 };
 const usage = { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 };
-const image = "c3ludGhldGljLWltYWdl";
+const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQWQAAAAASUVORK5CYII=";
 const event = (type, data, ending = "\n") => `event: ${type}${ending}data: ${JSON.stringify(data)}${ending}${ending}`;
 const imageDone = event("response.output_item.done", { item: { type: "image_generation_call", result: image } });
 const inProgressUsage = event("response.in_progress", { response: { usage: rawUsage } });
@@ -165,5 +166,28 @@ describe("legacy Codex image SSE completion and ownership", () => {
     expect(result).not.toHaveProperty("usage");
     expect(onUsage).not.toHaveBeenCalled();
     expect(source.stream.locked).toBe(false);
+  });
+
+  it("rejects malformed final image bytes while retaining measured usage", async () => {
+    const source = upstream([event("response.completed", { response: {
+      output: [{ type: "image_generation_call", result: "c3ludGhldGljLWltYWdl" }], usage: rawUsage,
+    } })], { close: true });
+    const onUsage = vi.fn();
+    await expect(codex.parseResponse(source.response, { onUsage })).rejects.toThrow("completed image");
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage, { status: "error" });
+  });
+
+  it("bounds legacy stream consumption even when upstream cancellation never acknowledges", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const source = upstream([inProgressUsage], { hungCancel: true });
+    const onUsage = vi.fn();
+    const pending = observe(codex.parseResponse(source.response, { onUsage }));
+    try {
+      await vi.advanceTimersByTimeAsync(IMAGE_RESPONSE_BODY_TIMEOUT_MS);
+      expect((await pending).error).toMatchObject({ name: "TimeoutError" });
+      expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage, { status: "error" });
+      expect(source.cancel).toHaveBeenCalledOnce();
+      expect(source.stream.locked).toBe(false);
+    } finally { source.release(); vi.useRealTimers(); }
   });
 });

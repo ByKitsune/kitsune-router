@@ -1,6 +1,7 @@
 // Native Codex Images requests. Legacy Responses SSE decoding remains accepted.
 import { randomUUID } from "node:crypto";
-import { nowSec, reportedImageUsage } from "./_base.js";
+import { decodeImageBase64, nowSec, reportedImageUsage } from "./_base.js";
+import { IMAGE_RESPONSE_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
 import { CODEX_USER_AGENT, CODEX_CLI_VERSION } from "../../config/clientVersions.js";
 import { buildCodexImageBody, codexImagesUrl, parseNativeCodexImage } from "./codexNative.js";
 import { createSSEParser, parseSSEEvent, SSE_LIMITS } from "../../utils/sse.js";
@@ -60,6 +61,7 @@ function imageResult({ imageB64, usage }) {
 }
 
 function imageStreamError(response, error) {
+  if (error?.name === "TimeoutError") return error;
   if (error instanceof SyntaxError) return new Error("Codex image stream contains invalid event data.");
   const diagnostic = parseUpstreamErrorBody(response, JSON.stringify({ error: {
     message: error?.message || "Stream failed", code: error?.code, type: error?.type,
@@ -108,7 +110,7 @@ function createImageReader(response, { log, clientSignal, onUsage }) {
       terminal = true;
     }
     const acceptImage = item => {
-      if (item?.type === "image_generation_call" && typeof item.result === "string" && item.result) imageB64 = item.result;
+      if (item?.type === "image_generation_call" && decodeImageBase64(item.result)) imageB64 = item.result;
     };
     if (eventName === "response.output_item.done") acceptImage(data.item);
     if (["response.completed", "response.done"].includes(eventName) || ["response.completed", "response.done"].includes(data.type)) {
@@ -139,6 +141,7 @@ function createImageReader(response, { log, clientSignal, onUsage }) {
     completion = new Promise((resolve, reject) => { resolveCompletion = resolve; rejectCompletion = reject; });
     completion.catch(() => {});
     closed = true;
+    clearTimeout(deadline);
     clientSignal?.removeEventListener("abort", onAbort);
     // Cancellation keeps measured usage already delivered in this network
     // chunk, but never initiates another upstream read or consumes a later turn.
@@ -173,6 +176,11 @@ function createImageReader(response, { log, clientSignal, onUsage }) {
     abortReason = clientSignal.reason || new Error("Client closed request");
     void finish("aborted", abortReason, true);
   };
+  const deadline = setTimeout(() => {
+    abortReason = new DOMException("Codex image response timed out", "TimeoutError");
+    void finish("error", abortReason, true);
+  }, IMAGE_RESPONSE_BODY_TIMEOUT_MS);
+  deadline.unref?.();
   const done = async () => {
     await completion;
     if (abortReason) throw abortReason;
