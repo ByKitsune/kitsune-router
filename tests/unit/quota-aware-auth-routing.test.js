@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getProviderConnections: vi.fn(),
+  getProviderConnectionById: vi.fn(),
   getSettings: vi.fn(),
   updateProviderConnection: vi.fn(),
   resolveConnectionProxyConfig: vi.fn(),
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: mocks.getProviderConnections,
+  getProviderConnectionById: mocks.getProviderConnectionById,
   getSettings: mocks.getSettings,
   getProxyPools: vi.fn(),
   validateApiKey: vi.fn(),
@@ -50,6 +52,33 @@ beforeEach(() => {
 });
 
 describe("Claude remaining-first routing", () => {
+  it("returns a confirmed Claude access restriction before selecting a credential for inference", async () => {
+    const restricted = { id: "cl-restricted", provider: "claude", isActive: true, accessToken: "restricted-probe-token", refreshToken: "fixture-refresh" };
+    const independent = { id: "cl-independent", provider: "claude", isActive: true, accessToken: "independent-probe-token" };
+    mocks.getProviderConnections.mockResolvedValue([restricted, independent]);
+    const expected = { importRevision: "1", connection: restricted };
+    mocks.getProviderConnectionById.mockResolvedValue({ ...restricted, _writeFence: expected });
+    mocks.updateProviderConnection.mockResolvedValue(true);
+    mocks.getClaudeUsage.mockImplementation(async token => token === restricted.accessToken
+      ? { claudeAccessFailure: "claude_account_on_hold" }
+      : { quotas: { "session (5h)": { remainingPercentage: 90 } } });
+
+    await expect(getProviderCredentials("claude")).resolves.toEqual({ claudeAccessFailure: "claude_account_on_hold" });
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith(restricted.id, expect.objectContaining({
+      isActive: false, claudeAccessFailure: "claude_account_on_hold",
+    }), expect.objectContaining({ expected }));
+  });
+
+  it("treats a Claude refusal on the usage endpoint as an unknown quota", async () => {
+    const connection = { id: "cl-usage-refused", provider: "claude", isActive: true, accessToken: "usage-refused-token" };
+    mocks.getProviderConnections.mockResolvedValue([connection]);
+    mocks.getClaudeUsage.mockResolvedValue({ claudeAccessFailure: "claude_request_refused" });
+
+    await expect(getProviderCredentials("claude")).resolves.toMatchObject({ connectionId: connection.id });
+    expect(mocks.getProviderConnectionById).not.toHaveBeenCalled();
+    expect(mocks.updateProviderConnection.mock.calls.every(([, update]) => !update.claudeAccessFailure)).toBe(true);
+  });
+
   it("prefers the account with higher session remaining", async () => {
     mocks.getProviderConnections.mockResolvedValue([
       { id: "cl-low", email: "low@example.com", isActive: true, accessToken: "t-low", priority: 1 },

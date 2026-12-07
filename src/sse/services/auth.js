@@ -11,7 +11,8 @@ import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedac
 import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
 import { getAntigravityModelQuota, getAntigravityQuotaCache } from "./antigravityQuota.js";
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
-import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { CLAUDE_ACCESS, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { recordClaudeAccessFailure } from "./claudeConnectionState.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import {
   createQuotaSnapshotCache,
@@ -203,19 +204,32 @@ async function getConnectionQuotaCache(ttlMs, provider, connection) {
 async function primeQuotaSnapshots(provider, targets, callerSignal) {
   const budget = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
   const waitSignal = callerSignal ? AbortSignal.any([budget, callerSignal]) : budget;
+  const generation = getDbImportGeneration();
+  let claudeAccessFailure = null;
   let nextConnection = 0;
   const probe = async () => {
     while (nextConnection < targets.length && !waitSignal.aborted) {
-      const { cache, key, proxyOptions, accessToken } = targets[nextConnection++];
-      await cache.getOrFetch(key, async () => {
+      const { cache, key, proxyOptions, connection } = targets[nextConnection++];
+      const snapshot = await cache.getOrFetch(key, async () => {
         // Each shared probe owns its timeout. A caller can stop waiting without
         // cancelling an observation that another request is already using.
         const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
-        const usage = await USAGE_FETCHERS[provider](accessToken, proxyOptions, { force: false, signal });
+        const usage = await USAGE_FETCHERS[provider](connection.accessToken, proxyOptions, { force: false, signal });
         signal.throwIfAborted();
+        const reason = provider === "claude" && usage?.claudeAccessFailure;
+        if (reason && reason !== CLAUDE_ACCESS.refused) {
+          const latest = await getProviderConnectionById(connection.id);
+          if (generation !== getDbImportGeneration() || latest?.accessToken !== connection.accessToken || latest.refreshToken !== connection.refreshToken) {
+            throw new Error("Observed credential was superseded");
+          }
+          claudeAccessFailure ??= reason;
+          await recordClaudeAccessFailure(connection.id, reason, latest._writeFence);
+          return { claudeAccessFailure: reason };
+        }
         if (!usage?.quotas) throw new Error("Quota observation unavailable");
         return { usage };
       });
+      claudeAccessFailure ??= snapshot?.claudeAccessFailure ?? null;
     }
   };
 
@@ -230,6 +244,7 @@ async function primeQuotaSnapshots(provider, targets, callerSignal) {
   } finally {
     waitSignal.removeEventListener("abort", stopWaiting);
   }
+  return generation === getDbImportGeneration() ? claudeAccessFailure : null;
 }
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
@@ -387,15 +402,17 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
         quotaScopes.set(connection.id, scope);
         const snapshot = scope.cache.get(scope.key);
-        if (!snapshot || Date.now() - snapshot.fetchedAt >= ttlMs) targets.push({ ...scope, accessToken: connection.accessToken });
+        if (!snapshot || Date.now() - snapshot.fetchedAt >= ttlMs) targets.push({ ...scope, connection });
+        else if (snapshot.claudeAccessFailure) return { claudeAccessFailure: snapshot.claudeAccessFailure };
       }
       if (targets.length && !options?.signal?.aborted) {
         // Snapshot selector state under the canonical mutex, then release it
         // for upstream I/O. Re-read eligibility and rotation state on return.
         mutex.release();
         mutex = null;
-        await primeQuotaSnapshots(providerId, targets, options?.signal);
+        const claudeAccessFailure = await primeQuotaSnapshots(providerId, targets, options?.signal);
         if (options?.signal?.aborted) return null;
+        if (claudeAccessFailure) return { claudeAccessFailure };
         mutex = queueProviderSelection(providerId);
         if (!await mutex.acquire(options?.signal)) return null;
         connections = await readConnections();

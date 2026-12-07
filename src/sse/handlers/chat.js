@@ -553,6 +553,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       });
     } finally { selectionDone(); }
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+    if (provider === "claude" && credentials?.claudeAccessFailure) {
+      return withRateLimitHeaders(createClaudeAccessError(credentials.claudeAccessFailure).response, rateLimit);
+    }
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
