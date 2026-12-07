@@ -11,6 +11,7 @@ import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedac
 import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
 import { getAntigravityModelQuota, getAntigravityQuotaCache } from "./antigravityQuota.js";
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
+import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import {
   createQuotaSnapshotCache,
@@ -367,6 +368,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         healthRevision = healthDb ? readScopeRevision(healthDb, ["connectionImport"]) : null;
         rows = await getProviderConnections({ provider: providerId, isActive: true });
       } while (healthDb && readScopeRevision(healthDb, ["connectionImport"]) !== healthRevision && !options?.signal?.aborted);
+      if (providerId === "claude") return rows.filter(connection => !savedClaudeAccessRestriction(connection));
       return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
     };
     const readModelLock = createModelLockReader(providerId, model);
