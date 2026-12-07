@@ -1,5 +1,7 @@
 # Kitsune Router — historical audit & knowledge map
 
+The December 8 review checks Codex quota and image streaming, account access decisions, Gemini model metadata, Kiro usage, typed model selection, and SSE parser performance. Publisher release records document the Token Saver changes. [Upstream follow-up](2026-12-08-upstream-follow-up.md) · [Token Saver source review](2026-12-07-token-saver-upstream.md)
+
 The December 5 review checks a fresh 9Router and CLIProxyAPI issue window, focusing on runtime resource use, storage, credential lifecycle, and provider wire behavior. [Upstream runtime and storage review](39-upstream-runtime-and-storage-2026-12-05.md)
 
 The December 4 upstream follow-up checks streaming cleanup, translated provider payloads, usage accounting and Codex Images output against 9Router and CLIProxyAPI reports. [Streaming, accounting, and provider compatibility](38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md)

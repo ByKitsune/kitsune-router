@@ -12,11 +12,14 @@ These changes describe the source candidate. Package and container publication h
 
 - Inference handlers authenticate and apply the shared request budget before bounded decoding. Gemini reads the input once, and media handlers carry the caller's abort signal through account selection. OpenAI Speech forwards supported output formats and voices and validates streamed audio before clearing stale account health.
 - Kiro live discovery uses the API key's configured region and token type. Codex retains interleaved tool results and distinguishes Subscription Sharing quota from invalid requests. Antigravity keeps measured usage when a terminal frame carries a placeholder. [Upstream issues and publisher versions](audit/2026-12-07-provider-compatibility.md)
+- Codex keeps upstream retry timing, applies sharing limits across the serving credential, and avoids replay after Responses acceptance. Claude recognizes explicit access restrictions, and Antigravity stops routing when a typed refusal arrives in-band. Gemini exposes individual generation-model details with known token limits. Codex Images validates legacy stream output before returning it. [December 8 upstream follow-up](audit/2026-12-08-upstream-follow-up.md)
+- Kiro preserves counters across partial frames. The combo picker retains registered and live image models that share an identifier with a chat model. [December 8 upstream follow-up](audit/2026-12-08-upstream-follow-up.md#kiro-accounting-and-typed-model-selection)
 - The startup scheduler and manual models.dev refresh share an active run across server bundles. Managed shutdown cancels its work. [Model discovery](OPERATIONS.md#health-and-model-discovery)
 
 ## State, performance and packaging
 
 - The managed server closes dashboard and MCP subscriptions before draining HTTP and flushing accounting and SQLite. The Usage charts preserve local day boundaries and aggregate hourly buckets through indexed SQLite ranges. [Local measurements](PROCESSING-SPEED.md#local-runtime-work)
 - Headroom `0.45.0` uses isolated managed Python profiles and retains proxy dependencies while switching extras. Its embedded dashboard keeps navigation inside the configured proxy. GitBook deploys with its locked local Wrangler. [Operations](OPERATIONS.md)
+- The SSE parser allocates a data-line array for multiline events only. Token Saver adapts selected RTK `1.3.0` filter fixes, reconciles the Caveman `5.1.0` and Ponytail `5.3.3` rules, and pins the optional PXPIPE installer to `0.18.4`. [SSE measurements](audit/2026-12-08-upstream-follow-up.md#sse-parsing) · [Token Saver sources](audit/2026-12-07-token-saver-upstream.md)
 
 [Release notes](../releases/RELEASE_NOTES_v1.1.2.md)

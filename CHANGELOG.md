@@ -9,6 +9,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
+- Preserve measured Kiro token counts across partial stream frames, keep typed custom models visible in the matching combo picker, and reduce allocations for single-line SSE events. [December 8 upstream review](docs/audit/2026-12-08-upstream-follow-up.md)
+- Honor Codex quota and retry timing, validate legacy Codex image streaming, classify Claude and Antigravity access refusals, and serve consistent Gemini model metadata and Speech usage. Apply selected verified changes to the Token Saver components. [Provider routing](docs/audit/2026-12-08-upstream-follow-up.md#provider-routing) · [Token Saver sources](docs/audit/2026-12-07-token-saver-upstream.md)
 - Protect dashboard policy writes and require a gateway key and password for browser database backups. Revoke dashboard sessions on logout, credential changes and restored state. [Dashboard administration](docs/audit/2026-12-07-dashboard-administration.md)
 - Check inference admission before bounded decoding, keep credentialed search on its configured origin, and preserve OpenAI Speech voice and audio format. Share model catalog refreshes across startup, management and shutdown. [Web search](docs/WEB-SEARCH.md) · [Operations](docs/OPERATIONS.md)
 - Preserve Kiro API-key catalog binding, Codex tool results and quota classification, and Antigravity measured token usage. [Upstream and client compatibility](docs/audit/2026-12-07-provider-compatibility.md)
