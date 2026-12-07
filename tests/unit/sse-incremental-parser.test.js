@@ -37,6 +37,15 @@ describe("shared incremental SSE parser", () => {
   it("does not dispatch comment-only events or leak their event name", () => {
     expect(parse(["event: error\n: private debug\n\n", 'data: {"ok":true}\n\n'])).toEqual([{ event: null, data: '{"ok":true}' }]);
   });
+  it("keeps empty single fields distinct from events with no data and resets after multiline blocks", () => {
+    const many = Array.from({ length: 1025 }, (_, index) => index === 0 ? "" : `part ${index}`);
+    const wire = "event: ignored\r\n\r\nevent: empty\r\ndata:\r\n\r\n" +
+      many.map(value => `data: ${value}\r\n`).join("") + "\r\ndata\r\n\r\ndata: last";
+    expect(parse([wire])).toEqual([
+      { event: "empty", data: "" }, { event: null, data: many.join("\n") },
+      { event: null, data: "" }, { event: null, data: "last" },
+    ]);
+  });
   it.each(["", "\n", "\r", "\r\n"])("accepts a valid EOF tail ending with %j", ending => {
     expect(parse([`event: final\ndata: {"ok":true}${ending}`])).toEqual([{ event: "final", data: '{"ok":true}' }]);
   });

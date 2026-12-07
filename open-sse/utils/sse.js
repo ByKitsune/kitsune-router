@@ -9,20 +9,24 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
   let lineBlocks = [];
   let lineLength = 0;
   let eventLength = 0;
-  let dataParts = [];
-  let dataBlocks = [];
-  let hasData = false;
+  let firstData = null;
+  let dataParts = null;
+  let dataBlocks = null;
   let eventName = null;
   let skipLF = false;
   let ended = false;
   let scannedChars = 0;
 
-  const resetEvent = () => { dataParts = []; dataBlocks = []; hasData = false; eventName = null; eventLength = 0; };
+  const resetEvent = () => { firstData = null; dataParts = null; dataBlocks = null; eventName = null; eventLength = 0; };
   const dispatch = () => {
     let event = null;
-    if (hasData) {
-      if (dataParts.length) dataBlocks.push(dataParts.join("\n"));
-      event = { event: eventName, data: dataBlocks.join("\n") };
+    if (firstData !== null) {
+      let data = firstData;
+      if (dataBlocks) {
+        if (dataParts.length) dataBlocks.push(dataParts.join("\n"));
+        data = dataBlocks.join("\n");
+      } else if (dataParts) data = dataParts.join("\n");
+      event = { event: eventName, data };
     }
     resetEvent();
     return event;
@@ -48,9 +52,16 @@ export function createSSEParser({ mode = "sse", maxEventChars = SSE_LIMITS.event
     let content = colon < 0 ? "" : value.slice(colon + 1);
     if (content[0] === " ") content = content.slice(1);
     if (field === "data") {
-      hasData = true;
-      dataParts.push(content);
-      if (dataParts.length === 1024) { dataBlocks.push(dataParts.join("\n")); dataParts = []; }
+      // A single data line can dispatch directly. Allocate the multiline
+      // accumulator only when a second field arrives, including empty fields.
+      if (firstData === null) firstData = content;
+      else {
+        (dataParts ??= [firstData]).push(content);
+        if (dataParts.length === 1024) {
+          (dataBlocks ??= []).push(dataParts.join("\n"));
+          dataParts = [];
+        }
+      }
     } else if (field === "event") eventName = content || null;
     return null;
   };
