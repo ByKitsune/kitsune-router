@@ -211,10 +211,9 @@ export function createSSEStream(options = {}) {
     streamFailed = true;
     streamErrorStatus = failure?.status ?? 502;
     const error = failure?.error;
-    const safe = sanitizeClientError({ message: message || "Upstream stream failed", code: error?.code }, { providerIds: [provider] });
-    streamErrorMessage = safe.message;
-    const quota = provider === "codex" ? codexQuotaCode(error) : null;
-    streamErrorCode = quota || (typeof error?.code === "string" ? safe.code : null);
+    streamErrorMessage = sanitizeClientError({ message: message || "Upstream stream failed" }, { providerIds: [provider] }).message;
+    const quota = provider === "codex" && streamErrorStatus === 429 ? codexQuotaCode(error) : null;
+    streamErrorCode = quota || (failure?.antigravityPolicyDenied ? error.code : null);
     if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
     claudeAccessFailure = failure?.claudeAccessFailure ?? null;
   };

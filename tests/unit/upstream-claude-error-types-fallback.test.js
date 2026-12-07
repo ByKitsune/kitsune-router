@@ -54,6 +54,7 @@ const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route
 const { POST: chatPost } = await import("../../src/app/api/v1/chat/completions/route.js");
 const { POST: responsesPost } = await import("../../src/app/api/v1/responses/route.js");
 const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
+const { CodexExecutor } = await import("../../open-sse/executors/codex.js");
 const firstModel = "gpt-5.5";
 const secondModel = "gpt-5.4";
 
@@ -69,6 +70,14 @@ const completed = () => upstream({ type: "response.completed", response: { id: "
   output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "synthetic answer" }] }],
   usage: { input_tokens: 11, output_tokens: 3, total_tokens: 14 },
 } });
+const rejectedBeforeAdmission = (error = {}) => upstream({ type: "response.failed", response: { status: "failed",
+  error: { type: "server_error", code: "unsupported_parameter", param: "max_tokens", status: 400, message: "Invalid parameter max_tokens", ...error },
+} });
+function useCodexUpstream(responseForModel) {
+  const executor = new CodexExecutor();
+  io.execute.mockImplementation(options => executor.execute(options));
+  io.nativeFetch.mockImplementation(async (_url, options) => responseForModel(JSON.parse(options.body).model).response);
+}
 const request = (model, endpoint = "/v1/messages", extra = {}) => new Request(`http://localhost:20128${endpoint}`, { method: "POST",
   headers: { "content-type": "application/json", "user-agent": "synthetic-opposite-client" },
   body: JSON.stringify({ model, stream: false, max_tokens: 16,
@@ -283,40 +292,49 @@ describe("Responses invalid input through actual account and combo selection", (
 
   it("falls back to the next combo model without locking or changing accounts", async () => {
     io.combo = { name: "synthetic-combo", models: [`cx/${firstModel}`, `cx/${secondModel}`] };
-    io.execute.mockImplementation(async ({ model }) => model === firstModel ? failed() : completed());
+    useCodexUpstream(model => model === firstModel ? rejectedBeforeAdmission() : completed());
     const result = await handleChat(request(io.combo.name));
     expect(result.status).toBe(200);
     expect(await result.json()).toMatchObject({ content: [{ type: "text", text: "synthetic answer" }] });
     expect(attempts()).toEqual([["account-a", firstModel], ["account-a", secondModel]]);
-    expect(io.enqueue).toHaveBeenCalledTimes(2);
-    const entries = io.enqueue.mock.calls.map(([entry]) => entry);
-    expect(entries[0].tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 2 });
-    expect(entries[1].tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 3 });
-    expect(entries[0].eventId).not.toBe(entries[1].eventId);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 3 });
     noHealthWrites();
   });
 
   it("maps the final error after all compatible combo models reject the request", async () => {
     io.combo = { name: "all-reject-combo", models: [`cx/${firstModel}`, `cx/${secondModel}`] };
-    io.execute.mockImplementation(async () => failed());
+    useCodexUpstream(() => rejectedBeforeAdmission());
     const result = await messagesPost(request(io.combo.name));
     expect(result.status).toBe(400);
     expect((await result.json()).error).toMatchObject({ type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens" });
     expect(attempts()).toEqual([["account-a", firstModel], ["account-a", secondModel]]);
-    expect(io.enqueue).toHaveBeenCalledTimes(2);
+    expect(io.enqueue).not.toHaveBeenCalled();
     noHealthWrites();
   });
 
-  it("does not rewrite type before combo classification of a sanitized validation error", async () => {
+  it("uses the known pre-admission validation code when the provider type conflicts", async () => {
     io.combo = { name: "boundary-combo", models: [`cx/${firstModel}`, `cx/${secondModel}`] };
-    io.execute.mockImplementation(async ({ model }) => model === firstModel ? upstream({ type: "response.failed", response: {
-      status: "failed", error: { type: "quota_error", code: "opaque", status: 400, message: "{Invalid parameter value}" },
-      usage: { input_tokens: 11, output_tokens: 2, total_tokens: 13 },
-    } }) : completed());
+    useCodexUpstream(model => model === firstModel ? rejectedBeforeAdmission({
+      type: "quota_error", message: "{Invalid parameter value}",
+    }) : completed());
     const result = await handleChat(request(io.combo.name));
     expect(result.status).toBe(200);
     expect(await result.json()).toMatchObject({ content: [{ type: "text", text: "synthetic answer" }] });
     expect(attempts()).toEqual([["account-a", firstModel], ["account-a", secondModel]]);
+    noHealthWrites();
+  });
+
+  it("keeps usage and never advances a combo after an accepted validation failure", async () => {
+    io.combo = { name: "accepted-combo", models: [`cx/${firstModel}`, `cx/${secondModel}`] };
+    useCodexUpstream(model => model === firstModel ? failed() : completed());
+    const result = await handleChat(request(io.combo.name));
+    expect(result.status).toBe(400);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect((await result.json()).error).toMatchObject({ code: "unsupported_parameter", param: "max_tokens" });
+    expect(attempts()).toEqual([["account-a", firstModel]]);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 2 });
     noHealthWrites();
   });
 });
@@ -331,7 +349,7 @@ describe.each(["forced SSE", "non-stream SSE", "non-stream JSON"])("public Claud
     [{ type: "overloaded_error", code: "native_code", status: 529 }, "overloaded_error"],
   ])("maps %j at the final client boundary", async (diagnostic, type) => {
     const provider = path === "forced SSE" ? "codex" : "deepseek";
-    if (diagnostic.status !== 400) diagnostics.expectError(`❌ ${provider} [${diagnostic.status}]: Failure Bearer synthetic-secret private@example.test (${diagnostic.code})`);
+    if (provider !== "codex" && diagnostic.status !== 400) diagnostics.expectError(`❌ ${provider} [${diagnostic.status}]: Failure Bearer synthetic-secret private@example.test (${diagnostic.code})`);
     const route = provider === "codex" ? `cx/${firstModel}` : "deepseek/deepseek-flash";
     io.connections = [connection("account-a", provider)];
     const error = { ...diagnostic, message: "Failure Bearer synthetic-secret private@example.test", debug: "private-debug" };
@@ -350,7 +368,12 @@ describe.each(["forced SSE", "non-stream SSE", "non-stream JSON"])("public Claud
     expect(body.error).toMatchObject({ type, code: diagnostic.code, request_id: requestId });
     if (diagnostic.param) expect(body.error.param).toBe(diagnostic.param);
     for (const secret of ["synthetic-secret", "private@example.test", "private-debug"]) expect(JSON.stringify(body)).not.toContain(secret);
-    expect(io.enqueue).toHaveBeenCalledTimes([500, 502].includes(diagnostic.status) ? 2 : 1);
+    if (provider === "codex") {
+      expect(io.execute).toHaveBeenCalledOnce();
+      expect(result.headers.get("x-should-retry")).toBe("false");
+      noHealthWrites();
+    }
+    expect(io.enqueue).toHaveBeenCalledTimes(provider !== "codex" && [500, 502].includes(diagnostic.status) ? 2 : 1);
     for (const [entry] of io.enqueue.mock.calls) expect(entry.tokens).toMatchObject({ prompt_tokens: 11, completion_tokens: 2 });
   });
 
@@ -380,7 +403,6 @@ describe.each(["forced SSE", "non-stream SSE", "non-stream JSON"])("public Claud
 
 describe("public endpoint and native error type preservation", () => {
   it.each(["/v1/chat/completions", "/v1/responses"])("does not apply Claude mapping to %s", async endpoint => {
-    diagnostics.expectError("❌ codex [500]: Failure (internal_server_error)");
     io.connections = [connection("account-a")];
     io.execute.mockImplementation(async () => upstream({ type: "response.failed", response: { status: "failed",
       error: { type: "server_error", code: "internal_server_error", status: 500, message: "Failure" },
@@ -389,6 +411,8 @@ describe("public endpoint and native error type preservation", () => {
     const result = await (endpoint === "/v1/responses" ? responsesPost : chatPost)(request(`cx/${firstModel}`, endpoint, { system: "Claude-looking body" }));
     expect(result.status).toBe(500);
     expect((await result.json()).error).toMatchObject({ type: "server_error", code: "internal_server_error", request_id: result.headers.get("x-request-id") });
+    expect(io.execute).toHaveBeenCalledOnce();
+    noHealthWrites();
   });
 
   it("keeps the documented native Anthropic type", async () => {
@@ -421,7 +445,6 @@ describe("public endpoint and native error type preservation", () => {
   });
 
   it("uses body detection only for an endpoint without a defined format", async () => {
-    diagnostics.expectError("❌ codex [500]: Failure (internal_server_error)");
     io.connections = [connection("account-a")];
     io.execute.mockImplementation(async () => upstream({ type: "response.failed", response: { status: "failed",
       error: { type: "server_error", code: "internal_server_error", status: 500, message: "Failure" },
@@ -430,6 +453,8 @@ describe("public endpoint and native error type preservation", () => {
     const result = await handleChat(request(`cx/${firstModel}`, "/v1/api/chat", { system: "Claude system" }), null, "req_body_fixture");
     expect(result.status).toBe(500);
     expect((await result.json()).error).toMatchObject({ type: "api_error", code: "internal_server_error", request_id: "req_body_fixture" });
+    expect(io.execute).toHaveBeenCalledOnce();
+    noHealthWrites();
   });
 
   it("matches chatCore body detection after model qualification for an unrecognized endpoint", async () => {

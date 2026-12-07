@@ -400,7 +400,7 @@ describe("Codex preheader SSE inspection", () => {
 
     expect(result.response.status).toBe(400);
     const body = await result.response.json();
-    expect(body.error.code).toBe("invalid_request_error");
+    expect(body.error.code).toBe("context_length_exceeded");
     expect(body.error.message).toMatch(/exceeds the context window/i);
   });
 

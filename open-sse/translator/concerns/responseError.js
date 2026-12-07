@@ -62,7 +62,7 @@ export function extractResponseError(chunk, provider = null) {
   const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
   if (!data || typeof data !== "object") return null;
   const antigravityPolicy = provider === "antigravity" && readAntigravityPolicyDenial(data);
-  if (antigravityPolicy) return { error: antigravityPolicy, status: 403 };
+  if (antigravityPolicy) return { error: antigravityPolicy, status: 403, antigravityPolicyDenied: true };
   let error = data.error;
   const flat = data.type === "error" && !error;
   if (flat) {

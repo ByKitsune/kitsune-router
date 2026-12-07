@@ -18,7 +18,7 @@ import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { CODEX_SSE_PEEK_TIMEOUT_MS, DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
 import { ERROR_TYPES } from "../config/errorConfig.js";
-import { retryAfterDateMs } from "../services/accountFallback.js";
+import { isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { dbg } from "../utils/debugLog.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
@@ -208,7 +208,7 @@ function findNestedMessage(value, depth = 0) {
 }
 
 
-function codexSseErrorResponse(status, message, { errorCode = null, retryAfter = null } = {}) {
+function codexSseErrorResponse(status, message, { errorCode = null, param = null, retryAfter = null } = {}) {
   // Keep the error `code` meaningful so callers can branch on it. The previous
   // single "upstream_error" value made a context overflow indistinguishable
   // from a genuine gateway fault.
@@ -219,6 +219,7 @@ function codexSseErrorResponse(status, message, { errorCode = null, retryAfter =
       message,
       type,
       code,
+      ...(param ? { param } : {}),
     }
   }), {
     status,
@@ -360,8 +361,8 @@ export class CodexExecutor extends BaseExecutor {
       // 400 so the client can fix the request, and do NOT rotate accounts — the
       // credential is healthy and the identical request would fail on every one.
       if (peek.clientError) {
-        args.log?.warn?.("RETRY", `CODEX | SSE client error "${peek.message}" — not an account fault`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched);
+        args.log?.warn?.("RETRY", "CODEX | SSE request rejected before admission");
+        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, peek.clientError);
         return result;
       }
       if (peek.billingCode) {
@@ -415,7 +416,7 @@ export class CodexExecutor extends BaseExecutor {
     let matched = null;
     let message = null;
     let accountFallback = false;
-    let clientError = false;
+    let clientError = null;
     let billingCode = null;
     let quotaCode = null;
     let resetsAtMs = null;
@@ -468,11 +469,11 @@ export class CodexExecutor extends BaseExecutor {
       // Request-scoped failures are checked FIRST: upstream reports context
       // overflow as `response.failed` too, and matching that generic pattern
       // first is what converted a client error into a retryable 503/502.
-      const clientHit = CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => diagnostic.code === pattern || lowerError.includes(pattern));
+      const validationCode = isRequestValidationError(400, null, { code: diagnostic.code }) ? diagnostic.code : null;
+      const clientHit = validationCode || CODEX_SSE_CLIENT_ERROR_PATTERNS.find(pattern => lowerError.includes(pattern));
       if (clientHit) {
         matched = clientHit;
-        clientError = true;
-        accountFallback = false;
+        clientError = { errorCode: validationCode, param: typeof diagnostic.param === "string" ? diagnostic.param : null };
         message = findNestedMessage(error || data) || clientHit;
         return true;
       }
