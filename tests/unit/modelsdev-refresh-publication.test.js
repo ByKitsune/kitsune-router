@@ -29,6 +29,46 @@ afterEach(async () => {
 });
 
 describe("public catalog sync and pricing publication", { timeout: 20_000 }, () => {
+  it("shares startup scheduling and a manual refresh across module copies", async () => {
+    const separatelyBundled = await import("../../src/lib/modelCatalog/sync.js?management");
+    vi.stubEnv("MODEL_CATALOG_SYNC", "on");
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    const { promise, resolve } = Promise.withResolvers();
+    const fetch = vi.fn().mockReturnValue(promise);
+    vi.stubGlobal("fetch", fetch);
+    try {
+      sync.startModelCatalogSync();
+      separatelyBundled.startModelCatalogSync();
+      expect(schedule.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(1);
+
+      const pending = sync.syncModelCatalog();
+      expect(separatelyBundled.syncModelCatalog()).toBe(pending);
+      expect(separatelyBundled.getSyncState().running).toBe(true);
+      resolve(new Response(JSON.stringify(payload(1))));
+      expect(await pending).toMatchObject({ status: "updated" });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(separatelyBundled.getSyncState()).toMatchObject({ running: false, lastResult: { status: "updated" } });
+    } finally {
+      resolve(new Response(null, { status: 503 }));
+      schedule.mockRestore();
+    }
+  });
+
+  it("cancels an active catalog request through a separate shutdown bundle", async () => {
+    const separatelyBundled = await import("../../src/lib/modelCatalog/sync.js?shutdown");
+    const started = Promise.withResolvers();
+    vi.stubGlobal("fetch", vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      started.resolve(signal);
+    })));
+    const pending = sync.syncModelCatalog();
+    const signal = await started.promise;
+    await separatelyBundled.stopModelCatalogSync();
+    expect(signal.aborted).toBe(true);
+    expect(await pending).toBeNull();
+    expect(separatelyBundled.getSyncState()).toMatchObject({ running: false, lastError: null });
+  });
+
   it("recovers eligible persisted usage at startup with outbound sync disabled", async () => {
     const { saveRequestUsage, getUsageHistory } = await import("../../src/lib/db/repos/usageRepo.js");
     const { createPricingObservationStore } = await import("../../src/lib/modelCatalog/pricingObservations.js");

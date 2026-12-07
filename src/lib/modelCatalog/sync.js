@@ -24,17 +24,26 @@ const MODALITY_BY_INPUT = { image: "vision", pdf: "pdf", audio: "audioInput", vi
 const MODALITY_BY_OUTPUT = { image: "imageOutput", audio: "audioOutput" };
 const FEATURE_FIELDS = { reasoning: "reasoning", tool_call: "tools", structured_output: "structuredOutput", temperature: "temperature" };
 
-let state = { running: false, lastSync: null, lastError: null, lastResult: null, etag: null, fileVersion: null, startupPricingRecovery: null };
-let timer = null;
-let activeSync = null;
-let syncController = null;
-let startupRecovery = null;
-let startupRecoveryController = null;
-let stopped = false;
-let pricingStore;
+// Next compiles instrumentation, shutdown and management routes separately.
+// Keep their scheduler, refresh and pricing recovery on the same process slot.
+const catalogRuntimes = globalThis[Symbol.for("kitsunerouter.modelCatalog.runtimes")] ??= new Map();
+if (!catalogRuntimes.has(CATALOG_FILE)) {
+  catalogRuntimes.set(CATALOG_FILE, {
+    state: { running: false, lastSync: null, lastError: null, lastResult: null, etag: null, fileVersion: null, startupPricingRecovery: null },
+    timer: null,
+    activeSync: null,
+    syncController: null,
+    startupRecovery: null,
+    startupRecoveryController: null,
+    stopped: false,
+    pricingStore: null,
+  });
+}
+const runtime = catalogRuntimes.get(CATALOG_FILE);
+const { state } = runtime;
 
 function getPricingStore() {
-  return pricingStore ||= installPricingObservationStore(path.join(DATA_DIR, "model-pricing-observations"));
+  return runtime.pricingStore ||= installPricingObservationStore(path.join(DATA_DIR, "model-pricing-observations"));
 }
 
 export function getSyncState() {
@@ -163,14 +172,17 @@ async function collectEntries() {
 
 // Run one sync. Returns a summary, or null when it could not complete.
 export function syncModelCatalog() {
-  if (state.running || stopped) return Promise.resolve(null);
+  if (runtime.stopped) return Promise.resolve(null);
+  if (runtime.activeSync) return runtime.activeSync;
   state.running = true;
   const controller = new AbortController();
-  syncController = controller;
-  const task = runSync(controller.signal);
-  activeSync = task;
+  runtime.syncController = controller;
+  const task = Promise.resolve().then(() => runSync(controller.signal));
+  runtime.activeSync = task;
   task.finally(() => {
-    if (activeSync === task) { activeSync = null; syncController = null; }
+    runtime.activeSync = null;
+    runtime.syncController = null;
+    state.running = false;
   }).catch(() => {});
   return task;
 }
@@ -190,6 +202,7 @@ async function recoverCatalogPricing(signal) {
 
 async function runSync(signal) {
   try {
+    signal.throwIfAborted();
     const headers = { accept: "application/json" };
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
     const response = await fetch(CATALOG_URL, { headers, signal: requestSignal, redirect: "error" });
@@ -198,6 +211,7 @@ async function runSync(signal) {
     if (response.status === 304) {
       throw new Error("Pricing refresh requires a complete catalog response");
     } else if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`HTTP ${response.status}`);
     } else {
       // ~23ms to parse, once a day, on a server that is otherwise idle at this
@@ -242,10 +256,11 @@ async function runSync(signal) {
     state.lastResult = result;
     return result;
   } catch (error) {
+    if (signal.aborted) return null;
     state.lastError = error?.message || String(error);
     console.log(`[modelCatalog] sync failed: ${state.lastError}`);
     return null;
-  } finally { state.running = false; }
+  }
 }
 
 // Restore diagnostics from the saved catalog. Pricing still requires a full
@@ -265,31 +280,31 @@ function restoreEtag() {
 // Restore local pricing and recover eligible usage even when network sync is off.
 export function startModelCatalogSync() {
   getPricingStore();
-  if (startupRecovery || stopped || process.env.NEXT_PHASE === "phase-production-build") return;
-  startupRecoveryController = new AbortController();
-  startupRecovery = recoverCatalogPricing(startupRecoveryController.signal).then(result => {
+  if (runtime.startupRecovery || runtime.stopped || process.env.NEXT_PHASE === "phase-production-build") return;
+  runtime.startupRecoveryController = new AbortController();
+  runtime.startupRecovery = recoverCatalogPricing(runtime.startupRecoveryController.signal).then(result => {
     state.startupPricingRecovery = result;
   });
   if (String(process.env.MODEL_CATALOG_SYNC || "").toLowerCase() === "off") return;
   restoreEtag();
 
   const schedule = (delay) => {
-    if (stopped) return;
-    timer = setTimeout(async () => {
-      timer = null;
+    if (runtime.stopped) return;
+    runtime.timer = setTimeout(async () => {
+      runtime.timer = null;
       const result = await syncModelCatalog();
       schedule(result ? SYNC_INTERVAL_MS : RETRY_DELAY_MS);
     }, delay);
-    timer.unref?.();
+    runtime.timer.unref?.();
   };
   schedule(STARTUP_DELAY_MS);
 }
 
 export async function stopModelCatalogSync() {
-  stopped = true;
-  clearTimeout(timer);
-  timer = null;
-  syncController?.abort();
-  startupRecoveryController?.abort();
-  await Promise.all([activeSync, startupRecovery]);
+  runtime.stopped = true;
+  clearTimeout(runtime.timer);
+  runtime.timer = null;
+  runtime.syncController?.abort();
+  runtime.startupRecoveryController?.abort();
+  await Promise.all([runtime.activeSync, runtime.startupRecovery]);
 }
