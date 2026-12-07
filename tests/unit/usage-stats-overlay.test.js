@@ -281,6 +281,32 @@ describe("getUsageStats overlay aggregation", () => {
     expect(chart.reduce((total, bucket) => total + bucket.tokens, 0)).toBe(stats.totalPromptTokens + stats.totalCompletionTokens);
   });
 
+  it("aggregates an hourly chart with millisecond boundaries and unknown costs", async () => {
+    vi.stubEnv("TZ", "UTC");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-17T12:34:45.789Z"));
+    const { getChartData } = await import("../../src/lib/db/repos/usageRepo.js");
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const db = await getAdapter();
+    const samples = [
+      ["2026-10-16T12:34:45.788Z", 10, 20, 1], // before rolling start
+      ["2026-10-16T12:34:45.789Z", 12, 3, 1],
+      ["2026-10-16T13:34:45.788Z", 4, 3, null],
+      ["2026-10-16T13:34:45.789Z", 9, 2, 2],
+      ["2026-10-17T12:34:45.789Z", 6, 3, 3],
+      ["2026-10-17T12:34:45.790Z", 5, 5, 4], // after current time
+    ];
+    for (const sample of samples) db.run("INSERT INTO usageHistory(timestamp, promptTokens, completionTokens, cost) VALUES(?, ?, ?, ?)", sample);
+
+    const rolling = await getChartData("24h");
+    expect(rolling).toHaveLength(24);
+    expect(rolling[0]).toEqual({ label: "12:34", tokens: 22, cost: null });
+    expect(rolling[1]).toEqual({ label: "13:34", tokens: 11, cost: 2 });
+    expect(rolling[2]).toEqual({ label: "14:34", tokens: 0, cost: 0 });
+    expect(rolling.at(-1)).toEqual({ label: "11:34", tokens: 9, cost: 3 });
+    expect((await getChartData("today")).filter(({ tokens }) => tokens > 0)).toEqual([{ label: "12:00", tokens: 9, cost: 3 }]);
+  });
+
   it("counts native input/output tokens consistently in live and daily views", async () => {
     await saveRequestUsage({
       timestamp: new Date().toISOString(),

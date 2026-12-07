@@ -43,6 +43,7 @@ function accountUsageKey(connectionId, model, provider) {
 const PENDING_TIMEOUT_MS = 60 * 1000;
 const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
+const HOUR_MS = 3600000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 const USAGE_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
 const USAGE_LABEL_SCOPES = ["connections", "apiKeys", "nodes"];
@@ -1205,12 +1206,31 @@ async function calculateUsageStats(period, db, release) {
   return stats;
 }
 
+function fillHourlyChart(db, buckets, startTime, now) {
+  const params = [];
+  // Disjoint indexed ranges let SQLite return just one total per chart bucket.
+  // A final bound one millisecond past now includes an event at the exact clock
+  // time, while all intermediate upper bounds belong to the following bucket.
+  const sql = buckets.map((_, index) => {
+    const start = startTime + index * HOUR_MS;
+    const end = index === buckets.length - 1 ? now + 1 : Math.min(start + HOUR_MS, now + 1);
+    params.push(new Date(start).toISOString(), new Date(end).toISOString());
+    return `SELECT ${index} AS bucket, TOTAL(promptTokens) + TOTAL(completionTokens) AS tokens,
+                   CASE WHEN COUNT(*) = COUNT(cost) THEN TOTAL(cost) END AS cost
+            FROM usageHistory WHERE timestamp >= ? AND timestamp < ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`;
+  }).join(" UNION ALL ");
+  for (const { bucket, tokens, cost } of db.all(sql, params)) {
+    buckets[bucket].tokens = tokens;
+    buckets[bucket].cost = cost;
+  }
+  return buckets;
+}
+
 export async function getChartData(period = "7d") {
   const db = await getAdapter();
   const now = Date.now();
 
   if (period === "today") {
-    const bucketMs = 3600000;
     const startOfDay = new Date(now);
     startOfDay.setHours(0, 0, 0, 0);
     const nextDay = new Date(now);
@@ -1218,10 +1238,10 @@ export async function getChartData(period = "7d") {
     nextDay.setHours(0, 0, 0, 0);
     const startTime = startOfDay.getTime();
     const endTime = nextDay.getTime();
-    const bucketCount = Math.ceil((endTime - startTime) / bucketMs);
+    const bucketCount = Math.ceil((endTime - startTime) / HOUR_MS);
     const timeFormat = { hour: "2-digit", minute: "2-digit", hour12: false };
     const formatter = new Intl.DateTimeFormat("en-US", timeFormat);
-    const times = Array.from({ length: bucketCount }, (_, i) => startTime + i * bucketMs);
+    const times = Array.from({ length: bucketCount }, (_, i) => startTime + i * HOUR_MS);
     const labels = times.map(time => formatter.format(time));
     const repeatedLabels = new Set(labels.filter((label, i) => labels.indexOf(label) !== i));
     const buckets = labels.map((label, i) => ({
@@ -1232,41 +1252,15 @@ export async function getChartData(period = "7d") {
       cost: 0,
     }));
 
-    const rows = db.all(
-      `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
-      [new Date(startTime).toISOString(), new Date(now).toISOString()]
-    );
-    for (const r of rows) {
-      const t = new Date(r.timestamp).getTime();
-      if (t < startTime || t >= endTime) continue;
-      const idx = Math.floor((t - startTime) / bucketMs);
-      if (idx >= 0 && idx < bucketCount) {
-        buckets[idx].tokens += (r.promptTokens || 0) + (r.completionTokens || 0);
-        buckets[idx].cost = addNullableCost(buckets[idx].cost, r.cost);
-      }
-    }
-    return buckets;
+    return fillHourlyChart(db, buckets, startTime, now);
   }
 
   if (period === "24h") {
     const bucketCount = 24;
-    const bucketMs = 3600000;
-    const labelFn = (ts) => new Date(ts).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
-    const startTime = now - bucketCount * bucketMs;
-    const buckets = Array.from({ length: bucketCount }, (_, i) => ({ label: labelFn(startTime + i * bucketMs), tokens: 0, cost: 0 }));
-
-    const rows = db.all(
-      `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
-      [new Date(startTime).toISOString(), new Date(now).toISOString()]
-    );
-    for (const r of rows) {
-      const t = new Date(r.timestamp).getTime();
-      if (t < startTime || t > now) continue;
-      const idx = Math.min(Math.floor((t - startTime) / bucketMs), bucketCount - 1);
-      buckets[idx].tokens += (r.promptTokens || 0) + (r.completionTokens || 0);
-      buckets[idx].cost = addNullableCost(buckets[idx].cost, r.cost);
-    }
-    return buckets;
+    const formatter = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
+    const startTime = now - bucketCount * HOUR_MS;
+    const buckets = Array.from({ length: bucketCount }, (_, i) => ({ label: formatter.format(startTime + i * HOUR_MS), tokens: 0, cost: 0 }));
+    return fillHourlyChart(db, buckets, startTime, now);
   }
 
   const bucketCount = period === "7d" ? 7 : period === "30d" ? 30 : 60;
