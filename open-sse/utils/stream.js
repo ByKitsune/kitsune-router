@@ -159,6 +159,7 @@ export function createSSEStream(options = {}) {
   let streamErrorStatus = 502;
   let streamErrorCode = null;
   let streamErrorResetsAtMs = null;
+  let claudeAccessFailure = null;
   let completionTimer = null;
   let completionDeadline = null;
   let processing = false;
@@ -205,15 +206,17 @@ export function createSSEStream(options = {}) {
       for (const part of captureResponsesText({ event: type, data: parsed }, responsesTextState ??= {})) append(part.text);
     }
   };
-  const markFailed = (message, status = 502, error = null) => {
+  const markFailed = (message, failure = null) => {
     if (streamFailed) return;
     streamFailed = true;
-    streamErrorStatus = status;
+    streamErrorStatus = failure?.status ?? 502;
+    const error = failure?.error;
     const safe = sanitizeClientError({ message: message || "Upstream stream failed", code: error?.code }, { providerIds: [provider] });
     streamErrorMessage = safe.message;
     const quota = provider === "codex" ? codexQuotaCode(error) : null;
     streamErrorCode = quota || (typeof error?.code === "string" ? safe.code : null);
     if (quota) streamErrorResetsAtMs = codexQuotaResetAtMs(error);
+    claudeAccessFailure = failure?.claudeAccessFailure ?? null;
   };
   const publicChunk = (chunk, eventName = null) => {
     const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
@@ -273,6 +276,7 @@ export function createSSEStream(options = {}) {
     }, finalUsage, ttftAt, { failed: streamFailed, error: streamErrorMessage,
       ...(actualServiceTier ? { actualServiceTier } : {}), ...(streamFailed ? { status: streamErrorStatus } : {}),
       ...(streamErrorCode ? { errorCode: streamErrorCode } : {}), ...(streamErrorResetsAtMs ? { resetsAtMs: streamErrorResetsAtMs } : {}),
+      ...(claudeAccessFailure ? { claudeAccessFailure } : {}),
     }, firstTokenAt);
     trackPendingRequest(model, provider, connectionId, false);
     return completionAcceptance;
@@ -386,7 +390,7 @@ export function createSSEStream(options = {}) {
     deferredNative = null;
     deferredClientTerminals.clear();
     chatToolIdentities.clear();
-    markFailed(message, failure?.status, failure?.error);
+    markFailed(message, failure);
     discardPendingTools();
     await finalizeStream();
     if (disposed) return;
@@ -526,7 +530,7 @@ export function createSSEStream(options = {}) {
     const failure = extractResponseError(parsed, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
       if (responsesFormat(sourceFormat) && responsesFormat(targetFormat)) {
-        markFailed(failure.error.message, failure.status, failure.error);
+        markFailed(failure.error.message, failure);
         await finalizeStream();
         if (disposed) return;
         emit(controller, formatClientSSE(parsed, event.event));

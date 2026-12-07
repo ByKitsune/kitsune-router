@@ -7,6 +7,13 @@ import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
+import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { claudeAccessError, recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
+
+function deniedClaudeUsage(reason) {
+  const { status, message } = claudeAccessDetails(reason);
+  return Response.json({ error: message, code: reason }, { status, headers: { "Cache-Control": "no-store", "x-should-retry": "false" } });
+}
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -26,6 +33,8 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
   if (latest) connection = latest;
+  const restriction = savedClaudeAccessRestriction(connection);
+  if (restriction) throw claudeAccessError(restriction);
 
   const executor = getExecutor(connection.provider);
 
@@ -52,6 +61,10 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
 
   // Use executor's refreshCredentials method (with optional proxy)
   const refreshResult = await executor.refreshCredentials(credentials, console, proxyOptions);
+  if (connection.provider === "claude" && refreshResult?.claudeAccessFailure) {
+    await recordClaudeAccessFailure(connection.id, refreshResult.claudeAccessFailure, connection._writeFence);
+    throw claudeAccessError(refreshResult.claudeAccessFailure);
+  }
 
   // Refresh token reused/invalidated — token family is revoked; do not continue with the dead token.
   if (refreshResult && isUnrecoverableRefreshError(refreshResult)) {
@@ -142,6 +155,8 @@ export async function GET(request, { params }) {
     if (!connection) {
       return Response.json({ error: "Connection not found" }, { status: 404 });
     }
+    const restriction = savedClaudeAccessRestriction(connection);
+    if (restriction) return deniedClaudeUsage(restriction);
 
     // Allow OAuth connections, plus whitelisted apikey providers (glm/minimax/kiro/...)
     // Kiro's headless api-key flow persists authType "api_key" (underscore) while
@@ -172,6 +187,7 @@ export async function GET(request, { params }) {
         const result = await refreshAndUpdateCredentials(connection, false, proxyOptions);
         connection = result.connection;
       } catch (refreshError) {
+        if (refreshError?.claudeAccessFailure) return deniedClaudeUsage(refreshError.claudeAccessFailure);
         console.error("[Usage API] Credential refresh failed:", refreshError);
         return Response.json({
           error: `Credential refresh failed: ${refreshError.message}`
@@ -184,14 +200,24 @@ export async function GET(request, { params }) {
 
     // If provider returned an auth-expired message instead of throwing,
     // force-refresh token and retry once (OAuth only)
-    if (isOAuth && isAuthExpiredMessage(usage) && connection.refreshToken) {
+    if (isOAuth && !usage?.claudeAccessFailure && isAuthExpiredMessage(usage) && connection.refreshToken) {
       try {
         const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
         connection = retryResult.connection;
         usage = await getUsageForProvider(connection, proxyOptions, { force });
       } catch (retryError) {
+        if (retryError?.claudeAccessFailure) return deniedClaudeUsage(retryError.claudeAccessFailure);
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
       }
+    }
+    if (connection.provider === "claude" && usage?.claudeAccessFailure) {
+      if (usage.claudeAccessFailure !== CLAUDE_ACCESS.refused) {
+        const observed = connection._writeFence ? connection : await getProviderConnectionById(connection.id);
+        if (observed?.accessToken === connection.accessToken) {
+          await recordClaudeAccessFailure(connection.id, usage.claudeAccessFailure, observed?._writeFence);
+        }
+      }
+      return deniedClaudeUsage(usage.claudeAccessFailure);
     }
 
     return Response.json(usage);

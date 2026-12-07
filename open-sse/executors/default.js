@@ -8,6 +8,7 @@ import { buildClineHeaders } from "../shared/clineAuth.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
+import { readClaudeRefreshDenial } from "../utils/error.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { KIRO_CLI_USER_AGENT, KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
@@ -425,7 +426,7 @@ export class DefaultExecutor extends BaseExecutor {
     try {
       const result = await refresher();
       signal?.throwIfAborted();
-      if (result) log?.info?.("TOKEN", `${this.provider} refreshed`);
+      if (result?.accessToken || result?.apiKey) log?.info?.("TOKEN", `${this.provider} refreshed`);
       return result;
     } catch (error) {
       signal?.throwIfAborted();
@@ -442,7 +443,11 @@ export class DefaultExecutor extends BaseExecutor {
       body: JSON.stringify(body),
       signal,
     }, proxyOptions);
-    if (!response.ok) { discardAccountResponse(response); return null; }
+    if (!response.ok) {
+      if (this.provider === "claude") return readClaudeRefreshDenial(response, signal);
+      discardAccountResponse(response);
+      return null;
+    }
     const tokens = await response.json();
     return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || body.refresh_token, expiresIn: tokens.expires_in };
   }

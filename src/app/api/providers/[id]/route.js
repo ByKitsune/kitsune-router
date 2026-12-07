@@ -6,6 +6,7 @@ import {
   deleteProviderConnection,
 } from "@/models";
 import { sanitizeProviderResponse, mergeProviderSpecificData, sanitizeProxyUrl, INVALID_PROXY_URL_DISPLAY } from "@/shared/utils/sanitizeProviderResponse";
+import { claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 
 function normalizeProxyConfig(body = {}, existing = {}) {
   const hasAnyProxyField =
@@ -105,6 +106,10 @@ export async function PUT(request, { params }) {
     }
 
     const proxyConfig = normalizeProxyConfig(body, existing.providerSpecificData || {});
+    const restriction = savedClaudeAccessRestriction(existing);
+    if (isActive === true && restriction) {
+      return NextResponse.json({ error: claudeAccessDetails(restriction).message, code: restriction }, { status: 409 });
+    }
     if (proxyConfig.error) {
       return NextResponse.json({ error: proxyConfig.error }, { status: 400 });
     }

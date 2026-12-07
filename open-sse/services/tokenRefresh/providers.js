@@ -8,6 +8,7 @@ import { KIRO_CLI_USER_AGENT, TRAE_USER_AGENT } from "../../config/clientVersion
 import { assertValidAwsRegion } from "../../config/awsRegions.js";
 import { OAUTH_REFRESH_ERROR_CODES } from "../../config/oauthErrors.js";
 import { safeRefreshErrorType, safeRefreshExpiry } from "../../utils/oauthDiagnostics.js";
+import { readClaudeRefreshDenial } from "../../utils/error.js";
 
 // A local policy rejection never reached the token endpoint. Preserve it so
 // callers can correct the relay without retrying refresh or locking an account.
@@ -136,12 +137,12 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
     const response = await proxyAwareFetch(url, { method: "POST", redirect: "error", headers, body, signal: refreshSignal }, proxyOptions);
 
     if (!response.ok) {
-      const errorText = await response.text();
+      const failure = provider === "claude" ? await readClaudeRefreshDenial(response, refreshSignal) : null;
       log?.error?.("TOKEN_REFRESH", `Failed to refresh token for ${provider}`, {
         status: response.status,
-        error: safeRefreshErrorCode(errorText),
+        error: failure?.claudeAccessFailure ?? (provider === "claude" ? "upstream_error" : safeRefreshErrorCode(await response.text())),
       });
-      return null;
+      return failure;
     }
 
     const tokens = await response.json();

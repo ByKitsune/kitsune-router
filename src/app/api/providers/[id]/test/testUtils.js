@@ -3,6 +3,9 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
+import { claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { parseUpstreamError, readClaudeRefreshDenial } from "open-sse/utils/error.js";
+import { recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { getDefaultModel, getProviderModels } from "open-sse/config/providerModels.js";
@@ -277,9 +280,9 @@ async function refreshOAuthToken(connection, effectiveProxy = null) {
         }),
       }, effectiveProxy);
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        const desc = errData.error_description || errData.error || `HTTP ${response.status}`;
-        return { error: `Token refresh failed: ${desc}` };
+        const failure = await readClaudeRefreshDenial(response);
+        return failure ? { ...failure, error: claudeAccessDetails(failure.claudeAccessFailure).message }
+          : { error: "Claude token refresh failed" };
       }
       const data = await response.json();
       return { accessToken: data.access_token, expiresIn: data.expires_in, refreshToken: data.refresh_token || refreshToken };
@@ -362,6 +365,7 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   const tokenExpired = isTokenExpired(connection);
   if (config.refreshable && tokenExpired && connection.refreshToken) {
     const tokens = await refreshOAuthToken(connection, effectiveProxy);
+    if (tokens?.claudeAccessFailure) return { valid: false, error: tokens.error, claudeAccessFailure: tokens.claudeAccessFailure, refreshed: false };
     if (tokens?.accessToken) {
       accessToken = tokens.accessToken;
       refreshed = true;
@@ -427,7 +431,11 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
     const fetchOpts = { method: config.method, headers };
     if (config.body) fetchOpts.body = config.body;
     const res = await fetchWithConnectionProxy(testUrl, fetchOpts, effectiveProxy);
-    const bodyText = !res.ok ? await res.text().catch(() => "") : "";
+    const claudeDiagnostic = !res.ok && connection.provider === "claude" ? await parseUpstreamError(res, { provider: "claude" }) : null;
+    if (claudeDiagnostic?.claudeAccessFailure) {
+      return { valid: false, error: claudeDiagnostic.message, claudeAccessFailure: claudeDiagnostic.claudeAccessFailure, refreshed, newTokens };
+    }
+    const bodyText = !res.ok && !claudeDiagnostic ? await res.text().catch(() => "") : claudeDiagnostic?.message || "";
 
     const classified = classifyOAuthProbeResult(res, config, bodyText);
     if (classified.valid) {
@@ -443,6 +451,7 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
 
     if (res.status === 401 && config.refreshable && !refreshed && connection.refreshToken) {
       const tokens = await refreshOAuthToken(connection, effectiveProxy);
+      if (tokens?.claudeAccessFailure) return { valid: false, error: tokens.error, claudeAccessFailure: tokens.claudeAccessFailure, refreshed: false };
       if (tokens?.accessToken) {
         const retryUrl = config.buildUrl ? config.buildUrl(tokens.accessToken) : testUrl;
         const retryHeaders = config.noAuth
@@ -451,7 +460,11 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
         const retryOpts = { method: config.method, headers: retryHeaders };
         if (config.body) retryOpts.body = config.body;
         const retryRes = await fetchWithConnectionProxy(retryUrl, retryOpts, effectiveProxy);
-        const retryBody = !retryRes.ok ? await retryRes.text().catch(() => "") : "";
+        const retryClaude = !retryRes.ok && connection.provider === "claude" ? await parseUpstreamError(retryRes, { provider: "claude" }) : null;
+        if (retryClaude?.claudeAccessFailure) {
+          return { valid: false, error: retryClaude.message, claudeAccessFailure: retryClaude.claudeAccessFailure };
+        }
+        const retryBody = !retryRes.ok && !retryClaude ? await retryRes.text().catch(() => "") : retryClaude?.message || "";
         const retryClassified = classifyOAuthProbeResult(retryRes, config, retryBody);
         if (retryClassified.valid) {
           return {
@@ -898,6 +911,8 @@ case "llm7": {
 export async function testSingleConnection(id) {
   const connection = await getProviderConnectionById(id);
   if (!connection) return { valid: false, error: "Connection not found", latencyMs: 0, testedAt: new Date().toISOString() };
+  const restriction = savedClaudeAccessRestriction(connection);
+  if (restriction) return { valid: false, error: claudeAccessDetails(restriction).message, latencyMs: 0, testedAt: new Date().toISOString() };
 
   const effectiveProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
 
@@ -924,6 +939,10 @@ export async function testSingleConnection(id) {
   }
 
   const latencyMs = Date.now() - start;
+  if (result.claudeAccessFailure) {
+    await recordClaudeAccessFailure(id, result.claudeAccessFailure, connection._writeFence);
+    return { valid: false, error: result.error, latencyMs, testedAt: new Date().toISOString() };
+  }
 
   // Soft success (e.g. Grok CLI 402 spending-limit): credentials are good, account is
   // out of credits. Keep testStatus active; surface the message as lastError so the

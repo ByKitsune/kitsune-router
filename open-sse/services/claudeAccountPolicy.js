@@ -6,10 +6,14 @@ export const CLAUDE_ACCESS = Object.freeze({
 });
 
 const DETAILS = {
-  [CLAUDE_ACCESS.hold]: { status: 403, message: "Claude has restricted this account. Check its status directly with Anthropic." },
-  [CLAUDE_ACCESS.policy]: { status: 403, message: "The Claude account or organization does not allow this OAuth access. Check the policy with Anthropic." },
-  [CLAUDE_ACCESS.reauth]: { status: 401, message: "The Claude OAuth credential needs reauthentication. Sign in again with Anthropic." },
-  [CLAUDE_ACCESS.refused]: { status: 403, message: "Claude refused this request." },
+  [CLAUDE_ACCESS.hold]: { status: 403, message: "Claude has restricted this account. Check its status directly with Anthropic.",
+    clientCode: "upstream_account_restricted", clientMessage: "The upstream account is restricted." },
+  [CLAUDE_ACCESS.policy]: { status: 403, message: "The Claude account or organization does not allow this OAuth access. Check the policy with Anthropic.",
+    clientCode: "upstream_oauth_access_denied", clientMessage: "The upstream account or organization does not allow this OAuth access." },
+  [CLAUDE_ACCESS.reauth]: { status: 401, message: "The Claude OAuth credential needs reauthentication. Sign in again with Anthropic.",
+    clientCode: "upstream_reauthentication_required", clientMessage: "The upstream account needs reauthentication." },
+  [CLAUDE_ACCESS.refused]: { status: 403, message: "Claude refused this request.",
+    clientCode: "upstream_request_refused", clientMessage: "The upstream provider refused this request." },
 };
 
 const POLICY_CODES = new Set(["oauth_not_allowed_for_organization", "oauth_org_not_allowed"]);

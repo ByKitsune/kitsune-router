@@ -77,9 +77,9 @@ export function extractResponseError(chunk, provider = null) {
   const status = errorStatus(error);
   const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(status, error) : null;
   if (claudeAccessFailure) {
-    const details = claudeAccessDetails(claudeAccessFailure);
-    return { error: { type: ERROR_TYPES[details.status].type, code: claudeAccessFailure, message: details.message },
-      status: details.status, claudeAccessFailure };
+    const { status: failureStatus, clientCode, clientMessage } = claudeAccessDetails(claudeAccessFailure);
+    return { error: { type: ERROR_TYPES[failureStatus].type, code: clientCode, message: clientMessage }, status: failureStatus,
+      usage: data.usage, claudeAccessFailure };
   }
   return { error, status, response: data.response, usage: data.usage, flat };
 }

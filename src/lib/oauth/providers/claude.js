@@ -1,4 +1,6 @@
 import { CLAUDE_CONFIG } from "../constants/oauth.js";
+import { claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
+import { readClaudeRefreshDenial } from "open-sse/utils/error.js";
 
 const claude = {
   config: CLAUDE_CONFIG,
@@ -44,11 +46,13 @@ const claude = {
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Token exchange failed: ${error}`);
+      const failure = await readClaudeRefreshDenial(response);
+      throw new Error(failure ? claudeAccessDetails(failure.claudeAccessFailure).message : "Claude sign-in failed.");
     }
 
-    return await response.json();
+    const tokens = await response.json().catch(() => null);
+    if (typeof tokens?.access_token !== "string" || !tokens.access_token) throw new Error("Claude sign-in did not return an access token.");
+    return tokens;
   },
   mapTokens: (tokens) => ({
     accessToken: tokens.access_token,

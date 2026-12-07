@@ -8,6 +8,7 @@ import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { U, parseResetTime } from "./shared.js";
 import { setBounded, sweepExpired, CACHE_LIMITS } from "../../utils/boundedCache.js";
 import { getRefreshProxyKey } from "../tokenRefresh/dedup.js";
+import { parseUpstreamError } from "../../utils/error.js";
 
 // Claude API config (urls from registry, apiVersion is header logic kept here)
 const CLAUDE_CONFIG = {
@@ -155,6 +156,13 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
       };
     }
 
+    if (oauthResponse.status === 401 || oauthResponse.status === 403) {
+      const diagnostics = await parseUpstreamError(oauthResponse, { provider: "claude" }, null, { signal });
+      if (diagnostics.claudeAccessFailure) {
+        return { message: diagnostics.message, claudeAccessFailure: diagnostics.claudeAccessFailure };
+      }
+      return { message: oauthResponse.status === 401 ? "Claude authorization expired" : "Claude usage access was denied." };
+    }
     void oauthResponse.body?.cancel().catch(() => {});
     // Cool down OAuth usage polling after a 429 (quota endpoint only)
     if (oauthResponse.status === 429) {
@@ -165,7 +173,8 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
     console.warn(`[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`);
     return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
   } catch (error) {
-    return { message: `Claude connected. Unable to fetch usage: ${error.message}` };
+    if (signal.aborted) throw error;
+    return { message: "Unable to load Claude usage." };
   }
 }
 

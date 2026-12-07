@@ -566,8 +566,8 @@ export function createErrorResult(statusCode, message, resetsAtMs, diagnostics =
 }
 
 export function createClaudeAccessError(reason, requestId) {
-  const { status, message } = claudeAccessDetails(reason);
-  const result = createErrorResult(status, message, null, { code: reason, request_id: requestId, claudeAccessFailure: reason });
+  const { status, clientCode, clientMessage } = claudeAccessDetails(reason);
+  const result = createErrorResult(status, clientMessage, null, { code: clientCode, request_id: requestId, claudeAccessFailure: reason });
   result.response.headers.set("x-should-retry", "false");
   return result;
 }

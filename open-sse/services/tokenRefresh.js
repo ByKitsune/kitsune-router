@@ -4,6 +4,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dedupRefresh, getRefreshProxyKey, MAX_DEDUP_CACHE_SIZE } from "./tokenRefresh/dedup.js";
 import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { CLAUDE_ACCESS } from "./claudeAccountPolicy.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { setBounded } from "../utils/boundedCache.js";
@@ -53,7 +54,8 @@ export function isUnrecoverableRefreshError(result) {
   return (
     result &&
     typeof result === "object" &&
-    (result.error === "unrecoverable_refresh_error" ||
+    (result.claudeAccessFailure === CLAUDE_ACCESS.hold || result.claudeAccessFailure === CLAUDE_ACCESS.reauth ||
+      result.error === "unrecoverable_refresh_error" ||
       result.error === "refresh_token_reused" ||
       result.error === "invalid_request" ||
       result.error === "invalid_grant")

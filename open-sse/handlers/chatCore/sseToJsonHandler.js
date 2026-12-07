@@ -1,6 +1,6 @@
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
-import { createErrorResult } from "../../utils/error.js";
+import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { PROVIDERS } from "../../config/providers.js";
@@ -193,7 +193,13 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       incurredUsage = mergeUsageSnapshot(incurredUsage, parsed);
       actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
       const failure = extractResponseError(parsed, provider) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
-      if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
+      if (failure) {
+        usage = failure.usage || canonicalizeUsage(incurredUsage) || usage;
+        state.claudeAccessFailure = failure.claudeAccessFailure;
+        streamError = failure.error;
+        stopped = true;
+        return false;
+      }
       const isChat = Array.isArray(parsed.choices);
       const type = event.event || parsed.type;
       const nativeTerminal = !isChat && (targetFormat === FORMATS.CLAUDE ? type === "message_stop"
@@ -441,6 +447,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       const accounted = aggregationState.errorAccountingUsage || usage;
       await persist(accounted, "error", ctx.serviceTier);
       appendLog({ tokens: accounted, status: `FAILED ${failure.status}` });
+      if (aggregationState.claudeAccessFailure) return createClaudeAccessError(aggregationState.claudeAccessFailure);
       return createErrorResult(failure.status, failure.error.message || "Upstream SSE stream failed", null, failure.error);
     }
     const budgetError = outputBudgetError(parsed, sourceFormat, body, aggregationState.googleChatParts);

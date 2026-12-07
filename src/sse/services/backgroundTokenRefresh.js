@@ -4,6 +4,7 @@
 import * as log from "../utils/logger.js";
 import { getRefreshLeadMs } from "open-sse/services/tokenRefresh.js";
 import { getCredentialExpiryMs } from "open-sse/services/oauthCredentialManager.js";
+import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { isShuttingDown } from "../../lib/shutdownLifecycle.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
@@ -52,7 +53,7 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
 
   const out = [];
   for (const conn of connections) {
-    if (!conn) continue;
+    if (!conn || savedClaudeAccessRestriction(conn)) continue;
 
     const authType = String(conn.authType || "").toLowerCase().replace(/_/g, "");
     if (authType !== "oauth") continue;

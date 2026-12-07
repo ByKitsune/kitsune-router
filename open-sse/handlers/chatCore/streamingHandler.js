@@ -8,7 +8,7 @@ import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, sav
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
-import { createErrorResult } from "../../utils/error.js";
+import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
 import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
 
@@ -92,6 +92,7 @@ async function inspectJsonStream(response, signal, provider) {
   let complete = false;
   let timer;
   let cancelled = false;
+  const inspectPolicy = provider === "antigravity" || provider === "claude";
   const cancelReader = reason => {
     if (cancelled) return;
     cancelled = true;
@@ -130,13 +131,13 @@ async function inspectJsonStream(response, signal, provider) {
         }) };
       }
       if (text && !["data:", "event:"].some(field => field.startsWith(text))
-          && !(provider === "antigravity" && text.startsWith("{"))) break;
+          && !(inspectPolicy && text.startsWith("{"))) break;
     }
-    if (complete && provider === "antigravity") {
+    if (complete && inspectPolicy) {
       let payload;
       try { payload = JSON.parse(prefix); } catch { /* Invalid JSON is not policy evidence. */ }
       const failure = extractResponseError(payload, provider);
-      if (failure?.error.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+      if (failure?.claudeAccessFailure || failure?.error.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
         reader.releaseLock();
         return { failure, payload };
       }
@@ -181,7 +182,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
       const { failure, payload } = inspection;
       try {
         await onStreamComplete?.(null, extractUsageFromResponse(payload), Date.now(), {
-          failed: true, status: failure.status, error: failure.error.message, errorCode: failure.error.code,
+          failed: true, preStream: true, status: failure.status, error: failure.error.message, errorCode: failure.error.code,
         });
       } catch (error) {
         streamController?.handleError?.(error);
@@ -189,6 +190,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
         throw error;
       }
       streamController?.handleError?.(new Error(failure.error.message));
+      if (failure.claudeAccessFailure) return createClaudeAccessError(failure.claudeAccessFailure);
       return createErrorResult(failure.status, failure.error.message, null, failure.error);
     }
     if (!inspection?.body) {
@@ -285,12 +287,13 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     // persistenceClaimed first and this callback returns early, so an abort is
     // never recorded as an account fault.
     // Request-scoped failures are recorded without altering account health.
-    if (failed && streamMeta?.status !== 400 && streamMeta?.errorCode !== UPSTREAM_ACCOUNT_POLICY_DENIED && typeof onStreamFailed === "function") {
+    if (failed && !streamMeta.preStream && streamMeta?.status !== 400 && streamMeta?.errorCode !== UPSTREAM_ACCOUNT_POLICY_DENIED && typeof onStreamFailed === "function") {
       const logFailure = err => console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
       try {
         Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502,
           ...(streamMeta.errorCode ? { errorCode: streamMeta.errorCode } : {}),
           ...(streamMeta.resetsAtMs ? { resetsAtMs: streamMeta.resetsAtMs } : {}),
+          ...(streamMeta.claudeAccessFailure ? { claudeAccessFailure: streamMeta.claudeAccessFailure } : {}),
         })).catch(logFailure);
       } catch (err) {
         logFailure(err);

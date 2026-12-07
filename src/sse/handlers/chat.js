@@ -18,7 +18,8 @@ import { handleChatCore, createChatRoutingFailure } from "open-sse/handlers/chat
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
-import { createErrorResult, errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { createClaudeAccessError, createErrorResult, errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
 import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
@@ -606,6 +607,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       refreshedCredentials = credentials.id === "noauth" ? credentials : await checkAndRefreshToken(provider, credentials, { signal: request?.signal || null, proxyOptions });
     } catch (error) {
       if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+      if (provider === "claude" && error?.claudeAccessFailure) {
+        return withRateLimitHeaders(createClaudeAccessError(error.claudeAccessFailure).response, rateLimit);
+      }
       if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") {
         const failure = createChatRoutingFailure(error);
         log.warn("PROXY", failure.error);
@@ -715,7 +719,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // monitoring. No byte can be un-sent at this point, so failover is not
       // possible; the account is still marked so the NEXT request uses another
       // one. A client disconnect never reaches here (it takes the abort path).
-      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs }) => {
+      onStreamFailed: async ({ error: streamError = "upstream stream failed", status, errorCode, resetsAtMs, claudeAccessFailure }) => {
+        if (provider === "claude" && claudeAccessFailure) {
+          await recordClaudeAccessFailure(credentials.connectionId, claudeAccessFailure, refreshedCredentials._writeFence);
+          return;
+        }
         log.warn("FALLBACK", `⇄ ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} mid-stream failure (${status}) — marking unavailable`);
         await markAccountUnavailable(
           credentials.connectionId,
@@ -751,6 +759,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
     if (result.localRoutingFailure === true) return withRateLimitHeaders(result.response, rateLimit);
     if (result.success) return withRateLimitHeaders(result.response, rateLimit);
+    if (provider === "claude" && result.diagnostics?.claudeAccessFailure) {
+      await recordClaudeAccessFailure(credentials.connectionId, result.diagnostics.claudeAccessFailure, refreshedCredentials._writeFence);
+      return withRateLimitHeaders(result.response, rateLimit);
+    }
     if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") return withRateLimitHeaders(result.response, rateLimit);
 
     // Client abort: client disconnected / cancelled. Do not lock account or retry/fallback.

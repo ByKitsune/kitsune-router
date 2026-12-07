@@ -16,7 +16,7 @@ import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
-import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { createClaudeAccessError, createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
@@ -638,6 +638,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let incurredUsage = null;
   let errorServiceTier = serviceTier;
   let permanentDenial = false;
+  let claudeRefreshFailure = null;
   let accountingUncertain = false;
   const responseServiceTier = () => {
     if (provider === "gemini") return getGeminiServiceTierSelection(finalBody?.service_tier ?? body?.service_tier, providerResponse.headers);
@@ -655,13 +656,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }, { signal: streamController.signal });
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     providerErrorDiagnostics = await readProviderError();
-    permanentDenial ||= providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
+    permanentDenial ||= Boolean(providerErrorDiagnostics.claudeAccessFailure) || providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
       permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
     const knownQuota = providerErrorDiagnostics.googleQuota === true ||
       (provider === "codex" && !!codexQuotaCode(providerErrorDiagnostics));
-    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota) {
-      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial ? "PERMANENT AUTH DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
+    const claudeForbidden = provider === "claude" && providerResponse.status === HTTP_STATUS.FORBIDDEN;
+    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota || claudeForbidden) {
+      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial || claudeForbidden ? "UPSTREAM ACCESS DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
@@ -675,8 +677,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           credentials.refreshToken = result.refreshToken;
         }
         return result;
-      }, 3, log, streamController.signal);
-      if (newCredentials?.accessToken || newCredentials?.copilotToken) {
+      }, provider === "claude" ? 1 : 3, log, streamController.signal);
+      if (provider === "claude" && newCredentials?.claudeAccessFailure) {
+        claudeRefreshFailure = newCredentials.claudeAccessFailure;
+      } else if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
         const previousSpecific = credentials.providerSpecificData;
         Object.assign(credentials, newCredentials);
@@ -765,6 +769,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       streamController.handleComplete();
       return createErrorResult(503, "Usage accounting could not be determined; do not retry this request", null, { code: "usage_accounting_uncertain" });
     }
+    const claudeAccessFailure = claudeRefreshFailure ?? diagnostics.claudeAccessFailure;
+    if (claudeAccessFailure) {
+      const result = createClaudeAccessError(claudeAccessFailure, diagnostics.request_id);
+      appendRequestLog({ model, provider, connectionId, status: `FAILED ${result.status}` }).catch(() => {});
+      streamController.handleComplete();
+      return result;
+    }
     const { statusCode, message } = diagnostics;
     const anthropicResetAtMs = (provider === "anthropic" || provider === "claude") && !proxyOptions.vercelRelayUrl
       ? exhaustedAnthropicRateLimitReset(providerResponse, providerUrl)
@@ -796,6 +807,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     streamController.handleComplete();
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
+    if (provider === "claude" && (result.status === HTTP_STATUS.UNAUTHORIZED ||
+        (result.status === HTTP_STATUS.FORBIDDEN && !resetsAtMs))) {
+      result.response.headers.set("x-should-retry", "false");
+    }
     if (provider === "anthropic" && credentials?.apiKey && !proxyOptions.vercelRelayUrl &&
         sourceFormat === FORMATS.CLAUDE && providerResponseFormat === FORMATS.CLAUDE) {
       preserveAnthropicRateLimitHeaders(result.response, providerResponse, providerUrl);

@@ -5,7 +5,7 @@ import { needsTranslation } from "../../translator/index.js";
 import { ollamaBodyToOpenAI } from "../../translator/response/ollama-to-openai.js";
 import { geminiUsageMetadata, toOpenAIUsage } from "../../translator/concerns/usage.js";
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
-import { createErrorResult } from "../../utils/error.js";
+import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { convertSSEToOpenAIResponse, createSSEAggregationState, responsesJsonToClaudeMessage } from "./sseToJsonHandler.js";
 import { acceptUsageRecord } from "./streamingHandler.js";
@@ -182,6 +182,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   let responseBody;
   let googleChatParts = null;
   let errorAccountingUsage;
+  let aggregatedClaudeAccessFailure;
 
   if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
@@ -197,6 +198,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
         }
         responseBody = parsed.error ? parsed : aggregationState.nativeResponse || parsed;
         errorAccountingUsage = aggregationState.errorAccountingUsage;
+        aggregatedClaudeAccessFailure = aggregationState.claudeAccessFailure;
         googleChatParts = aggregationState.googleChatParts;
       }
     } catch (error) {
@@ -231,7 +233,9 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   const failure = extractResponseError(responseBody, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
   if (failure) {
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
-    return persist("error", createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));
+    const claudeAccessFailure = aggregatedClaudeAccessFailure ?? failure.claudeAccessFailure;
+    return persist("error", claudeAccessFailure ? createClaudeAccessError(claudeAccessFailure)
+      : createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));
   }
   const requestedChoices = body.n;
   if (sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI && !contentType.includes("text/event-stream")

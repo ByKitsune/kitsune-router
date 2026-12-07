@@ -67,7 +67,7 @@ import { getEventListeners } from "node:events";
 
 const io = vi.hoisted(() => ({
   credentials: vi.fn(), markUnavailable: vi.fn(), clearError: vi.fn(), refresh: vi.fn(),
-  update: vi.fn(), proactive: vi.fn(), execute: vi.fn(), latest: vi.fn(),
+  update: vi.fn(), proactive: vi.fn(), execute: vi.fn(), latest: vi.fn(), accountUpdate: vi.fn(),
   usage: vi.fn(async () => ({ accepted: true })),
 }));
 vi.mock("@/sse/services/auth.js", () => ({
@@ -79,6 +79,7 @@ vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ requireApiKey: false, rtkEnabled: false }), isApiKeyRequired: () => false,
   getModelAliases: async () => ({}), getComboByName: async () => null, getProviderNodes: async () => [],
   getProviderConnectionById: io.latest,
+  updateProviderConnection: io.accountUpdate,
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => [] }));
 vi.mock("open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
@@ -100,9 +101,9 @@ vi.mock("open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async (
 import { handleChat } from "@/sse/handlers/chat.js";
 
 const model = "claude-sonnet-5-5";
-function request() {
+function request(stream = false) {
   return new Request("http://127.0.0.1:20128/v1/messages", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: `claude/${model}`, stream: false, max_tokens: 1024, messages: [{ role: "user", content: "fixture" }] }) });
+    body: JSON.stringify({ model: `claude/${model}`, stream, max_tokens: 1024, messages: [{ role: "user", content: "fixture" }] }) });
 }
 function result(status = 200) {
   return { response: Response.json(status === 200 ? {
@@ -121,15 +122,86 @@ beforeEach(() => {
   io.credentials.mockResolvedValue(credential());
   io.proactive.mockImplementation(async (_provider, selected) => selected);
   io.update.mockResolvedValue(true);
+  io.accountUpdate.mockResolvedValue(true);
   io.markUnavailable.mockResolvedValue({ shouldFallback: false });
   io.clearError.mockResolvedValue();
   io.usage.mockReset().mockResolvedValue({ accepted: true });
-  io.execute.mockResolvedValue(result());
+  io.execute.mockReset().mockResolvedValue(result());
   io.refresh.mockResolvedValue({ accessToken: "new", refreshToken: "new-refresh", providerSpecificData: { profileArn: "new-profile" } });
   io.latest.mockResolvedValue({ ...credential(), accessToken: "new", refreshToken: "new-refresh", _writeFence: { importRevision: "2" } });
 });
 
 describe("routed credential persistence fences", () => {
+  it("stops a Claude request refusal before refresh or sibling selection", async () => {
+    io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({
+      type: "error", error: { type: "permission_error", message: "Request not allowed" },
+    }, { status: 403 }) });
+    const response = await handleChat(request());
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error).toMatchObject({ code: "upstream_request_refused" });
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.accountUpdate).toHaveBeenCalledWith("account", expect.objectContaining({
+      testStatus: "unavailable", modelLock___all: expect.any(String), lastError: "Claude refused this request.",
+    }), expect.objectContaining({ expected: expect.any(Object) }));
+    expect(io.accountUpdate.mock.calls[0][1]).not.toHaveProperty("isActive");
+  });
+
+  it.each([[false, false], [false, true], [true, false], [true, true]])("honors a typed Claude denial under HTTP 200 for caller stream=%s upstream SSE=%s", async (stream, isSSE) => {
+    const denial = { type: "error", error: { type: "permission_error", code: "oauth_org_not_allowed", message: "private-organization-message" } };
+    const upstream = isSSE ? new Response(`event: error\ndata: ${JSON.stringify(denial)}\n\n`, { headers: { "Content-Type": "text/event-stream" } })
+      : Response.json(denial);
+    io.execute.mockResolvedValueOnce({ ...result(), response: upstream });
+
+    const response = await handleChat(request(stream));
+    const late = stream && isSSE;
+    expect(response.status).toBe(late ? 200 : 403);
+    if (!late) expect(response.headers.get("x-should-retry")).toBe("false");
+    const body = await response.text();
+    expect(body).toContain("upstream account or organization does not allow this OAuth access");
+    expect(body).toContain("upstream_oauth_access_denied");
+    expect(body).not.toContain("private-organization-message");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(io.accountUpdate).toHaveBeenCalledWith("account", expect.objectContaining({
+      testStatus: "restricted", isActive: false, claudeAccessFailure: "claude_oauth_policy_denied",
+    }), expect.objectContaining({ expected: expect.any(Object) })));
+  });
+
+  it("stops on an ambiguous Claude 403 without guessing account state", async () => {
+    io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({ error: { type: "permission_error", message: "Permission denied" } }, { status: 403 }) });
+    const response = await handleChat(request());
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(io.markUnavailable).not.toHaveBeenCalled();
+    expect(io.accountUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["claude_account_on_hold", "restricted", 403, "upstream_account_restricted"],
+    ["claude_reauth_required", "needs_reauth", 401, "upstream_reauthentication_required"],
+  ])("stops and persists the first confirmed %s OAuth refresh outcome", async (reason, testStatus, status, code) => {
+    io.execute.mockResolvedValueOnce(result(401));
+    io.refresh.mockResolvedValueOnce({ claudeAccessFailure: reason });
+    const response = await handleChat(request());
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error).toMatchObject({ code });
+    expect(io.refresh).toHaveBeenCalledOnce();
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(io.credentials).toHaveBeenCalledOnce();
+    expect(io.accountUpdate).toHaveBeenCalledWith("account", expect.objectContaining({
+      testStatus, isActive: false, claudeAccessFailure: reason,
+    }), expect.objectContaining({ expected: expect.any(Object) }));
+  });
   it("returns a typed Antigravity policy denial before refresh or selecting another account", async () => {
     const model = "gemini-3.8-flash";
     io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "test-project" });
@@ -352,7 +424,7 @@ describe("routed credential persistence fences", () => {
   it.each(['Invalid label "oauth_org_not_allowed"', 'Invalid label "escaped \\" oauth_org_not_allowed"'])("does not mine quoted human input or unrelated nested records for permanent denial: %s", async message => {
     io.execute.mockResolvedValueOnce({ ...result(), response: Response.json({
       error: { message, details: { rejected_input: { error_code: "oauth_org_not_allowed" } } },
-    }, { status: 403 }) }).mockResolvedValueOnce(result());
+    }, { status: 401 }) }).mockResolvedValueOnce(result());
     const response = await handleChat(request());
     expect(response.status).toBe(200); await response.text();
     expect(io.refresh).toHaveBeenCalledOnce(); expect(io.execute).toHaveBeenCalledTimes(2);

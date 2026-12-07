@@ -3,6 +3,8 @@ import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
 import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
 import { createRefreshOperation, getAcquiredRefreshResult, waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
+import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
+import { claudeAccessError, recordClaudeAccessFailure } from "./claudeConnectionState.js";
 import {
   getProjectIdForConnection,
   invalidateProjectId,
@@ -302,6 +304,8 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
     if (!latest) throw Object.assign(new Error("Selected connection no longer exists"), { code: "STALE_CONNECTION_WRITE" });
     credentialFence = latest._writeFence;
     signal?.throwIfAborted();
+    const restriction = savedClaudeAccessRestriction(latest);
+    if (restriction) throw claudeAccessError(restriction);
     if (credentialFence && latest.provider !== provider) {
       throw Object.assign(new Error("Selected credentials changed before refresh started; select the account again"), { code: "STALE_CONNECTION_WRITE" });
     }
@@ -369,6 +373,10 @@ async function checkAndRefreshTokenInternal(provider, creds, options) {
       const acquired = await getAcquiredRefreshResult("kiro", creds.refreshToken, proxyOptions);
       if (!acquired) throw error;
       newCreds = mergeRefreshedCredentials(provider, creds, acquired);
+    }
+    if (provider === "claude" && newCreds?.claudeAccessFailure) {
+      await recordClaudeAccessFailure(creds.connectionId, newCreds.claudeAccessFailure, credentialFence);
+      throw claudeAccessError(newCreds.claudeAccessFailure);
     }
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
       const mergedCreds = {

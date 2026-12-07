@@ -3,6 +3,7 @@ import { getAdapter, getAdapterSync } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions, connectionScopes } from "../helpers/cacheRevisions.js";
+import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from "../../../../open-sse/services/claudeAccountPolicy.js";
 
 const RUNTIME_FIELDS = new Set(["lastUsedAt", "consecutiveUseCount"]);
 
@@ -19,6 +20,13 @@ const CODEX_QUOTA_EVIDENCE_PREFIX = "codexQuotaLock_";
 
 // Exported for unit tests (pure function, no DB access).
 export function resetHealthStateOnActivation(existing, patch) {
+  const restriction = savedClaudeAccessRestriction(existing);
+  if (restriction) {
+    const { message, status } = claudeAccessDetails(restriction);
+    return { ...patch, isActive: false, claudeAccessFailure: restriction,
+      testStatus: restriction === CLAUDE_ACCESS.reauth ? "needs_reauth" : "restricted",
+      lastError: message, lastErrorAt: existing.lastErrorAt, errorCode: status };
+  }
   if (patch?.testStatus !== "active") return patch;
 
   const normalized = {

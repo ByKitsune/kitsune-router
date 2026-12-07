@@ -4,7 +4,7 @@
 // rejected by provider policy, so no cooldown will heal it and the operator
 // must re-authenticate. It must render as an error (not fall through to the
 // neutral default) or a dead account looks healthy in the dashboard.
-const ERROR_STATUSES = new Set(["error", "expired", "unavailable", "needs_reauth"]);
+const ERROR_STATUSES = new Set(["error", "expired", "unavailable", "needs_reauth", "restricted"]);
 const SUCCESS_STATUSES = new Set(["active", "success"]);
 
 export function getStatusVariant(isActive, effectiveStatus) {
@@ -22,6 +22,7 @@ export function requiresReauth(status) {
 // Human-readable label for a connection status badge.
 const STATUS_LABELS = {
   needs_reauth: "re-auth required",
+  restricted: "restricted",
 };
 
 export function getStatusLabel(status) {
