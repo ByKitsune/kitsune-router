@@ -1,5 +1,5 @@
 import { getUsageStats, statsEmitter, getActiveRequests, watchCommittedUsage } from "@/lib/usageDb";
-import { registerDashboardStream } from "@/lib/shutdownLifecycle.js";
+import { registerManagementStream } from "@/lib/shutdownLifecycle.js";
 
 export const dynamic = "force-dynamic";
 
@@ -33,7 +33,7 @@ export async function GET(request) {
     async start(controller) {
       state.controller = controller;
       if (state.closed) { controller.close(); return; }
-      state.releaseShutdown = registerDashboardStream(closeStream);
+      state.releaseShutdown = registerManagementStream(closeStream);
       if (state.closed) return;
 
       const send = (message) => {

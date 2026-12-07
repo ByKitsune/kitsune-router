@@ -136,7 +136,9 @@ function getOrSpawn(name) {
   proc.stderr.on("data", (d) => console.log(`[mcp:${name}]`, d.toString().trim()));
   proc.on("exit", (code) => {
     console.log(`[mcp:${name}] exited`, code);
-    store.delete(name);
+    // A reconnect can start another child after the old session asked this
+    // one to stop and before its exit notification arrives.
+    if (store.get(name) === entry) store.delete(name);
   });
 
   return entry;

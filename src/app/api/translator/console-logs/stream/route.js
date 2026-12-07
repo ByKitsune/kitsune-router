@@ -1,5 +1,5 @@
 import { getConsoleSnapshot, getConsoleEmitter, initConsoleLogCapture } from "@/lib/consoleLogBuffer";
-import { registerDashboardStream } from "@/lib/shutdownLifecycle.js";
+import { registerManagementStream } from "@/lib/shutdownLifecycle.js";
 
 export const dynamic = "force-dynamic";
 
@@ -40,7 +40,7 @@ export async function GET(request) {
       if (request.signal.aborted) { cleanup(true); return; }
       // Next disconnects can signal abort without cancelling the response body.
       request.signal.addEventListener("abort", closeStream, { once: true });
-      state.releaseShutdown = registerDashboardStream(closeStream);
+      state.releaseShutdown = registerManagementStream(closeStream);
       if (state.closed) return;
       // Send all buffered logs immediately on connect
       const { logs, sequence } = getConsoleSnapshot();

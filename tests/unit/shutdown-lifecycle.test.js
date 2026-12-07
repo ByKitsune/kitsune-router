@@ -81,14 +81,14 @@ runShutdownHooks().catch(() => process.exit(2));
       cpSync(dataDirectory, join(fixture, "cli/hooks/dataDirectory.js"));
       writeFileSync(join(fixture, "server.js"), `
 const http = require('node:http');
-const { registerDashboardStream, registerShutdownHook } = require('./shutdown-lifecycle.cjs');
+const { registerManagementStream, registerShutdownHook } = require('./shutdown-lifecycle.cjs');
 registerShutdownHook('usage', 30, () => console.log('usage-drained'));
 registerShutdownHook('db', 60, () => console.log('database-closed'));
 const server = http.createServer((req, res) => {
   if (req.url === '/dashboard-stream') {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('data: dashboard\\n\\n');
-    const release = registerDashboardStream(() => {
+    const release = registerManagementStream(() => {
       console.log('dashboard-stream-closed');
       res.end();
     });

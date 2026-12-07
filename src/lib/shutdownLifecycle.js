@@ -1,3 +1,3 @@
 import lifecycle from "../../shutdown-lifecycle.cjs";
 
-export const { registerShutdownHook, registerDashboardStream, isShuttingDown, runShutdownHooks } = lifecycle;
+export const { registerShutdownHook, registerManagementStream, isShuttingDown, runShutdownHooks } = lifecycle;

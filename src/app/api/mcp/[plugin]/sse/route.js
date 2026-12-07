@@ -1,5 +1,6 @@
 import { registerSession, unregisterSession, findPlugin } from "@/lib/mcp/stdioSseBridge";
 import { hasValidCliToken } from "@/dashboardGuard";
+import { registerManagementStream } from "@/lib/shutdownLifecycle.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,29 +17,43 @@ export async function GET(request, { params }) {
   }
 
   const encoder = new TextEncoder();
+  let streamController;
   let sid;
   let released = false;
+  let releaseShutdown;
 
   // Idempotent: request.signal abort and cancel() can both fire, and releasing twice
   // would run the bridge's "last session leaves" branch a second time.
   const release = () => {
-    if (released || !sid) return;
+    if (released) return;
     released = true;
-    unregisterSession(plugin, sid);
+    request.signal?.removeEventListener("abort", closeStream);
+    releaseShutdown?.();
+    if (sid) unregisterSession(plugin, sid);
   };
-
-  // request.signal fires reliably on client disconnect; ReadableStream.cancel() is
-  // not always invoked in Next.js (same reason as translator/console-logs/stream).
-  // unregisterSession is what reaps the spawned child, so a missed cancel() leaves
-  // sessions.size > 0 and the stdio process alive for the lifetime of the server.
-  request?.signal?.addEventListener("abort", release, { once: true });
+  const closeStream = () => {
+    if (released) return;
+    release();
+    streamController.close();
+  };
 
   const stream = new ReadableStream({
     start(controller) {
+      streamController = controller;
+      if (request.signal?.aborted) { closeStream(); return; }
+      // Next can signal a disconnect without calling ReadableStream.cancel().
+      request.signal?.addEventListener("abort", closeStream, { once: true });
+      releaseShutdown = registerManagementStream(closeStream);
+      if (released) return;
       const send = (chunk) => controller.enqueue(encoder.encode(chunk));
-      sid = registerSession(plugin, send);
-      // MCP SSE handshake: tell client where to POST messages.
-      send(`event: endpoint\ndata: /api/mcp/${plugin}/message?sessionId=${sid}\n\n`);
+      try {
+        sid = registerSession(plugin, send);
+        // MCP SSE handshake: tell client where to POST messages.
+        send(`event: endpoint\ndata: /api/mcp/${plugin}/message?sessionId=${sid}\n\n`);
+      } catch (error) {
+        release();
+        throw error;
+      }
     },
     cancel() {
       release();

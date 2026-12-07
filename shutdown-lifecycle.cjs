@@ -1,7 +1,7 @@
 const key = Symbol.for("kitsunerouter.shutdown.lifecycle");
 const state = globalThis[key] ??= {
   hooks: new Map(),
-  dashboardStreamSequence: 0,
+  managementStreamSequence: 0,
   draining: false,
   pending: null,
 };
@@ -21,14 +21,14 @@ function isShuttingDown() {
   return state.draining;
 }
 
-function registerDashboardStream(close) {
-  // A dashboard subscription has no natural end. Close it before HTTP drain
+function registerManagementStream(close) {
+  // A management subscription has no natural end. Close it before HTTP drain
   // so regular in-flight requests can finish and later phases can flush state.
   if (state.draining) {
     close();
     return () => {};
   }
-  return registerShutdownHook(`dashboard-stream-${++state.dashboardStreamSequence}`, 15, close);
+  return registerShutdownHook(`management-stream-${++state.managementStreamSequence}`, 15, close);
 }
 
 function runShutdownHooks({ deadlineMs = 15000 } = {}) {
@@ -57,4 +57,4 @@ function runShutdownHooks({ deadlineMs = 15000 } = {}) {
   return state.pending;
 }
 
-module.exports = { registerShutdownHook, registerDashboardStream, isShuttingDown, runShutdownHooks };
+module.exports = { registerShutdownHook, registerManagementStream, isShuttingDown, runShutdownHooks };
