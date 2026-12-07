@@ -217,7 +217,7 @@ export function createSSEStream(options = {}) {
   };
   const publicChunk = (chunk, eventName = null) => {
     const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
-    const failure = extractResponseError(streamEventPayload({ event: eventName }, data));
+    const failure = extractResponseError(streamEventPayload({ event: eventName }, data), provider);
     if (!failure) return chunk;
     let safe;
     if (sourceFormat === FORMATS.GEMINI) {
@@ -523,7 +523,7 @@ export function createSSEStream(options = {}) {
     if (captureUsage(accountingChunk) && state) {
       state.usage = mergeUsage(state.usage, extractUsage(accountingChunk));
     }
-    const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
+    const failure = extractResponseError(parsed, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, parsed);
     if (failure) {
       if (responsesFormat(sourceFormat) && responsesFormat(targetFormat)) {
         markFailed(failure.error.message, failure.status, failure.error);

@@ -25,6 +25,11 @@ describe("checkFallbackError — request-scoped vs account-scoped failures (#20a
     }
   });
 
+  it("does not attach a cooldown to a provider model-not-found response", () => {
+    const error = { code: 404, status: "NOT_FOUND", message: "Requested entity was not found" };
+    expect(checkFallbackError(404, error)).toEqual({ shouldFallback: true, cooldownMs: 0 });
+  });
+
   it("still honours rate-limit / quota wording on any 4xx", () => {
     expect(checkFallbackError(400, "rate limit reached").shouldFallback).toBe(true);
     expect(checkFallbackError(422, "quota exceeded").shouldFallback).toBe(true);

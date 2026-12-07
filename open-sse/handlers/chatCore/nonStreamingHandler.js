@@ -228,7 +228,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       return createErrorResult(503, error.message, null, { code: error.code });
     }
   };
-  const failure = extractResponseError(responseBody) || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
+  const failure = extractResponseError(responseBody, provider) || unsupportedResponseMedia(targetFormat, sourceFormat, responseBody);
   if (failure) {
     appendLog({ tokens: usage, status: `FAILED ${failure.status}` });
     return persist("error", createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));

@@ -201,6 +201,25 @@ describe("bounded Antigravity OAuth policy denial evidence", () => {
     metadata: { appeal_url: "https://example.invalid/account/private-id" },
   };
 
+  it.each([false, true])("normalizes a policy denial in HTTP-200 JSON with caller streaming=%s", async stream => {
+    const onStreamFailed = vi.fn();
+    io.execute.mockResolvedValueOnce(executorResponse({ response: {
+      error: { code: 7, status: "PERMISSION_DENIED", details: [errorInfo] },
+      usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 0, totalTokenCount: 3 },
+    } }, 200));
+    const result = await dispatch({ body: { stream, messages: [{ role: "user", content: "fixture" }] },
+      modelInfo: { provider: "antigravity", model: "gemini-3-flash" }, credentials: { accessToken: "fixture", projectId: "fixture-project" }, onStreamFailed });
+    expect(result.status).toBe(403);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const body = await result.response.json();
+    expect(body.error.code).toBe(UPSTREAM_ACCOUNT_POLICY_DENIED);
+    expect(JSON.stringify(body)).not.toContain("private-id");
+    expect(io.execute).toHaveBeenCalledOnce();
+    expect(onStreamFailed).not.toHaveBeenCalled();
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ tokens: { prompt_tokens: 3, completion_tokens: 0 }, status: "error" });
+  });
+
   it.each(["TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"])(
     "treats exact typed %s as terminal despite a concurrent scope indication", async reason => {
       const usage = { input_tokens: 3, output_tokens: 5, cost: 0 };

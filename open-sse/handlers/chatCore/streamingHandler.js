@@ -4,11 +4,13 @@ import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger }
 import { pipeWithDisconnect } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { STREAM_STALL_TIMEOUT_MS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { buildRequestDetail, extractRequestConfig, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
+import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, saveUsageRecord, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 import { createErrorResult } from "../../utils/error.js";
+import { UPSTREAM_ACCOUNT_POLICY_DENIED } from "../../config/errorConfig.js";
+import { extractResponseError } from "../../translator/concerns/responseError.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Preserve each client's native envelope; unknown sources fall back to OpenAI.
@@ -81,11 +83,13 @@ function isStreamableUpstreamContentType(contentType, targetFormat) {
   return (UPSTREAM_STREAM_CONTENT_TYPES[targetFormat] || []).some(type => contentType.includes(type));
 }
 
-async function inspectJsonStream(response, signal) {
+async function inspectJsonStream(response, signal, provider) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const chunks = [];
   let prefix = "";
+  let prefixBytes = 0;
+  let complete = false;
   let timer;
   let cancelled = false;
   const cancelReader = reason => {
@@ -100,17 +104,20 @@ async function inspectJsonStream(response, signal) {
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Upstream stream prefix timeout")), STREAM_FIRST_CHUNK_TIMEOUT_MS); });
-    while (prefix.length < 65536) {
+    const maxPrefixBytes = 65536;
+    while (prefixBytes < maxPrefixBytes) {
       signal?.throwIfAborted();
       const { done, value } = await Promise.race([reader.read(), deadline]);
       signal?.throwIfAborted();
-      if (done) break;
+      if (done) { complete = true; prefix += decoder.decode(); break; }
       chunks.push(value);
-      prefix += decoder.decode(value.subarray(0, 65536 - prefix.length), { stream: true });
+      const part = value.subarray(0, maxPrefixBytes - prefixBytes);
+      prefixBytes += part.byteLength;
+      prefix += decoder.decode(part, { stream: true });
       const text = prefix.trimStart();
       if (/^(?:data:|event:|:)/.test(text)) {
         let index = 0;
-        return new ReadableStream({
+        return { body: new ReadableStream({
           async pull(controller) {
             try {
               if (index < chunks.length) { const chunk = chunks[index]; chunks[index++] = null; controller.enqueue(chunk); return; }
@@ -120,9 +127,19 @@ async function inspectJsonStream(response, signal) {
             } catch (error) { try { reader.releaseLock(); } catch {} controller.error(error); }
           },
           cancel: cancelReader,
-        });
+        }) };
       }
-      if (text && !["data:", "event:"].some(field => field.startsWith(text))) break;
+      if (text && !["data:", "event:"].some(field => field.startsWith(text))
+          && !(provider === "antigravity" && text.startsWith("{"))) break;
+    }
+    if (complete && provider === "antigravity") {
+      let payload;
+      try { payload = JSON.parse(prefix); } catch { /* Invalid JSON is not policy evidence. */ }
+      const failure = extractResponseError(payload, provider);
+      if (failure?.error.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
+        reader.releaseLock();
+        return { failure, payload };
+      }
     }
     cancelReader();
     return null;
@@ -149,22 +166,36 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     return createErrorResult(status, "Upstream returned an unsupported streaming content type");
   }
   if (upstreamContentType.includes("application/json")) {
-    let streamBody;
-    try { streamBody = await inspectJsonStream(providerResponse, signal); }
+    let inspection;
+    try { inspection = await inspectJsonStream(providerResponse, signal, provider); }
     catch {
       if (signal?.aborted) return createErrorResult(499, "Client closed request");
       streamController?.handleError?.(new Error("Invalid upstream streaming response"));
       return createErrorResult(502, "Invalid upstream streaming response");
     }
     if (signal?.aborted) {
-      void streamBody?.cancel(signal.reason).catch(() => {});
+      void inspection?.body?.cancel(signal.reason).catch(() => {});
       return createErrorResult(499, "Client closed request");
     }
-    if (!streamBody) {
+    if (inspection?.failure) {
+      const { failure, payload } = inspection;
+      try {
+        await onStreamComplete?.(null, extractUsageFromResponse(payload), Date.now(), {
+          failed: true, status: failure.status, error: failure.error.message, errorCode: failure.error.code,
+        });
+      } catch (error) {
+        streamController?.handleError?.(error);
+        if (error?.code === "usage_acceptance_failed") return createErrorResult(503, error.message, null, { code: error.code });
+        throw error;
+      }
+      streamController?.handleError?.(new Error(failure.error.message));
+      return createErrorResult(failure.status, failure.error.message, null, failure.error);
+    }
+    if (!inspection?.body) {
       streamController?.handleError?.(new Error("Upstream returned JSON for a streaming request"));
       return createErrorResult(502, "Upstream returned JSON instead of a streaming response");
     }
-    providerResponse = new Response(streamBody, { status: providerResponse.status, headers: providerResponse.headers });
+    providerResponse = new Response(inspection.body, { status: providerResponse.status, headers: providerResponse.headers });
   }
   const wireBody = finalBody || translatedBody || body;
   const wireToolNames = toolNameMap?.size > 0
@@ -254,7 +285,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     // persistenceClaimed first and this callback returns early, so an abort is
     // never recorded as an account fault.
     // Request-scoped failures are recorded without altering account health.
-    if (failed && streamMeta?.status !== 400 && typeof onStreamFailed === "function") {
+    if (failed && streamMeta?.status !== 400 && streamMeta?.errorCode !== UPSTREAM_ACCOUNT_POLICY_DENIED && typeof onStreamFailed === "function") {
       const logFailure = err => console.error("[ChatCore] onStreamFailed failed:", err?.message || err);
       try {
         Promise.resolve(onStreamFailed({ error: streamError, status: streamMeta?.status || 502,

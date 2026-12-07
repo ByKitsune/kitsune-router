@@ -1,8 +1,9 @@
-import { ANTIGRAVITY_TOS_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRefreshDenial, classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
+import { readAntigravityPolicyDenial } from "./antigravityPolicy.js";
 
 export { extractResetsAtMs } from "../services/accountFallback.js";
 
@@ -196,15 +197,6 @@ function isCopilotContextOverflow(response, executor, bodyText) {
     /^Your input exceeds the context window of this model\.(?:\s+Please adjust your input and try again\.)?$/i.test(error.message.trim());
 }
 
-function isAntigravityPolicyDenied(body) {
-  return [body?.error, body?.response?.error].some(error =>
-    (error?.code == null || error.code === 403 || error.code === 7) &&
-    (error?.status == null || error.status === "PERMISSION_DENIED") &&
-    Array.isArray(error?.details) && error.details.slice(0, GOOGLE_QUOTA_RESET_HINTS.maxDetails).some(detail =>
-      detail?.["@type"] === GOOGLE_QUOTA_RESET_HINTS.errorInfoType &&
-      ANTIGRAVITY_TOS_DENIAL.domains.has(detail.domain) && ANTIGRAVITY_TOS_DENIAL.reasons.has(detail.reason)));
-}
-
 function isGroqRequestOverTokenBudget({ message, code, type }) {
   if (code !== "rate_limit_exceeded" || type !== "tokens" || typeof message !== "string") return false;
   // This request exceeds a model/tier's entire TPM ceiling. A reset does not
@@ -243,10 +235,8 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     return { statusCode: status, message, type: ERROR_TYPES[status].type, code: claudeAccessFailure,
       request_id: generic.request_id, claudeAccessFailure };
   }
-  if (inspectPolicyDenial && isAntigravityPolicyDenied(parsed)) {
-    return { statusCode: response.status, message: ANTIGRAVITY_TOS_DENIAL.message,
-      type: ERROR_TYPES[403].type, code: UPSTREAM_ACCOUNT_POLICY_DENIED, request_id: generic.request_id };
-  }
+  const policyDenial = inspectPolicyDenial && readAntigravityPolicyDenial(parsed);
+  if (policyDenial) return { ...policyDenial, statusCode: response.status, request_id: generic.request_id };
   if (capture.complete && !capture.truncated && !signal?.aborted && capture.body === bodyText &&
       isCopilotContextOverflow(response, executor, bodyText)) {
     generic.code = "context_length_exceeded";

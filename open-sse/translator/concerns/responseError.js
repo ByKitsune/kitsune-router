@@ -1,4 +1,6 @@
 import { FORMATS } from "../formats.js";
+import { readAntigravityPolicyDenial } from "../../utils/antigravityPolicy.js";
+import { classifyClaudeRequestDenial, claudeAccessDetails } from "../../services/claudeAccountPolicy.js";
 import { toOpenAIUsage } from "./usage.js";
 import { ERROR_TYPES } from "../../config/errorConfig.js";
 import { codexQuotaCode } from "../../utils/codexQuota.js";
@@ -56,9 +58,11 @@ function errorStatus(error) {
   return STATUS_BY_CODE.get(error.code) || STATUS_BY_TYPE.get(error.type) || 502;
 }
 
-export function extractResponseError(chunk) {
+export function extractResponseError(chunk, provider = null) {
   const data = chunk?.data && typeof chunk.data === "object" ? chunk.data : chunk;
   if (!data || typeof data !== "object") return null;
+  const antigravityPolicy = provider === "antigravity" && readAntigravityPolicyDenial(data);
+  if (antigravityPolicy) return { error: antigravityPolicy, status: 403 };
   let error = data.error;
   const flat = data.type === "error" && !error;
   if (flat) {
@@ -70,7 +74,14 @@ export function extractResponseError(chunk) {
   }
   if (!error) return null;
   error = typeof error === "object" ? error : { message: String(error) };
-  return { error, status: errorStatus(error), response: data.response, usage: data.usage, flat };
+  const status = errorStatus(error);
+  const claudeAccessFailure = provider === "claude" ? classifyClaudeRequestDenial(status, error) : null;
+  if (claudeAccessFailure) {
+    const details = claudeAccessDetails(claudeAccessFailure);
+    return { error: { type: ERROR_TYPES[details.status].type, code: claudeAccessFailure, message: details.message },
+      status: details.status, claudeAccessFailure };
+  }
+  return { error, status, response: data.response, usage: data.usage, flat };
 }
 
 export function geminiResponseError(error, code, message) {

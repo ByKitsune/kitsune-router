@@ -192,7 +192,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       const parsed = !chunk.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...chunk, type: event.event } : chunk;
       incurredUsage = mergeUsageSnapshot(incurredUsage, parsed);
       actualServiceTier = getResponseServiceTier(parsed, undefined, provider) ?? actualServiceTier;
-      const failure = extractResponseError(parsed) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
+      const failure = extractResponseError(parsed, provider) || unsupportedResponseMedia(targetFormat, state.clientFormat || FORMATS.OPENAI, parsed);
       if (failure) { usage = failure.usage || canonicalizeUsage(incurredUsage) || usage; streamError = failure.error; stopped = true; return false; }
       const isChat = Array.isArray(parsed.choices);
       const type = event.event || parsed.type;

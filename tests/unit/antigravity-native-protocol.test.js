@@ -8,6 +8,25 @@ import "../translator/registerAll.js";
 setCatalogSource(null);
 
 describe("Antigravity protocol and capability alignment", () => {
+  it("delivers one typed policy denial and retains measured usage on a successful HTTP stream", async () => {
+    const complete = vi.fn();
+    const events = [
+      { response: { error: { code: 7, status: "PERMISSION_DENIED", details: [
+        { "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "TOS_VIOLATION", metadata: { reference: "private-fixture" } },
+      ] }, usage_metadata: { prompt_token_count: 3, candidates_token_count: 0, total_token_count: 3 } } },
+      { response: { candidates: [{ content: { parts: [{ text: "unexpected data after denial" }] }, finishReason: "STOP" }] } },
+    ];
+    const upstream = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    const stream = createSSEStream({ provider: "antigravity", targetFormat: FORMATS.ANTIGRAVITY,
+      sourceFormat: FORMATS.OPENAI, onStreamComplete: complete });
+    const wire = await new Response(upstream.body.pipeThrough(stream)).text();
+    expect(wire).toContain("upstream_account_policy_denied");
+    expect(wire).not.toMatch(/private-fixture|unexpected data after denial/);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls[0][1]).toMatchObject({ prompt_tokens: 3, completion_tokens: 0 });
+    expect(complete.mock.calls[0][3]).toMatchObject({ failed: true, status: 403, errorCode: "upstream_account_policy_denied" });
+  });
+
   it.each([{}, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }])(
     "keeps observed usage through a terminal Antigravity placeholder %j", async usageMetadata => {
       const complete = vi.fn();
