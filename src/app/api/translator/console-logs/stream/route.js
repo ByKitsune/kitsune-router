@@ -1,4 +1,5 @@
 import { getConsoleSnapshot, getConsoleEmitter, initConsoleLogCapture } from "@/lib/consoleLogBuffer";
+import { registerDashboardStream } from "@/lib/shutdownLifecycle.js";
 
 export const dynamic = "force-dynamic";
 
@@ -7,7 +8,7 @@ initConsoleLogCapture();
 export async function GET(request) {
   const encoder = new TextEncoder();
   const emitter = getConsoleEmitter();
-  const state = { closed: false, controller: null, send: null, sendLines: null, sendClear: null, keepalive: null };
+  const state = { closed: false, controller: null, send: null, sendLines: null, sendClear: null, keepalive: null, releaseShutdown: null };
 
   // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.
   const cleanup = (close = false) => {
@@ -17,12 +18,13 @@ export async function GET(request) {
     if (state.sendLines) emitter.off("lines", state.sendLines);
     if (state.sendClear) emitter.off("clear", state.sendClear);
     if (state.keepalive) clearInterval(state.keepalive);
-    request.signal.removeEventListener("abort", onAbort);
+    state.releaseShutdown?.();
+    request.signal.removeEventListener("abort", closeStream);
     if (close) {
       try { state.controller?.close(); } catch { /* Already closed or cancelled. */ }
     }
   };
-  const onAbort = () => cleanup(true);
+  const closeStream = () => cleanup(true);
 
   const sendFrame = (frame) => {
     if (state.closed) return;
@@ -37,7 +39,9 @@ export async function GET(request) {
       state.controller = controller;
       if (request.signal.aborted) { cleanup(true); return; }
       // Next disconnects can signal abort without cancelling the response body.
-      request.signal.addEventListener("abort", onAbort, { once: true });
+      request.signal.addEventListener("abort", closeStream, { once: true });
+      state.releaseShutdown = registerDashboardStream(closeStream);
+      if (state.closed) return;
       // Send all buffered logs immediately on connect
       const { logs, sequence } = getConsoleSnapshot();
       sendFrame(`data: ${JSON.stringify({ type: "init", logs })}\n\n`);

@@ -72,7 +72,7 @@ runShutdownHooks().catch(() => process.exit(2));
     expect(result.stdout.trim()).toBe("new");
   });
 
-  it("the real HTTP wrapper drains an active request before durable work and database shutdown", async () => {
+  it("closes dashboard streams and drains active requests before durable work and database shutdown", async () => {
     const fixture = mkdtempSync(join(tmpdir(), "kitsune-router-shutdown-http-"));
     try {
       cpSync(lifecycle, join(fixture, "shutdown-lifecycle.cjs"));
@@ -81,13 +81,23 @@ runShutdownHooks().catch(() => process.exit(2));
       cpSync(dataDirectory, join(fixture, "cli/hooks/dataDirectory.js"));
       writeFileSync(join(fixture, "server.js"), `
 const http = require('node:http');
-const { registerShutdownHook } = require('./shutdown-lifecycle.cjs');
+const { registerDashboardStream, registerShutdownHook } = require('./shutdown-lifecycle.cjs');
 registerShutdownHook('usage', 30, () => console.log('usage-drained'));
 registerShutdownHook('db', 60, () => console.log('database-closed'));
 const server = http.createServer((req, res) => {
+  if (req.url === '/dashboard-stream') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: dashboard\\n\\n');
+    const release = registerDashboardStream(() => {
+      console.log('dashboard-stream-closed');
+      res.end();
+    });
+    res.once('close', release);
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.write('first');
-  setTimeout(() => res.end('-last'), 100);
+  process.once('SIGTERM', () => setTimeout(() => res.end('-last'), 25));
 });
 server.listen(0, '127.0.0.1', () => console.log('PORT=' + server.address().port));
 `);
@@ -106,9 +116,10 @@ child.stdout.on('data', data => {
   const match = output.match(/PORT=(\\d+)/);
   if (!match || started) return;
   started = true;
-  bodyPromise = fetch('http://127.0.0.1:' + match[1]).then(response => {
+  const base = 'http://127.0.0.1:' + match[1];
+  bodyPromise = Promise.all([fetch(base), fetch(base + '/dashboard-stream')]).then(responses => {
     child.kill('SIGTERM');
-    return response.text();
+    return Promise.all(responses.map(response => response.text()));
   });
 });
 child.on('close', async code => {
@@ -121,8 +132,9 @@ child.on('close', async code => {
       expect(result.status, result.stderr).toBe(0);
       const evidence = JSON.parse(result.stdout);
       expect(evidence.code, evidence.errors).toBe(0);
-      expect(evidence.body).toBe("first-last");
-      expect(evidence.output.indexOf("usage-drained")).toBeGreaterThan(-1);
+      expect(evidence.body).toEqual(["first-last", "data: dashboard\n\n"]);
+      expect(evidence.output.indexOf("dashboard-stream-closed")).toBeGreaterThan(-1);
+      expect(evidence.output.indexOf("usage-drained")).toBeGreaterThan(evidence.output.indexOf("dashboard-stream-closed"));
       expect(evidence.output.indexOf("database-closed")).toBeGreaterThan(evidence.output.indexOf("usage-drained"));
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   });

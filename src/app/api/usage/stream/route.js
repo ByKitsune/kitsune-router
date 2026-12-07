@@ -1,36 +1,40 @@
 import { getUsageStats, statsEmitter, getActiveRequests, watchCommittedUsage } from "@/lib/usageDb";
+import { registerDashboardStream } from "@/lib/shutdownLifecycle.js";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   const encoder = new TextEncoder();
-  const state = { closed: false, controller: null, keepalive: null, releaseWatch: null, send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false };
+  const state = { closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null, send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false };
 
   // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.
-  const cleanup = (closeStream = false) => {
+  const cleanup = (closeBody = false) => {
     if (state.closed) return;
     state.closed = true;
     if (state.send) statsEmitter.off("update", state.send);
     if (state.sendPending) statsEmitter.off("pending", state.sendPending);
     if (state.keepalive) clearInterval(state.keepalive);
     state.releaseWatch?.();
-    request?.signal?.removeEventListener("abort", onAbort);
-    if (closeStream && state.controller) {
+    state.releaseShutdown?.();
+    request?.signal?.removeEventListener("abort", closeStream);
+    if (closeBody && state.controller) {
       try { state.controller.close(); } catch {}
     }
   };
-  const onAbort = () => cleanup(true);
+  const closeStream = () => cleanup(true);
 
   // request.signal fires reliably on client disconnect; ReadableStream.cancel()
   // is not always invoked in Next.js, which caused listeners to accumulate on the
   // process-wide statsEmitter. Same pattern as translator/console-logs/stream.
-  request?.signal?.addEventListener("abort", onAbort, { once: true });
+  request?.signal?.addEventListener("abort", closeStream, { once: true });
   if (request?.signal?.aborted) cleanup();
 
   const stream = new ReadableStream({
     async start(controller) {
       state.controller = controller;
       if (state.closed) { controller.close(); return; }
+      state.releaseShutdown = registerDashboardStream(closeStream);
+      if (state.closed) return;
 
       const send = (message) => {
         if (state.closed) return false;

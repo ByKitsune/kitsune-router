@@ -97,4 +97,45 @@ describe("usage dashboard stream", () => {
     expect(emitter.listenerCount("update")).toBe(0);
     expect(emitter.listenerCount("pending")).toBe(0);
   });
+
+  it("closes usage and console subscriptions before HTTP drain and rejects late subscriptions", async () => {
+    const consoleEmitter = new EventEmitter();
+    vi.doMock("@/lib/consoleLogBuffer", () => ({
+      getConsoleSnapshot: () => ({ logs: [], sequence: 0 }),
+      getConsoleEmitter: () => consoleEmitter,
+      initConsoleLogCapture: () => {},
+    }));
+    const { registerShutdownHook, runShutdownHooks } = await import("@/lib/shutdownLifecycle.js");
+    const lifecycle = globalThis[Symbol.for("kitsunerouter.shutdown.lifecycle")];
+    const previous = { ...lifecycle };
+    Object.assign(lifecycle, { hooks: new Map(), draining: false, pending: null });
+    let usage;
+    let consoleReader;
+    try {
+      const { GET: getConsoleStream } = await import("@/app/api/translator/console-logs/stream/route.js");
+      usage = await openStream();
+      const consoleResponse = await getConsoleStream(new Request("http://localhost/api/translator/console-logs/stream"));
+      consoleReader = consoleResponse.body.getReader();
+      expect(await usage.read()).toContain('"totalRequests":4');
+      expect((await consoleReader.read()).done).toBe(false);
+      const drain = vi.fn(async () => {
+        expect(await usage.read()).toBeNull();
+        expect((await consoleReader.read()).done).toBe(true);
+        expect(emitter.listenerCount("update")).toBe(0);
+        expect(consoleEmitter.listenerCount("lines")).toBe(0);
+        expect(releaseWatch).toHaveBeenCalledOnce();
+        const lateUsage = await openStream();
+        expect(await lateUsage.read()).toBeNull();
+        expect(getUsageStats).toHaveBeenCalledOnce();
+      });
+      registerShutdownHook("fixture-http-drain", 20, drain);
+      await runShutdownHooks({ deadlineMs: 1000 });
+      expect(drain).toHaveBeenCalledOnce();
+    } finally {
+      await usage?.reader.cancel();
+      await consoleReader?.cancel();
+      Object.assign(lifecycle, previous);
+      vi.doUnmock("@/lib/consoleLogBuffer");
+    }
+  });
 });
