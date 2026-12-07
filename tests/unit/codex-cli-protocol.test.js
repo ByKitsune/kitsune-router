@@ -5,6 +5,9 @@ import { CODEX_CLI_VERSION } from "../../open-sse/config/clientVersions.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getPricingForModel } from "../../open-sse/providers/pricing.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
+import { translateRequest } from "../../open-sse/translator/index.js";
+import "../translator/registerAll.js";
 
 describe("Codex CLI protocol and registry alignment", () => {
   it("builds compliant headers with session-id, version, and originator", () => {
@@ -47,6 +50,30 @@ describe("Codex CLI protocol and registry alignment", () => {
     const wire = executor.transformRequest(model, { model, input }, true, {});
     expect(wire.input.map(item => item.phase)).toEqual(["commentary", "partial_answer", "final_answer", undefined]);
     expect(wire.input.every(item => !Object.hasOwn(item, "id"))).toBe(true);
+  });
+
+  it("keeps explicit interleaved Chat tool results without fabricating an earlier reply", () => {
+    const model = "gpt-6.2-sol";
+    const caller = { model, messages: [
+      { role: "user", content: "Call the fixture tool" },
+      { role: "assistant", tool_calls: [
+        { id: "call_first", type: "function", function: { name: "read_status", arguments: "{}" } },
+        { id: "call_second", type: "function", function: { name: "read_count", arguments: "{}" } },
+      ] },
+      { role: "tool", tool_call_id: "call_second", content: "7" },
+      { role: "user", content: "Keep working until it finishes" },
+      { role: "tool", tool_call_id: "call_first", content: "ready" },
+    ] };
+    const converted = translateRequest(FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, model, caller, true, {}, "codex");
+    const wire = new CodexExecutor().transformRequest(model, converted, true, {});
+    expect(wire.input.map(item => item.type)).toEqual([
+      "message", "function_call", "function_call", "function_call_output", "message", "function_call_output",
+    ]);
+    expect(wire.input.filter(item => item.type === "function_call_output")).toEqual([
+      { type: "function_call_output", call_id: "call_second", output: "7" },
+      { type: "function_call_output", call_id: "call_first", output: "ready" },
+    ]);
+    expect(wire.input[4].content).toEqual([{ type: "input_text", text: "Keep working until it finishes" }]);
   });
 
   it.each([

@@ -1,10 +1,37 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getCapabilitiesForModel, setCatalogSource } from "../../open-sse/providers/capabilities.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
+import { FORMATS } from "../../open-sse/translator/formats.js";
+import { createSSEStream } from "../../open-sse/utils/stream.js";
+import "../translator/registerAll.js";
 
 setCatalogSource(null);
 
 describe("Antigravity protocol and capability alignment", () => {
+  it.each([{}, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }])(
+    "keeps observed usage through a terminal Antigravity placeholder %j", async usageMetadata => {
+      const complete = vi.fn();
+      const events = [
+        { response: {
+          responseId: "fixture", candidates: [{ content: { parts: [{ text: "answer" }] } }],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 15, totalTokenCount: 135 },
+        } },
+        { response: { candidates: [{ finishReason: "STOP" }], usage_metadata: usageMetadata } },
+      ];
+      const upstream = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      const stream = createSSEStream({
+        provider: "antigravity", targetFormat: FORMATS.ANTIGRAVITY, sourceFormat: FORMATS.OPENAI,
+        body: { stream_options: { include_usage: true } }, onStreamComplete: complete,
+      });
+      const wire = await new Response(upstream.body.pipeThrough(stream)).text();
+      const usage = { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 };
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(complete.mock.calls[0][1]).toMatchObject(usage);
+      expect(wire.split("\n").filter(line => line.startsWith("data: {"))
+        .map(line => JSON.parse(line.slice(6))).filter(chunk => chunk.usage).at(-1)?.usage).toMatchObject(usage);
+    },
+  );
+
   it("caps Claude models on Antigravity to Google's bridge limits (250k ctx, 64k out, no pdf)", () => {
     for (const model of ["claude-sonnet-4-6", "claude-opus-4-6-thinking"]) {
       const caps = getCapabilitiesForModel("antigravity", model);

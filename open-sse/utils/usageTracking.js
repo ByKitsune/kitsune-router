@@ -3,7 +3,7 @@
  */
 
 import { FORMATS } from "../translator/formats.js";
-import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
+import { geminiUsageMetadata, getCacheCreationUsage, getOpenAICacheWriteUsage, hasInvalidUsageCounters, preserveMeasuredWrappedGeminiUsage, reportedUsageCost, toOpenAIUsage } from "../translator/concerns/usage.js";
 import { OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 
 // Legacy per-chunk usage console line; off by default (superseded by "📊 done")
@@ -395,14 +395,16 @@ export function mergeUsage(prev, next) {
 export function mergeUsageSnapshot(previous, chunk, extracted = extractUsage(chunk)) {
   if (!extracted) return previous;
   const raw = chunk?.response?.usage || chunk?.usage;
-  const complete = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk?.response) ||
+  const googleUsage = geminiUsageMetadata(chunk) || geminiUsageMetadata(chunk?.response);
+  const complete = googleUsage ||
     (raw && (raw.prompt_tokens !== undefined || raw.input_tokens !== undefined) &&
       (raw.completion_tokens !== undefined || raw.output_tokens !== undefined));
   if (!complete && !(chunk?.type === "message_delta" && chunk.delta?.stop_reason)) {
     return mergeUsage(previous, extracted);
   }
   const cost = extracted.cost ?? previous?.cost;
-  const usage = complete ? extracted : { ...previous, ...extracted };
+  const usage = googleUsage && chunk?.response ? preserveMeasuredWrappedGeminiUsage(previous, extracted)
+    : complete ? extracted : { ...previous, ...extracted };
   return cost === undefined || usage.cost === cost ? usage : { ...usage, cost };
 }
 

@@ -113,6 +113,7 @@ export const REVOKED_TOKEN_COOLDOWN_MS = COOLDOWN.revoked;
 // a plan upgrade takes effect once the window ends.
 export const CODEX_ENTITLEMENT_DENIAL_MS = 30 * 60 * 1000;
 export const CODEX_ENTITLEMENT_DENIAL_TEXT = "not supported when using codex with a chatgpt account";
+export const CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE = "subscription_sharing_usage_limit_exceeded";
 
 /**
  * Unified error classification rules.

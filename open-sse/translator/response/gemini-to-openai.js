@@ -2,7 +2,7 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { ROLE, OPENAI_BLOCK, OPENAI_FINISH, DEFAULT_IMAGE_MIME } from "../schema/index.js";
 import { buildChunk } from "../concerns/chunk.js";
-import { geminiUsageMetadata, toOpenAIUsage } from "../concerns/usage.js";
+import { geminiUsageMetadata, preserveMeasuredWrappedGeminiUsage, toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { encodeDataUri } from "../concerns/image.js";
 import { geminiFinishReason, toOpenAIFinish } from "../concerns/finishReason.js";
@@ -41,7 +41,8 @@ export function geminiToOpenAIResponse(chunk, state) {
   const response = chunk.response || chunk;
   if (!response) return null;
   const usageMeta = geminiUsageMetadata(response) || geminiUsageMetadata(chunk);
-  const geminiUsage = toOpenAIUsage(usageMeta, "gemini");
+  const reportedUsage = toOpenAIUsage(usageMeta, "gemini");
+  const geminiUsage = chunk.response ? preserveMeasuredWrappedGeminiUsage(state.usage, reportedUsage) : reportedUsage;
   if (geminiUsage) state.usage = geminiUsage;
   const candidate = response.candidates?.[0];
   if (!candidate) {

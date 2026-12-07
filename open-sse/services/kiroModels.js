@@ -203,16 +203,20 @@ function nativeTokenLimit(value) {
  */
 async function fetchKiroCatalogRaw(credentials, signal, proxyOptions = null) {
   signal?.throwIfAborted();
-  const profileArn = credentials?.providerSpecificData?.profileArn || "";
-  const region = regionFromProfileArn(profileArn);
-  const params = new URLSearchParams();
-  params.set("origin", "AI_EDITOR");
+  const binding = credentials.providerSpecificData;
+  const isApiKey = binding.authMethod === "api_key";
+  const profileArn = isApiKey ? "" : binding.profileArn;
+  const region = isApiKey
+    ? assertValidAwsRegion(binding.region ?? DEFAULT_REGION)
+    : regionFromProfileArn(profileArn);
+  const params = new URLSearchParams({ origin: "AI_EDITOR" });
   if (profileArn) params.set("profileArn", profileArn);
   const url = `https://q.${region}.amazonaws.com/ListAvailableModels?${params.toString()}`;
 
   const headers = {
     ...buildKiroFingerprintHeaders(credentials),
-    "Authorization": `Bearer ${credentials?.accessToken || ""}`
+    "Authorization": `Bearer ${credentials.accessToken}`,
+    ...(isApiKey ? { TokenType: "API_KEY" } : {}),
   };
 
   const controller = new AbortController();

@@ -8,6 +8,14 @@ export function geminiUsageMetadata(chunk) {
   return usageObject(chunk?.usageMetadata) || usageObject(chunk?.usage_metadata);
 }
 
+// Antigravity's wrapped stream can send an empty or all-zero terminal snapshot
+// after already reporting measured counts for the same response.
+export function preserveMeasuredWrappedGeminiUsage(previous, current) {
+  if (!(previous?.total_tokens > 0) || previous.estimated || previous.usage_invalid
+    || current?.total_tokens !== 0 || current.usage_invalid) return current;
+  return current.cost === undefined ? previous : { ...previous, cost: current.cost };
+}
+
 // Some Chat providers return an explicit charge. Keep this independent of the
 // token counters and the router's tariff estimate. A reported zero is valid.
 export function reportedUsageCost(usage) {

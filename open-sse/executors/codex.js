@@ -17,6 +17,7 @@ import { getModelUpstreamId } from "../config/providerModels.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
 import { CODEX_SSE_PEEK_TIMEOUT_MS, DEFAULT_RETRY_CONFIG, HTTP_STATUS, resolveRetryEntry } from "../config/runtimeConfig.js";
+import { CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, ERROR_TYPES } from "../config/errorConfig.js";
 import { dbg } from "../utils/debugLog.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
@@ -206,24 +207,22 @@ function findNestedMessage(value, depth = 0) {
 }
 
 
-function codexSseErrorResponse(status, message, { clientError = false, billingCode = null } = {}) {
+function codexSseErrorResponse(status, message, { billingCode = null, retryAfter = null } = {}) {
   // Keep the error `code` meaningful so callers can branch on it. The previous
   // single "upstream_error" value made a context overflow indistinguishable
   // from a genuine gateway fault.
-  const code = billingCode ?? (clientError
-    ? "invalid_request_error"
-    : status === HTTP_STATUS.SERVICE_UNAVAILABLE
-      ? "service_unavailable"
-      : "upstream_error");
+  const { type, code: defaultCode } = ERROR_TYPES[status];
+  const code = billingCode ?? (status === HTTP_STATUS.RATE_LIMITED ? CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE
+    : status === HTTP_STATUS.BAD_REQUEST ? type : defaultCode);
   return new Response(JSON.stringify({
     error: {
       message,
-      type: billingCode ? "billing_error" : status >= 500 ? "server_error" : "invalid_request_error",
+      type,
       code,
     }
   }), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(retryAfter ? { "Retry-After": retryAfter } : {}) },
   });
 }
 
@@ -361,11 +360,17 @@ export class CodexExecutor extends BaseExecutor {
       // credential is healthy and the identical request would fail on every one.
       if (peek.clientError) {
         args.log?.warn?.("RETRY", `CODEX | SSE client error "${peek.message}" — not an account fault`);
-        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched, { clientError: true });
+        result.response = codexSseErrorResponse(HTTP_STATUS.BAD_REQUEST, peek.message || peek.matched);
         return result;
       }
       if (peek.billingCode) {
         result.response = codexSseErrorResponse(HTTP_STATUS.PAYMENT_REQUIRED, peek.message, { billingCode: peek.billingCode });
+        return result;
+      }
+      if (peek.matched === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) {
+        result.response = codexSseErrorResponse(HTTP_STATUS.RATE_LIMITED, peek.message, {
+          retryAfter: result.response.headers.get("retry-after"),
+        });
         return result;
       }
       if (peek.accountFallback || nativeResponsesStream) {
@@ -444,7 +449,14 @@ export class CodexExecutor extends BaseExecutor {
           typeof data?.response?.id === "string" && data.response.id.length > 0 &&
           !isOpenAIResponsesTerminalEvent(name, data);
       }
-      const lowerError = JSON.stringify(error || data).toLowerCase();
+      const terminal = type === "error" || type === "response.failed";
+      const diagnostic = error || data;
+      if (terminal && diagnostic.code === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) {
+        matched = diagnostic.code;
+        message = findNestedMessage(diagnostic) || "Codex Subscription Sharing usage limit reached";
+        return true;
+      }
+      const lowerError = JSON.stringify(diagnostic).toLowerCase();
       // Request-scoped failures are checked FIRST: upstream reports context
       // overflow as `response.failed` too, and matching that generic pattern
       // first is what converted a client error into a retryable 503/502.
@@ -456,8 +468,7 @@ export class CodexExecutor extends BaseExecutor {
         message = findNestedMessage(error || data) || clientHit;
         return true;
       }
-      if (type === "error" || type === "response.failed") {
-        const diagnostic = error || data;
+      if (terminal) {
         billingCode = [diagnostic.code, diagnostic.type].find(value => CODEX_SSE_BILLING_CODES.has(value)) || null;
         if (billingCode) {
           matched = billingCode;

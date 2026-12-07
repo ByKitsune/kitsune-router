@@ -176,10 +176,35 @@ export function hasToolResults(msg, toolCallIds) {
   return false;
 }
 
+function findMatchingChatToolReplies(messages) {
+  const waiting = new Map();
+  const replies = new Map();
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (message?.role === ROLE.ASSISTANT) {
+      for (const id of getToolCallIds(message)) {
+        const rawId = splitToolCallId(id).rawId;
+        // Reusing an unresolved ID makes the next reply ambiguous.
+        waiting.set(rawId, waiting.has(rawId) ? null : index);
+      }
+    } else if (message?.role === ROLE.TOOL && message.tool_call_id) {
+      const rawId = splitToolCallId(message.tool_call_id).rawId;
+      const opener = waiting.get(rawId);
+      if (Number.isInteger(opener)) {
+        if (!replies.has(opener)) replies.set(opener, new Set());
+        replies.get(opener).add(rawId);
+      }
+      waiting.delete(rawId);
+    }
+  }
+  return replies;
+}
+
 // Reconcile every call against the contiguous result run, preserving supplied replies.
-export function fixMissingToolResponses(body) {
+export function fixMissingToolResponses(body, { preserveInterleavedReplies = false } = {}) {
   if (!Array.isArray(body?.messages)) return body;
   const messages = body.messages;
+  const suppliedReplies = preserveInterleavedReplies ? findMatchingChatToolReplies(messages) : null;
   let repaired;
   let copiedUntil = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -209,7 +234,8 @@ export function fixMissingToolResponses(body) {
         if (queue && queue.next < queue.indices.length) matched.add(queue.indices[queue.next++]);
       }
     }
-    const pending = ids.filter((_, index) => !matched.has(index));
+    const laterReplies = suppliedReplies?.get(i);
+    const pending = ids.filter((id, index) => !matched.has(index) && !laterReplies?.has(splitToolCallId(id).rawId));
     if (pending.length) {
       repaired ??= [];
       for (let index = copiedUntil; index < end; index++) repaired.push(messages[index]);

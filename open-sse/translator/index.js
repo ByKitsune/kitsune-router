@@ -183,7 +183,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Kiro reconciles source-aware results after replay. Cursor's native history
   // must contain only executions actually supplied by the client.
   if (targetFormat !== FORMATS.KIRO && targetFormat !== FORMATS.CURSOR) {
-    fixMissingToolResponses(result);
+    fixMissingToolResponses(result, {
+      preserveInterleavedReplies: sourceFormat === FORMATS.OPENAI && responsesTarget && provider === "codex",
+    });
   }
 
 

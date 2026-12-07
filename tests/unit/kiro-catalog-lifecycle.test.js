@@ -37,6 +37,44 @@ beforeEach(() => {
 afterEach(() => { clearKiroModelCache(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("Kiro model catalog resource lifecycle", () => {
+  it("uses the API-key region and token type without sending a stale profile ARN", async () => {
+    const credentials = {
+      accessToken: "synthetic-api-key",
+      providerSpecificData: {
+        authMethod: "api_key", region: "eu-west-1",
+        profileArn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/stale",
+      },
+    };
+    const proxyOptions = { enabled: true, url: "http://proxy.example" };
+    expect(await resolveKiroModels(credentials, { proxyOptions })).toBeTruthy();
+    expect(proxyAwareFetch).toHaveBeenCalledWith(
+      "https://q.eu-west-1.amazonaws.com/ListAvailableModels?origin=AI_EDITOR",
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer synthetic-api-key", TokenType: "API_KEY" }) }),
+      proxyOptions,
+    );
+    expect(refreshKiroToken).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed API-key regions before sending the catalogue lookup", async () => {
+    const credentials = {
+      accessToken: "synthetic-api-key",
+      providerSpecificData: { authMethod: "api_key", region: "invalid-region" },
+    };
+    expect(await resolveKiroModels(credentials)).toBeNull();
+    expect(proxyAwareFetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the OAuth profile binding and omits the API-key token type", async () => {
+    const credentials = account();
+    const profileArn = "arn:aws:codewhisperer:eu-west-1:123456789012:profile/synthetic";
+    credentials.providerSpecificData.profileArn = profileArn;
+    await resolveKiroModels(credentials);
+    const [url, options] = proxyAwareFetch.mock.calls[0];
+    expect(new URL(url).hostname).toBe("q.eu-west-1.amazonaws.com");
+    expect(new URL(url).searchParams.get("profileArn")).toBe(profileArn);
+    expect(options.headers).not.toHaveProperty("TokenType");
+  });
+
   it.each(["success", "failure"])("does not retain caller abort listeners after %s", async outcome => {
     const caller = new AbortController();
     if (outcome === "failure") proxyAwareFetch.mockRejectedValue(new Error("synthetic transport failure"));

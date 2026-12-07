@@ -1,6 +1,6 @@
 import { FORMATS } from "../formats.js";
 import { toOpenAIUsage } from "./usage.js";
-import { ERROR_TYPES } from "../../config/errorConfig.js";
+import { CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, ERROR_TYPES } from "../../config/errorConfig.js";
 
 const STATUS_BY_TYPE = new Map();
 const STATUS_BY_CODE = new Map();
@@ -49,6 +49,7 @@ function errorStatus(error) {
     const explicit = typeof raw === "string" && /^\d{3}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
     if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit;
   }
+  if (error.code === CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE) return 429;
   if (REQUEST_ERROR_CODES.has(error.code)) return 400;
   return STATUS_BY_CODE.get(error.code) || STATUS_BY_TYPE.get(error.type) || 502;
 }
