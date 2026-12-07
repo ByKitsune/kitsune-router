@@ -129,6 +129,17 @@ describe("native Gemini authoritative usage through the real repository", () => 
     expect(rows[0].tokens).toEqual(expectedTokens);
   });
 
+  it.each([false, true])("accounts protobuf field spellings in native speech responses (stream=%s)", async stream => {
+    const payload = JSON.stringify({ ...audio, usage_metadata: {
+      prompt_token_count: 3, candidates_token_count: 5, thoughts_token_count: 2, cached_content_token_count: 1, total_token_count: 10,
+    } });
+    const text = stream ? `data: ${payload}\n\n` : payload;
+    await relay((_req, res) => { res.setHeader("Content-Type", stream ? "text/event-stream" : "application/json"); res.end(text); });
+    expect(await (await dispatch({ stream })).text()).toBe(text);
+    await usage.flushUsageQueue();
+    expect(await usage.getUsageHistory()).toMatchObject([{ tokens: expectedTokens, status: "success" }]);
+  });
+
   it("finds a same-frame usage trailer after large typed audio without parsing audio as accounting data", async () => {
     const payload = { candidates: [{ content: { parts: [{ inlineData: { mimeType: "audio/L16", data: "A".repeat(2 * 1024 * 1024) } },
       { text: 'Example only: {"usageMetadata":{"promptTokenCount":99999,"candidatesTokenCount":99999}}' }] } }], usageMetadata: metadata };
@@ -226,7 +237,7 @@ describe("native Gemini authoritative usage through the real repository", () => 
     expect(rows[0]).toMatchObject({ tokens: expectedTokens, status: "error" });
   });
 
-  it.each([undefined, {}, { ...metadata, estimated: true }, { ...metadata, promptTokenCount: "3" },
+  it.each([undefined, {}, { ...metadata, estimated: true }, { ...metadata, promptTokenCount: "3" }, { ...metadata, prompt_token_count: 99 },
     { ...metadata, totalTokenCount: 100 }, { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 }])(
     "does not fabricate exact usage from missing, estimated or contradictory counters %#", async raw => {
       await relay((_req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify({ ...audio, usageMetadata: raw })); });

@@ -26,7 +26,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 
 const { GET } = await import("../../src/app/api/v1beta/models/route.js");
-const { POST } = await import("../../src/app/api/v1beta/models/[...path]/route.js");
+const { GET: getModel, POST } = await import("../../src/app/api/v1beta/models/[...path]/route.js");
 
 function makeGeminiRequest(path, body, headers = {}, signal) {
   return new Request(`https://router.test/v1beta/models/${path}`, {
@@ -98,6 +98,29 @@ describe("Gemini native v1beta endpoint", () => {
     expect(names).toContain("models/gemini-3.1-flash-tts-preview");
     expect(names).toContain("models/gemini-2.5-flash-preview-tts");
     expect(names).toContain("models/gemini-2.5-pro-preview-tts");
+  });
+
+  it("shares verified model metadata between list and detail and does not invent unknown limits", async () => {
+    const { models } = await (await GET()).json();
+    for (const id of ["gemini-3.8-flash", "gemini/gemini-3.8-flash", "gemini-4-neon"]) {
+      const detail = await getModel(new Request(`https://router.test/v1beta/models/${id}`), { params: { path: id.split("/") } });
+      expect(detail.status).toBe(200);
+      expect(detail.headers.get("access-control-allow-origin")).toBe("*");
+      expect(await detail.json()).toEqual(models.find(model => model.name === `models/${id}`));
+    }
+    expect(models.find(model => model.name === "models/gemini-3.8-flash")).toMatchObject({
+      displayName: expect.any(String), description: expect.any(String),
+      supportedGenerationMethods: ["generateContent", "streamGenerateContent"], inputTokenLimit: 1048576, outputTokenLimit: 65536,
+    });
+    expect(models.find(model => model.name === "models/gemini-4-neon")).not.toHaveProperty("inputTokenLimit");
+  });
+
+  it("returns a canonical 404 for an unknown model or a non-generation selector", async () => {
+    for (const id of ["missing-fixture", "gemini/gemini-embedding-2"]) {
+      const detail = await getModel(new Request(`https://router.test/v1beta/models/${id}`), { params: { path: id.split("/") } });
+      expect(detail.status).toBe(404);
+      expect(await detail.json()).toEqual({ error: { code: 404, message: "Model not found", status: "NOT_FOUND" } });
+    }
   });
 
   it("passes Gemini AUDIO generateContent requests through to Google's native endpoint", async () => {
@@ -204,11 +227,39 @@ describe("Gemini native v1beta endpoint", () => {
       "gemini",
       "gemini-3.1-flash-tts-preview"
     );
+    expect(mocks.clearAccountError).not.toHaveBeenCalled();
+    await response.json();
     expect(mocks.clearAccountError).toHaveBeenCalledWith(
       "second-conn",
       expect.objectContaining({ apiKey: "second-gemini-key" }),
-      "gemini-3.1-flash-tts-preview"
+      "gemini-3.1-flash-tts-preview", null, { preserveNewerHealth: true },
     );
+  });
+
+  it("does not rotate accounts or retain retry hints after a Gemini permission denial", async () => {
+    const path = "gemini-3.1-flash-tts-preview:generateContent";
+    mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: true });
+    global.fetch.mockResolvedValueOnce(Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message: "Access denied" } }, {
+      status: 403, headers: { "Retry-After": "60" },
+    }));
+    const response = await POST(makeGeminiRequest(path, audioBody()), { params: { path: [path] } });
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect((await response.json()).error.status).toBe("PERMISSION_DENIED");
+    expect(global.fetch).toHaveBeenCalledOnce();
+    expect(mocks.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("keeps a typed Gemini quota deadline distinct from a permission denial", async () => {
+    const path = "gemini-3.1-flash-tts-preview:generateContent";
+    global.fetch.mockResolvedValueOnce(Response.json({ error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Quota unavailable", details: [
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "37s" },
+    ] } }, { status: 403 }));
+    const response = await POST(makeGeminiRequest(path, audioBody()), { params: { path: [path] } });
+    expect(response.status).toBe(403);
+    expect(mocks.markAccountUnavailable.mock.calls[0].at(-1)).toBeGreaterThan(Date.now() + 36000);
   });
 
   it("returns 502 for native fetch failures when credential fallback is not allowed", async () => {

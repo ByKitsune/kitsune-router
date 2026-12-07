@@ -19,6 +19,8 @@ import { withInferenceJsonBody } from "@/sse/utils/inferenceJson.js";
 import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { canonicalizeUsage, extractUsage } from "open-sse/utils/usageTracking.js";
+import { geminiUsageMetadata } from "open-sse/translator/concerns/usage.js";
+import { getGeminiModel } from "../catalog.js";
 
 let initialized = false;
 const GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -30,6 +32,10 @@ const GEMINI_NATIVE_ERROR_STATUSES = new Set([
   "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
   "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
 ]);
+const NATIVE_USAGE_FIELDS = Object.freeze({
+  promptTokenCount: "prompt_token_count", candidatesTokenCount: "candidates_token_count",
+  thoughtsTokenCount: "thoughts_token_count", totalTokenCount: "total_token_count", cachedContentTokenCount: "cached_content_token_count",
+});
 
 /**
  * Initialize translators once
@@ -52,6 +58,14 @@ export async function OPTIONS() {
       "Access-Control-Allow-Headers": API_CORS_HEADERS["Access-Control-Allow-Headers"]
     }
   });
+}
+
+export async function GET(_request, { params }) {
+  const { path } = await params;
+  const model = getGeminiModel(path.join("/"));
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  if (model) return Response.json(model, { headers });
+  return Response.json({ error: { code: 404, message: "Model not found", status: "NOT_FOUND" } }, { status: 404, headers });
 }
 
 /**
@@ -222,17 +236,23 @@ function getSafeGeminiNativeErrorText(error) {
 
 function exactGeminiNativeUsage(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
-  for (const key of ["promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount", "cachedContentTokenCount"]) {
-    if (raw[key] !== undefined && (!Number.isSafeInteger(raw[key]) || raw[key] < 0)) return null;
+  const normalized = {};
+  for (const [name, wireName] of Object.entries(NATIVE_USAGE_FIELDS)) {
+    const camel = raw[name], snake = raw[wireName];
+    if (camel !== undefined && snake !== undefined && camel !== snake) return null;
+    const value = camel === undefined ? snake : camel;
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    normalized[name] = value;
   }
-  if (raw.promptTokenCount === undefined || (raw.candidatesTokenCount === undefined && raw.totalTokenCount === undefined)) return null;
-  const thoughts = raw.thoughtsTokenCount ?? 0;
-  const output = raw.candidatesTokenCount ?? raw.totalTokenCount - raw.promptTokenCount - thoughts;
-  const total = raw.promptTokenCount + output + thoughts;
+  const { promptTokenCount: prompt, candidatesTokenCount, totalTokenCount, cachedContentTokenCount, thoughtsTokenCount: thoughts = 0 } = normalized;
+  if (prompt === undefined || (candidatesTokenCount === undefined && totalTokenCount === undefined)) return null;
+  const output = candidatesTokenCount ?? totalTokenCount - prompt - thoughts;
+  const total = prompt + output + thoughts;
   if (output < 0 || !Number.isSafeInteger(total) || total <= 0 ||
-      (raw.totalTokenCount !== undefined && raw.totalTokenCount !== total) ||
-      (raw.cachedContentTokenCount ?? 0) > raw.promptTokenCount) return null;
-  return canonicalizeUsage(extractUsage({ usageMetadata: raw }));
+      (totalTokenCount !== undefined && totalTokenCount !== total) ||
+      (cachedContentTokenCount ?? 0) > prompt) return null;
+  return canonicalizeUsage(extractUsage({ usageMetadata: normalized }));
 }
 
 function createGeminiNativeUsageRecorder(request, credentials, model) {
@@ -244,10 +264,11 @@ function createGeminiNativeUsageRecorder(request, credentials, model) {
   return {
     observe(value) {
       if (value?.error) failed = true;
-      const usage = exactGeminiNativeUsage(value?.usageMetadata);
+      const usage = exactGeminiNativeUsage(geminiUsageMetadata(value));
       // Gemini stream counters are cumulative, not per-audio-chunk increments.
       if (usage && (!tokens || usage.total_tokens >= tokens.total_tokens)) tokens = usage;
     },
+    failed: () => failed,
     persist(status = "success") {
       if (!tokens) return Promise.resolve();
       if (!persisted) {
@@ -304,7 +325,7 @@ function createGeminiNativeJsonObserver(recorder) {
       }
       if (expectValue && depth === keyDepth && !/\s/.test(char)) {
         expectValue = false;
-        if (key === "usageMetadata" && char === "{") {
+        if ((key === "usageMetadata" || key === "usage_metadata") && char === "{") {
           captured = "{";
           capturedDepth = depth;
           oversized = false;
@@ -343,7 +364,7 @@ function createGeminiNativeJsonObserver(recorder) {
   };
 }
 
-function observeGeminiNativeBody(response, recorder, request, attemptController, isSse) {
+function observeGeminiNativeBody(response, recorder, request, attemptController, isSse, onSuccess) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const observeJson = createGeminiNativeJsonObserver(recorder);
@@ -376,17 +397,16 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
     finished = true;
     cleanup();
     flush();
-    if (cancelUpstream) attemptController.abort(reason);
-    const release = (async () => {
-      try { if (cancelUpstream) await reader.cancel(reason); }
-      catch { /* A failed upstream read still needs its reader lock released. */ }
-      finally { reader.releaseLock(); }
-    })();
+    if (cancelUpstream) {
+      attemptController.abort(reason);
+      // A transport cleanup acknowledgment can hang after a disconnect.
+      try { void reader.cancel(reason).catch(() => {}); } catch { /* Already closed. */ }
+    }
+    reader.releaseLock();
     completion = (async () => {
-      try { await recorder.persist(status); }
-      finally { await release; }
+      await recorder.persist(status);
+      if (status === "success" && !recorder.failed() && !request.signal?.aborted) await onSuccess();
     })();
-    release.catch(() => {});
     return completion;
   };
   const onAbort = () => {
@@ -442,7 +462,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
-    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, { signal: request.signal });
+    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, { signal: request.signal, healthFence: true });
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
@@ -545,13 +565,15 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
       // Accounting observes bounded metadata only; it must not retain/reassemble
       // the audio body or delay response headers until upstream EOF.
       const responseBody = upstreamResponse.body
-        ? observeGeminiNativeBody(upstreamResponse, usageRecorder, request, attemptController, isSse)
+        ? observeGeminiNativeBody(upstreamResponse, usageRecorder, request, attemptController, isSse, async () => {
+          try { await clearAccountError(credentials.connectionId, credentials, modelId, null, { preserveNewerHealth: true }); }
+          catch { console.warn("[GEMINI_NATIVE] Could not update account health after completion"); }
+        })
         : null;
       if (request.signal?.aborted) {
         void responseBody?.cancel?.().catch(() => {});
         return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
       }
-      await clearAccountError(credentials.connectionId, credentials, modelId);
       return new Response(responseBody, {
         status: upstreamResponse.status,
         statusText: upstreamResponse.statusText,
@@ -561,19 +583,21 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
 
     let nativeErrorStatus;
     const diagnostics = await parseUpstreamError(upstreamResponse, {
+      provider: "gemini",
       parseError(_response, text) {
         // Reuse the shared bounded/sanitized parser; retain only Google's
         // canonical status enum, never arbitrary upstream details or metadata.
         try {
-          const status = JSON.parse(text)?.error?.status;
+          const value = JSON.parse(text);
+          const status = value?.error?.status;
           if (GEMINI_NATIVE_ERROR_STATUSES.has(status)) nativeErrorStatus = status;
-          usageRecorder.observe(JSON.parse(text));
+          usageRecorder.observe(value);
         } catch { /* Non-JSON errors use the shared generic diagnostic. */ }
         // Do not override shared status/reset handling (403/503 can carry quota
         // Retry-After too). This hook only observes the already-bounded body.
         return null;
       },
-    });
+    }, null, { signal: request.signal });
     try { await usageRecorder.persist("error"); }
     catch {
       return Response.json({ error: { code: "usage_acceptance_failed", message: "Usage accounting could not be accepted" } }, {
@@ -585,7 +609,10 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
     const errorText = diagnostics.message;
-    const { shouldFallback } = await markAccountUnavailable(
+    // A permission denial is a terminal provider decision. Only a typed
+    // quota response belongs to the ordinary account availability path.
+    const denied = upstreamResponse.status === 403 && diagnostics.googleQuota !== true;
+    const fallback = !denied && await markAccountUnavailable(
       credentials.connectionId,
       upstreamResponse.status,
       errorText,
@@ -594,7 +621,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
       diagnostics.resetsAtMs,
     );
 
-    if (shouldFallback) {
+    if (fallback?.shouldFallback) {
       excludeConnectionIds.add(credentials.connectionId);
       lastError = errorText;
       lastStatus = upstreamResponse.status;
@@ -603,6 +630,10 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
 
     const headers = corsHeadersFrom(upstreamResponse);
     headers.set("Content-Type", "application/json");
+    if (denied) {
+      headers.delete("Retry-After");
+      headers.set("x-should-retry", "false");
+    }
     const error = {
       ...sanitizeClientError({ message: errorText, code: diagnostics.code ?? upstreamResponse.status,
         ...(diagnostics.param ? { param: diagnostics.param } : {}),

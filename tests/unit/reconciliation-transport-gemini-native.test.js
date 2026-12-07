@@ -152,7 +152,7 @@ describe("native Gemini audio transport reconciliation", () => {
   });
 
   it.each([
-    [429, "RESOURCE_EXHAUSTED"], [403, "PERMISSION_DENIED"], [503, "UNAVAILABLE"],
+    [429, "RESOURCE_EXHAUSTED"], [503, "UNAVAILABLE"],
   ])("sanitizes native %s errors without discarding quota retry hints", async (status, nativeStatus) => {
     const relay = await listen((_req, res) => {
       res.statusCode = status;
