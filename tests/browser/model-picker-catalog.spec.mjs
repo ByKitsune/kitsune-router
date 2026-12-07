@@ -85,11 +85,31 @@ test("image combo picks a registered image model that shares an ID with a chat r
   const modelId = "shared-fixture-id";
   const combo = { id: "typed-image-fixture", name: "typed-image-fixture", kind: "image", models: [] };
   const saved = [];
+  const upstream = [];
+  for (const [path, json] of Object.entries({
+    "/api/settings": {},
+    "/api/usage/logs": [],
+    "/api/keys": { keys: [] },
+    "/api/combos": { combos: [] },
+    "/api/provider-nodes": { nodes: [] },
+    "/api/models/disabled": { disabled: {} },
+  })) {
+    await page.route(`**${path}`, route => route.fulfill({ json }));
+  }
   await page.route("**/api/providers", route => route.fulfill({ json: {
-    connections: [{ id: "image-fixture", provider: "openai", isActive: true }],
+    connections: [
+      { id: "chat-fixture", provider: "openai", isActive: true },
+      { id: "image-fixture", provider: "openai", isActive: true },
+    ],
+  } }));
+  await page.route("**/api/providers/chat-fixture/models", route => route.fulfill({ json: {
+    models: [
+      { id: modelId, kind: "llm", name: "Discovered chat model" },
+      { id: "shared-live-id", kind: "llm", name: "Second discovered chat model" },
+    ],
   } }));
   await page.route("**/api/providers/image-fixture/models", route => route.fulfill({ json: {
-    models: [{ id: modelId, kind: "llm", name: "Discovered chat model" }],
+    models: [{ id: "shared-live-id", kind: "image", name: "Discovered image model" }],
   } }));
   await page.route("**/api/models/custom", route => route.fulfill({ json: { models: [
     { providerAlias: "openai", id: modelId, type: "llm", name: "Registered chat model" },
@@ -98,14 +118,25 @@ test("image combo picks a registered image model that shares an ID with a chat r
   await page.route("**/api/models/alias", route => route.fulfill({ json: { aliases: { [modelId]: `openai/${modelId}` } } }));
   await page.route(`**/api/combos/${combo.id}`, route => {
     if (route.request().method() === "PUT") saved.push(route.request().postDataJSON());
-    return route.fulfill({ json: combo });
+    return route.fulfill({ json: { ...combo, ...saved.at(-1) } });
+  });
+  await page.route("**/v1/images/generations", route => {
+    upstream.push(route.request().url());
+    return route.abort();
   });
 
   await page.goto(`/dashboard/media-providers/combo/${combo.id}`);
+  const customCatalog = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/api/models/custom" && response.ok());
+  const liveCatalog = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/api/providers/image-fixture/models" && response.ok());
   await page.getByRole("button", { name: "Add Provider", exact: true }).click();
+  await Promise.all([customCatalog, liveCatalog]);
   const picker = page.getByRole("dialog", { name: "Add Text to Image Model", exact: true });
   await expect(picker.getByRole("button", { name: /Registered image model/ })).toBeVisible();
+  await expect(picker.getByRole("button", { name: /Discovered image model/ })).toBeVisible();
   await expect(picker.getByRole("button", { name: /chat model/ })).toHaveCount(0);
   await picker.getByRole("button", { name: /Registered image model/ }).click();
   await expect.poll(() => saved).toEqual([{ models: [`openai/${modelId}`] }]);
+  expect(upstream).toEqual([]);
 });

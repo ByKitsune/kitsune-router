@@ -144,15 +144,12 @@ export default function ModelSelectModal({
         if (cancelled) return;
         const byProvider = {};
         for (const result of results) {
-          const existing = byProvider[result.provider] || [];
-          const seen = new Set(existing.map((m) => m.id));
+          const existing = byProvider[result.provider] ??= [];
+          // An ID can have different kinds in two account catalogs. The
+          // selector deduplicates routes after checking their kind.
           for (const model of result.models) {
-            if (model?.id && !seen.has(model.id)) {
-              seen.add(model.id);
-              existing.push(model);
-            }
+            if (model?.id) existing.push(model);
           }
-          byProvider[result.provider] = existing;
         }
         setLiveCatalog({ scope: liveScope, models: byProvider });
       });
