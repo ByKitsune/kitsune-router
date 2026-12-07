@@ -19,11 +19,16 @@ const nativeCodexImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQV
 
 describe("handleImageGenerationCore", () => {
   beforeEach(() => {
+    // Exercise the mocked direct fetch even on hosts configured with an egress proxy.
+    for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"]) {
+      vi.stubEnv(name, "");
+    }
     global.fetch = vi.fn();
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });

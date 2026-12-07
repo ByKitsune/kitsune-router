@@ -13,6 +13,8 @@ export default defineConfig({
   root: resolve(__dirname, ".."),
   test: {
     environment: "node",
+    // Log fixtures use exact UTC timestamps. Tests for local time can override TZ.
+    env: { TZ: "UTC" },
     globals: true,
     include: ["tests/**/*.test.js"],
     // Don't scan into git worktrees nested under .claude/ — they carry their

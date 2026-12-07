@@ -35,6 +35,8 @@ import engineAlias from 'open-sse/env-fixture.js';
 it('discovers the fixture and records its actual environment without starting providers', () => {
   writeFileSync(process.env.FIXTURE_EVIDENCE, JSON.stringify({
     aliases: [sourceAlias, engineAlias],
+    timezone: process.env.TZ,
+    localHour: new Date('2026-10-18T00:00:00.000Z').getHours(),
     values: {
       marker: process.env.RECONCILIATION_ENV_FILE_MARKER ?? null,
       dataDir: process.env.DATA_DIR ?? null,
@@ -57,7 +59,7 @@ it('discovers the fixture and records its actual environment without starting pr
     PATH: process.env.PATH, HOME: resolve(directory, "home"), TMPDIR: resolve(directory, "tmp"),
     XDG_CONFIG_HOME: resolve(directory, "xdg"), XDG_DATA_HOME: resolve(directory, "xdg"),
     XDG_CACHE_HOME: resolve(directory, "xdg"), XDG_STATE_HOME: resolve(directory, "xdg"),
-    NODE_ENV: "test", FIXTURE_EVIDENCE: evidence,
+    NODE_ENV: "test", TZ: "Asia/Jakarta", FIXTURE_EVIDENCE: evidence,
   };
   if (explicit) Object.assign(env, {
     RECONCILIATION_ENV_FILE_MARKER: "explicit-synthetic-process-marker", DATA_DIR: resolve(directory, "explicit-data"),
@@ -76,6 +78,8 @@ it('discovers the fixture and records its actual environment without starting pr
   expect(results.numFailedTestSuites).toBe(0);
   const observed = JSON.parse(readFileSync(evidence, "utf8"));
   expect(observed.aliases).toEqual(["source alias resolved", "engine alias resolved"]);
+  expect(observed.timezone).toBe("UTC");
+  expect(observed.localHour).toBe(0);
   return { directory, observed };
 }
 
