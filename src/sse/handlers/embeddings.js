@@ -17,6 +17,7 @@ import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 
 function exactEmbeddingUsage(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
@@ -36,19 +37,6 @@ function exactEmbeddingUsage(raw) {
 export async function handleEmbeddings(request) {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (request.signal?.aborted) return cancelled();
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    if (request.signal?.aborted) return cancelled();
-    log.warn("EMBEDDINGS", "Invalid JSON body");
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
-  }
-
-  const url = new URL(request.url);
-  const modelStr = body.model;
-
-  log.request("POST", `${url.pathname} | ${modelStr}`);
 
   // Log API key (masked)
   const apiKey = extractApiKey(request);
@@ -60,25 +48,28 @@ export async function handleEmbeddings(request) {
 
   // Enforce API key if enabled in settings
   const settings = await getSettings();
+  if (request.signal?.aborted) return cancelled();
   if (isApiKeyRequired(settings)) {
     if (!apiKey) {
       log.warn("AUTH", "Missing API key (requireApiKey=true)");
       return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
     }
     const valid = await isValidApiKey(apiKey);
+    if (request.signal?.aborted) return cancelled();
     if (!valid) {
       log.warn("AUTH", "Invalid API key (requireApiKey=true)");
       return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
     }
   }
 
-  return withInferenceLimit(request, apiKey, () => handleAdmittedEmbeddings(request, body, apiKey));
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, body => handleAdmittedEmbeddings(request, body, apiKey)));
 }
 
 async function handleAdmittedEmbeddings(request, body, apiKey) {
   const cancelled = () => errorResponse(499, "Client closed request");
   const url = new URL(request.url);
   const modelStr = body.model;
+  log.request("POST", `${url.pathname} | ${modelStr}`);
   if (!modelStr) {
     log.warn("EMBEDDINGS", "Missing model");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
@@ -110,7 +101,7 @@ async function handleAdmittedEmbeddings(request, body, apiKey) {
 
   while (true) {
     if (request.signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal: request.signal });
     if (request.signal?.aborted) return cancelled();
 
     // All accounts unavailable

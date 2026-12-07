@@ -76,14 +76,17 @@ export async function readTtsJson(response, signal) {
   return JSON.parse(await readTtsText(response, signal));
 }
 
-export async function streamingTtsAudio(response, format, signal, minBytes = 0) {
+export async function streamingTtsAudio(response, format, signal, minBytes = 0, contentType = `audio/${format}`) {
   if (!response.body?.getReader) return null;
   const reader = response.body.getReader();
   let finished = false, output;
+  let completeAudio;
+  const audioCompleted = new Promise(resolve => { completeAudio = resolve; });
   const prefix = [];
   const finish = (cancel = false, reason) => {
     if (finished) return;
     finished = true;
+    completeAudio(!cancel);
     signal?.removeEventListener("abort", onAbort);
     if (cancel) { try { void reader.cancel(reason).catch(() => {}); } catch {} }
     reader.releaseLock();
@@ -111,7 +114,7 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0) 
     while (bytes < minBytes) {
       const { done, value } = await read();
       signal?.throwIfAborted();
-      if (done) throw new Error("Upstream returned empty audio");
+      if (done) throw new MediaBodyError("invalid_media_body", "Upstream returned empty or incomplete audio");
       if (!value.byteLength) continue;
       prefix.push(value);
       bytes += value.byteLength;
@@ -138,10 +141,10 @@ export async function streamingTtsAudio(response, format, signal, minBytes = 0) 
     },
     cancel(reason) { finish(true, reason); },
   }, { highWaterMark: 0 });
-  const headers = { "Content-Type": `audio/${format}`, "Access-Control-Allow-Origin": "*" };
+  const headers = { "Content-Type": contentType, "Access-Control-Allow-Origin": "*" };
   const length = response.headers.get("content-length");
   if (length && !response.headers.get("content-encoding")) headers["Content-Length"] = length;
-  return { success: true, response: new Response(body, { headers }) };
+  return { success: true, response: new Response(body, { headers }), audioCompleted };
 }
 
 export const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";

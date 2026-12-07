@@ -10,7 +10,10 @@ vi.mock("@/lib/usageDb.js", () => ({
 }));
 vi.mock("@/sse/services/auth.js", () => ({
   clearAccountError: vi.fn(), getProviderCredentials: vi.fn(),
-  isValidApiKey: vi.fn(), markAccountUnavailable: vi.fn(),
+  isValidApiKey: async key => key === fixture.clientKey, markAccountUnavailable: vi.fn(),
+}));
+vi.mock("@/lib/localDb", async importOriginal => ({
+  ...await importOriginal(), getSettings: async () => ({ requireApiKey: Boolean(fixture.clientKey) }),
 }));
 vi.mock("../../open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async () => ({
@@ -27,13 +30,10 @@ vi.mock("../../open-sse/executors/index.js", async () => {
 });
 // Account selection is isolated; the real API-key parser, Core, converters,
 // executor HTTP serialization and response framing remain real.
-vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: async (request) => {
+vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: async (request, _raw, _requestId, { admission }) => {
   const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
   const { detectFormatByEndpoint } = await import("../../open-sse/translator/formats.js");
-  const { extractApiKey } = await vi.importActual("@/sse/services/auth.js");
-  const apiKey = extractApiKey(request);
-  if (fixture.clientKey && apiKey !== fixture.clientKey) return Response.json({ error: { message: "Missing API key" } }, { status: 401 });
-  const body = await request.json();
+  const { apiKey, body } = admission;
   const [provider, ...model] = body.model.split("/");
   const result = await handleChatCore({
     body, modelInfo: { provider, model: model.join("/") },

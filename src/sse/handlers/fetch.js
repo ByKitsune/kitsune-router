@@ -18,6 +18,7 @@ import { assertPublicUrlAsync } from "@/shared/utils/ssrfGuard.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 
 function localFailureResponse(status, message) {
   const response = errorResponse(status, message);
@@ -37,22 +38,6 @@ function cancelledResponse() {
  */
 export async function handleFetch(request) {
   if (request.signal.aborted) return cancelledResponse();
-  let body;
-  try {
-    body = await request.json();
-    if (request.signal.aborted) return cancelledResponse();
-  } catch {
-    if (request.signal.aborted) return cancelledResponse();
-    log.warn("FETCH", "Invalid JSON body");
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
-  }
-
-  const reqUrl = new URL(request.url);
-  // Accept either `provider` or `model` (UI sends `model` since provider IS the model for webFetch)
-  const providerInput = body?.provider || body?.model;
-  const targetUrl = body?.url;
-
-  log.request("POST", `${reqUrl.pathname} | ${providerInput}`);
 
   // Log API key (masked)
   const apiKey = extractApiKey(request);
@@ -78,8 +63,13 @@ export async function handleFetch(request) {
     }
   }
 
-  return withInferenceLimit(request, apiKey, async () => {
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, async body => {
     if (request.signal.aborted) return cancelledResponse();
+    const reqUrl = new URL(request.url);
+    // The UI sends `model` because the provider is the fetch model selector.
+    const providerInput = body.provider || body.model;
+    const targetUrl = body.url;
+    log.request("POST", `${reqUrl.pathname} | ${providerInput}`);
     if (!providerInput || typeof providerInput !== "string") {
       log.warn("FETCH", "Missing provider/model");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: provider (or model)");
@@ -141,7 +131,7 @@ export async function handleFetch(request) {
     }
 
     return handleSingleProviderFetch(body, providerInput, request, apiKey, settings);
-  });
+  }));
 }
 
 async function handleSingleProviderFetch(body, providerInput, request, apiKey, settings) {
@@ -214,7 +204,7 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
 
   while (true) {
     if (request.signal.aborted) return cancelledResponse();
-    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey);
+    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey, { signal: request.signal });
 
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials || credentials.allRateLimited) {

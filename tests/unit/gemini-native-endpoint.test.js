@@ -269,10 +269,14 @@ describe("Gemini native v1beta endpoint", () => {
     ["gemini-ordinary", "gemini-ordinary", false],
   ])("selects the final action and forwards the full alias for %s", async (path, model, stream) => {
     const body = { contents: [{ parts: [{ text: "hello" }] }] };
-    const response = await POST(makeGeminiRequest(path, body), { params: { path: path.split("/") } });
+    const request = makeGeminiRequest(path, body);
+    const response = await POST(request, { params: { path: path.split("/") } });
     expect(response.status).toBe(200);
     expect(mocks.handleChat).toHaveBeenCalledOnce();
-    expect(await mocks.handleChat.mock.calls[0][0].json()).toEqual({ ...body, model, stream });
+    expect(mocks.handleChat.mock.calls[0][0]).toBe(request);
+    expect(mocks.handleChat.mock.calls[0][3].admission).toMatchObject({
+      apiKey: "router-client-key", body: { ...body, model, stream }, rateLimit: { allowed: true },
+    });
     expect(global.fetch).not.toHaveBeenCalled();
   });
 

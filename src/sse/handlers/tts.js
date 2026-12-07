@@ -15,6 +15,7 @@ import * as log from "../utils/logger.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 
 // Derived from providers.js: any TTS provider not noAuth requires stored credentials
 const CREDENTIALED_PROVIDERS = new Set(
@@ -26,21 +27,6 @@ const CREDENTIALED_PROVIDERS = new Set(
 export async function handleTts(request) {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (request.signal?.aborted) return cancelled();
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    if (request.signal?.aborted) return cancelled();
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
-  }
-
-  const url = new URL(request.url);
-  const modelStr = body?.model;
-  const responseFormat = url.searchParams.get("response_format");
-  const language = body?.language || ""; // Optional language hint (currently used by Gemini)
-  const style = body?.style || ""; // Optional style/voice instructions (e.g. Xiaomi MiMo)
-  log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
-
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
   if (request.signal?.aborted) return cancelled();
@@ -51,8 +37,14 @@ export async function handleTts(request) {
     if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
 
-  return withInferenceLimit(request, apiKey, async () => {
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, async body => {
     if (request.signal?.aborted) return cancelled();
+    const url = new URL(request.url);
+    const modelStr = body.model;
+    const responseFormat = url.searchParams.get("response_format");
+    const language = body.language || "";
+    const style = body.style || "";
+    log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
     if (typeof body.input !== "string" || !body.input.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: input");
 
@@ -88,7 +80,7 @@ export async function handleTts(request) {
     }
 
     return handleSingleModelTts(body, modelStr, responseFormat, language, style, request.signal);
-  });
+  }));
 }
 
 async function handleSingleModelTts(body, modelStr, responseFormat, language, style, signal) {
@@ -105,11 +97,9 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (usesBodyVoice && voice !== undefined && (typeof voice !== "string" || !voice.trim())) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
   }
-  // Preserve existing providers' format behavior. Ollama accepts only wav/pcm;
-  // its body format is honored instead of silently relabeling wav as mp3.
-  const format = provider === "ollama-local"
-    ? (responseFormat ?? body.response_format ?? "wav")
-    : (responseFormat || "mp3");
+  const format = provider === "openai" || provider === "ollama-local"
+    ? responseFormat ?? body.response_format ?? (provider === "openai" ? "mp3" : "wav")
+    : responseFormat || "mp3";
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
 
   // noAuth providers — no credential needed
@@ -127,7 +117,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
 
   while (true) {
     if (signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal, healthFence: true });
     if (signal?.aborted) return cancelled();
 
     if (!credentials || credentials.allRateLimited) {
@@ -153,11 +143,16 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
     if (signal?.aborted || result.status === 499) { discardTtsBody(result.response); return cancelled(); }
     if (result.localFailure) return result.response;
     if (result.success) {
-      try {
-        await clearAccountError(credentials.connectionId, credentials, model, null, { preserveNewerHealth: true });
-      } catch {
-        log.warn("TTS", "Failed to update account health after successful synthesis");
-      }
+      const clearHealth = async () => {
+        if (signal?.aborted) return;
+        try {
+          await clearAccountError(credentials.connectionId, credentials, model, null, { preserveNewerHealth: true });
+        } catch {
+          log.warn("TTS", "Failed to update account health after successful synthesis");
+        }
+      };
+      if (result.audioCompleted) void result.audioCompleted.then(complete => complete && clearHealth());
+      else await clearHealth();
       if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
       return result.response;
     }

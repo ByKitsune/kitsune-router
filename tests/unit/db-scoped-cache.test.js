@@ -169,6 +169,23 @@ describe("bounded scoped configuration cache", () => {
     await expect(db.updateProviderConnection(saved.id, { accessToken: "pre-import" }, { expected: current._writeFence })).rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
   });
 
+  it("does not clear Speech health after the selected credentials or database revision change", async () => {
+    const { clearAccountError, getProviderCredentials } = await import("@/sse/services/auth.js");
+    const saved = await db.createProviderConnection({ provider: "openai", authType: "apikey", name: "Speech fixture", apiKey: "first-key" });
+    await db.updateProviderConnection(saved.id, { testStatus: "unavailable", lastError: "Prior error" });
+    const select = () => getProviderCredentials("openai", null, "tts-1", { healthFence: true });
+    const beforeRotation = await select();
+    await db.updateProviderConnection(saved.id, { apiKey: "rotated-key" });
+    const clear = selected => clearAccountError(saved.id, selected, "tts-1", null, { preserveNewerHealth: true });
+    expect(await clear(beforeRotation)).toBe(false);
+    expect((await db.getProviderConnectionById(saved.id)).lastError).toBe("Prior error");
+    const beforeImport = await select();
+    await db.importDb(await db.exportDb());
+    expect(await clear(beforeImport)).toBe(false);
+    expect(await clear(await select())).toBe(true);
+    expect((await db.getProviderConnectionById(saved.id)).testStatus).toBe("active");
+  });
+
   it("invalidates node create, type/routing update and delete across repository-writing processes", async () => {
     const id = "cross-process-node";
     expect(await db.getProviderNodeById(id)).toBeNull();

@@ -83,7 +83,7 @@ async function routingFixture(shape = "openai") {
 }
 
 const credentials = policy => ({ connectionId: "synthetic-account", apiKey: "synthetic-key", providerSpecificData: policy });
-const request = (provider, model, signal, fields = {}) => new Request("http://localhost/v1/audio/speech?response_format=json", {
+const request = (provider, model, signal, fields = {}, query = "?response_format=json") => new Request(`http://localhost/v1/audio/speech${query}`, {
   method: "POST", headers: { "Content-Type": "application/json" }, signal,
   body: JSON.stringify({ model: `${provider}/${model}`, input: "Synthetic speech fixture", ...fields }),
 });
@@ -104,6 +104,27 @@ afterEach(async () => {
 afterAll(() => closeUpstreamPools({ timeoutMs: 1000 }));
 
 describe("TTS account transport", () => {
+  it("forwards OpenAI's explicit model, voice and binary response format", async () => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/wav" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("openai", "tts-1", undefined, { voice: "nova", response_format: "wav" }, ""));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("audio/wav");
+    expect(state.clearError).not.toHaveBeenCalled();
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(audio);
+    expect(state.clearError).toHaveBeenCalledOnce();
+    expect(JSON.parse(dispatch.mock.calls[0][1].body)).toMatchObject({ model: "tts-1", voice: "nova", response_format: "wav" });
+  });
+
+  it("rejects an empty OpenAI Speech response without resetting account health", async () => {
+    state.credentials = credentials({});
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array(), { headers: { "Content-Type": "audio/mpeg" } })));
+    const response = await handleTts(request("openai", "tts-1/alloy", undefined, {}, ""));
+    expect(response.status).toBe(502);
+    expect(state.clearError).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["s2.1-pro-free", {}, undefined],
     ["s2.1-pro-free", { voice: " library-voice " }, "library-voice"],

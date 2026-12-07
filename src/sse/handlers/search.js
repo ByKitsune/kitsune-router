@@ -16,6 +16,7 @@ import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 const MAX_RESOURCE_FALLBACK_ATTEMPTS = 3;
 
 function localFailureResponse(status, message) {
@@ -36,22 +37,6 @@ function cancelledResponse() {
  */
 export async function handleSearch(request) {
   if (request.signal.aborted) return cancelledResponse();
-  let body;
-  try {
-    body = await request.json();
-    if (request.signal.aborted) return cancelledResponse();
-  } catch {
-    if (request.signal.aborted) return cancelledResponse();
-    log.warn("SEARCH", "Invalid JSON body");
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
-  }
-
-  const url = new URL(request.url);
-  // Accept either `provider` or `model` (UI sends `model` since provider IS the model for webSearch)
-  const providerInput = body.provider || body.model;
-  const query = body.query;
-
-  log.request("POST", `${url.pathname} | ${providerInput}`);
 
   // Log API key (masked)
   const apiKey = extractApiKey(request);
@@ -77,8 +62,13 @@ export async function handleSearch(request) {
     }
   }
 
-  return withInferenceLimit(request, apiKey, async () => {
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, async body => {
     if (request.signal.aborted) return cancelledResponse();
+    const url = new URL(request.url);
+    // The UI sends `model` because the provider is the search model selector.
+    const providerInput = body.provider || body.model;
+    const query = body.query;
+    log.request("POST", `${url.pathname} | ${providerInput}`);
     if (!providerInput || typeof providerInput !== "string") {
       log.warn("SEARCH", "Missing provider/model");
       return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: provider (or model)");
@@ -111,7 +101,7 @@ export async function handleSearch(request) {
     }
 
     return handleSingleProviderSearch(body, providerInput, request, apiKey, settings);
-  });
+  }));
 }
 
 async function handleSingleProviderSearch(body, providerInput, request, apiKey, settings) {
@@ -220,13 +210,13 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     // Provider that actually owns the connection in use — differs from
     // providerId once we fall back, and error locks must be attributed to it.
     let credentialProviderId = providerId;
-    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey);
+    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey, { signal: request.signal });
 
     // Fall back to the related chat provider's credentials when this search
     // provider has none of its own (one key, chat + search).
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials && fallbackProviderId) {
-      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey);
+      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey, { signal: request.signal });
       if (credentials) {
         credentialProviderId = fallbackProviderId;
         log.info("AUTH", `\x1b[32m${providerId} reusing ${fallbackProviderId} credentials\x1b[0m`);

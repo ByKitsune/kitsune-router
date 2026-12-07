@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
+vi.mock("@/sse/services/auth.js", () => ({ extractApiKey: () => null, isValidApiKey: async () => false }));
 
 import { POST } from "../../src/app/api/v1/messages/count_tokens/route.js";
 
@@ -14,6 +17,13 @@ async function countTokens(body) {
 }
 
 describe("Anthropic count_tokens estimator", () => {
+  it("rejects a non-object before estimating tokens", async () => {
+    const response = await POST(new Request("https://kitsunerouter.local/v1/messages/count_tokens", {
+      method: "POST", body: "null",
+    }));
+    expect(response.status).toBe(400);
+    expect(response.headers.has("x-ratelimit-remaining")).toBe(true);
+  });
   it("preserves the existing plain text estimate", async () => {
     const result = await countTokens({
       messages: [

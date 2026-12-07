@@ -8,7 +8,7 @@ import { consume, rateLimitKey, rateLimitHeaders, rateLimitedResponse } from "./
  *
  * @param {Request} request
  * @param {string|null} apiKey - The caller key already extracted by authentication.
- * @param {() => Response|Promise<Response>} handleRequest
+ * @param {(rateLimit: object) => Response|Promise<Response>} handleRequest
  * @returns {Promise<Response>}
  */
 export async function withInferenceLimit(request, apiKey, handleRequest) {
@@ -18,7 +18,7 @@ export async function withInferenceLimit(request, apiKey, handleRequest) {
   }
 
   // Do not catch dispatch failures or replace caller cancellation/error semantics.
-  const response = await handleRequest();
+  const response = await handleRequest(rateLimit);
   if (!(response instanceof Response) || response.bodyUsed) return response;
   try {
     const headers = new Headers(response.headers);

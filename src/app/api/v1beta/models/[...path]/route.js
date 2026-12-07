@@ -15,6 +15,7 @@ import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "open-sse/utils/error.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "@/sse/utils/inferenceJson.js";
 import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { canonicalizeUsage, extractUsage } from "open-sse/utils/usageTracking.js";
@@ -65,8 +66,6 @@ export async function OPTIONS() {
  * response framing, tool calls, multimodal parts and reasoning continuity.
  */
 export async function POST(request, { params }) {
-  await ensureInitialized();
-
   try {
     const { path } = await params;
     const modelAction = path.join("/");
@@ -79,25 +78,25 @@ export async function POST(request, { params }) {
       return Response.json({ error: { code: 404, message: "Unsupported Gemini model action", status: "NOT_FOUND" } }, { status: 404 });
     }
 
-    const body = await request.json();
+    if (request.signal?.aborted) return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
+    const apiKey = extractGeminiClientApiKey(request);
+    const settings = await getSettings();
+    const authError = await validateGeminiClientKey(settings, apiKey);
+    if (request.signal?.aborted) return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
+    if (authError) return authError;
 
-    if (isGeminiNativeTtsRequest(model, body)) {
-      return await forwardGeminiNativeRequest(request, body, model, action);
-    }
+    return await withInferenceLimit(request, apiKey, rateLimit => withInferenceJsonBody(request, async body => {
+      await ensureInitialized();
+      if (isGeminiNativeTtsRequest(model, body)) {
+        return forwardAdmittedGeminiNativeRequest(request, body, model, action);
+      }
 
-    // Streaming is determined by URL action suffix:
-    //   :streamGenerateContent => stream: true  (SSE)
-    //   :generateContent       => stream: false (plain JSON)
-    const stream = action === ":streamGenerateContent";
-    const headers = new Headers(request.headers);
-    const clientKey = extractGeminiClientApiKey(request);
-    if (clientKey) headers.set("Authorization", `Bearer ${clientKey}`);
-
-    return await handleChat(new Request(request.url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ ...body, model, stream }),
-      signal: request.signal,
+      // The URL action owns streaming intent. Pass the once-decoded request
+      // and its admission through to chat without a synthetic second body.
+      const stream = action === ":streamGenerateContent";
+      return handleChat(request, null, undefined, {
+        admission: { apiKey, settings, rateLimit, body: { ...body, model, stream } },
+      });
     }));
   } catch (error) {
     if (request.signal?.aborted) {
@@ -165,11 +164,9 @@ function buildGeminiNativeUrl(requestUrl, model, action) {
   return upstreamUrl.toString();
 }
 
-async function validateGeminiNativeClientKey(request) {
-  const settings = await getSettings();
+async function validateGeminiClientKey(settings, apiKey) {
   if (!isApiKeyRequired(settings)) return null;
 
-  const apiKey = extractGeminiClientApiKey(request);
   if (!apiKey) {
     return Response.json({ error: { message: "Missing API key" } }, { status: 401 });
   }
@@ -431,14 +428,6 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
   });
 }
 
-async function forwardGeminiNativeRequest(request, body, model, action) {
-  const authError = await validateGeminiNativeClientKey(request);
-  if (authError) return authError;
-
-  return withInferenceLimit(request, extractGeminiClientApiKey(request), () =>
-    forwardAdmittedGeminiNativeRequest(request, body, model, action));
-}
-
 async function forwardAdmittedGeminiNativeRequest(request, body, model, action) {
   const modelId = normalizeGeminiNativeModel(model);
   if (!GEMINI_NATIVE_MODEL_PATTERN.test(modelId)) {
@@ -453,7 +442,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
-    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId);
+    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, { signal: request.signal });
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }

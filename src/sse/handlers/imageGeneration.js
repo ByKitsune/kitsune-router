@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
 
 // Providers that don't require credentials (noAuth)
@@ -56,35 +57,31 @@ function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoi
  * @param {Request} request
  */
 export async function handleImageGeneration(request) {
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
-  }
-  if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "JSON body must be an object");
-
-  const url = new URL(request.url);
-  const preferredConnectionId = request.headers.get("x-connection-id") || null;
-  const wantsStream = (request.headers.get("accept") || "").includes("text/event-stream");
-  const binaryOutput = url.searchParams.get("response_format") === "binary";
-  const modelStr = body.model;
-
+  const cancelled = () => errorResponse(499, "Client closed request");
+  if (request.signal?.aborted) return cancelled();
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
+  if (request.signal?.aborted) return cancelled();
   if (isApiKeyRequired(settings)) {
     if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
     const valid = await isValidApiKey(apiKey);
+    if (request.signal?.aborted) return cancelled();
     if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
 
-  return withInferenceLimit(request, apiKey, async () => {
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, async body => {
+    const url = new URL(request.url);
+    const preferredConnectionId = request.headers.get("x-connection-id") || null;
+    const wantsStream = (request.headers.get("accept") || "").includes("text/event-stream");
+    const binaryOutput = url.searchParams.get("response_format") === "binary";
+    const modelStr = body.model;
     if (typeof modelStr !== "string" || !modelStr.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing or invalid model");
     if (body.prompt == null || body.prompt === "") return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
     if (typeof body.prompt !== "string" || !body.prompt.trim()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "prompt must be a nonempty string");
 
     // Combo expansion: model may be a combo name → run fallback/round-robin across models
     const comboModels = await getComboModels(modelStr);
+    if (request.signal?.aborted) return cancelled();
     if (comboModels) {
       const comboStrategies = settings.comboStrategies || {};
       const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
@@ -107,7 +104,7 @@ export async function handleImageGeneration(request) {
     }
 
     return handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, clientSignal: request.signal });
-  });
+  }));
 }
 
 async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, onUsageAcceptanceFailure, clientSignal } = {}) {
@@ -141,7 +138,8 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, signal: clientSignal });
+    if (clientSignal?.aborted) return cancelled();
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -155,7 +153,6 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
     }
 
-    if (clientSignal?.aborted) return cancelled();
     const proxyOptions = getAccountRoutingPolicy(credentials);
     let refreshedCredentials;
     try { refreshedCredentials = await checkAndRefreshToken(provider, credentials, { signal: clientSignal, proxyOptions }); }

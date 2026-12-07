@@ -10,6 +10,9 @@ export const IMAGE_RESPONSE_BODY_TIMEOUT_MS = 120000;
 export const MAX_AUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
 export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const MAX_BUFFERED_TTS_BYTES = 64 * 1024 * 1024;
+export const OPENAI_SPEECH_MIME_TYPES = Object.freeze({
+  mp3: "audio/mpeg", opus: "audio/opus", aac: "audio/aac", flac: "audio/flac", wav: "audio/wav", pcm: "audio/pcm",
+});
 export const AUDIO_RESPONSE_BODY_TIMEOUT_MS = 120000;
 export const MEDIA_ERROR_BODY_TIMEOUT_MS = 10000;
 export const IMAGE_RESPONSE_CHUNK_BATCH = 256;

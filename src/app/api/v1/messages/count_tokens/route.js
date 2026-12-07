@@ -1,4 +1,9 @@
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
+import { getSettings, isApiKeyRequired } from "@/lib/localDb";
+import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { extractApiKey, isValidApiKey } from "@/sse/services/auth.js";
+import { withInferenceJsonBody } from "@/sse/utils/inferenceJson.js";
+import { errorResponse } from "open-sse/utils/error.js";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -13,20 +18,22 @@ export async function OPTIONS() {
 }
 
 function countValueChars(value) {
-  if (value == null) return 0;
-  if (typeof value === "string") return value.length;
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value).length;
+  let chars = 0;
+  const pending = [value];
+  while (pending.length) {
+    const current = pending.pop();
+    if (typeof current === "string") chars += current.length;
+    else if (typeof current === "number" || typeof current === "boolean") chars += String(current).length;
+    else if (Array.isArray(current)) {
+      for (const item of current) pending.push(item);
+    } else if (current && typeof current === "object") {
+      for (const [key, item] of Object.entries(current)) {
+        chars += key.length;
+        pending.push(item);
+      }
+    }
   }
-  if (Array.isArray(value)) {
-    return value.reduce((total, item) => total + countValueChars(item), 0);
-  }
-  if (typeof value === "object") {
-    return Object.entries(value).reduce((total, [key, item]) => {
-      return total + key.length + countValueChars(item);
-    }, 0);
-  }
-  return 0;
+  return chars;
 }
 
 function countContentBlockChars(block) {
@@ -74,22 +81,13 @@ export function estimateAnthropicInputTokens(body = {}) {
  * POST /v1/messages/count_tokens - Mock token count response
  */
 export async function POST(request) {
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json", ...CORS_HEADERS }
-    });
+  const apiKey = extractApiKey(request);
+  const settings = await getSettings();
+  if (isApiKeyRequired(settings)) {
+    if (!apiKey) return errorResponse(401, "Missing API key");
+    if (!await isValidApiKey(apiKey)) return errorResponse(401, "Invalid API key");
   }
-
-  const inputTokens = estimateAnthropicInputTokens(body);
-
-  return new Response(JSON.stringify({
-    input_tokens: inputTokens
-  }), {
-    headers: { "Content-Type": "application/json", ...CORS_HEADERS }
-  });
+  return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, body =>
+    Response.json({ input_tokens: estimateAnthropicInputTokens(body) }, { headers: CORS_HEADERS })));
 }
 

@@ -1,6 +1,8 @@
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
+import { getAdapter } from "@/lib/db/driver.js";
+import { readScopeRevision } from "@/lib/db/helpers/scopedCache.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, createModelLockReader, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, CODEX_ENTITLEMENT_DENIAL_MS, CODEX_ENTITLEMENT_DENIAL_TEXT, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
@@ -356,10 +358,15 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       };
     }
 
-    let codexScope;
+    const healthDb = options?.healthFence === true ? await getAdapter() : null;
+    let codexScope, healthRevision;
     const readConnections = async () => {
       codexScope = providerId === "codex" ? Object.freeze({ database: codexDatabaseScope, generation: getDbImportGeneration() }) : null;
-      const rows = await getProviderConnections({ provider: providerId, isActive: true });
+      let rows;
+      do {
+        healthRevision = healthDb ? readScopeRevision(healthDb, ["connectionImport"]) : null;
+        rows = await getProviderConnections({ provider: providerId, isActive: true });
+      } while (healthDb && readScopeRevision(healthDb, ["connectionImport"]) !== healthRevision && !options?.signal?.aborted);
       return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
     };
     const readModelLock = createModelLockReader(providerId, model);
@@ -656,6 +663,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       _connection: connection
     };
     if (codexScope) Object.defineProperty(selected, "_codexEntitlementScope", { value: codexScope });
+    if (healthDb) Object.defineProperty(selected, "_healthWriteFence", { value: { importRevision: healthRevision, connection } });
     return selected;
   } finally {
     mutex?.release();
@@ -863,7 +871,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
       // and health fields inside the write transaction before resetting them.
       const fields = ["provider", "isActive", "testStatus", "lastError", "errorCode", "lastErrorAt", "rateLimitedUntil", "backoffLevel"];
       const updated = await updateProviderConnection(connectionId, clearObj, {
-        expected: entitlementFence,
+        expected: entitlementFence ?? currentConnection._healthWriteFence,
         expectedValues: Object.fromEntries(fields.map(key => [key, conn[key]])),
         expectedModelLocks: Object.fromEntries(allLockKeys.map(key => [key, conn[key]])),
       });

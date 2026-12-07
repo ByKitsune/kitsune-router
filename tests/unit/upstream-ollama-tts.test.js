@@ -443,11 +443,11 @@ describe("Ollama Local TTS", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("leaves other adapter dispatch and format defaults unchanged", async () => {
+  it("forwards the body format on the OpenAI adapter", async () => {
     const response = await handleTts(request({ model: "openai/tts-1/alloy", input: "hello", response_format: "wav" }));
     expect(response.status).toBe(200);
     expect(state.coreCalls).toHaveLength(1);
-    expect(state.coreCalls[0]).toMatchObject({ provider: "openai", model: "tts-1/alloy", responseFormat: "mp3" });
+    expect(state.coreCalls[0]).toMatchObject({ provider: "openai", model: "tts-1/alloy", responseFormat: "wav" });
     expect(fetch).not.toHaveBeenCalled();
   });
 

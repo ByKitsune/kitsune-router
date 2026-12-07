@@ -72,10 +72,10 @@ vi.mock("open-sse/handlers/embeddingsCore.js", () => ({ handleEmbeddingsCore: as
     : { success: true, response: Response.json({ data: [] }) };
 } }));
 vi.mock("open-sse/translator/index.js", () => ({ initTranslators: async () => {} }));
-vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: async request => {
+vi.mock("@/sse/handlers/chat.js", () => ({ handleChat: async (_request, _raw, _id, { admission }) => {
   state.chat++;
-  const { withInferenceLimit } = await import("@/lib/rateLimit/inferenceLimit.js");
-  return withInferenceLimit(request, "caller-fixture", async () => Response.json({ candidates: [] }));
+  expect(admission.rateLimit.allowed).toBe(true);
+  return Response.json({ candidates: [] });
 } }));
 
 import { handleEmbeddings } from "@/sse/handlers/embeddings.js";
@@ -147,6 +147,15 @@ it("does not double-charge native Gemini chat routed through shared handleChat",
   });
   expect(state.chat).toBe(1);
   expect(response.headers.get("x-ratelimit-remaining")).toBe("7");
+});
+
+it("leaves a denied Gemini request body unread", async () => {
+  state.valid = false;
+  const incoming = request({ contents: [{ parts: [{ text: "hello" }] }] });
+  const response = await gemini(incoming, { params: { path: ["gemini-3.8-flash:generateContent"] } });
+  expect(response.status).toBe(401);
+  expect(incoming.bodyUsed).toBe(false);
+  expect(state.chat).toBe(0);
 });
 
 it("does not charge native Gemini preflight", async () => {

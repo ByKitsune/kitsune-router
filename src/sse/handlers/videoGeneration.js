@@ -15,6 +15,8 @@ import * as log from "../utils/logger.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
+import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
 
 // Video generation is xAI-only today; requests without a provider prefix
 // (bare model id, or multipart bodies we deliberately don't parse) land here.
@@ -63,8 +65,11 @@ async function requireValidApiKey(request) {
  */
 async function readForwardableBody(request) {
   const contentType = request.headers.get("content-type") || "";
+  const bytes = "body" in request ? await readMediaBody(request, {
+    signal: request.signal, maxBytes: REQUEST_BODY_LIMITS.maxWireBytes, timeoutMs: REQUEST_BODY_LIMITS.timeoutMs,
+  }) : null;
   if (contentType.includes("application/json")) {
-    const raw = await request.text();
+    const raw = bytes ? new TextDecoder().decode(bytes) : await request.text();
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -75,7 +80,7 @@ async function readForwardableBody(request) {
   }
   // Multipart (or any other content type): forward the exact bytes — parsing
   // and re-encoding FormData would change the multipart boundary.
-  const buf = Buffer.from(await request.arrayBuffer());
+  const buf = bytes ?? Buffer.from(await request.arrayBuffer());
   return { raw: buf, parsed: null, contentType };
 }
 
@@ -126,6 +131,10 @@ async function handleVideoCreateAuthorized(request, action) {
   try { bodyInfo = await readForwardableBody(request); }
   catch (error) {
     if (request.signal.aborted) return cancelledResponse();
+    if (error instanceof MediaBodyError) {
+      const status = error.code === "media_body_timeout" ? 408 : error.code === "media_body_too_large" ? 413 : 400;
+      return errorResponse(status, error.message);
+    }
     throw error;
   }
   if (request.signal.aborted) return cancelledResponse();
@@ -152,7 +161,7 @@ async function handleVideoCreateAuthorized(request, action) {
 
   while (true) {
     if (request.signal.aborted) return cancelledResponse();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, signal: request.signal });
     if (request.signal.aborted) return cancelledResponse();
 
     if (!credentials || credentials.allRateLimited) {
@@ -247,7 +256,7 @@ async function handleVideoGetAuthorized(request, requestId) {
   const provider = DEFAULT_VIDEO_PROVIDER;
   const preferredConnectionId = request.headers.get("x-connection-id") || null;
 
-  const credentials = await getProviderCredentials(provider, null, null, { preferredConnectionId });
+  const credentials = await getProviderCredentials(provider, null, null, { preferredConnectionId, signal: request.signal });
   if (request.signal.aborted) return cancelledResponse();
   if (!credentials || credentials.allRateLimited) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));

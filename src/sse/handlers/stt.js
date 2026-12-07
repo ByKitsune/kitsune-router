@@ -85,7 +85,7 @@ export async function handleStt(request) {
 
     while (true) {
       if (request.signal?.aborted) return cancelledResponse();
-      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal: request.signal });
       if (request.signal?.aborted) return cancelledResponse();
 
       if (!credentials || credentials.allRateLimited) {

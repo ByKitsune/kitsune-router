@@ -180,7 +180,8 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   // Keep auth error semantics and auth -> limiter -> routing order unchanged.
   // Log API key (masked)
   const authHeader = request.headers.get("Authorization");
-  const apiKey = extractApiKey(request);
+  const admission = options.admission;
+  const apiKey = admission ? admission.apiKey : extractApiKey(request);
   if (authHeader && apiKey) {
     const masked = log.maskKey(apiKey);
     log.debug("AUTH", `API Key: ${masked}`);
@@ -188,29 +189,31 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     log.debug("AUTH", "No API key provided (local mode)");
   }
 
-  const authenticationDone = startRequestPhase("authentication");
-  let settings;
-  try {
-    settings = await getSettings();
-    if (isApiKeyRequired(settings)) {
-      if (!apiKey) {
-        log.warn("AUTH", "Missing API key (requireApiKey=true)");
-        return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+  let settings = admission?.settings;
+  if (!admission) {
+    const authenticationDone = startRequestPhase("authentication");
+    try {
+      settings = await getSettings();
+      if (isApiKeyRequired(settings)) {
+        if (!apiKey) {
+          log.warn("AUTH", "Missing API key (requireApiKey=true)");
+          return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+        }
+        const valid = await isValidApiKey(apiKey);
+        if (!valid) {
+          log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+          return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+        }
       }
-      const valid = await isValidApiKey(apiKey);
-      if (!valid) {
-        log.warn("AUTH", "Invalid API key (requireApiKey=true)");
-        return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
-      }
-    }
-  } finally { authenticationDone(); }
+    } finally { authenticationDone(); }
+  }
 
   // Inbound rate limit, after authentication so the bucket is attributable.
   // Keyed by the API key (many clients share one NAT); an unauthenticated
   // request falls back to the peer address so a missing key cannot become an
   // unmetered path. Counters are hashed, bounded and in-memory — see
   // src/lib/rateLimit/v1Limiter.js for the reasoning and the tunables.
-  const rateLimit = consume(apiKey ? rateLimitKey(apiKey) : `ip:${getClientIp(request)}`);
+  const rateLimit = admission?.rateLimit ?? consume(apiKey ? rateLimitKey(apiKey) : `ip:${getClientIp(request)}`);
   if (!rateLimit.allowed) {
     log.warn("RATELIMIT", `429 for ${apiKey ? log.maskKey(apiKey) : "unauthenticated"} (limit ${rateLimit.limit}/min)`);
     return rateLimitedResponse(rateLimit, { "Access-Control-Allow-Origin": "*" });
@@ -219,7 +222,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   let body;
   const decodingDone = startRequestPhase("request_decode");
   try {
-    body = await readRequestJson(request);
+    body = admission ? admission.body : await readRequestJson(request);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, "JSON body must be an object", "bad_request");
     }
