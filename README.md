@@ -126,7 +126,7 @@ Set `INITIAL_PASSWORD` securely in the invoking environment first. The example u
 - **Multi-provider routing:** explicit model combos and account pools, with quota-aware fallback and cancellation/error handling. No bypass of provider quotas, regional restrictions or terms.
 - **Protocol translation:** Chat Completions, Responses, Anthropic Messages, Gemini and Ollama-compatible surfaces, with route-specific support. Unrepresentable controls or documents may be rejected rather than silently discarded.
 - **Local state:** SQLite configuration/usage plus installation secrets and optional auth/certificate files. Protect the whole data directory; do not assume all stored provider keys are encrypted at rest.
-- **Optional token-saving tools:** the dev checkout tracks stable RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. They reduce some workloads but savings, answer quality and latency depend on the workload; no fixed percentage or uninterrupted availability is promised.
+- **Optional token-saving tools** include JavaScript RTK filters based on `v1.2.1` with selected `v1.3.0` fixes, Caveman `v5.1.0` and Ponytail `v5.3.3` prompt projections, managed Headroom `v0.45.0`, and opt-in PXPIPE `v0.18.4`. Savings, answer quality, and latency depend on the workload. [Release and integration details](docs/audit/2026-12-07-token-saver-upstream.md)
 - **Usage visibility:** measured tokens, known cost subtotals and unknown prices are distinct. Estimates are not invoices; subscription credits are not API-dollar charges.
 
 ## Migrating from ZenRouter / 9Router

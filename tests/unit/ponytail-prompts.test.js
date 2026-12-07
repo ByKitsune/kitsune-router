@@ -23,12 +23,15 @@ describe("Ponytail prompts v5.3.3 synchronization", () => {
       expect(prompt).toContain("YAGNI");
       expect(prompt).toContain("Bug fix = root cause, not symptom");
       expect(prompt).toContain("Never lazy about understanding");
+      expect(prompt).toContain("Keep error handling and validation");
+      expect(prompt).toContain("State material verification gaps and practical risks");
     }
   });
 
   it("has distinct directives per level", () => {
     expect(PONYTAIL_PROMPTS.lite).toContain("Lite: build what's asked, but name the lazier alternative");
     expect(PONYTAIL_PROMPTS.full).toContain("Full: the ladder enforced");
-    expect(PONYTAIL_PROMPTS.ultra).toContain("Ultra: YAGNI extremist");
+    expect(PONYTAIL_PROMPTS.ultra).toContain("Ultra: question unnecessary scope before building");
+    expect(PONYTAIL_PROMPTS.ultra).toContain("Keep explicit requirements");
   });
 });

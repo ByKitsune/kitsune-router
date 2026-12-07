@@ -49,6 +49,20 @@ describe("standalone build assets", () => {
       .toBe("static asset");
   });
 
+  it("includes Token Saver license and attribution in standalone output", () => {
+    const projectRoot = createBuildFixture(".next");
+    const vendorSource = join(projectRoot, "open-sse", "rtk");
+    mkdirSync(vendorSource, { recursive: true });
+    writeFileSync(join(vendorSource, "LICENSE-APACHE-2.0"), "license text");
+    writeFileSync(join(vendorSource, "THIRD-PARTY-NOTICES.md"), "attribution text");
+
+    copyStandaloneAssets({ projectRoot, distDir: ".next" });
+
+    const vendorOutput = join(projectRoot, ".next", "standalone", "open-sse", "rtk");
+    expect(readFileSync(join(vendorOutput, "LICENSE-APACHE-2.0"), "utf8")).toBe("license text");
+    expect(readFileSync(join(vendorOutput, "THIRD-PARTY-NOTICES.md"), "utf8")).toBe("attribution text");
+  });
+
   it("copies the request-sanitizing wrapper and shared shutdown lifecycle into standalone output", () => {
     const projectRoot = createBuildFixture(".next");
     writeFileSync(join(projectRoot, "custom-server.js"), "wrapper");

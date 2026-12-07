@@ -2,11 +2,13 @@
 description = "Compact make output"
 match_command = "^make\\b"
 strip_lines_matching = [
-  "^make\\[\\d+\\]:",
+  "^make\\[\\d+\\]: (Entering|Leaving) directory\\b",
   "^\\s*$",
   "^Nothing to be done",
 ]
-max_lines = 50
+# RTK v1.3.0 (588bb76) keeps failure summaries near the end. Retain nested
+# make diagnostics too because tool results may contain both stdout and stderr.
+tail_lines = 50
 on_empty = "make: ok"
 
 [[tests.make]]

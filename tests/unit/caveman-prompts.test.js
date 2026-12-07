@@ -13,8 +13,8 @@ const LEVEL_KEYS = [
 import { CAVEMAN_PROMPT_VERSION } from "../../open-sse/rtk/cavemanPrompts.js";
 
 describe("Caveman stable version", () => {
-  it("tracks official v4.2.0", () => {
-    expect(CAVEMAN_PROMPT_VERSION).toBe("4.2.0");
+  it("records the source reviewed at Caveman v5.1.0", () => {
+    expect(CAVEMAN_PROMPT_VERSION).toBe("5.1.0");
   });
 });
 
@@ -45,6 +45,8 @@ describe("Caveman prompt coverage", () => {
   it("adds preserve-user-language guidance to every level", () => {
     for (const level of LEVEL_KEYS) {
       expect(CAVEMAN_PROMPTS[level]).toContain("Preserve the user's dominant language");
+      expect(CAVEMAN_PROMPTS[level]).toContain("Honor an explicit reply language");
+      expect(CAVEMAN_PROMPTS[level]).not.toContain("normal English");
     }
   });
 

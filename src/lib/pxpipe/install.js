@@ -5,6 +5,7 @@ import { DATA_DIR } from "@/lib/dataDir.mjs";
 
 export const PXPIPE_DIR = path.join(DATA_DIR, "pxpipe");
 export const PXPIPE_PACKAGE = "pxpipe-proxy";
+const PXPIPE_VERSION = "0.18.4";
 const INSTALL_LOG = path.join(PXPIPE_DIR, "install.log");
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -86,10 +87,11 @@ async function runInstall() {
   }
 
   const outFd = fs.openSync(INSTALL_LOG, "a");
-  fs.writeSync(outFd, `\n[${new Date().toISOString()}] npm install ${PXPIPE_PACKAGE}@latest\n`);
+  const packageSpec = `${PXPIPE_PACKAGE}@${PXPIPE_VERSION}`;
+  fs.writeSync(outFd, `\n[${new Date().toISOString()}] npm install ${packageSpec}\n`);
 
   await new Promise((resolve, reject) => {
-    const child = spawn(npm, ["install", `${PXPIPE_PACKAGE}@latest`, "--no-audit", "--no-fund", "--omit=dev"], {
+    const child = spawn(npm, ["install", packageSpec, "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"], {
       cwd: PXPIPE_DIR,
       stdio: ["ignore", outFd, outFd],
       windowsHide: true,
@@ -109,6 +111,7 @@ async function runInstall() {
 
   const info = getInstallInfo();
   if (!info.installed) throw new Error("install finished but package is missing — see install.log");
+  if (info.version !== PXPIPE_VERSION) throw new Error(`PXPIPE install did not produce version ${PXPIPE_VERSION} — see install.log`);
   return info;
 }
 

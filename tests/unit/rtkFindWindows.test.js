@@ -28,19 +28,38 @@ describe("Windows find-path detection", () => {
     expect(autoDetectFilter(UNIX_PATHS)).toBe(find);
   });
 
-  it("still routes a Windows file:line dump to a compacting filter", () => {
+  it("keeps drive letters and content colons in Windows grep results", () => {
     const input = [
       "C:\\Users\\me\\project\\src\\a.js:10:const x = 1",
-      "C:\\Users\\me\\project\\src\\b.js:20:const y = 2",
-      "C:\\Users\\me\\project\\src\\c.js:30:const z = 3"
+      "C:\\Users\\me\\project\\src\\a.js:20:const y = 'http://localhost:3000'",
+      "D:/project/src/b.js:30:const z = 3",
+      "src/c.js:40:module.exports = true",
     ].join("\n");
-    // Each line is grep-shaped (file:line:content), so it routes to `grep`
-    // — but a drive-letter-only dump would route to `find`. Both are
-    // compaction-positive, so either is acceptable here.
-    const f = autoDetectFilter(input);
-    expect(f).not.toBeNull();
-    expect([find, grep]).toContain(f);
+    expect(autoDetectFilter(input)).toBe(grep);
+    expect(grep(input)).toBe([
+      "4 matches in 3F:",
+      "",
+      "[file] C:\\Users\\me\\project\\src\\a.js (2):",
+      "    10: const x = 1",
+      "    20: const y = 'http://localhost:3000'",
+      "",
+      "[file] D:/project/src/b.js (1):",
+      "    30: const z = 3",
+      "",
+      "[file] src/c.js (1):",
+      "    40: module.exports = true",
+      "",
+      "",
+    ].join("\n"));
   });
+
+  it.each([":42:no filename", "C:\\:42:no filename", "C:\\project\\src\\a.js:none:missing line number"])(
+    "leaves malformed grep results intact (%s)",
+    (input) => {
+      expect(autoDetectFilter(input)).toBeNull();
+      expect(grep(input)).toBe(input);
+    },
+  );
 });
 
 describe("Windows find-path grouping", () => {

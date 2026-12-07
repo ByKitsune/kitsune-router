@@ -21,7 +21,7 @@ import { gitDiff } from "./filters/gitDiff.js";
 import { gitStatus, PORCELAIN_ROW } from "./filters/gitStatus.js";
 import { gitLog } from "./filters/gitLog.js";
 import { buildOutput } from "./filters/buildOutput.js";
-import { grep } from "./filters/grep.js";
+import { grep, parseGrepLine } from "./filters/grep.js";
 import { find } from "./filters/find.js";
 import { dedupLog } from "./filters/dedupLog.js";
 import { ls } from "./filters/ls.js";
@@ -76,7 +76,7 @@ export function autoDetectFilter(text) {
 
   // Rust grep rule: first 5 non-empty lines, ANY matches "file:number:content"
   const first5 = nonEmpty.slice(0, 5);
-  if (first5.some(isGrepLine)) return grep;
+  if (first5.some(parseGrepLine)) return grep;
 
   if (head.includes("\"testResults\"") || head.includes("\"numTotalTests\"")) return vitest;
 
@@ -139,16 +139,6 @@ export function autoDetectFilter(text) {
   if (lines.length >= SMART_TRUNCATE_MIN_LINES) return smartTruncate;
 
   return null;
-}
-
-function isGrepLine(line) {
-  // Rust: splitn(3, ':') → parts.len()==3 && parts[1].parse::<usize>().is_ok()
-  const first = line.indexOf(":");
-  if (first === -1) return false;
-  const second = line.indexOf(":", first + 1);
-  if (second === -1) return false;
-  const lineno = line.slice(first + 1, second);
-  return /^\d+$/.test(lineno);
 }
 
 function isMostlyPorcelain(head) {

@@ -16,6 +16,8 @@ export const STANDALONE_RUNTIME_FILES = Object.freeze([
   "branding/identity.mjs",
   "src/shared/constants/mitmToolHosts.js",
   "open-sse/config/clientVersions.js",
+  "open-sse/rtk/LICENSE-APACHE-2.0",
+  "open-sse/rtk/THIRD-PARTY-NOTICES.md",
 ]);
 
 const RUNTIME_STATE_NAMES = new Set([

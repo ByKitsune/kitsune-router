@@ -95,7 +95,7 @@ The standalone HTTP listener rejects uploads over 128 MiB by default and limits 
 
 The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds. The standalone body size cap also applies to h2c.
 
-Token Saver integration versions in this dev checkout include RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. Headroom can run as an optional [Docker sidecar](../DOCKER.md#optional-headroom-sidecar) or in a local Python environment.
+Token Saver includes JavaScript RTK filters based on `v1.2.1` with selected `v1.3.0` fixes, plus Caveman `v5.1.0` and Ponytail `v5.3.3` prompt projections. Optional PXPIPE installation and repair use `pxpipe-proxy@0.18.4`. Managed Headroom uses `v0.45.0` in a local Python environment or the optional Docker sidecar. [Docker sidecar](../DOCKER.md#optional-headroom-sidecar) · [Component release review](audit/2026-12-07-token-saver-upstream.md)
 
 For a local installation, open **Token Saver → Setup → Install managed Headroom**. The installer requires Python 3.11 or newer with `venv` support and creates an isolated environment under `DATA_DIR/headroom`. Add or remove compression extras in the managed profile, then restart Headroom to use the selected environment. Kitsune retains the prepared profile environments for reuse, including the previous one while a running proxy may still need it. Existing externally installed Headroom remains usable and its packages stay under the operator's package manager.
 

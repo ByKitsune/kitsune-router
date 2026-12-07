@@ -112,6 +112,29 @@ describe("loader + autodetect routing", () => {
     const out = fn(input);
     expect(out).toBe("gcc -O2 foo.c");
   });
+
+  it("keeps the recipe summary and nested make errors at the end of a long tool result", () => {
+    const input = [
+      "make[1]: Entering directory '/project'",
+      ...Array.from({ length: 70 }, (_, index) => "cc -O2 -c file-" + index + ".c"),
+      "FAILED test_lookup - KeyError: missing",
+      "1 failed, 69 passed",
+      "make[1]: *** [Makefile:7: test] Error 1",
+      "make[1]: Leaving directory '/project'",
+      "make: *** [Makefile:3: all] Error 2",
+    ].join("\n");
+    const filter = autoDetectFilter(input);
+    expect(filter).toBeTypeOf("function");
+    const output = filter(input);
+    expect(output).toBe([
+      "... (24 lines omitted)",
+      ...Array.from({ length: 46 }, (_, index) => "cc -O2 -c file-" + (index + 24) + ".c"),
+      "FAILED test_lookup - KeyError: missing",
+      "1 failed, 69 passed",
+      "make[1]: *** [Makefile:7: test] Error 1",
+      "make: *** [Makefile:3: all] Error 2",
+    ].join("\n"));
+  });
 });
 
 describe("user filter dir is honored", () => {
