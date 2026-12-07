@@ -5,7 +5,6 @@ import "../profile/operations.css";
 import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { Card, Button, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
-import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { getCurrentLocale, onLocaleChange } from "@/i18n/runtime";
 import {
   WENYAN_LOCALES,
@@ -61,8 +60,6 @@ export default function TokenSaverClient() {
   const [pxpipeActionLoading, setPxpipeActionLoading] = useState(false);
   const [pxpipeActionError, setPxpipeActionError] = useState("");
   const [locale, setLocale] = useState("en");
-
-  const { copied, copy } = useCopyToClipboard();
 
   const patchSetting = async (patch) => {
     try {
@@ -236,7 +233,7 @@ export default function TokenSaverClient() {
     );
   };
 
-  // Poll the install log tail while a pip install/uninstall is running.
+  // Poll the log while the selected profile is being prepared.
   const startLogPolling = useCallback(() => {
     setInstallLog("");
     if (logPollRef.current) clearInterval(logPollRef.current);
@@ -262,8 +259,7 @@ export default function TokenSaverClient() {
 
   useEffect(() => () => stopLogPolling(), [stopLogPolling]);
 
-  const installExtrasConfirmed = useCallback(async () => {
-    if (pendingExtras.length === 0) return;
+  const installExtrasConfirmed = useCallback(async (extras) => {
     setExtrasActionLoading(true);
     setExtrasActionError("");
     startLogPolling();
@@ -271,23 +267,18 @@ export default function TokenSaverClient() {
       const res = await fetch("/api/headroom/extras", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extras: pendingExtras }),
+        body: JSON.stringify({ extras }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Install failed");
-      setHeadroomExtras((s) => ({
-        ...s,
-        version: data.version ?? s.version,
-        extras: data.extras || s.extras,
-      }));
-      setPendingExtras([]);
+      await refreshHeadroomStatus();
     } catch (e) {
       setExtrasActionError(e.message);
     } finally {
       stopLogPolling();
       setExtrasActionLoading(false);
     }
-  }, [pendingExtras, startLogPolling, stopLogPolling]);
+  }, [refreshHeadroomStatus, startLogPolling, stopLogPolling]);
 
   const removeExtraConfirmed = useCallback(async (extra) => {
     setRemovingExtra(extra);
@@ -320,20 +311,20 @@ export default function TokenSaverClient() {
     if (pendingExtras.includes("ml")) {
       setExtrasConfirm({
         title: "Install [ml]",
-        message: "[ml] downloads ~1 GB (torch + huggingface-hub). Continue?",
+        message: "The [ml] profile can require a large PyTorch download. Continue?",
         confirmText: "Install",
         variant: "primary",
-        onConfirm: installExtrasConfirmed,
+        onConfirm: () => installExtrasConfirmed(pendingExtras),
       });
       return;
     }
-    installExtrasConfirmed();
+    installExtrasConfirmed(pendingExtras);
   }, [pendingExtras, installExtrasConfirmed]);
 
   const handleRemoveExtra = useCallback((extra) => {
     setExtrasConfirm({
       title: `Remove [${extra}]`,
-      message: `Remove [${extra}] and its packages?`,
+      message: `Switch to a managed profile without [${extra}]? Restart Headroom to apply the change.`,
       confirmText: "Remove",
       variant: "danger",
       onConfirm: () => removeExtraConfirmed(extra),
@@ -599,20 +590,20 @@ export default function TokenSaverClient() {
                         onChange={() => toggleExtraActive(extra, !active)}
                       />
                       <span className="font-medium">[{extra}]</span>
-                      <button
+                      {headroomStatus.managedProfile && <button
                         type="button"
                         onClick={() => handleRemoveExtra(extra)}
                         disabled={removingExtra === extra}
                         className="ml-1 text-error underline hover:opacity-80 disabled:opacity-50"
-                        title={`Uninstall [${extra}]`}
+                        title={`Remove [${extra}] from the managed profile`}
                       >
-                        {removingExtra === extra ? "Uninstalling…" : "Uninstall"}
-                      </button>
+                        {removingExtra === extra ? "Updating…" : "Remove"}
+                      </button>}
                     </div>
                   );
                 }
 
-                return (
+                return headroomStatus.managedProfile && (
                   <label
                     key={extra}
                     className={`flex items-center gap-1.5 text-xs px-2 py-1 rounded border cursor-pointer transition-colors ${
@@ -656,15 +647,12 @@ export default function TokenSaverClient() {
                 {installLog}
               </pre>
             )}
-            <p className="text-xs text-text-muted mt-1">
-              Installing adds the package; use <code>on</code>/<code>off</code>{" "}
-              to activate it (restarts the proxy). Default install is{" "}
-              <code>[proxy]</code> only (SmartCrusher for JSON). Adding{" "}
-              <code>[code]</code> enables AST compression
-              (Python/JS/TS/Go/Rust/Java/C/C++/Perl). Adding <code>[ml]</code>{" "}
-              enables the Kompress-v2 HF model for prose/agentic traces but
-              adds ~1 GB (torch + huggingface-hub).
-            </p>
+            {headroomStatus.managedProfile && (
+              <p className="text-xs text-text-muted mt-1">
+                Restart Headroom to apply a profile change. <code>[code]</code>{" "}
+                adds AST compression and <code>[ml]</code> adds Kompress-v2.
+              </p>
+            )}
           </div>
         )}
       </Card>
@@ -881,29 +869,23 @@ export default function TokenSaverClient() {
             <p className="text-sm text-warning">
               Start Headroom separately at the configured URL, then recheck.
             </p>
-          ) : !headroomStatus.python ? (
+          ) : !headroomStatus.python && !headroomStatus.loading ? (
             <p className="text-sm text-warning">
-              Python ≥ 3.10 required for local managed mode. Install Python
-              first, or use an external proxy URL.
+              Local setup requires Python 3.11 or newer with venv support.
             </p>
-          ) : (
-            <div className="flex flex-col gap-1">
-              <p className="text-sm font-medium">Install then click Start:</p>
-              <div className="flex items-center gap-2">
-                <pre className="flex-1 rounded bg-black/5 dark:bg-white/5 p-2 text-xs font-mono overflow-x-auto">
-                  {`pip install "headroom-ai[proxy]"`}
-                </pre>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    copy(`pip install "headroom-ai[proxy]"`)
-                  }
-                >
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
-            </div>
+          ) : null}
+          {headroomLocalUrl && headroomStatus.python && !headroomStatus.managedProfile && (
+            <Button onClick={() => installExtrasConfirmed([])} disabled={extrasActionLoading} fullWidth>
+              {extrasActionLoading ? "Installing…" : "Install managed Headroom"}
+            </Button>
+          )}
+          {extrasActionLoading && installLog && (
+            <pre className="max-h-32 overflow-auto rounded bg-surface-2 p-2 text-xs whitespace-pre-wrap">
+              {installLog}
+            </pre>
+          )}
+          {extrasActionError && (
+            <p className="text-sm text-warning">{extrasActionError}</p>
           )}
           {headroomActionError && (
             <p className="text-sm text-warning">{headroomActionError}</p>

@@ -1,28 +1,26 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  execSync: vi.fn(() => { throw new Error("not found"); }),
-  execFile: vi.fn(() => ({ toString: () => "[object Object]" })),
   execFileSync: vi.fn(() => Buffer.from(JSON.stringify([
-    { name: "headroom-ai", version: "0.26.0" },
-    { name: "tree-sitter", version: "0.25.0" },
+    { name: "headroom-ai", version: "0.45.0" },
+    { name: "tree-sitter", version: "0.26.0" },
+    { name: "tree-sitter-language-pack", version: "0.10.0" },
+    { name: "transformers", version: "5.5.0" },
+    { name: "huggingface-hub", version: "1.5.0" },
   ]))),
 }));
 
-vi.mock("child_process", () => ({
-  execSync: mocks.execSync,
-  execFile: mocks.execFile,
-  execFileSync: mocks.execFileSync,
-}));
+vi.mock("child_process", () => ({ execFileSync: mocks.execFileSync }));
+vi.mock("@/lib/dataDir.mjs", () => ({ DATA_DIR: "/kitsune-headroom-detect-test" }));
 
-import { findPython310, getHeadroomStatus, getInstalledHeadroomExtras, isLoopbackHeadroomUrl } from "../../src/lib/headroom/detect.js";
+import { findHeadroomPython, getHeadroomStatus, getInstalledHeadroomExtras, isLoopbackHeadroomUrl } from "../../src/lib/headroom/detect.js";
 
 afterEach(() => {
   vi.clearAllMocks();
 });
 
 describe("headroom detect", () => {
-  it("detects installed headroom version and extras from pip list", () => {
+  it("detects installed Headroom without mistaking proxy dependencies for the ML extra", () => {
     const result = getInstalledHeadroomExtras("python3");
 
     expect(mocks.execFileSync).toHaveBeenCalledWith(
@@ -32,7 +30,8 @@ describe("headroom detect", () => {
     );
     expect(result).toEqual({
       installed: true,
-      version: "0.26.0",
+      version: "0.45.0",
+      managedProfile: false,
       extras: { code: true, ml: false },
     });
   });
@@ -41,12 +40,9 @@ describe("headroom detect", () => {
     // headroom binary lives in a bin dir; the python next to it has headroom-ai.
     const isWin = process.platform === "win32";
     const binPython = isWin ? "\\opt\\hr\\bin\\python.exe" : "/opt/hr/bin/python3";
-    mocks.execSync.mockImplementation((cmd) => {
-      if (String(cmd).includes("where") || String(cmd).includes("which")) return Buffer.from("/opt/hr/bin/headroom\n");
-      if (String(cmd).includes("--version")) return Buffer.from("Python 3.13.0\n");
-      throw new Error("unexpected execSync");
-    });
     mocks.execFileSync.mockImplementation((py, args) => {
+      if (py === "where" || py === "which") return Buffer.from("/opt/hr/bin/headroom\n");
+      if (args[0] === "--version") return Buffer.from("Python 3.13.0\n");
       if (args.join(" ") === "-m pip show headroom-ai") {
         if (py === binPython) return Buffer.from("Name: headroom-ai\nVersion: 0.26.0\n");
         throw new Error(`not installed in ${py}`);
@@ -54,23 +50,31 @@ describe("headroom detect", () => {
       throw new Error(`unexpected execFileSync: ${py} ${args.join(" ")}`);
     });
 
-    expect(findPython310()).toBe(binPython);
+    expect(findHeadroomPython()).toBe(binPython);
+  });
+
+  it("requires Python 3.11 for a managed profile and checks executables without a shell", () => {
+    mocks.execFileSync.mockImplementation((_py, args) => {
+      if (args[0] === "--version") return Buffer.from("Python 3.10.18\n");
+      throw new Error("Unexpected executable probe");
+    });
+    expect(findHeadroomPython({ preferHeadroom: false })).toBeNull();
+    expect(mocks.execFileSync).toHaveBeenCalledWith(
+      expect.any(String), ["--version"], expect.objectContaining({ timeout: 2000 }),
+    );
   });
 
   it("keeps top-level installed flag true when extras are readable", async () => {
     global.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
-    mocks.execSync.mockImplementation((cmd) => {
-      if (String(cmd).includes("where") || String(cmd).includes("which")) return Buffer.from("C:/Python/Scripts/headroom.exe\n");
-      if (String(cmd).includes("python3 --version")) return Buffer.from("Python 3.13.0\n");
-      if (String(cmd).includes("python --version")) return Buffer.from("Python 3.13.0\n");
-      throw new Error("unexpected execSync");
-    });
     mocks.execFileSync.mockImplementation((py, args) => {
+      if (py === "where" || py === "which") return Buffer.from("C:/Python/Scripts/headroom.exe\n");
+      if (["python3", "python"].includes(py) && args[0] === "--version") return Buffer.from("Python 3.13.0\n");
       if (py === "python3" && args.join(" ") === "-m pip show headroom-ai") throw new Error("not installed in python3");
       if (py === "python" && args.join(" ") === "-m pip show headroom-ai") return Buffer.from("Name: headroom-ai\nVersion: 0.26.0\n");
       if (py === "python" && args.join(" ").startsWith("-m pip list ")) return Buffer.from(JSON.stringify([
         { name: "headroom-ai", version: "0.26.0" },
         { name: "tree-sitter", version: "0.25.0" },
+        { name: "tree-sitter-language-pack", version: "0.10.0" },
       ]));
       throw new Error(`unexpected execFileSync: ${py} ${args.join(" ")}`);
     });
@@ -84,10 +88,6 @@ describe("headroom detect", () => {
 
   it("treats a reachable external proxy as running without local CLI", async () => {
     global.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
-    mocks.execSync.mockImplementation((cmd) => {
-      if (String(cmd).includes("where") || String(cmd).includes("which")) throw new Error("not found");
-      throw new Error("unexpected execSync");
-    });
     mocks.execFileSync.mockImplementation(() => { throw new Error("pip unavailable"); });
 
     const status = await getHeadroomStatus("http://headroom:8787");

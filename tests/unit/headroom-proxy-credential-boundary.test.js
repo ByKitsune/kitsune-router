@@ -72,3 +72,38 @@ describe("Headroom reverse-proxy credential boundary", () => {
     },
   );
 });
+
+describe("Headroom dashboard links", () => {
+  it.each([
+    [["dashboard"], "/dashboard/settings"],
+    [["dashboard", "settings"], "/dashboard"],
+  ])("keeps links inside the mounted Headroom dashboard for %j", async (path, href) => {
+    fixture.settings = { headroomUrl: "http://127.0.0.1:8787" };
+    fixture.fetch.mockResolvedValueOnce(new Response(
+      `<a href="${href}">Headroom</a><form action='/dashboard/settings'></form><img src=/icon.png>
+      <a href="//static.example.invalid/a">CDN</a><a href="relative">Relative</a>
+      <script>fetch("/stats-history"); fetch('/transformations/feed')</script>`,
+      {
+        headers: {
+          "content-type": "text/html",
+          "content-length": "456",
+          "content-encoding": "gzip",
+          etag: '"original"',
+        },
+      },
+    ));
+    const request = new NextRequest(`http://localhost:20128/api/headroom/proxy/${path.join("/")}`);
+    const response = await GET(request, { params: Promise.resolve({ path }) });
+    const html = await response.text();
+    expect(html).toContain(`href="/api/headroom/proxy${href}"`);
+    expect(html).toContain("action='/api/headroom/proxy/dashboard/settings'");
+    expect(html).toContain("src=/api/headroom/proxy/icon.png");
+    expect(html).toContain('href="//static.example.invalid/a"');
+    expect(html).toContain('href="relative"');
+    expect(html).toContain('fetch("/api/headroom/proxy/stats-history")');
+    expect(html).toContain("fetch('/api/headroom/proxy/transformations/feed')");
+    expect(response.headers.has("content-length")).toBe(false);
+    expect(response.headers.has("content-encoding")).toBe(false);
+    expect(response.headers.has("etag")).toBe(false);
+  });
+});

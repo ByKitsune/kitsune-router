@@ -1,17 +1,11 @@
-import { execFileSync, execSync } from "child_process";
+import { execFileSync } from "child_process";
 import path from "path";
+import { headroomProfileStatus, readHeadroomProfile } from "./profile.js";
 
-// Extras that improve headroom compression quality. `proxy` is the base;
-// `code` adds tree-sitter AST compression; `ml` adds Kompress-v2 HF model.
-// Other `[all]` extras (image, voice, otel, reports, evals, ...) are not
-// useful for the kitsunerouter proxy use case, so we don't track them here.
-export const HEADROOM_COMPRESSION_EXTRAS = ["code", "ml"];
-
-// Marker packages that each extra pulls in. Detected from `pip list --format=json`
-// so one call can answer both the installed version and active extras.
-export const EXTRA_MARKERS = {
+// For an operator-managed installation, report capabilities without changing its packages.
+const EXTERNAL_EXTRA_MARKERS = {
   code: ["tree-sitter", "tree-sitter-language-pack"],
-  ml: ["torch", "huggingface-hub"],
+  ml: ["torch", "transformers", "huggingface-hub"],
 };
 
 const HEADROOM_PIP_TIMEOUT_MS = 8000;
@@ -25,7 +19,6 @@ const EXTRA_BINS = IS_WIN
       `${process.env.LOCALAPPDATA || ""}\\Programs\\Python\\Python313\\Scripts`,
       `${process.env.LOCALAPPDATA || ""}\\Programs\\Python\\Python312\\Scripts`,
       `${process.env.LOCALAPPDATA || ""}\\Programs\\Python\\Python311\\Scripts`,
-      `${process.env.LOCALAPPDATA || ""}\\Programs\\Python\\Python310\\Scripts`,
       `${process.env.APPDATA || ""}\\Python\\Python313\\Scripts`,
     ]
   : [
@@ -34,28 +27,28 @@ const EXTRA_BINS = IS_WIN
       "/Library/Frameworks/Python.framework/Versions/3.13/bin",
       "/Library/Frameworks/Python.framework/Versions/3.12/bin",
       "/Library/Frameworks/Python.framework/Versions/3.11/bin",
-      "/Library/Frameworks/Python.framework/Versions/3.10/bin",
       `${process.env.HOME || ""}/.local/bin`,
       "/usr/bin",
       "/bin",
     ];
 
 const EXTENDED_PATH = [...EXTRA_BINS, process.env.PATH || ""].filter(Boolean).join(path.delimiter);
-const PYTHON_CANDIDATES = ["python3.13", "python3.12", "python3.11", "python3.10", "python3", "python"];
-const MIN_VERSION = [3, 10];
+const PYTHON_CANDIDATES = ["python3.13", "python3.12", "python3.11", "python3", "python"];
+const PYTHON_MIN_MINOR = 11;
+const PYTHON_OPTIONS = {
+  stdio: ["ignore", "pipe", "ignore"],
+  windowsHide: true,
+  env: { ...process.env, PATH: EXTENDED_PATH },
+};
 const HEADROOM_HEALTH_TIMEOUT_MS = 1500;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
 
 export const DEFAULT_HEADROOM_URL = process.env.HEADROOM_URL || "http://localhost:8787";
 
 // Detect whether the headroom CLI is installed and where its binary lives.
-export function findHeadroomBinary() {
+function findExternalHeadroomBinary() {
   try {
-    const out = execSync(`${WHICH_CMD} headroom`, {
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
-    }).toString().trim();
+    const out = execFileSync(WHICH_CMD, ["headroom"], { ...PYTHON_OPTIONS, timeout: 2000 }).toString().trim();
     // Windows `where` may return multiple lines — take the first.
     return out ? out.split(/\r?\n/)[0].trim() : null;
   } catch {
@@ -63,7 +56,11 @@ export function findHeadroomBinary() {
   }
 }
 
-// Find a Python interpreter >= 3.10 (headroom-ai requires it). Returns null if none.
+export function findHeadroomBinary() {
+  return readHeadroomProfile()?.binary ?? findExternalHeadroomBinary();
+}
+
+// Find a Python interpreter >= 3.11 (Headroom 0.45.0 requires it).
 // `python3`, `python3.13`, `python` can point at different envs on any OS. Prefer
 // the interpreter that can also see the installed `headroom-ai` package so the
 // dashboard probes and install action operate on the same interpreter as the CLI.
@@ -72,9 +69,9 @@ export function findHeadroomBinary() {
 // Interpreters to probe, most specific first: the python next to the headroom
 // binary (guaranteed to have headroom-ai), then full paths from EXTRA_BINS, then
 // bare names resolved via PATH.
-function pythonCandidates() {
+function pythonCandidates(preferHeadroom) {
   const list = [];
-  const bin = findHeadroomBinary();
+  const bin = preferHeadroom ? findExternalHeadroomBinary() : null;
   if (bin) {
     const dir = path.dirname(bin);
     const names = IS_WIN ? ["python.exe", "python3.exe"] : ["python3", "python3.13", "python"];
@@ -85,29 +82,26 @@ function pythonCandidates() {
     for (const n of PYTHON_CANDIDATES) list.push(path.join(dir, IS_WIN ? `${n}.exe` : n));
   }
   list.push(...PYTHON_CANDIDATES);
-  return list;
+  return new Set(list);
 }
 
-export function findPython310() {
+export function findHeadroomPython({ preferHeadroom = true } = {}) {
+  const managed = preferHeadroom && readHeadroomProfile();
+  if (managed) return managed.python;
   let fallback = null;
-  for (const candidate of pythonCandidates()) {
+  for (const candidate of pythonCandidates(preferHeadroom)) {
     try {
-      const ver = execSync(`${candidate} --version`, {
-        stdio: ["ignore", "pipe", "ignore"],
-        windowsHide: true,
-        env: { ...process.env, PATH: EXTENDED_PATH },
-      }).toString().trim();
+      const ver = execFileSync(candidate, ["--version"], { ...PYTHON_OPTIONS, timeout: 2000 }).toString().trim();
       const match = ver.match(/(\d+)\.(\d+)/);
       if (!match) continue;
       const [major, minor] = [parseInt(match[1], 10), parseInt(match[2], 10)];
-      if (!(major > MIN_VERSION[0] || (major === MIN_VERSION[0] && minor >= MIN_VERSION[1]))) continue;
+      if (!(major > 3 || (major === 3 && minor >= PYTHON_MIN_MINOR))) continue;
+      if (!preferHeadroom) return candidate;
       if (!fallback) fallback = candidate;
       try {
         execFileSync(candidate, ["-m", "pip", "show", "headroom-ai"], {
-          stdio: ["ignore", "pipe", "ignore"],
-          windowsHide: true,
+          ...PYTHON_OPTIONS,
           timeout: HEADROOM_PIP_TIMEOUT_MS,
-          env: { ...process.env, PATH: EXTENDED_PATH },
         });
         return candidate;
       } catch {
@@ -144,11 +138,11 @@ export function isLoopbackHeadroomUrl(url) {
 // Aggregate status for the dashboard: installed, running, python interpreter.
 export async function getHeadroomStatus(url) {
   const path = findHeadroomBinary();
-  const python = findPython310();
+  const python = findHeadroomPython({ preferHeadroom: Boolean(path) });
   const installed = Boolean(path);
   const running = await probeProxyRunning(url);
   const localUrl = isLoopbackHeadroomUrl(url);
-  const extrasStatus = installed ? getInstalledHeadroomExtras(python) : { installed: false, version: null, extras: { code: false, ml: false } };
+  const extrasStatus = installed ? getInstalledHeadroomExtras(python) : headroomProfileStatus(null);
   return {
     installed,
     path,
@@ -156,6 +150,7 @@ export async function getHeadroomStatus(url) {
     python,
     localUrl,
     canStart: installed && localUrl,
+    managedProfile: extrasStatus.managedProfile,
     version: extrasStatus.version,
     extras: extrasStatus.extras,
   };
@@ -167,7 +162,9 @@ export async function getHeadroomStatus(url) {
 //
 // Returns: { installed: bool, version: string|null, extras: { code, ml } }
 export function getInstalledHeadroomExtras(python) {
-  const py = python || findPython310();
+  const profile = readHeadroomProfile();
+  if (profile) return headroomProfileStatus(profile);
+  const py = python || findHeadroomPython();
   if (!py) return { installed: false, version: null, extras: { code: false, ml: false } };
   try {
     const out = execFileSync(py, ["-m", "pip", "list", "--format=json", "--disable-pip-version-check"], {
@@ -179,14 +176,14 @@ export function getInstalledHeadroomExtras(python) {
     const packages = JSON.parse(out);
     const names = new Set(packages.map((p) => String(p.name || "").toLowerCase()));
     const installed = names.has("headroom-ai");
-    if (!installed) return { installed: false, version: null, extras: { code: false, ml: false } };
+    if (!installed) return headroomProfileStatus(null);
     const version = packages.find((p) => p.name?.toLowerCase() === "headroom-ai")?.version || null;
     const extras = {};
-    for (const extra of HEADROOM_COMPRESSION_EXTRAS) {
-      extras[extra] = EXTRA_MARKERS[extra].some((m) => names.has(m));
+    for (const [extra, markers] of Object.entries(EXTERNAL_EXTRA_MARKERS)) {
+      extras[extra] = markers.every(marker => names.has(marker));
     }
-    return { installed: true, version, extras };
+    return { installed: true, managedProfile: false, version, extras };
   } catch {
-    return { installed: false, version: null, extras: { code: false, ml: false } };
+    return headroomProfileStatus(null);
   }
 }

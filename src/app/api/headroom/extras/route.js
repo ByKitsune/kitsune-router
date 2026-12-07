@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { findPython310, getInstalledHeadroomExtras, HEADROOM_COMPRESSION_EXTRAS } from "@/lib/headroom/detect";
+import { getInstalledHeadroomExtras } from "@/lib/headroom/detect";
+import { HEADROOM_COMPRESSION_EXTRAS } from "@/lib/headroom/profile";
 import { installHeadroomExtras, uninstallHeadroomExtras, getInstallLogTail } from "@/lib/headroom/process";
 
 export const dynamic = "force-dynamic";
@@ -10,8 +11,7 @@ export async function GET(req) {
     if (new URL(req.url).searchParams.get("log") === "1") {
       return NextResponse.json({ log: getInstallLogTail() });
     }
-    const python = findPython310();
-    const status = getInstalledHeadroomExtras(python);
+    const status = getInstalledHeadroomExtras();
     return NextResponse.json({
       available: HEADROOM_COMPRESSION_EXTRAS,
       ...status,
@@ -21,15 +21,26 @@ export async function GET(req) {
   }
 }
 
+function operationError(error) {
+  const status = {
+    INVALID_EXTRAS: 400,
+    NO_PYTHON: 400,
+    INSTALL_BUSY: 409,
+    MANAGED_PROFILE_REQUIRED: 409,
+  }[error.code] ?? 500;
+  return NextResponse.json({ error: error.message, code: error.code || null }, { status });
+}
+
 export async function POST(req) {
   try {
-    const body = await req.json().catch(() => ({}));
-    const requested = Array.isArray(body?.extras) ? body.extras : [];
-    const result = await installHeadroomExtras(requested);
+    const body = await req.json().catch(() => null);
+    if (!Array.isArray(body?.extras)) {
+      return NextResponse.json({ error: "An extras array is required", code: "INVALID_EXTRAS" }, { status: 400 });
+    }
+    const result = await installHeadroomExtras(body.extras);
     return NextResponse.json(result);
   } catch (error) {
-    const status = error.code === "NOT_INSTALLED" || error.code === "NO_PYTHON" ? 400 : 500;
-    return NextResponse.json({ error: error.message, code: error.code || null }, { status });
+    return operationError(error);
   }
 }
 
@@ -40,7 +51,6 @@ export async function DELETE(req) {
     const result = await uninstallHeadroomExtras(requested);
     return NextResponse.json(result);
   } catch (error) {
-    const status = error.code === "NO_PYTHON" || error.code === "INVALID_EXTRAS" ? 400 : 500;
-    return NextResponse.json({ error: error.message, code: error.code || null }, { status });
+    return operationError(error);
   }
 }

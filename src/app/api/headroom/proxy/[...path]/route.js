@@ -53,10 +53,15 @@ function forwardedHeaders(request, target) {
 }
 
 function rewriteDashboardHtml(html) {
-  return html.replace(
-    /fetch\('(?=\/(?:stats|health|stats-history|transformations\/feed))/g,
-    `fetch('${DASHBOARD_PREFIX}`,
-  );
+  return html
+    .replace(/<[a-z][^>]*>/gi, tag => tag.replace(
+      /(\s(?:href|src|action)\s*=\s*["']?)(\/(?![/\\]))/gi,
+      `$1${DASHBOARD_PREFIX}$2`,
+    ))
+    .replace(
+      /(fetch\(\s*["'])(?=\/(?:stats|health|stats-history|transformations\/feed))/g,
+      `$1${DASHBOARD_PREFIX}`,
+    );
 }
 
 async function proxy(request, { params }) {
@@ -81,10 +86,12 @@ async function proxy(request, { params }) {
       if (HOP_BY_HOP_HEADERS.has(header.toLowerCase())) headers.delete(header);
     }
 
-    if (path.join("/") === "dashboard") {
+    if (path[0] === "dashboard" && response.body) {
       const contentType = response.headers.get("content-type") || "";
       if (contentType.includes("text/html")) {
         headers.delete("content-length");
+        headers.delete("content-encoding");
+        headers.delete("etag");
         return new NextResponse(rewriteDashboardHtml(await response.text()), {
           status: response.status,
           headers,

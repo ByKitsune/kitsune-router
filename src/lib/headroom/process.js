@@ -1,18 +1,21 @@
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
-import { DATA_DIR } from "@/lib/dataDir.mjs";
-import { findHeadroomBinary, findPython310, HEADROOM_COMPRESSION_EXTRAS, EXTRA_MARKERS, getInstalledHeadroomExtras } from "./detect.js";
+import { findHeadroomBinary, findHeadroomPython } from "./detect.js";
+import {
+  HEADROOM_DIR, HEADROOM_VERSION, canonicalExtras, headroomProfileStatus,
+  profileCacheFile, profileExecutables, readHeadroomProfile, writeHeadroomProfile,
+} from "./profile.js";
 
-const HEADROOM_DIR = path.join(DATA_DIR, "headroom");
 const PID_FILE = path.join(HEADROOM_DIR, "proxy.pid");
 const LOG_FILE = path.join(HEADROOM_DIR, "proxy.log");
 const INSTALL_LOG_FILE = path.join(HEADROOM_DIR, "install.log");
 const DEFAULT_PORT = 8787;
 const STARTUP_TIMEOUT_MS = 8000;
+const PROFILE_CHANGE = Symbol.for("kitsune-router.headroom-profile-change");
 
 function ensureDir() {
-  if (!fs.existsSync(HEADROOM_DIR)) fs.mkdirSync(HEADROOM_DIR, { recursive: true });
+  fs.mkdirSync(HEADROOM_DIR, { recursive: true, mode: 0o700 });
 }
 
 function readPid() {
@@ -35,10 +38,10 @@ function spawnWithLog(binary, args, logFile, mode, options = {}) {
   const fd = fs.openSync(logFile, mode);
   try {
     return spawn(binary, args, {
+      env: { ...process.env },
       ...options,
       stdio: ["ignore", fd, fd],
       windowsHide: true,
-      env: { ...process.env },
     });
   } finally {
     // spawn duplicates these descriptors for the child. Close the parent's
@@ -170,92 +173,91 @@ export function getHeadroomLogTail(maxLines = 200) {
   } catch { return ""; }
 }
 
-// Install (or upgrade) headroom-ai with the requested compression extras.
-// `extras` is a whitelist from HEADROOM_COMPRESSION_EXTRAS — anything else
-// is rejected to keep the install surface predictable. Always installs the
-// `proxy` base + whatever extras the user picked, regardless of what is
-// already present.
-export async function installHeadroomExtras(extras = []) {
-  const requested = Array.isArray(extras) ? extras.filter((e) => HEADROOM_COMPRESSION_EXTRAS.includes(e)) : [];
-  const py = findPython310();
-  if (!py) {
-    const err = new Error("Python >= 3.10 not found");
-    err.code = "NO_PYTHON";
-    throw err;
-  }
-  if (!findHeadroomBinary()) {
-    const err = new Error("headroom-ai not installed (run `pip install headroom-ai[proxy]` first)");
-    err.code = "NOT_INSTALLED";
-    throw err;
-  }
-  // pip install string is built from a closed set (HEADROOM_COMPRESSION_EXTRAS),
-  // so it cannot be poisoned by caller input — the comma-list is a fixed
-  // ['proxy', ...requested]. No shell interpolation.
-  const extrasList = ["proxy", ...requested].join(",");
-  const spec = `headroom-ai[${extrasList}]`;
-  const args = ["-m", "pip", "install", "--upgrade"];
-  // Handle PEP 668 EXTERNALLY-MANAGED on Linux systems (Debian/Ubuntu/Arch)
-  if (process.platform === "linux") {
-    args.push("--break-system-packages");
-  }
-  args.push(spec);
+function profileError(message, code) {
+  return Object.assign(new Error(message), { code });
+}
 
-  ensureDir();
-  // Truncate ("w") so the log reflects only the current install for live progress.
-  const child = spawnWithLog(py, args, INSTALL_LOG_FILE, "w");
-
+function runProfileSetup(executable, args, env, mode = "a") {
+  const child = spawnWithLog(executable, args, INSTALL_LOG_FILE, mode, { env });
   return new Promise((resolve, reject) => {
     child.once("error", reject);
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       if (code === 0) {
-        const status = getInstalledHeadroomExtras(py);
-        resolve({ success: true, code, spec, extras: requested, ...status });
+        resolve();
       } else {
-        const err = new Error(`pip install exited with code=${code} — see headroom/install.log`);
-        err.code = "INSTALL_FAILED";
-        reject(err);
+        reject(profileError(`Headroom setup exited with ${signal || code} — see headroom/install.log`, "INSTALL_FAILED"));
       }
     });
   });
 }
 
-// Uninstall the marker packages that back a single extra (e.g. `ml` → torch,
-// huggingface-hub). `headroom-ai` base and the `proxy` extra are never removed.
-export async function uninstallHeadroomExtras(extras = []) {
-  const requested = Array.isArray(extras) ? extras.filter((e) => HEADROOM_COMPRESSION_EXTRAS.includes(e)) : [];
-  const py = findPython310();
-  if (!py) {
-    const err = new Error("Python >= 3.10 not found");
-    err.code = "NO_PYTHON";
-    throw err;
+async function buildHeadroomProfile(extras, cacheFile) {
+  const python = findHeadroomPython({ preferHeadroom: false });
+  if (!python) throw profileError("Python >= 3.11 with venv support is required", "NO_PYTHON");
+  const directory = fs.mkdtempSync(path.join(HEADROOM_DIR, "profile-"));
+  const executables = profileExecutables(directory);
+  const spec = `headroom-ai[${["proxy", ...extras].join(",")}]==${HEADROOM_VERSION}`;
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:PYTHONHOME|PYTHONPATH|PIP_(?:TARGET|PREFIX|ROOT|USER))$/i.test(key)) delete env[key];
   }
-  const pkgs = [...new Set(requested.flatMap((e) => EXTRA_MARKERS[e] || []))];
-  if (pkgs.length === 0) {
-    const err = new Error("No valid extras to remove");
-    err.code = "INVALID_EXTRAS";
-    throw err;
+  try {
+    await runProfileSetup(python, ["-I", "-m", "venv", directory], env, "w");
+    const pip = ["-I", "-m", "pip", "--require-virtualenv"];
+    await runProfileSetup(executables.python, [...pip, "install", spec], env);
+    await runProfileSetup(executables.python, [...pip, "check"], env);
+    if (!fs.existsSync(executables.binary)) {
+      throw profileError("The installed profile is missing its Headroom executable", "INSTALL_FAILED");
+    }
+    const profile = { directory: path.basename(directory), version: HEADROOM_VERSION, extras, ...executables };
+    writeHeadroomProfile(profile, cacheFile);
+    return profile;
+  } catch (error) {
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
   }
-  const args = ["-m", "pip", "uninstall", "-y", ...pkgs];
-
-  ensureDir();
-  const child = spawnWithLog(py, args, INSTALL_LOG_FILE, "w");
-
-  return new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code) => {
-      if (code === 0) {
-        const status = getInstalledHeadroomExtras(py);
-        resolve({ success: true, code, removed: pkgs, extras: requested, ...status });
-      } else {
-        const err = new Error(`pip uninstall exited with code=${code} — see headroom/install.log`);
-        err.code = "UNINSTALL_FAILED";
-        reject(err);
-      }
-    });
-  });
 }
 
-// Read the tail of the install/uninstall log for live progress in the UI.
+async function updateHeadroomProfile(extras, remove = false) {
+  const requested = canonicalExtras(extras);
+  if (requested.length !== new Set(extras).size || (remove && !requested.length)) {
+    throw profileError("Select valid Headroom compression extras", "INVALID_EXTRAS");
+  }
+  if (globalThis[PROFILE_CHANGE]) {
+    throw profileError("Another Headroom profile change is running", "INSTALL_BUSY");
+  }
+  globalThis[PROFILE_CHANGE] = true;
+  try {
+    const current = readHeadroomProfile();
+    if (!current && remove) {
+      throw profileError("Only the Kitsune-managed Headroom profile can be changed here", "MANAGED_PROFILE_REQUIRED");
+    }
+    const selected = current?.extras ?? [];
+    const wanted = remove ? selected.filter(extra => !requested.includes(extra)) : canonicalExtras([...selected, ...requested]);
+    ensureDir();
+    const cacheFile = profileCacheFile(wanted);
+    const cached = readHeadroomProfile(cacheFile);
+    const cacheMatches = cached?.version === HEADROOM_VERSION && cached.extras.join(",") === wanted.join(",");
+    const profile = cacheMatches ? cached : await buildHeadroomProfile(wanted, cacheFile);
+    if (readHeadroomProfile()?.directory !== current?.directory) {
+      throw profileError("The active Headroom profile changed. Refresh and retry.", "INSTALL_BUSY");
+    }
+    writeHeadroomProfile(profile);
+    return { success: true, ...headroomProfileStatus(profile) };
+  } finally {
+    delete globalThis[PROFILE_CHANGE];
+  }
+}
+
+export function installHeadroomExtras(extras = []) {
+  return updateHeadroomProfile(extras);
+}
+
+export function uninstallHeadroomExtras(extras = []) {
+  return updateHeadroomProfile(extras, true);
+}
+
+// Read the tail of the profile setup log for live progress in the UI.
 export function getInstallLogTail(maxLines = 15) {
   try {
     if (!fs.existsSync(INSTALL_LOG_FILE)) return "";
