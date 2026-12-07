@@ -31,7 +31,12 @@ function mockSyntheticChild(source, prepare) {
 
 function mockProfileSetup({ failInstall = false } = {}) {
   mockSyntheticChild('console.log("create isolated environment");', args => {
-    const { python, binary } = profiles.profileExecutables(args.at(-1));
+    const [isolated, moduleFlag, moduleName, directory] = args;
+    if (args.length !== 4 || isolated !== "-I" || moduleFlag !== "-m" || moduleName !== "venv"
+      || dirname(directory) !== join(fixture.directory, "headroom")) {
+      throw new Error("Unexpected virtual environment fixture target");
+    }
+    const { python, binary } = profiles.profileExecutables(directory);
     fs.mkdirSync(dirname(python), { recursive: true });
     fs.writeFileSync(python, "");
     fs.writeFileSync(binary, "");
