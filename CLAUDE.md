@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Source version **1.1.2**. [Unreleased changes](CHANGELOG.md#unreleased) · [Published 1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Source version **1.1.2**. [Technical changelog](docs/CHANGELOG_v1.1.2.md) · [Published 1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 

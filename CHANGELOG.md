@@ -5,7 +5,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 **History boundary:** 0.x entries retain their original ZenRouter names, package records, release URLs, evidence paths and dated verification. They are not Kitsune publications or proof about the current source. Use the [current installation guide](docs/INSTALLATION.md) and [migration guide](docs/MIGRATION.md), not archived upgrade commands.
 
-## [Unreleased]
+## [1.1.2]
+
+Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
 - Protect dashboard policy writes and require a gateway key and password for browser database backups. Revoke dashboard sessions on logout, credential changes and restored state. [Dashboard administration](docs/audit/2026-12-07-dashboard-administration.md)
 - Check inference admission before bounded decoding, keep credentialed search on its configured origin, and preserve OpenAI Speech voice and audio format. Share model catalog refreshes across startup, management and shutdown. [Web search](docs/WEB-SEARCH.md) · [Operations](docs/OPERATIONS.md)

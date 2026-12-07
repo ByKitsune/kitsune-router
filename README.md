@@ -10,7 +10,7 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 ## Version 1.1.1
 
-The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [Unreleased changes](CHANGELOG.md#unreleased)
+The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
 
 The source branch includes a publisher-by-publisher client version comparison and a model inventory with limits, tariffs and retirement notices. [Client releases](docs/audit/2026-12-06-client-release-inventory.md) · [Model inventory](docs/audit/2026-12-06-modelsdev-observations.md)
 
