@@ -53,7 +53,7 @@ function getQuotaModelKeys(model) {
 }
 
 /** Resolve exact model/tier and independent family limits; any exhaustion wins. */
-export function getAntigravityModelQuota(quotas, model) {
+export function getAntigravityModelQuota(quotas, model, now = Date.now()) {
   if (!quotas || typeof quotas !== "object") return null;
   const modelKeys = getQuotaModelKeys(model);
   if (!modelKeys) return null;
@@ -64,7 +64,6 @@ export function getAntigravityModelQuota(quotas, model) {
       : /^gemini(?:-|$)/i.test(clean) && !/image/i.test(clean) ? "gemini" : null;
   for (const key of familyQuotaKeys[family] || []) candidates.push(quotas[key]);
 
-  const now = Date.now();
   let constrained = null;
   let exhausted = null;
   let latestReset = now;

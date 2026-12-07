@@ -415,24 +415,24 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
-    // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
+    // Eligibility and retry metadata describe the same instant. An expiry
+    // during this synchronous pass must not turn a cooldown into no credentials.
+    const selectionTime = Date.now();
+    const blocked = [];
     const availableConnections = connections.filter(c => {
       const excluded = excludeSet.has(c.id);
-      const lockUntil = readModelLock(c);
+      const lockUntil = readModelLock(c, selectionTime);
+      const quota = antigravityQuotaCache ? getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model, selectionTime) : null;
+      const quotaUntil = quota?.remainingPercentage === 0 ? Date.parse(quota.resetAt) : 0;
+      const until = Math.max(lockUntil ? Date.parse(lockUntil) : 0, quotaUntil);
+      if (until) blocked.push({ connection: c, until, quota: quotaUntil > 0 });
       if (excluded || lockUntil) {
         log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${lockUntil ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
-        return false;
+      } else if (quotaUntil) {
+        const account = c.id?.slice(0, 8) || "unknown";
+        log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
       }
-      // Antigravity: skip if live quota exhausted for this model
-      if (isAntigravity && model && antigravityQuotaCache) {
-        const quota = getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model);
-        if (quota && quota.remainingPercentage <= 0 && quota.resetAt && new Date(quota.resetAt).getTime() > Date.now()) {
-          const account = c.id?.slice(0, 8) || "unknown";
-          log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
-          return false;
-        }
-      }
-      return true;
+      return !excluded && !until;
     });
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
 
@@ -462,17 +462,8 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     if (availableConnections.length === 0) {
       // Each account must outlast every applicable lock/quota window; across
       // accounts the first truly selectable one determines the retry deadline.
-      const blocked = connections.map(c => {
-        const lock = readModelLock(c);
-        const quota = isAntigravity && model && antigravityQuotaCache
-          ? getAntigravityModelQuota(antigravityQuotaCache.get(c.id), model) : null;
-        const quotaUntil = quota?.remainingPercentage === 0 ? Date.parse(quota.resetAt) : NaN;
-        const until = Math.max(lock ? Date.parse(lock) : 0, Number.isFinite(quotaUntil) && quotaUntil > Date.now() ? quotaUntil : 0);
-        if (!until) return null;
-        const availability = classifyAvailabilityError(c.errorCode, c.lastError);
-        return { connection: c, until, quota: quotaUntil > Date.now() || availability.kind === "quota" };
-      }).filter(Boolean).sort((a, b) => a.until - b.until);
       if (blocked.length) {
+        blocked.sort((a, b) => a.until - b.until);
         const earliest = new Date(blocked[0].until).toISOString();
         const earliestConn = blocked[0].connection;
         log.warn("AUTH", `${provider} | accounts locked for ${model || "all"} (${formatRetryAfter(earliest)})`);
@@ -481,7 +472,8 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
           lastError: earliestConn.lastError || null,
-          lastErrorCode: blocked.every(item => item.quota) ? 429 : 503,
+          lastErrorCode: blocked.every(({ connection, quota }) =>
+            quota || classifyAvailabilityError(connection.errorCode, connection.lastError).kind === "quota") ? 429 : 503,
         });
       }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);

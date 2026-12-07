@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
   resolveConnectionProxyConfig: vi.fn(),
   getAntigravityUsage: vi.fn(),
+  debug: vi.fn(),
 }));
 
 vi.mock("@/lib/localDb", () => ({
@@ -25,7 +26,7 @@ vi.mock("@/shared/constants/providers.js", () => ({
 vi.mock("open-sse/services/usage/google.js", () => ({
   getAntigravityUsage: mocks.getAntigravityUsage,
 }));
-vi.mock("@/sse/utils/logger.js", () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn() }));
+vi.mock("@/sse/utils/logger.js", () => ({ debug: mocks.debug, info: vi.fn(), warn: vi.fn() }));
 
 const { getAntigravityQuotaCache, handleAntigravityQuotaError, refreshAntigravityQuota } = await import("@/sse/services/antigravityQuota.js");
 const { getProviderCredentials } = await import("@/sse/services/auth.js");
@@ -35,12 +36,35 @@ const FUTURE_RESET = "2026-09-01T00:00:00.000Z";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.debug.mockReset();
   getAntigravityQuotaCache().clear();
   mocks.resolveConnectionProxyConfig.mockResolvedValue({});
   mocks.getSettings.mockResolvedValue({});
 });
 
 describe("Antigravity quota-aware routing", () => {
+  it.each([
+    ["codex", "gpt-6.2-sol", 503],
+    ["antigravity", MODEL, 429],
+  ])("reports a retryable %s selection when the clock reaches expiry during classification", async (provider, model, status) => {
+    vi.useFakeTimers();
+    const expiresAt = Date.parse(FUTURE_RESET);
+    vi.setSystemTime(expiresAt - 1);
+    const connection = { id: "expires-now", provider, isActive: true, errorCode: status, lastError: "Temporary capacity" };
+    if (provider === "codex") connection[`modelLock_${model}`] = FUTURE_RESET;
+    else getAntigravityQuotaCache().set(connection.id, { [model]: { remainingPercentage: 0, resetAt: FUTURE_RESET } });
+    mocks.getProviderConnections.mockResolvedValue([connection]);
+    mocks.debug.mockImplementation((category, message) => {
+      if (category === "AUTH" && message === `${provider} | available: 0/1`) vi.setSystemTime(expiresAt);
+    });
+    try {
+      await expect(getProviderCredentials(provider, null, model)).resolves.toMatchObject({
+        allRateLimited: true, retryAfter: FUTURE_RESET, lastErrorCode: status,
+      });
+      await expect(getProviderCredentials(provider, null, model)).resolves.toMatchObject({ connectionId: connection.id });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("records exhausted upstream quota after 429 and returns its exact reset time", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-08-26T00:00:00.000Z"));

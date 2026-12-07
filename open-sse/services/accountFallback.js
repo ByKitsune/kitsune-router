@@ -355,9 +355,8 @@ export function getModelLockIdentity(provider, model) {
   return alias && model ? `${getModelQuotaFamily(alias, model) || "normal"}:${getModelUpstreamId(alias, model)}` : model;
 }
 
-function readModelLockUntil(connection, model, equivalentModel) {
+function readModelLockUntil(connection, model, equivalentModel, now = Date.now()) {
   if (!connection) return null;
-  const now = Date.now();
   let latest = null;
   for (const key of Object.keys(connection)) {
     if (!key.startsWith(MODEL_LOCK_PREFIX) || !connection[key]) continue;
@@ -387,7 +386,7 @@ export function createModelLockReader(provider, model) {
     }
     return matchingModels.get(lockedModel);
   } : null;
-  return connection => readModelLockUntil(connection, model, equivalentModel);
+  return (connection, now) => readModelLockUntil(connection, model, equivalentModel, now);
 }
 
 export function isModelLockActive(connection, model, provider = connection?.provider) {
