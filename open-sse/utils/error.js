@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_TOS_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
+import { classifyClaudeRefreshDenial, classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
 
@@ -8,7 +9,7 @@ export { extractResetsAtMs } from "../services/accountFallback.js";
 export const MAX_UPSTREAM_ERROR_BYTES = 8192;
 export const MAX_UPSTREAM_ACCOUNTING_BYTES = 128 * 1024;
 
-async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
+export async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
   const reader = response.body?.getReader?.();
   if (!reader) return { body: "", diagnostic: "", complete: true };
   const decoder = new TextDecoder();
@@ -225,8 +226,9 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   const capture = await readBoundedErrorBody(response, onResponseBody ? MAX_UPSTREAM_ACCOUNTING_BYTES : MAX_UPSTREAM_ERROR_BYTES, signal);
   const bodyText = capture.diagnostic;
   const inspectPolicyDenial = executor?.provider === "antigravity" && response.status === 403 && capture.complete && !capture.truncated && !signal?.aborted;
+  const inspectClaudeDenial = executor?.provider === "claude" && [401, 403].includes(response.status) && capture.complete && !capture.truncated && !signal?.aborted;
   let parsed;
-  if (onResponseBody || inspectPolicyDenial) {
+  if (onResponseBody || inspectPolicyDenial || inspectClaudeDenial) {
     try { parsed = JSON.parse(capture.body); } catch {}
   }
   if (onResponseBody) {
@@ -235,6 +237,12 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     onResponseBody(object ? accountingEvidence(parsed) : null, { complete: capture.complete, uncertain });
   }
   const generic = parseUpstreamErrorBody(response, bodyText);
+  const claudeAccessFailure = inspectClaudeDenial ? classifyClaudeRequestDenial(response.status, parsed) : null;
+  if (claudeAccessFailure) {
+    const { status, message } = claudeAccessDetails(claudeAccessFailure);
+    return { statusCode: status, message, type: ERROR_TYPES[status].type, code: claudeAccessFailure,
+      request_id: generic.request_id, claudeAccessFailure };
+  }
   if (inspectPolicyDenial && isAntigravityPolicyDenied(parsed)) {
     return { statusCode: response.status, message: ANTIGRAVITY_TOS_DENIAL.message,
       type: ERROR_TYPES[403].type, code: UPSTREAM_ACCOUNT_POLICY_DENIED, request_id: generic.request_id };
@@ -565,6 +573,24 @@ export function createErrorResult(statusCode, message, resetsAtMs, diagnostics =
     diagnostics: responseDiagnostics,
     response: errorResponse(status, message, responseDiagnostics, reset ? (reset - Date.now()) / 1000 : null),
   };
+}
+
+export function createClaudeAccessError(reason, requestId) {
+  const { status, message } = claudeAccessDetails(reason);
+  const result = createErrorResult(status, message, null, { code: reason, request_id: requestId, claudeAccessFailure: reason });
+  result.response.headers.set("x-should-retry", "false");
+  return result;
+}
+
+export async function readClaudeRefreshDenial(response, signal) {
+  const capture = await readBoundedErrorBody(response, MAX_UPSTREAM_ERROR_BYTES, signal);
+  if (!capture.complete || capture.truncated || signal?.aborted) return null;
+  try {
+    const reason = classifyClaudeRefreshDenial(response.status, JSON.parse(capture.body));
+    return reason ? { claudeAccessFailure: reason } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
