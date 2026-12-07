@@ -446,7 +446,7 @@ export async function fetchTrustedLocal(url, init = {}, options = {}) {
   return fetchGuarded(url, init, options, true);
 }
 
-async function fetchGuarded(url, init, { maxRedirects = 5 } = {}, allowPrivate = false) {
+async function fetchGuarded(url, init, { maxRedirects = 5, sameOriginRedirects = false } = {}, allowPrivate = false) {
   const getProxyUrl = allowPrivate ? (await import("open-sse/utils/proxyFetch.js")).getEnvProxyUrl : null;
   let currentUrl = new URL(url);
   let currentInit = { ...init, headers: new Headers(init.headers) };
@@ -479,6 +479,8 @@ async function fetchGuarded(url, init, { maxRedirects = 5 } = {}, allowPrivate =
     await response.body?.cancel();
     if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
     const nextUrl = new URL(location, currentUrl);
+    const changesOrigin = nextUrl.origin !== currentUrl.origin;
+    if (sameOriginRedirects && changesOrigin) throw new Error("Blocked URL: cross-origin redirect");
     const method = (currentInit.method || "GET").toUpperCase();
     const rewriteToGet = ((response.status === 301 || response.status === 302) && method === "POST") ||
       (response.status === 303 && method !== "GET" && method !== "HEAD");
@@ -489,11 +491,11 @@ async function fetchGuarded(url, init, { maxRedirects = 5 } = {}, allowPrivate =
         headers.delete(name);
       }
     }
-    if (nextUrl.origin !== currentUrl.origin) {
+    if (changesOrigin) {
       // A 307/308 must not carry credential-bearing POST bodies to another
       // origin. Refuse rather than silently change its method/semantics.
       if (currentInit.body != null) throw new Error("Blocked URL: cross-origin body redirect");
-      for (const name of ["authorization", "proxy-authorization", "cookie", "cookie2", "x-api-key", "api-key", "x-goog-api-key", "mcp-session-id", "host"]) {
+      for (const name of ["authorization", "proxy-authorization", "cookie", "cookie2", "x-api-key", "api-key", "x-goog-api-key", "x-subscription-token", "mcp-session-id", "host"]) {
         headers.delete(name);
       }
     }

@@ -18,6 +18,22 @@ describe("resolveBaseUrl SSRF guard", () => {
     expect(resolveBaseUrl(CONFIG, params)).toBe("http://searxng.example.net");
   });
 
+  it("allows a saved credential to use the configured HTTPS origin and another path", () => {
+    expect(resolveBaseUrl(CONFIG, {
+      token: "fixture-key",
+      providerSpecificData: { baseUrl: "https://configured.example.org:443/search" },
+      providerOptions: { baseUrl: "https://configured.example.org/v2/" },
+    })).toBe("https://configured.example.org/v2");
+  });
+
+  it.each(["http://searxng.example.com", "https://searxng.example.com:8443", "https://different.example.org"])(
+    "requires the saved credential's HTTPS origin for %s",
+    baseUrl => {
+      expect(() => resolveBaseUrl(CONFIG, { token: "fixture-key", providerOptions: { baseUrl } }))
+        .toThrow("must use the configured HTTPS origin");
+    },
+  );
+
   it("rejects loopback override", () => {
     const params = { providerOptions: { baseUrl: "http://127.0.0.1:18999" } };
     expect(() => resolveBaseUrl(CONFIG, params)).toThrow();

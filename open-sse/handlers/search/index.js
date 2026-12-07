@@ -109,7 +109,7 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
   const timer = setTimeout(() => controller.abort(), timeout);
   const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
 
-  log?.info?.("SEARCH", `${provider.id} | "${params.query.slice(0, 80)}" | type=${params.searchType}`);
+  log?.info?.("SEARCH", `${provider.id} | queryLength=${params.query.length} | type=${params.searchType}`);
 
   // Admin-configured internal search engines (e.g. SEARXNG_URL on Docker network or local Ollama search)
   // are trusted when no client-supplied override is present. Client baseUrl overrides must always
@@ -118,16 +118,18 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     typeof params.providerOptions?.baseUrl === "string" && params.providerOptions.baseUrl.trim().length > 0
   );
   const isTrustedInternal = !hasClientOverride && (provider.id === "searxng" || provider.id === "ollama-search");
-  const fetchFn = isTrustedInternal ? fetch : fetchPublic;
-
   try {
     requestSignal.throwIfAborted();
-    const resp = await fetchFn(url, { ...init, headers: sanitizeHeaders(init.headers), signal: requestSignal });
+    const requestInit = { ...init, headers: sanitizeHeaders(init.headers), signal: requestSignal };
+    const resp = isTrustedInternal
+      ? await fetch(url, { ...requestInit, ...(token ? { redirect: "error" } : {}) })
+      : await fetchPublic(url, requestInit, { sameOriginRedirects: Boolean(token) });
     if (!resp.ok) {
-      const errText = await resp.text().catch(() => "");
+      await resp.body?.cancel().catch(() => {});
       requestSignal.throwIfAborted();
-      log?.error?.("SEARCH", `${provider.id} ${resp.status}: ${errText.slice(0, 200)}`);
-      return { success: false, status: resp.status, error: `${provider.id} returned ${resp.status}: ${errText.slice(0, 200)}` };
+      const error = `${provider.id} returned ${resp.status}`;
+      log?.error?.("SEARCH", error);
+      return { success: false, status: resp.status, error };
     }
     const data = await resp.json();
     requestSignal.throwIfAborted();

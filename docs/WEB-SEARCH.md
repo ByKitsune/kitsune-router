@@ -38,6 +38,8 @@ To select a grounding model explicitly:
 
 Split the combined form at the first slash only. Preserve nested upstream namespaces. Explicit separate models must be nonempty strings. A combo member owns its own provider/model selector; the original combo name must not override it.
 
+Dedicated search providers bind caller-supplied `provider_options.baseUrl` to the configured HTTPS origin when the request uses a saved provider credential. Credentialed requests through the public transport follow only same-origin redirects. Operator-configured internal SearXNG and Ollama endpoints retain their existing direct path. Search logs record the query length and provider without recording query text.
+
 ## Antigravity grounded search
 
 Search is a separate grounding request, not a call through the chat executor. Antigravity chat normalization currently retains function declarations and would remove `googleSearch`.
@@ -54,7 +56,7 @@ Requests preserve the real project ID, `userAgent: "antigravity"`, `googleSearch
 - The exact Antigravity `Requested entity was not found.` 404 is ambiguous between model/endpoint and account project. Try at most three eligible accounts for that request, without writing credential cooldowns. A different account can still succeed; a repeated failure cannot drain and lock an entire pool.
 - Other authentication, quota and provider errors retain existing fallback/lock handling. This is not a global removal of HTTP 404 fallback.
 - On success, clear the matching `websearch:<provider>` scope. Unrelated active chat/model locks remain.
-- Preserve upstream error text and HTTP status. Logger calls use the tag/message convention rather than producing an `undefined` message.
+- Grounded search preserves its protocol-specific error diagnostics. Dedicated search reports the upstream HTTP status without exposing the provider error body, which can contain credentials or search text.
 
 A generic 404 does not establish that an account is invalid. A successful fixture response does not establish that Google permits the same request for a real account.
 

@@ -205,10 +205,21 @@ describe("public fetch pins the validated DNS snapshot", () => {
   });
 
   it("strips credentials from a cross-origin GET redirect", async () => {
-    const response = await fetchPublic(`${base}/cross-origin`, { headers: { authorization: "Bearer secret", cookie: "secret=1" } });
+    const response = await fetchPublic(`${base}/cross-origin`, { headers: { authorization: "Bearer fixture", cookie: "fixture=1", "x-subscription-token": "fixture" } });
     await response.text();
     expect(received[1].headers.authorization).toBeUndefined();
     expect(received[1].headers.cookie).toBeUndefined();
+    expect(received[1].headers["x-subscription-token"]).toBeUndefined();
+  });
+
+  it("keeps same-origin redirects available when credential-bearing routes opt in", async () => {
+    const options = { sameOriginRedirects: true };
+    const init = { method: "POST", body: "fixture", headers: { authorization: "Bearer fixture" } };
+    const response = await fetchPublic(`${base}/post-redirect`, init, options);
+    await response.text();
+    expect(received[1].headers.authorization).toBe("Bearer fixture");
+    await expect(fetchPublic(`${base}/cross-origin`, {}, options)).rejects.toThrow("cross-origin redirect");
+    expect(received.map(entry => entry.path)).toEqual(["/post-redirect", "/echo", "/cross-origin"]);
   });
 
   it("applies normal POST to GET semantics on a same-origin 302", async () => {

@@ -68,46 +68,36 @@ export function getProviderSetting(params, key) {
  *
  * The override is client-controlled and therefore SSRF-hardened: only public
  * http(s) URLs are accepted (internal/private/loopback/metadata addresses are
- * rejected via assertPublicUrl). The provider's own configured baseUrl is
- * trusted as-is (admin-controlled).
+ * rejected via assertPublicUrl). Overrides using stored credentials must
+ * preserve the configured HTTPS origin.
  *
  * @param {SearchProviderConfig} config
  * @param {SearchRequestParams} params
  * @returns {string}
  */
 export function resolveBaseUrl(config, params) {
-  const override = getProviderSetting(params, "baseUrl");
-  const clientOverride = typeof params.providerOptions?.baseUrl === "string" && params.providerOptions.baseUrl.trim().length > 0 ? params.providerOptions.baseUrl.trim() : null;
-  if (override) {
-    // SSRF guard: client-supplied base URLs must be public http(s) only.
-    let parsed;
-    try {
-      parsed = new URL(override);
-    } catch {
-      throw new Error(`Invalid baseUrl: ${override}`);
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Invalid baseUrl protocol: ${parsed.protocol}`);
-    }
-    assertPublicUrl(override);
-    // Credential exfiltration guard: client-controlled baseUrl override must not
-    // receive stored provider credentials. A public attacker domain passes
-    // assertPublicUrl, so we must also block token attachment to any client
-    // overridden host that differs from the admin-configured baseUrl.
-    if (clientOverride && params.token) {
-      const overrideHost = parsed.host.toLowerCase();
-      let baseHost = null;
-      try { baseHost = new URL(config.baseUrl).host.toLowerCase(); } catch { baseHost = null; }
-      if (baseHost && overrideHost !== baseHost) {
-        throw new Error("baseUrl override with stored credentials is not allowed — attacker-controlled domain would receive API key");
-      }
-      // If custom provider has no baseHost, any client override with token is unsafe — block
-      if (!baseHost) {
-        throw new Error("baseUrl override with stored credentials is not allowed");
-      }
-    }
+  const configuredOverride = getProviderSetting({ providerSpecificData: params.providerSpecificData }, "baseUrl");
+  const configuredBaseUrl = configuredOverride || config.baseUrl;
+  const clientOverride = getProviderSetting({ providerOptions: params.providerOptions }, "baseUrl");
+  if (!clientOverride) {
+    if (configuredOverride) assertPublicUrl(configuredOverride);
+    return configuredBaseUrl.replace(/\/+$/, "");
   }
-  return (override || config.baseUrl).replace(/\/+$/, "");
+
+  let parsed;
+  try {
+    parsed = new URL(clientOverride);
+  } catch {
+    throw new Error("Invalid search base URL");
+  }
+  assertPublicUrl(parsed);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("Search base URL cannot contain credentials, a query or a fragment");
+  }
+  if (params.token && (parsed.protocol !== "https:" || parsed.origin !== URL.parse(configuredBaseUrl)?.origin)) {
+    throw new Error("Search base URL with stored credentials must use the configured HTTPS origin");
+  }
+  return clientOverride.replace(/\/+$/, "");
 }
 
 /**
