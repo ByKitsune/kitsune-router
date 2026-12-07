@@ -35,6 +35,8 @@ afterEach(async () => {
       }
     }
     delete global._dbAdapter;
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.resetModules();
     if (previousDataDir === undefined) delete process.env.DATA_DIR;
     else process.env.DATA_DIR = previousDataDir;
@@ -241,6 +243,42 @@ describe("getUsageStats overlay aggregation", () => {
     expect(Object.values(stats.byApiKey).find(row => row.apiKeyKey === "local-no-key").lastUsed).toBe(newest);
     expect(stats.byEndpoint["/v1/chat/completions|model|fixture"].lastUsed).toBe(oldest);
     expect(stats.byEndpoint["/v1/responses|model|fixture"].lastUsed).toBe(newest);
+  });
+
+  it("keeps precise last-used timestamps before UTC midnight on a local usage day", async () => {
+    vi.stubEnv("TZ", "Asia/Jakarta");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-07T01:00:00.000+07:00"));
+    const latest = "2026-12-06T17:30:00.000Z";
+    const usage = { provider: "fixture", model: "early-model", connectionId: "early-connection", endpoint: "/v1/responses" };
+    await saveRequestUsage({ ...usage, timestamp: latest });
+    await saveRequestUsage({ ...usage, timestamp: "2026-12-06T17:15:00.000Z" });
+
+    for (const period of ["today", "7d", "30d", "60d", "all"]) {
+      const stats = await getUsageStats(period);
+      expect(stats.totalRequests, period).toBe(2);
+      for (const axis of ["byModel", "byAccount", "byApiKey", "byEndpoint"]) {
+        expect(Object.values(stats[axis]), `${period} ${axis}`).toMatchObject([{ lastUsed: latest }]);
+      }
+    }
+  });
+
+  it.each([
+    ["2026-11-01T23:45:00.000-05:00", "2026-11-01T23:30:00.000-05:00", 25, ["01:00 GMT-4", "01:00 GMT-5"]],
+    ["2026-03-08T23:45:00.000-04:00", "2026-03-08T23:30:00.000-04:00", 23, ["01:00"]],
+  ])("charts the complete local day on %s across daylight saving changes", async (now, timestamp, hours, firstHourLabels) => {
+    vi.stubEnv("TZ", "America/New_York");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(now));
+    const { getChartData } = await import("../../src/lib/db/repos/usageRepo.js");
+    await saveRequestUsage({ timestamp, provider: "fixture", model: "daylight-saving", tokens: { prompt_tokens: 12, completion_tokens: 3 } });
+
+    const stats = await getUsageStats("today");
+    const chart = await getChartData("today");
+    expect(chart).toHaveLength(hours);
+    expect(chart.at(-1)).toMatchObject({ label: "23:00", tokens: 15 });
+    expect(chart.filter(({ label }) => label.startsWith("01:00")).map(({ label }) => label)).toEqual(firstHourLabels);
+    expect(chart.reduce((total, bucket) => total + bucket.tokens, 0)).toBe(stats.totalPromptTokens + stats.totalCompletionTokens);
   });
 
   it("counts native input/output tokens consistently in live and daily views", async () => {

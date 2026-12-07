@@ -1088,10 +1088,17 @@ async function calculateUsageStats(period, db, release) {
       const apiKey = apiKeyIdentity(r.apiKey, apiKeyMap[r.apiKey]);
       const apiKeyKey = `${apiKey}|${r.model}|${r.provider || "unknown"}`;
       const endpointKey = `${r.endpoint || "Unknown"}|${r.model}|${r.provider || "unknown"}`;
-      const lastUsed = Date.parse(r.lastUsed);
+      let requestDateKey;
       for (const bucket of [stats.byModel[modelKey], accountKey == null ? null : stats.byAccount[accountKey],
         stats.byApiKey[apiKeyKey], stats.byEndpoint[endpointKey]]) {
-        if (bucket && lastUsed > Date.parse(bucket.lastUsed)) bucket.lastUsed = r.lastUsed;
+        if (!bucket) continue;
+        if (bucket.lastUsed.length === 10) {
+          // A legacy or rollup-only last-used date is a local calendar day.
+          // Compare on that calendar before replacing it with a UTC instant.
+          requestDateKey ??= getLocalDateKey(r.lastUsed);
+          if (requestDateKey < bucket.lastUsed) continue;
+        } else if (r.lastUsed <= bucket.lastUsed) continue;
+        bucket.lastUsed = r.lastUsed;
       }
     }
   } else {
@@ -1203,14 +1210,27 @@ export async function getChartData(period = "7d") {
   const now = Date.now();
 
   if (period === "today") {
-    const bucketCount = 24;
     const bucketMs = 3600000;
-    const startOfDay = new Date();
+    const startOfDay = new Date(now);
     startOfDay.setHours(0, 0, 0, 0);
+    const nextDay = new Date(now);
+    nextDay.setDate(nextDay.getDate() + 1);
+    nextDay.setHours(0, 0, 0, 0);
     const startTime = startOfDay.getTime();
-    const endTime = startTime + bucketCount * bucketMs;
-    const labelFn = (ts) => new Date(ts).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
-    const buckets = Array.from({ length: bucketCount }, (_, i) => ({ label: labelFn(startTime + i * bucketMs), tokens: 0, cost: 0 }));
+    const endTime = nextDay.getTime();
+    const bucketCount = Math.ceil((endTime - startTime) / bucketMs);
+    const timeFormat = { hour: "2-digit", minute: "2-digit", hour12: false };
+    const formatter = new Intl.DateTimeFormat("en-US", timeFormat);
+    const times = Array.from({ length: bucketCount }, (_, i) => startTime + i * bucketMs);
+    const labels = times.map(time => formatter.format(time));
+    const repeatedLabels = new Set(labels.filter((label, i) => labels.indexOf(label) !== i));
+    const buckets = labels.map((label, i) => ({
+      label: repeatedLabels.has(label)
+        ? new Date(times[i]).toLocaleTimeString("en-US", { ...timeFormat, timeZoneName: "shortOffset" })
+        : label,
+      tokens: 0,
+      cost: 0,
+    }));
 
     const rows = db.all(
       `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}`,
