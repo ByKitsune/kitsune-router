@@ -89,9 +89,15 @@ Before exposure, set a strong initial password, configure gateway API keys, and 
 
 Disabling **Require login** applies to direct loopback dashboard traffic through the bundled server. Remote dashboard pages and management APIs still require authentication. Turning off dashboard access through a configured tunnel also blocks login, SSO, and management endpoints on that tunnel hostname. The model APIs keep their separate gateway authentication.
 
-The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds.
+Sign in to change the protected dashboard policy and proxy settings. Profile backup or restore also requires the dashboard password and an active gateway API key. After restoring a backup, sign in again to use the restored database. Keep downloaded backups private because they include stored credentials. [Dashboard administration](audit/2026-12-07-dashboard-administration.md)
 
-Token Saver integration versions in this dev checkout: RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. The gateway does not install upstream binaries or Python packages automatically; the JavaScript RTK filters and prompt adapters are vendored, while Headroom remains an optional separately managed sidecar.
+The standalone HTTP listener rejects uploads over 128 MiB by default and limits encoded inference uploads to 32 MiB. A declared oversized body is rejected before Next.js dispatch. Streamed uploads are counted without adding another copy of the body, and the default absolute body-read deadline is 30 seconds. `KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES` accepts 1–536,870,912 bytes and `KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS` accepts 100–120,000 milliseconds. Next.js and route-specific decoding may enforce lower limits. Configure equivalent request size and upload time limits on ingress proxies, especially when they buffer a request before forwarding it.
+
+The bundled server downgrades legacy h2c upgrades to HTTP/1.1. This path defaults to a 16 MiB request body and a 30-second absolute body-read deadline, with a shared 64 MiB in-flight reservation per listener. Operators can adjust `KITSUNE_ROUTER_H2C_MAX_BODY_BYTES` and `KITSUNE_ROUTER_H2C_READ_DEADLINE_MS` within 1–67,108,864 bytes and 100–120,000 milliseconds. The standalone body size cap also applies to h2c.
+
+Token Saver integration versions in this dev checkout include RTK `v1.2.1`, Caveman `v4.2.0`, Ponytail `v5.3.3`, and Headroom `v0.45.0`. Headroom can run as an optional [Docker sidecar](../DOCKER.md#optional-headroom-sidecar) or in a local Python environment.
+
+For a local installation, open **Token Saver → Setup → Install managed Headroom**. The installer requires Python 3.11 or newer with `venv` support and creates an isolated environment under `DATA_DIR/headroom`. Add or remove compression extras in the managed profile, then restart Headroom to use the selected environment. Kitsune retains the prepared profile environments for reuse, including the previous one while a running proxy may still need it. Existing externally installed Headroom remains usable and its packages stay under the operator's package manager.
 
 ## Health and model discovery
 
@@ -102,6 +108,8 @@ curl http://localhost:20128/v1/models \
 ```
 
 Health can fail with 503 when storage is unavailable. Successful health/catalog responses do not make a live provider call or prove entitlement. Inspect the installed `/api/metrics` output and its current authentication policy before writing alerts; historical metric names may differ. Do not apply `rate()`/`increase()` to rolling-window snapshots. Alert on storage failure, positive reauthentication counts, and scoped latency samples, keeping unknown prices separate from complete costs.
+
+The startup scheduler and manual models.dev refresh share one active fetch per process and catalog path. Manual refresh joins a refresh already in progress, and shutdown cancels the shared job. [OmniRoute #22427](https://github.com/cheaper-inference/OmniRoute/issues/22427)
 
 ## Diagnose safely
 

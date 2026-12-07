@@ -6,6 +6,8 @@ Use dashboard presets where supported, then review the proposed changes. Preserv
 
 In **CLI Tools**, open a client to see its reviewed publisher version and release source. The installed client determines the version used on your machine. [Release comparison](audit/2026-12-06-client-release-inventory.md)
 
+The current compatibility review covers Claude Code, Codex CLI, Antigravity IDE and CLI, and Gemini CLI release sources. Opaque provider signatures and protocol fields are carried by their existing account and request paths. [Provider compatibility](audit/2026-12-07-provider-compatibility.md)
+
 ## Discover a model
 
 ```bash

@@ -4,6 +4,12 @@ Reviewed against OpenAI and OpenCode sources on **2026-11-18 WIB**. Processing s
 is independent of reasoning effort: `reasoning.effort: "high"` can be used with
 Standard, Fast or Ultrafast. An effort named `ultra` is not Ultrafast service.
 
+## Local runtime work
+
+The gateway decodes each Gemini request once and uses bounded readers on JSON and media routes. This removes duplicate request serialization without changing the upstream model speed. Signed content and measured token use retain their protocol-specific handling.
+
+The Today and 24-hour Usage charts aggregate time buckets in SQLite. On Bun 1.4.5 with 120,000 synthetic history rows, 16 paired samples measured a median of 290 ms before and 155 ms after. The candidate query returned 24 bucket rows to JavaScript. The original query returned all 120,000 usage rows. Both runs returned the same chart totals. This benchmark measures local chart reads. [Usage regression tests](../tests/unit/usage-stats-overlay.test.js)
+
 ## Select a speed
 
 The OpenAI and Codex provider pages expose a **Processing speed** control beside

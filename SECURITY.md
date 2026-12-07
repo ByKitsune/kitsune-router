@@ -28,4 +28,8 @@ private `DATA_DIR` and effective secrets during an upgrade; follow
 should choose provider/proxy/compression endpoints. Provider access and paid
 inference remain separate from local test results.
 
+Log out to revoke the current dashboard session. Changing dashboard credentials or restoring the database invalidates previous dashboard sessions. A downloaded database backup includes stored gateway and provider credentials and needs the same protection as `DATA_DIR`. [Dashboard administration](docs/audit/2026-12-07-dashboard-administration.md)
+
+New gateway API keys use a 128-bit random identifier. Existing active keys retain their compatibility, so older keys can be replaced one client at a time.
+
 The 1.1.0 dependency review records the resolved packages, upstream changes and audit scope. The migration guide covers state backups and recovery. Earlier findings and mitigations remain available in the audit index. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md) · [Migration and recovery](docs/MIGRATION.md) · [Audit index](docs/audit/README.md)

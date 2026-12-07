@@ -7,6 +7,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [Unreleased]
 
+- Protect dashboard policy writes and require a gateway key and password for browser database backups. Revoke dashboard sessions on logout, credential changes and restored state. [Dashboard administration](docs/audit/2026-12-07-dashboard-administration.md)
+- Check inference admission before bounded decoding, keep credentialed search on its configured origin, and preserve OpenAI Speech voice and audio format. Share model catalog refreshes across startup, management and shutdown. [Web search](docs/WEB-SEARCH.md) · [Operations](docs/OPERATIONS.md)
+- Preserve Kiro API-key catalog binding, Codex tool results and quota classification, and Antigravity measured token usage. [Upstream and client compatibility](docs/audit/2026-12-07-provider-compatibility.md)
+- Close dashboard and MCP subscriptions before the managed HTTP drain. Preserve local usage timestamps and DST hours, and aggregate hourly charts through indexed SQLite ranges. [Performance](docs/PROCESSING-SPEED.md)
+- Run managed Headroom extras in an isolated Python environment, preserve links in its dashboard proxy, and lock the Wrangler executable used to deploy GitBook. [Operations](docs/OPERATIONS.md)
 - Project usage summaries once per committed SQLite batch. Aggregate recent stats in SQLite, share concurrent dashboard reads, and use cached account counts for health probes. Skip request-detail database work when collection is explicitly disabled and restore normal batching after a transient write error. [Runtime audit and benchmarks](docs/audit/2026-12-07-bun-runtime.md)
 - Read plain JSON requests directly from the bounded Fetch stream and copy only the selected account. Respect verified Antigravity quota reset windows and allow configured model fallback on Groq's explicit per-request token budget response. [Upstream review](docs/audit/2026-12-07-bun-runtime.md#upstream-triage)
 - Preserve explicit TTS voices and clear stale account health on successful speech. Keep tool schema branches and discriminator values on Claude and compatible Antigravity requests.

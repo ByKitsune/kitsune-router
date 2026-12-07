@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Source version **1.1.1**. [Technical changelog](docs/CHANGELOG_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Source version **1.1.2**. [Unreleased changes](CHANGELOG.md#unreleased) · [Published 1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -138,7 +138,7 @@ engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownersh
   sibling writes. The CLI launcher can stop another
   instance, so supervise deliberate replicas as separate production servers.
   [Shared deployment requirements](docs/INSTALLATION.md#shared-sqlite-state-on-one-host)
-- `custom-server.js` owns managed process shutdown: stop scheduling/admission, drain HTTP, flush durable usage, flush best-effort logs, close upstream pools, then checkpoint/close SQLite within one deadline. Direct adapter consumers retain their independent lifecycle by default.
+- `custom-server.js` owns managed process shutdown: stop scheduling/admission, close management subscriptions, drain HTTP, flush durable usage, flush best-effort logs, close upstream pools, then checkpoint/close SQLite within one deadline. Direct adapter consumers retain their independent lifecycle by default.
 - Native prepared-statement caches retain at most 256 SQL templates with LRU
   reuse. Transaction callbacks are synchronous: a returned Promise/thenable must
   throw before commit/release and roll back writes, including nested savepoints.
