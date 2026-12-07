@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## Kitsune Router 1.1.2 — Source candidate
+
+This entry describes the candidate source ahead of publication. Dashboard database backups require the current password and an active gateway API key. Headroom extras use an isolated Python environment, and its dashboard links stay within the Kitsune proxy. Compatibility fixes preserve Kiro account catalogs, Codex tool results and Antigravity token usage. [Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 The CLI Tools dashboard shows the reviewed publisher version. Model discovery includes additional Chat routes, provider retirement notices and updated input, output and cache pricing. [Client versions](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Models and prices](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
 

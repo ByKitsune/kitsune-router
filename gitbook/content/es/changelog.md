@@ -1,6 +1,8 @@
 # Registro de cambios
 
-## Sin publicar
+## Kitsune Router 1.1.2 — Código fuente candidato
+
+Esta entrada describe el código fuente preparado para una futura publicación. Las copias de seguridad de la base de datos desde el panel requieren la contraseña actual y una clave de API activa del gateway. Los extras de Headroom usan un entorno Python aislado y los enlaces de su panel permanecen dentro del proxy de Kitsune. Las correcciones de compatibilidad conservan los catálogos de modelos por cuenta de Kiro, los resultados de herramientas de Codex y el uso de tokens informado por Antigravity. [Registro técnico](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 El panel de herramientas CLI muestra la versión verificada del editor de cada cliente. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
 

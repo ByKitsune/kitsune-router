@@ -1,6 +1,8 @@
 # 更新日志
 
-## 尚未发布
+## Kitsune Router 1.1.2 — 候选源码
+
+本节记录准备发布的候选源码。通过控制台备份数据库时，需要提供当前密码和有效的网关 API 密钥。Headroom 的可选组件在独立的 Python 环境中运行，其控制台链接会继续通过 Kitsune 代理访问。兼容性修复保留了 Kiro 的账户专属模型目录、Codex 的工具调用结果以及 Antigravity 报告的令牌用量。[技术更新日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 CLI 工具页面显示经发行方核实的客户端版本。模型目录新增聊天端点和退役通知，并更新了输入、输出和缓存价格。 [客户端版本](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [模型和价格](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
 

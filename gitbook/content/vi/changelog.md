@@ -1,6 +1,8 @@
 # Nhật ký thay đổi
 
-## Chưa phát hành
+## Kitsune Router 1.1.2 — Mã nguồn chuẩn bị phát hành
+
+Mục này mô tả mã nguồn đang được chuẩn bị để phát hành. Để sao lưu cơ sở dữ liệu từ bảng điều khiển, cần nhập mật khẩu hiện tại và một khóa API gateway đang hoạt động. Các tùy chọn bổ sung của Headroom dùng môi trường Python riêng, còn các liên kết trên bảng điều khiển Headroom đi qua proxy của Kitsune. Các bản sửa tương thích giữ đúng danh mục mô hình theo tài khoản Kiro, kết quả công cụ Codex và số token Antigravity báo cáo. [Nhật ký kỹ thuật](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
 Bảng công cụ CLI hiển thị phiên bản đã xác minh từ nhà phát hành. Danh mục bổ sung các tuyến chat, lịch ngừng cung cấp và cập nhật giá đầu vào, đầu ra và bộ nhớ đệm. [Phiên bản ứng dụng](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Danh mục và giá](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
 
