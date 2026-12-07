@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import { UI_TEST_PASSWORD } from "./test-settings.mjs";
 
@@ -17,9 +18,16 @@ test("downloads a database backup after the operator supplies both credentials",
     await expect(confirm).toBeDisabled();
     await dialog.getByLabel("Gateway API key").fill(gatewayKey.key);
 
+    const response = page.waitForResponse(result => result.url().endsWith("/api/settings/database/export") && result.request().method() === "POST");
     const download = page.waitForEvent("download");
     await confirm.click();
-    expect((await download).suggestedFilename()).toMatch(/^kitsunerouter-backup-.*\.json$/);
+    const result = await response;
+    expect(result.ok()).toBe(true);
+    expect(result.headers()["cache-control"]).toContain("no-store");
+    const file = await download;
+    expect(file.suggestedFilename()).toMatch(/^kitsunerouter-backup-.*\.json$/);
+    const payload = JSON.parse(await readFile(await file.path(), "utf8"));
+    expect(payload.apiKeys.some(({ id }) => id === gatewayKey.id)).toBe(true);
     await expect(page.getByText("Database backup downloaded", { exact: true })).toBeVisible();
   } finally {
     const cleanup = await page.request.delete(`/api/keys/${gatewayKey.id}`);
