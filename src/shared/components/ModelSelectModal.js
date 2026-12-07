@@ -438,7 +438,6 @@ export default function ModelSelectModal({
         const hardcodedModels = filterAdvertisedModels(providerId, (providerId === "cursor" && cursorModels.length > 0)
           ? cursorModels
           : [...liveModels, ...getModelsByProviderId(providerId)]);
-        const hardcodedIds = new Set(hardcodedModels.map((m) => m.id));
 
         // Custom models: if no hardcoded models (e.g. openrouter), show all aliases for this provider
         // Otherwise only show aliases where aliasName === modelId ("Add Model" button pattern)
@@ -446,8 +445,7 @@ export default function ModelSelectModal({
         const customAliasModels = Object.entries(modelAliases)
           .filter(([aliasName, fullModel]) =>
             fullModel.startsWith(`${alias}/`) &&
-            (hasHardcoded ? aliasName === fullModel.replace(`${alias}/`, "") : true) &&
-            !hardcodedIds.has(fullModel.replace(`${alias}/`, ""))
+            (hasHardcoded ? aliasName === fullModel.replace(`${alias}/`, "") : true)
           )
           .map(([aliasName, fullModel]) => {
             const modelId = fullModel.replace(`${alias}/`, "");
@@ -455,23 +453,22 @@ export default function ModelSelectModal({
           });
 
         // Custom models registered via /api/models/custom (provider "Add Model" button)
-        const customAliasIds = new Set(customAliasModels.map((m) => m.id));
         const customRegisteredModels = customModels
-          .filter((m) => m.providerAlias === alias && !hardcodedIds.has(m.id) && !customAliasIds.has(m.id))
-          .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, isCustom: true }));
+          .filter((m) => m.providerAlias === alias)
+          .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, kind: getModelKind(m), isCustom: true }));
 
         const merged = [
           ...hardcodedModels.map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m), ...(m.isCustom === true ? { isCustom: true } : {}) })),
           ...customAliasModels,
           ...customRegisteredModels,
         ];
-        // Dedupe by value (alias may equal hardcoded id, causing React key collision)
+        // A row of another kind must not reserve the same route before filtering.
         const seen = new Set();
-        let allModels = filterByKind(merged.filter((m) => {
+        let allModels = filterByKind(merged).filter((m) => {
           if (seen.has(m.value)) return false;
           seen.add(m.value);
           return true;
-        }));
+        });
 
         // Provider-as-model fallback: providers that support the kind but have no hardcoded models
         // can still be picked (value = providerAlias). Skips embedding (always needs model).

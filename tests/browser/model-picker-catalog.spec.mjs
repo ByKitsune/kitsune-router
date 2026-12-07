@@ -78,3 +78,34 @@ test("Web Search combo can select SearXNG without creating a provider account", 
   expect(upstream).toEqual([]);
   expect(errors).toEqual([]);
 });
+
+test("image combo picks a registered image model that shares an ID with a chat row", async ({ page }) => {
+  const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(login.status()).toBe(200);
+  const modelId = "shared-fixture-id";
+  const combo = { id: "typed-image-fixture", name: "typed-image-fixture", kind: "image", models: [] };
+  const saved = [];
+  await page.route("**/api/providers", route => route.fulfill({ json: {
+    connections: [{ id: "image-fixture", provider: "openai", isActive: true }],
+  } }));
+  await page.route("**/api/providers/image-fixture/models", route => route.fulfill({ json: {
+    models: [{ id: modelId, kind: "llm", name: "Discovered chat model" }],
+  } }));
+  await page.route("**/api/models/custom", route => route.fulfill({ json: { models: [
+    { providerAlias: "openai", id: modelId, type: "llm", name: "Registered chat model" },
+    { providerAlias: "openai", id: modelId, type: "image", name: "Registered image model" },
+  ] } }));
+  await page.route("**/api/models/alias", route => route.fulfill({ json: { aliases: { [modelId]: `openai/${modelId}` } } }));
+  await page.route(`**/api/combos/${combo.id}`, route => {
+    if (route.request().method() === "PUT") saved.push(route.request().postDataJSON());
+    return route.fulfill({ json: combo });
+  });
+
+  await page.goto(`/dashboard/media-providers/combo/${combo.id}`);
+  await page.getByRole("button", { name: "Add Provider", exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "Add Text to Image Model", exact: true });
+  await expect(picker.getByRole("button", { name: /Registered image model/ })).toBeVisible();
+  await expect(picker.getByRole("button", { name: /chat model/ })).toHaveCount(0);
+  await picker.getByRole("button", { name: /Registered image model/ }).click();
+  await expect.poll(() => saved).toEqual([{ models: [`openai/${modelId}`] }]);
+});
