@@ -400,3 +400,38 @@ describe("dashboard security operations", () => {
     expect(await sessions.verifyDashboardAuthToken(await sessions.createDashboardAuthToken())).toBe(true);
   });
 });
+
+describe("authenticated database backup export", () => {
+  async function backupFixture(password) {
+    await db.updateSettings({ password: bcrypt.hashSync(password, 4) });
+    const cookie = `auth_token=${await sessions.createDashboardAuthToken()}`;
+    const key = await db.createApiKey("Backup test", "synthetic-machine");
+    vi.useRealTimers();
+    return { cookie, "x-api-key": key.key };
+  }
+
+  it("preserves Unicode and surrounding whitespace in the dashboard JSON export", async () => {
+    const password = "  kata sandi 日本 🔒  ";
+    const headers = { ...(await backupFixture(password)), "Content-Type": "application/json" };
+    const { POST } = await import("@/app/api/settings/database/export/route.js");
+    const url = "http://localhost:20128/api/settings/database/export";
+    const request = new NextRequest(url, { method: "POST", headers, body: JSON.stringify({ password }) });
+    expect((await guard.proxy(request)).headers.get("x-middleware-next")).toBe("1");
+    const response = await POST(request);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect((await response.json()).apiKeys).toEqual([expect.objectContaining({ name: "Backup test" })]);
+  });
+
+  it("keeps the existing authenticated password-header export available", async () => {
+    const password = "synthetic-legacy-export-password";
+    const headers = { ...(await backupFixture(password)), "x-kitsune-router-password": password };
+    const { GET } = await import("@/app/api/settings/database/route.js");
+    const request = new NextRequest("http://localhost:20128/api/settings/database", { headers });
+    expect((await guard.proxy(request)).headers.get("x-middleware-next")).toBe("1");
+    const response = await GET(request);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect((await response.json()).apiKeys).toEqual([expect.objectContaining({ name: "Backup test" })]);
+  });
+});
