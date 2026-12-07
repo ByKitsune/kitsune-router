@@ -126,3 +126,65 @@ test("applies a body limit and an absolute read deadline before handling h2c req
     }
   }
 });
+
+test("bounds ordinary request bodies while preserving streaming delivery", async () => {
+  const originalCreateServer = http.createServer;
+  const keys = ["KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES", "KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS"];
+  const previous = keys.map(key => process.env[key]);
+  process.env[keys[0]] = "8";
+  process.env[keys[1]] = "250";
+  delete require.cache[require.resolve("../../custom-server.js")];
+  require("../../custom-server.js");
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    try {
+      for await (const chunk of req) chunks.push(chunk);
+    } catch {
+      return;
+    }
+    if (res.headersSent) return;
+    received.push(Buffer.concat(chunks).toString());
+    res.end(received.at(-1));
+  });
+
+  function request(headers, parts = []) {
+    const port = server.address().port;
+    return new Promise((resolve, reject) => {
+      const response = [];
+      const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+        socket.write([
+          "POST /v1/chat/completions HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          ...headers,
+          "",
+          ...parts,
+        ].join("\r\n"));
+      });
+      socket.setTimeout(2000, () => socket.destroy(new Error("HTTP fixture exceeded its deadline")));
+      socket.on("data", chunk => response.push(chunk));
+      socket.on("end", () => resolve(Buffer.concat(response).toString()));
+      socket.on("error", reject);
+    });
+  }
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    assert.match(await request(["Content-Length: 9"], [""]), /^HTTP\/1\.1 413 /);
+    assert.match(await request(["Content-Length: 8"], ["short"]), /^HTTP\/1\.1 408 /);
+    assert.match(await request(["Transfer-Encoding: chunked"], ["5", "hello", "4", "word", "0", "", ""]), /^HTTP\/1\.1 413 /);
+    assert.match(await request(["Transfer-Encoding: chunked"], ["4", "hell", "4", "owrd", "0", "", ""]), /^HTTP\/1\.1 200 /);
+    assert.deepEqual(received, ["hellowrd"]);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    http.createServer = originalCreateServer;
+    for (const [index, key] of keys.entries()) {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    }
+  }
+});

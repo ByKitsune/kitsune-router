@@ -50,10 +50,67 @@ let serverNumber = 0;
 const origCreate = http.createServer.bind(http);
 const MEBIBYTE = 1024 * 1024;
 const H2C_BUFFER_BUDGET = 64 * MEBIBYTE;
+const INFERENCE_REQUEST_BODY_BYTES = 32 * MEBIBYTE;
+const INFERENCE_REQUEST_PATH = /^\/(?:api\/)?(?:v1(?:beta)?|codex|responses)(?:[/?]|$)/;
 
 function boundedInteger(value, fallback, minimum, maximum) {
   const number = Number(value);
   return Number.isSafeInteger(number) && number >= minimum && number <= maximum ? number : fallback;
+}
+
+function rejectHttpUpload(req, res, status, code, message) {
+  if (res.headersSent) {
+    req.destroy();
+    return;
+  }
+  res.shouldKeepAlive = false;
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", Connection: "close" });
+  res.end(JSON.stringify({ error: { code, message, type: "invalid_request_error" } }));
+}
+
+function guardHttpUpload(req, res, maxBytes, deadlineMs) {
+  const length = Number(req.headers["content-length"] ?? 0);
+  if (length > maxBytes) {
+    rejectHttpUpload(req, res, 413, "request_body_too_large", "Request body too large");
+    return false;
+  }
+  if (!length && !req.headers["transfer-encoding"]) return true;
+
+  const emit = req.emit;
+  let bytes = 0;
+  let rejected = false;
+  const reject = (status, code, message) => {
+    rejected = true;
+    clearTimeout(timer);
+    rejectHttpUpload(req, res, status, code, message);
+  };
+  const timer = setTimeout(() => reject(408, "request_body_timeout", "Request body read timed out"), deadlineMs);
+  timer.unref();
+
+  // Count the same chunks that the framework reads. A separate data listener
+  // would put the stream into flowing mode before Next attaches its consumers.
+  const guardedEmit = function (event, ...args) {
+    if (event === "data") {
+      if (rejected) return false;
+      const chunk = args[0];
+      bytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+      if (bytes > maxBytes) {
+        reject(413, "request_body_too_large", "Request body too large");
+        return false;
+      }
+    }
+    return emit.call(this, event, ...args);
+  };
+  req.emit = guardedEmit;
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (req.emit === guardedEmit) req.emit = emit;
+    req.off("end", cleanup);
+    req.off("close", cleanup);
+  };
+  req.once("end", cleanup);
+  req.once("close", cleanup);
+  return true;
 }
 
 // Load a .env sitting next to this file (or in the standalone project root)
@@ -101,6 +158,8 @@ http.createServer = (...args) => {
   const handler = args.find((a) => typeof a === "function");
   const rest = args.filter((a) => typeof a !== "function");
   if (!handler) return origCreate(...args);
+  const httpBodyLimit = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_MAX_BODY_BYTES, 128 * MEBIBYTE, 1, 512 * MEBIBYTE);
+  const httpBodyDeadline = boundedInteger(process.env.KITSUNE_ROUTER_HTTP_BODY_DEADLINE_MS, 30000, 100, 120000);
   const wrapped = (req, res) => {
     if (String(req.headers.connection || "").split(",").some(value => value.trim().toLowerCase() === "close")) {
       const originalWriteHead = res.writeHead;
@@ -128,6 +187,8 @@ http.createServer = (...args) => {
       res.end('{"error":{"code":"service_draining","message":"Service is restarting"}}');
       return;
     }
+    const bodyLimit = INFERENCE_REQUEST_PATH.test(req.url || "") ? Math.min(httpBodyLimit, INFERENCE_REQUEST_BODY_BYTES) : httpBodyLimit;
+    if (!guardHttpUpload(req, res, bodyLimit, httpBodyDeadline)) return;
     // Static Asset URL Normalizer: fix encoded dynamic segments in _next/static
     // e.g. /_next/static/chunks/app/(dashboard)/dashboard/providers/%5Bid%5D/page-*.js
     // Browser encodes [ ] ( ) but disk files are decoded. Without this, ChunkLoadError 2134.
@@ -318,7 +379,8 @@ http.createServer = (...args) => {
       reject("400 Bad Request");
       return true;
     }
-    if (contentLength > maxH2cBody) {
+    const bodyLimit = INFERENCE_REQUEST_PATH.test(req.url || "") ? Math.min(httpBodyLimit, INFERENCE_REQUEST_BODY_BYTES) : httpBodyLimit;
+    if (contentLength > Math.min(maxH2cBody, bodyLimit)) {
       reject("413 Content Too Large");
       return true;
     }
