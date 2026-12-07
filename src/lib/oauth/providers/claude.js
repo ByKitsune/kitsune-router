@@ -1,6 +1,6 @@
 import { CLAUDE_CONFIG } from "../constants/oauth.js";
 import { claudeAccessDetails } from "open-sse/services/claudeAccountPolicy.js";
-import { readClaudeRefreshDenial } from "open-sse/utils/error.js";
+import { readClaudeOAuthError } from "open-sse/utils/oauthDiagnostics.js";
 
 const claude = {
   config: CLAUDE_CONFIG,
@@ -46,8 +46,8 @@ const claude = {
     });
 
     if (!response.ok) {
-      const failure = await readClaudeRefreshDenial(response);
-      throw new Error(failure ? claudeAccessDetails(failure.claudeAccessFailure).message : "Claude sign-in failed.");
+      const failure = await readClaudeOAuthError(response);
+      throw new Error(failure?.claudeAccessFailure ? claudeAccessDetails(failure.claudeAccessFailure).message : "Claude sign-in failed.");
     }
 
     const tokens = await response.json().catch(() => null);

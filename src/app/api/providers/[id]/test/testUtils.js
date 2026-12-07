@@ -4,7 +4,8 @@ import { testProxyUrl } from "@/lib/network/proxyTest";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
-import { parseUpstreamError, readClaudeRefreshDenial } from "open-sse/utils/error.js";
+import { parseUpstreamError } from "open-sse/utils/error.js";
+import { readClaudeOAuthError } from "open-sse/utils/oauthDiagnostics.js";
 import { recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
@@ -280,8 +281,8 @@ async function refreshOAuthToken(connection, effectiveProxy = null) {
         }),
       }, effectiveProxy);
       if (!response.ok) {
-        const failure = await readClaudeRefreshDenial(response);
-        return failure ? { ...failure, error: claudeAccessDetails(failure.claudeAccessFailure).message }
+        const failure = await readClaudeOAuthError(response);
+        return failure?.claudeAccessFailure ? { claudeAccessFailure: failure.claudeAccessFailure, error: claudeAccessDetails(failure.claudeAccessFailure).message }
           : { error: "Claude token refresh failed" };
       }
       const data = await response.json();

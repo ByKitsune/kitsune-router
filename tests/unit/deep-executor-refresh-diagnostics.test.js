@@ -95,6 +95,48 @@ describe("discarded refresh responses release their body without awaiting hostil
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it("bounds a stalled first-party Claude JSON error without waiting for cleanup or classifying a partial body", async () => {
+    vi.useFakeTimers();
+    let acknowledge;
+    const waiting = new Promise(resolve => { acknowledge = resolve; });
+    const cancel = vi.fn(() => waiting);
+    const response = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"error":"invalid_grant","error_description":"account_on_hold"}')); },
+      cancel,
+    }), { status: 400, headers: { "Content-Type": "application/json" } });
+    network.fetch.mockResolvedValue(response);
+    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-refresh" });
+    try {
+      await vi.runAllTimersAsync();
+      expect(await outcome).toBeNull();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(response.body.locked).toBe(false);
+    } finally {
+      acknowledge();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves a caller abort while reading the first-party Claude OAuth error", async () => {
+    const caller = new AbortController();
+    const reason = new Error("synthetic refresh caller cancelled");
+    let reading;
+    const started = new Promise(resolve => { reading = resolve; });
+    const cancel = vi.fn();
+    network.fetch.mockResolvedValue(new Response(new ReadableStream({ pull: reading, cancel }, { highWaterMark: 0 }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    }));
+    const { records, log } = logger();
+    const outcome = new DefaultExecutor("claude").refreshCredentials({ refreshToken: "synthetic-refresh" }, log, null, caller.signal);
+    const assertion = expect(outcome).rejects.toBe(reason);
+    await started;
+    caller.abort(reason);
+    await assertion;
+    expect(cancel).toHaveBeenCalledWith(reason);
+    expect(network.fetch).toHaveBeenCalledOnce();
+    expect(records).toEqual([]);
+  });
+
   it("preserves caller abort as terminal without another refresh request", async () => {
     const caller = new AbortController();
     const reason = new Error("synthetic refresh caller cancelled");

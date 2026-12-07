@@ -6,9 +6,7 @@ import { parseTimeMs } from "../oauthCredentialManager.js";
 import { dedupRefresh } from "./dedup.js";
 import { KIRO_CLI_USER_AGENT, TRAE_USER_AGENT } from "../../config/clientVersions.js";
 import { assertValidAwsRegion } from "../../config/awsRegions.js";
-import { OAUTH_REFRESH_ERROR_CODES } from "../../config/oauthErrors.js";
-import { safeRefreshErrorType, safeRefreshExpiry } from "../../utils/oauthDiagnostics.js";
-import { readClaudeRefreshDenial } from "../../utils/error.js";
+import { readClaudeOAuthError, safeOAuthErrorCode, safeRefreshErrorType, safeRefreshExpiry } from "../../utils/oauthDiagnostics.js";
 
 // A local policy rejection never reached the token endpoint. Preserve it so
 // callers can correct the relay without retrying refresh or locking an account.
@@ -19,9 +17,7 @@ function rethrowRefreshPolicyOrAbort(signal, error) {
 
 function safeRefreshErrorCode(text) {
   try {
-    const payload = JSON.parse(text);
-    const code = payload?.error?.code || payload?.error || payload?.error_code;
-    if (OAUTH_REFRESH_ERROR_CODES.has(code)) return code;
+    return safeOAuthErrorCode(JSON.parse(text));
   } catch { /* Non-JSON failure responses must not enter logs either. */ }
   return "upstream_error";
 }
@@ -137,12 +133,15 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
     const response = await proxyAwareFetch(url, { method: "POST", redirect: "error", headers, body, signal: refreshSignal }, proxyOptions);
 
     if (!response.ok) {
-      const failure = provider === "claude" ? await readClaudeRefreshDenial(response, refreshSignal) : null;
+      const diagnostic = provider === "claude"
+        ? (await readClaudeOAuthError(response, refreshSignal) ?? { code: "upstream_error" })
+        : { code: safeRefreshErrorCode(await response.text()) };
       log?.error?.("TOKEN_REFRESH", `Failed to refresh token for ${provider}`, {
         status: response.status,
-        error: failure?.claudeAccessFailure ?? (provider === "claude" ? "upstream_error" : safeRefreshErrorCode(await response.text())),
+        error: diagnostic.code,
+        ...(diagnostic.claudeAccessFailure ? { reason: diagnostic.claudeAccessFailure } : {}),
       });
-      return failure;
+      return diagnostic.claudeAccessFailure ? { claudeAccessFailure: diagnostic.claudeAccessFailure } : null;
     }
 
     const tokens = await response.json();

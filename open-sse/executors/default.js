@@ -6,9 +6,8 @@ import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
-import { safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
+import { readClaudeOAuthError, safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
-import { readClaudeRefreshDenial } from "../utils/error.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { KIRO_CLI_USER_AGENT, KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "../config/clientVersions.js";
@@ -444,7 +443,10 @@ export class DefaultExecutor extends BaseExecutor {
       signal,
     }, proxyOptions);
     if (!response.ok) {
-      if (this.provider === "claude") return readClaudeRefreshDenial(response, signal);
+      if (this.provider === "claude" && url === REFRESH_GRANTS.claude.url() && response.status === HTTP_STATUS.BAD_REQUEST) {
+        const failure = await readClaudeOAuthError(response, signal);
+        return failure?.claudeAccessFailure ? { claudeAccessFailure: failure.claudeAccessFailure } : null;
+      }
       discardAccountResponse(response);
       return null;
     }

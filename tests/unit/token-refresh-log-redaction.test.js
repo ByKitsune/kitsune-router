@@ -57,6 +57,17 @@ describe("OAuth refresh failure diagnostics exclude credential payloads", () => 
     expect(JSON.stringify(log.error.mock.calls)).toContain("upstream_error");
   });
 
+  it("returns a typed Claude hold and logs only the allowlisted OAuth code and fixed reason", async () => {
+    const log = logger();
+    network.fetch.mockResolvedValue(Response.json({ error: "invalid_grant",
+      error_uri: `https://claude.ai/restricted?account=${secret}`, access_token: secret }, { status: 400 }));
+    await expect(refresh.refreshClaudeOAuthToken(`held-${++sequence}`, log)).resolves.toEqual({ claudeAccessFailure: "claude_account_on_hold" });
+    assertPrivate(log);
+    expect(log.error).toHaveBeenCalledExactlyOnceWith("TOKEN_REFRESH", "Failed to refresh token for claude", {
+      status: 400, error: "invalid_grant", reason: "claude_account_on_hold",
+    });
+  });
+
   it("does not include a rotated Trae token in a malformed success payload", async () => {
     const log = logger();
     network.fetch.mockResolvedValue(Response.json({ Result: { RefreshToken: secret } }));

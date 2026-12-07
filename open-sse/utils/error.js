@@ -1,6 +1,6 @@
 import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
-import { classifyClaudeRefreshDenial, classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
+import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
 import { redactClientDiagnostic, sanitizeClientError } from "./clientErrors.js";
 import { readAntigravityPolicyDenial } from "./antigravityPolicy.js";
@@ -10,7 +10,7 @@ export { extractResetsAtMs } from "../services/accountFallback.js";
 export const MAX_UPSTREAM_ERROR_BYTES = 8192;
 export const MAX_UPSTREAM_ACCOUNTING_BYTES = 128 * 1024;
 
-export async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
+async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
   const reader = response.body?.getReader?.();
   if (!reader) return { body: "", diagnostic: "", complete: true };
   const decoder = new TextDecoder();
@@ -570,17 +570,6 @@ export function createClaudeAccessError(reason, requestId) {
   const result = createErrorResult(status, clientMessage, null, { code: clientCode, request_id: requestId, claudeAccessFailure: reason });
   result.response.headers.set("x-should-retry", "false");
   return result;
-}
-
-export async function readClaudeRefreshDenial(response, signal) {
-  const capture = await readBoundedErrorBody(response, MAX_UPSTREAM_ERROR_BYTES, signal);
-  if (!capture.complete || capture.truncated || signal?.aborted) return null;
-  try {
-    const reason = classifyClaudeRefreshDenial(response.status, JSON.parse(capture.body));
-    return reason ? { claudeAccessFailure: reason } : null;
-  } catch {
-    return null;
-  }
 }
 
 /**
