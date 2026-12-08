@@ -187,4 +187,19 @@ describe("proxy diagnostics through a CONNECT-only proxy", () => {
     expect(targetRequests).toEqual([]);
     expect(sockets.size).toBe(0);
   });
+
+  it.each([
+    ["cloud metadata", "http://169.254.169.254/latest/meta-data/"],
+    ["private IPv4", "http://10.0.0.5/"],
+    ["internal hostname", "http://service.internal/"],
+    ["private IPv6", "http://[fd00::1]/"],
+  ])("blocks a %s probe target before opening a connection", async (_label, blockedUrl) => {
+    const result = await testProxyUrl({ proxyUrl, testUrl: blockedUrl, timeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, status: 400 });
+    expect(result.error).toMatch(/^Blocked /);
+    expect(connects).toEqual([]);
+    expect(forwarded).toEqual([]);
+    expect(targetRequests).toEqual([]);
+    expect(sockets.size).toBe(0);
+  });
 });

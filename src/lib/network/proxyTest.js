@@ -1,4 +1,10 @@
 import { ProxyAgent, fetch as undiciFetch } from "undici/index.js";
+import {
+  assertNotCloudMetadata,
+  isBlockedAlternativeIpv4,
+  isBlockedIpv4,
+  isBlockedIpv6,
+} from "@/shared/utils/ssrfGuard.js";
 
 const DEFAULT_TEST_URL = "https://google.com/";
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -25,6 +31,25 @@ function normalizeString(value) {
   return String(value).trim();
 }
 
+// A proxy test legitimately probes a loopback fixture, but a caller-controlled
+// private IP or internal hostname would turn this route into an outbound SSRF
+// probe. Allow loopback; block every other private/metadata target.
+function assertSafeProxyTestTarget(rawUrl) {
+  assertNotCloudMetadata(rawUrl);
+  const url = new URL(rawUrl);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("Blocked proxy test URL: unsupported protocol");
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "127.0.0.1" || host === "::1") return;
+  if (isBlockedIpv4(host) || isBlockedAlternativeIpv4(host) || isBlockedIpv6(host)) {
+    throw new Error("Blocked proxy test URL: private IP");
+  }
+  if (/(^|\.)(localhost|internal|local|nip\.io|sslip\.io|xip\.io)$/.test(host) || host === "localtest.me") {
+    throw new Error("Blocked proxy test URL: internal host");
+  }
+}
+
 export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, signal } = {}) {
   const normalizedProxyUrl = normalizeString(proxyUrl);
   if (!normalizedProxyUrl) {
@@ -32,6 +57,14 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, signal } = {}
   }
 
   const normalizedTestUrl = normalizeString(testUrl) || DEFAULT_TEST_URL;
+  // A proxy test must never be turned into an outbound probe of private
+  // networks or cloud metadata. Validate the target before the HEAD request
+  // is sent through the caller's proxy.
+  try {
+    assertSafeProxyTestTarget(normalizedTestUrl);
+  } catch (error) {
+    return { ok: false, status: 400, error: error?.message || "Blocked proxy test URL" };
+  }
   const timeoutMsRaw = Number(timeoutMs);
   const normalizedTimeoutMs =
     Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0
