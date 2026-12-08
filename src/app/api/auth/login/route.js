@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { getSettings } from "@/lib/localDb";
 import { cookies } from "next/headers";
 import { getDashboardSessionEpoch, setDashboardAuthCookie, usesDefaultPassword, verifyDashboardPassword } from "@/lib/auth/dashboardSession";
@@ -68,6 +69,6 @@ export async function POST(request) {
       { status: 401 }
     );
   } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: adminErrorMessage(error, "Login failed") }, { status: 500 });
   }
 }

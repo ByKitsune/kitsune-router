@@ -19,12 +19,23 @@ const DASHBOARD_PREFIX = "/api/headroom/proxy";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const GATEWAY_CREDENTIAL_HEADERS = ["cookie", "authorization", "x-api-key", "api-key", "x-goog-api-key"];
 
+function isLoopbackTarget(target) {
+  const host = target.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "");
+  return LOOPBACK_HOSTS.has(host);
+}
+
 async function getTargetBase() {
   const settings = await getSettings();
   const url = settings.headroomUrl || DEFAULT_HEADROOM_URL;
   const target = new URL(url);
-  if (!["http:", "https:"].includes(target.protocol)) {
-    throw new Error("Headroom URL must use http or https");
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) {
+    throw new Error("Headroom URL must be an http(s) URL without credentials");
+  }
+  // This route is a UI shim for a locally managed compression service, not a
+  // general outbound relay. A settings-controlled remote origin could otherwise
+  // turn any authenticated caller into an SSRF/proxy primitive.
+  if (!isLoopbackTarget(target)) {
+    throw new Error("Headroom URL must use a loopback host");
   }
   return target;
 }
@@ -36,7 +47,7 @@ function buildTargetUrl(base, path, search) {
   return target;
 }
 
-function forwardedHeaders(request, target) {
+export function forwardedHeaders(request, target) {
   const headers = new Headers(request.headers);
   for (const header of [...headers.keys()]) {
     const name = header.toLowerCase();
@@ -46,7 +57,7 @@ function forwardedHeaders(request, target) {
   }
   headers.delete("host");
   // Never leak viewer credentials to a non-loopback Headroom host
-  if (!LOOPBACK_HOSTS.has(target.hostname.replace(/^\[|\]$/g, "").toLowerCase())) {
+  if (!isLoopbackTarget(target)) {
     for (const header of GATEWAY_CREDENTIAL_HEADERS) headers.delete(header);
   }
   return headers;

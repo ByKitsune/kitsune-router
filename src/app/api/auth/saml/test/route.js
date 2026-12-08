@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { getSettings } from "@/lib/localDb";
 import { formatX509Certificate } from "@/lib/auth/saml.js";
 import { isAuthenticated } from "@/dashboardGuard";
@@ -56,6 +57,6 @@ export async function POST(request) {
       message: "SAML 2.0 configuration verified successfully.",
     });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "SAML test failed" }, { status: 500 });
+    return NextResponse.json({ error: adminErrorMessage(error, "SAML test failed") }, { status: 500 });
   }
 }

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { randomUUID } from "crypto";
 import { createProviderConnection } from "@/models";
 import {
@@ -75,6 +76,6 @@ export async function POST(request) {
     });
   } catch (error) {
     console.log("Zed import token error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: adminErrorMessage(error) }, { status: 500 });
   }
 }

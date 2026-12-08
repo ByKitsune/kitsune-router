@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { readFile, readdir } from "fs/promises";
 import { homedir } from "os";
 import { join } from "path";
@@ -143,7 +144,7 @@ export async function GET(request) {
   } catch (error) {
     console.log("Kiro auto-import error:", error);
     return NextResponse.json(
-      { found: false, error: error.message },
+      { found: false, error: adminErrorMessage(error, "Failed to read Kiro credentials") },
       { status: 500 }
     );
   }

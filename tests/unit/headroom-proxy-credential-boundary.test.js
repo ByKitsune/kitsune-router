@@ -5,7 +5,7 @@ const fixture = vi.hoisted(() => ({ settings: {}, fetch: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({ getSettings: async () => fixture.settings }));
 vi.mock("@/lib/headroom/detect", () => ({ DEFAULT_HEADROOM_URL: "http://127.0.0.1:8787" }));
 
-import { GET } from "../../src/app/api/headroom/proxy/[...path]/route.js";
+import { GET, forwardedHeaders } from "../../src/app/api/headroom/proxy/[...path]/route.js";
 
 const credentials = {
   "x-kitsune-router-peer-token": "synthetic-router-peer-secret",
@@ -52,7 +52,9 @@ async function dispatch(target) {
 
 describe("Headroom reverse-proxy credential boundary", () => {
   it("does not disclose router/CLI credentials or gateway API-key aliases to the configured remote service", async () => {
-    const headers = await dispatch("https://compressor.example.invalid:8787");
+    // The proxy now refuses non-loopback targets, so exercise the credential
+    // boundary directly on a non-loopback URL rather than through the route.
+    const headers = forwardedHeaders(request(), new URL("https://compressor.example.invalid:8787"));
     for (const name of [...Object.keys(credentials), ...Object.keys(apiCredentials)]) {
       expect(headers.has(name), name).toBe(false);
     }
@@ -71,6 +73,28 @@ describe("Headroom reverse-proxy credential boundary", () => {
       expect(headers.get("x-request-id")).toBe("synthetic-request-id");
     },
   );
+});
+
+describe("Headroom proxy target boundary", () => {
+  it.each([
+    "https://compressor.example.invalid:8787",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[::ffff:127.0.0.1]:8787",
+  ])("refuses to relay to a non-loopback target %s", async target => {
+    fixture.settings = { headroomUrl: target };
+    const response = await GET(request(), { params: Promise.resolve({ path: ["stats"] }) });
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toMatch(/loopback/);
+    expect(fixture.fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses credentials in the configured target URL", async () => {
+    fixture.settings = { headroomUrl: "http://user:pass@127.0.0.1:8787" };
+    const response = await GET(request(), { params: Promise.resolve({ path: ["stats"] }) });
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toMatch(/without credentials/);
+    expect(fixture.fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("Headroom dashboard links", () => {

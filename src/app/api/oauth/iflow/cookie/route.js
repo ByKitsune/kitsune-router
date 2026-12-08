@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { createProviderConnection } from "@/models";
 
 /**
@@ -132,6 +133,6 @@ export async function POST(request) {
     });
   } catch (error) {
     console.error("iFlow cookie auth error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: adminErrorMessage(error) }, { status: 500 });
   }
 }

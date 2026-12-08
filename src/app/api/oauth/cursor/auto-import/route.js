@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { access, constants } from "fs/promises";
 import { homedir } from "os";
 import { join } from "path";
@@ -241,7 +242,7 @@ export async function GET() {
   } catch (error) {
     console.log("Cursor auto-import error:", error);
     return NextResponse.json(
-      { found: false, error: error.message },
+      { found: false, error: adminErrorMessage(error, "Failed to read Cursor credentials") },
       { status: 500 },
     );
   }

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { readZedIdeCredentials } from "@/lib/oauth/utils/zedCredentials";
 
 /**
@@ -32,7 +33,7 @@ export async function GET() {
   } catch (error) {
     console.log("Zed auto-import error:", error);
     return NextResponse.json(
-      { found: false, error: error.message || "Failed to read Zed credentials" },
+      { found: false, error: adminErrorMessage(error, "Failed to read Zed credentials") },
       { status: 500 },
     );
   }

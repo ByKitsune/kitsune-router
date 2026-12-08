@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { adminErrorMessage } from "@/shared/utils/adminError.js";
 import { getSettings } from "@/lib/localDb";
 import { fetchOidcDiscovery, getPublicOrigin, normalizeOidcIssuerUrl, OidcRequestError, probeOidcClientSecret } from "@/lib/auth/oidc";
 import { isAuthenticated } from "@/dashboardGuard";
@@ -77,7 +78,7 @@ export async function POST(request) {
       message: secretProbe.message,
     });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "OIDC test failed" }, {
+    return NextResponse.json({ error: adminErrorMessage(error, "OIDC test failed") }, {
       status: error instanceof OidcRequestError ? 400 : 500,
     });
   }
