@@ -341,6 +341,9 @@ export function extractUsage(chunk) {
       total_tokens: chunk.usage.total_tokens
     });
   }
+  // Groq reports stream usage under x_groq.usage on the finish frame, also
+  // when the client did not request stream_options.include_usage.
+  if (!chunk.usage && chunk.x_groq?.usage && typeof chunk.x_groq.usage === "object") return extractUsage({ usage: chunk.x_groq.usage });
   const cost = reportedUsageCost(chunk.usage);
   if (cost !== undefined) return { cost };
 

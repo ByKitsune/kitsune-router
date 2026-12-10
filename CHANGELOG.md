@@ -15,6 +15,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 - Release completed Claude tool state, emit valid JSON arguments for tools with omitted input, and accept Gemini's camel-case and snake-case wire fields. Preserve provider-issued thought signatures on their original parts and lower legacy Claude reasoning fields to native Messages controls.
 - Preserve provider-reported chat costs separately from Kitsune tariff calculations. Record measured usage on failed and cancelled requests with the corresponding terminal status. Return measured Codex image usage in JSON, SSE and binary response headers. [Upstream audit](docs/audit/38-upstream-streaming-accounting-and-provider-compatibility-2026-12-04.md)
 - Allow up to two hours for npm to expose an accepted upload. The release recovery workflow can publish the original GitHub assets while npm propagates and promote the verified package once the public registry serves matching bytes. [Publication recovery](docs/OPERATIONS.md#recover-an-accepted-npm-upload)
+- Stream Chat usage in OpenAI order: the `finish_reason` frame first, then the requested usage-only chunk, then `[DONE]`. Before, a usage trailer overtook the withheld finish frame, so clients that accept usage only after every choice finished (ByKitsune Free billing) saw none from Groq routes. Count Groq `x_groq.usage` when the client did not request `stream_options.include_usage`. [Stream safety](docs/ARCHITECTURE.md#3-stream-safety)
 
 ## [1.1.1] — 2026-12-04
 

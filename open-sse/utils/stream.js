@@ -162,6 +162,7 @@ export function createSSEStream(options = {}) {
   let atEOFTail = false;
   let deferredNative = null;
   const deferredClientTerminals = new Map();
+  const deferredClientTrailers = [];
   const finishedChoices = new Set();
   const upstreamFinishedChoices = new Set();
   const generatedChatChoices = new Map();
@@ -304,16 +305,29 @@ export function createSSEStream(options = {}) {
       }
     }
     if (!hasValuableContent(data, sourceFormat)) return;
+    if (chatInputSeen && sourceFormat === FORMATS.OPENAI && !releaseTerminal && deferredClientTerminals.size &&
+      Array.isArray(data.choices) && data.choices.length === 0 && data.usage && !extractResponseError(data)) {
+      // OpenAI order is finish_reason, then the usage-only chunk, then [DONE].
+      // Clients that accept usage only after every choice finished would
+      // otherwise drop a trailer that overtook a withheld finish.
+      deferredClientTrailers.push({ item, eventName });
+      armCompletion(controller);
+      return;
+    }
     if (chatInputSeen && sourceFormat === FORMATS.OPENAI && !releaseTerminal && !extractResponseError(data) && data.choices?.some(choice => choice.finish_reason)) {
+      let usageMoved = false;
       for (const choice of data.choices) {
         if (!choice.finish_reason || finishedChoices.has(choice.index ?? 0)) continue;
         const key = `choice:${choice.index ?? 0}`;
         if (deferredClientTerminals.has(key)) continue;
         const terminalData = { ...data, choices: [{ ...choice, delta: {} }] };
-        delete terminalData.usage;
+        // Usage reported on the finish frame stays on it (once), as upstream sent it.
+        if (usageMoved || !data.usage) delete terminalData.usage;
+        else usageMoved = true;
         deferredClientTerminals.set(key, { item: item.data ? { ...item, data: terminalData } : terminalData, eventName });
       }
       data = { ...data, choices: data.choices.map(choice => choice.finish_reason ? { ...choice, finish_reason: null } : choice) };
+      if (usageMoved) delete data.usage;
       item = item.data ? { ...item, data } : data;
       armCompletion(controller);
       if (!hasValuableContent(data, sourceFormat)) return;
@@ -377,6 +391,7 @@ export function createSSEStream(options = {}) {
     clearCompletionTimer();
     deferredNative = null;
     deferredClientTerminals.clear();
+    deferredClientTrailers.length = 0;
     chatToolIdentities.clear();
     markFailed(message, failure?.status);
     discardPendingTools();
@@ -444,6 +459,11 @@ export function createSSEStream(options = {}) {
         await emitClientChunk(item, controller, eventName, false, true);
       }
       if (!clientTerminalSeen) return fail("Upstream stream closed without a finish reason", controller);
+      for (const { item, eventName } of deferredClientTrailers.splice(0)) {
+        await controller.ready();
+        if (disposed || finished) return;
+        await emitClientChunk(item, controller, eventName, false, true);
+      }
       await finish(controller);
     })();
     return completionWork;
@@ -604,6 +624,7 @@ export function createSSEStream(options = {}) {
     clearCompletionTimer();
     deferredNative = null;
     deferredClientTerminals.clear();
+    deferredClientTrailers.length = 0;
     chatToolIdentities.clear();
     discardPendingTools();
     parser.reset();
