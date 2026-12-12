@@ -3,6 +3,7 @@
 // https://developers.openai.com/api/docs/pricing (Fast table)
 export const OPENAI_HEALTHCARE_MODELS = ["gpt-6.2-astra-healthcare", "gpt-6.2-sol-healthcare", "gpt-6-astra-healthcare", "gpt-6.1-sol-healthcare"];
 export const OPENAI_FAST_MODELS = [
+  "gpt-6.3-astra",
   // GPT-6.2: OpenAI public pricing capture 2026-11-17 UTC.
   "gpt-6.2-astra", "gpt-6.2-sol",
   ...OPENAI_HEALTHCARE_MODELS,
@@ -16,9 +17,10 @@ export const OPENAI_FAST_MODELS = [
 // https://developers.openai.com/api/docs/guides/ultrafast-mode
 // https://developers.openai.com/api/docs/changelog (2026-10-08 Sol 6.1)
 export const OPENAI_ULTRAFAST_MODELS = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"];
-export const OPENAI_MODELS_WITHOUT_FLEX = ["gpt-6.2-astra", "gpt-6.2-sol"];
+export const OPENAI_MODELS_WITHOUT_FLEX = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"];
 // A newer account-specific catalog may override these documented model limits.
 export const CODEX_NO_ULTRAFAST_MODELS = [
+  "gpt-6.3-astra",
   "gpt-6-sol", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna",
   "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-spark",
 ];

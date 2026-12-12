@@ -2,9 +2,9 @@ import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { PROVIDERS } from "../../providers/index.js";
 import { canonicalizeProviderId } from "../../providers/identity.js";
 import { getReviewedModelMetadata } from "../../providers/metadata/reviewed.js";
-import { isGemini4Model, isGpt62Model, OPENAI_PROMPT_CACHE_TTLS, usesOpenAIModernPromptCache } from "../../config/models.js";
+import { isGemini4Model, isGpt62Model, isGpt63AstraModel, OPENAI_PROMPT_CACHE_TTLS, usesOpenAIModernPromptCache } from "../../config/models.js";
 import { FORMATS } from "../formats.js";
-import { rejectClaudeAudio } from "./requestMedia.js";
+import { rejectClaudeAudio, visitRequestMedia } from "./requestMedia.js";
 import { antigravityOutputConfig } from "./structuredOutput.js";
 import { normalizeChatReasoningAliases } from "./reasoningAliases.js";
 import { stripThinkingSuffix, validateThinkingParams } from "./thinkingUnified.js";
@@ -115,6 +115,18 @@ export function validateSupportedParams(provider, model, body, targetFormat = nu
   validateThinkingParams(nativeProvider, model, body, format, requestedModel, options);
   if (nativeProvider === "openai" && typeof model === "string") {
     const modelId = stripThinkingSuffix(model).replace(/^openai\//, "");
+    if (isGpt63AstraModel(modelId) && body.reasoning?.mode === "pro") {
+      throw Object.assign(new Error("GPT-6.3 Astra does not support Pro reasoning mode."),
+        { code: "unsupported_parameter", param: "reasoning.mode" });
+    }
+    if (isGpt63AstraModel(modelId) && options.sourceFormat === FORMATS.OPENAI) {
+      visitRequestMedia(body, (part, path) => {
+        if (part.type === OPENAI_BLOCK.INPUT_AUDIO || part.type === OPENAI_BLOCK.AUDIO_URL) {
+          throw Object.assign(new Error("Send GPT-6.3 Astra audio to /v1/responses using input_audio."),
+            { code: "unsupported_parameter", param: path });
+        }
+      });
+    }
     if (usesOpenAIModernPromptCache(modelId)) {
       const ttl = body.prompt_cache_options?.ttl;
       const param = body.prompt_cache_retention != null ? "prompt_cache_retention"

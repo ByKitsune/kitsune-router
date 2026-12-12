@@ -56,6 +56,7 @@ const gpt54 = { limits: fullContext, inputSource: catalog, efforts: reasoning.gp
 const gpt54Compact = { limits: classicContext, efforts: reasoning.gpt52, defaultEffort: "none", cache: inMemoryCache };
 
 const modelFacts = {
+  "gpt-6.3-astra": fullReasoning,
   "gpt-6.2-astra": fullReasoning,
   "gpt-6.2-sol": fullReasoning,
   "gpt-6.1-sol": { ...fullReasoning, defaultEffort: "medium" },

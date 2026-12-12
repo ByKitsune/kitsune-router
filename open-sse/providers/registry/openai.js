@@ -47,6 +47,7 @@ export default {
     // Scheduled API shutdowns: https://developers.openai.com/api/docs/deprecations.md
     // Publisher-deprecated models remain resolvable for stored routes, but are
     // excluded from new advertisements even before their shutdown date.
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", targetFormat: "openai-responses", supportedFormats: ["openai", "openai-responses"] },
     // https://developers.openai.com/api/docs/models/gpt-6.1-sol.md
     { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
     // Tool calling for the GPT-6.2 API models requires Responses.

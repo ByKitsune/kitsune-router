@@ -46,7 +46,7 @@ import { parseTimeMs } from "../services/oauthCredentialManager.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
 import { normalizeGeminiContents, normalizeGeminiToolResultMedia } from "../translator/formats/gemini.js";
-import { isGemini4Model } from "../config/models.js";
+import { isGemini4Model, isGpt63AstraModel } from "../config/models.js";
 import { validateSupportedParams } from "../translator/concerns/paramSupport.js";
 import { getGeminiServiceTierSelection, getServiceTierAccounting, prepareServiceTierRequest } from "../providers/serviceTiers.js";
 import { rejectUnsupportedDocuments } from "../translator/concerns/requestMedia.js";
@@ -205,7 +205,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // sourceFormat-matched transport if that format is declared (opencode-go models
   // differ — kimi/glm only do /chat/completions). Undeclared models keep the
   // upstream default (use the transport), preserving behavior for glm/deepseek/...
-  const useTransport = serviceTier?.requiresResponses ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
+  // Native Chat Completions is available for Astra text. The Responses wire
+  // supports function tools together with the model's reasoning controls.
+  const requiresResponsesForTools = provider === "openai" && sourceFormat === FORMATS.OPENAI
+    && isGpt63AstraModel(stripThinkingSuffix(model)) && Array.isArray(body.tools) && body.tools.length > 0;
+  const useTransport = serviceTier?.requiresResponses || requiresResponsesForTools ? resolveTransport(provider, FORMATS.OPENAI_RESPONSES, model)
     : (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat)) ? runtimeTransport : null;
   // A source-format-matched endpoint keeps the request lossless. Prefer it
   // over a model-level targetFormat, which is only the fallback for clients

@@ -12,7 +12,8 @@
 
 import {
   OPENAI_GPT_56_SOL_PROMOTION, OPENAI_GPT_56_SOL_TOKEN_PRICING_SOURCE,
-  OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_STANDARD_TOKEN_PRICING, OPENAI_HEALTHCARE_PROMOTION,
+  OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_GPT_63_TOKEN_PRICING_SOURCE,
+  OPENAI_STANDARD_TOKEN_PRICING, OPENAI_HEALTHCARE_PROMOTION,
 } from "../../config/processingSpeedPricing.js";
 import { applyOpenAIModelFacts } from "./openaiModelFacts.js";
 import { OPENAI_HEALTHCARE_MODELS } from "../../config/serviceTierConfig.js";
@@ -43,6 +44,12 @@ const gpt62ModelLimitCatalog = {
   sha256: "152e5625c5a807eb0a7f2517f277f6b7eda66ca5ba1ac773acdc7e488d54cfd0",
 };
 const gpt62CodexRateCard = "https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing";
+const gpt63ModelCard = "https://developers.openai.com/api/docs/models/gpt-6.3-astra";
+const gpt63CodexCatalog = {
+  url: "https://raw.githubusercontent.com/openai/codex/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/models-manager/models.json",
+  sha256: "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb",
+};
+const gpt63CodexRateCard = "https://learn.chatgpt.com/docs/pricing#token-rates";
 
 const openai = {
   "gpt-5.5-pro": {
@@ -3539,6 +3546,28 @@ for (const [id, { knowledgeCutoff }] of Object.entries(gpt62Models)) {
   };
 }
 
+openai["gpt-6.3-astra"] = {
+  knowledgeCutoff: "2026-05-18",
+  modalities: { input: ["text", "image", "audio"], output: ["text"] },
+  sources: [gpt63ModelCard, "https://developers.openai.com/api/docs/guides/audio-understanding", "https://developers.openai.com/api/docs/guides/file-inputs",
+    "https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra", OPENAI_GPT_63_TOKEN_PRICING_SOURCE.url],
+  capabilities: { ...gpt62Capabilities, audioInput: true },
+  pricing: OPENAI_STANDARD_TOKEN_PRICING["gpt-6.3-astra"],
+  provenance: { pricing: OPENAI_GPT_63_TOKEN_PRICING_SOURCE },
+  billing: {
+    kind: "api", currency: "USD", unit: "1M text tokens",
+    audioPricing: { input: 8, cached: 0.4, unit: "1M audio tokens", speed: "standard", source: OPENAI_GPT_63_TOKEN_PRICING_SOURCE.url },
+    note: "Published text-token rates apply to the full request above 272,000 input tokens. Audio and hosted tool charges are separate.",
+  },
+  limits: {
+    scope: "public-api-specification", catalogProvider: "openai", catalogModelId: "gpt-6.3-astra", catalogAsOf: "2026-12-12",
+    authenticatedRouteVerified: false, supportedApiFormats: ["openai", "openai-responses"],
+    toolCallingRequiresResponses: true, apiNativeAudioFormat: "openai-responses", apiVideoUnderstandingTool: "video_read",
+    apiPersistentReasoning: { format: "openai-responses", beta: true, source: "https://developers.openai.com/api/docs/guides/persistent-reasoning" },
+    unsupportedReasoningEfforts: ["none", "minimal", "ultra", "persistent"],
+  },
+};
+
 applyOpenAIModelFacts(openai);
 
 for (const id of OPENAI_HEALTHCARE_MODELS) {
@@ -3582,6 +3611,38 @@ const reference = (entry, note) => {
   return result;
 };
 const codex = {};
+const gpt63ApiModel = openai["gpt-6.3-astra"];
+codex["gpt-6.3-astra"] = {
+  knowledgeCutoff: gpt63ApiModel.knowledgeCutoff,
+  modalities: gpt63ApiModel.modalities,
+  capabilities: { ...gpt63ApiModel.capabilities, pdf: false },
+  pricing: { input: null, output: null, cached: null, reasoning: null, cache_creation: null, cache_write_30m: null, cache_write_12h: null },
+  sources: [gpt63ModelCard, gpt62CodexModelGuide, gpt63CodexCatalog.url, gpt63CodexRateCard],
+  billing: {
+    kind: "plan", currency: "unknown", unit: "subscription",
+    note: "Account availability and monetary charges depend on the connected ChatGPT plan.",
+    planPricing: {
+      input: 200, cached: 10, output: 1000, currency: "credits", unit: "1M tokens", speed: "standard",
+      separateCacheWriteCharge: false, source: gpt63CodexRateCard,
+      note: "Published Standard credit rates for eligible ChatGPT sign-in plans. Fast normally uses 2× included usage and credits. Plan promotions and legacy Enterprise rates can differ.",
+    },
+  },
+  limits: {
+    scope: "public-model-specification-reference", authenticatedRouteVerified: false,
+    tokenLimitsReference: { source: gpt63ModelCard, provider: "openai", model: "gpt-6.3-astra" },
+    fieldSources: { ...gpt63ApiModel.limits.fieldSources },
+    cliDefaultContext: 272000, cliMaxContext: 872000, cliMinimumVersion: "0.177.0", cliDefaultReasoningEffort: "low",
+    cliMaxContextSemantics: "Maximum context window allowed for CLI configuration overrides.",
+    cliReasoningEfforts: [...gpt62Efforts, "ultra", "persistent"], cliUltraInferenceEffort: "xhigh",
+    cliMultiAgentVersion: "v2", cliUsesResponsesLite: true, cliSupportsParallelToolCalls: true,
+    cliSupportsReasoningEffortUpdates: true, cliSupportsReasoningSummaries: true, cliDefaultReasoningSummary: "none",
+    contextWindowStatus: "Discovery reports public OpenAI model limits as a reference. The connected Codex account's independent limits and entitlement are unverified.",
+    apiContextWindow: gpt63ApiModel.capabilities.contextWindow, apiMaxInput: gpt63ApiModel.capabilities.maxInput,
+    apiMaxOutput: gpt63ApiModel.capabilities.maxOutput, routeReasoningEfforts: gpt62Efforts,
+  },
+  provenance: { cliCatalog: gpt63CodexCatalog },
+};
+
 for (const [id, { knowledgeCutoff, cliDefaultContext, credits }] of Object.entries(gpt62Models)) {
   const api = openai[id];
   const { contextWindow, maxInput, maxOutput } = api.capabilities;
