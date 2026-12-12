@@ -11,12 +11,12 @@ describe("client runtime metadata describes the gateway host", () => {
     vi.resetModules();
     vi.doMock("os", () => ({ platform: () => os, arch: () => cpu, release: () => "fixture-kernel-release" }));
     const versions = await import("../../open-sse/config/clientVersions.js");
-    expect(versions.GROK_CLI_USER_AGENT).toBe(`grok-pager/1.0.77 grok-shell/1.0.77 (${grokHost})`);
+    expect(versions.GROK_CLI_USER_AGENT).toBe(`grok-pager/1.0.106 grok-shell/1.0.106 (${grokHost})`);
     expect(versions.KIRO_FINGERPRINT({ machineId: "caller-machine" })).toEqual({
-      userAgent: `aws-sdk-js/3.0.0 ua/2.1 os/${os}#fixture-kernel-release lang/js md/nodejs#${process.versions.node} api/codewhispererruntime#3.0.0 m/N,E KiroIDE-1.4.154-caller-machine`,
-      amzUserAgent: "aws-sdk-js/3.0.0 KiroIDE-1.4.154-caller-machine",
+      userAgent: `aws-sdk-js/3.0.0 ua/2.1 os/${os}#fixture-kernel-release lang/js md/nodejs#${process.versions.node} api/codewhispererruntime#3.0.0 m/N,E KiroIDE-1.7.25-caller-machine`,
+      amzUserAgent: "aws-sdk-js/3.0.0 KiroIDE-1.7.25-caller-machine",
     });
     expect(versions.KIRO_FINGERPRINT({ kiroAgentOs: "caller-os", kiroAgentOsVersion: "caller-release", kiroNodeVersion: "caller-runtime", machineId: "caller-machine" }).userAgent)
-      .toBe("aws-sdk-js/3.0.0 ua/2.1 os/caller-os#caller-release lang/js md/nodejs#caller-runtime api/codewhispererruntime#3.0.0 m/N,E KiroIDE-1.4.154-caller-machine");
+      .toBe("aws-sdk-js/3.0.0 ua/2.1 os/caller-os#caller-release lang/js md/nodejs#caller-runtime api/codewhispererruntime#3.0.0 m/N,E KiroIDE-1.7.25-caller-machine");
   });
 });

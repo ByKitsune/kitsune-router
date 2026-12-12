@@ -31,8 +31,8 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-// Publisher captures: Claude 2026-11-12 npm latest 2.1.322 (delayed stable
-// 2.1.311); Codex official stable rust-v0.177.4 (gpt-6.3-astra requires
+// Publisher captures: Claude 2026-12-13 npm latest 2.1.346 (delayed stable
+// 2.1.332); Codex official stable rust-v0.177.4 (gpt-6.3-astra requires
 // minimal_client_version 0.177.0, verified live 2026-12-13).
 // Google expectations retain their own evidence.
 // Literal expectations are
@@ -58,7 +58,7 @@ describe("refreshed primary client wire identities", () => {
     const request = outbound();
     const payload = JSON.parse(request.body);
     expect(request.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
-    expect(request.headers.get("user-agent")).toBe("claude-cli/2.1.322 (external, sdk-cli)");
+    expect(request.headers.get("user-agent")).toBe("claude-cli/2.1.346 (external, sdk-cli)");
     expect(payload).toEqual(expectedPayload);
     expect(request.headers.get("authorization")).toBe("Bearer fixture-claude-oauth");
     expect(request.headers.get("x-claude-code-session-id")).toBe("caller-session");
@@ -134,7 +134,7 @@ describe("refreshed primary client wire identities", () => {
     await new GeminiCLIExecutor().execute({ model: "fixture-model", body, stream: false, credentials: { accessToken: "fixture-google-oauth", projectId: "caller-project" } });
     const request = outbound();
     expect(request.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:generateContent");
-    expect(request.headers.get("user-agent")).toBe(`GeminiCLI/0.68.0/fixture-model (${platform()}; ${arch()}; terminal) google-api-nodejs-client/10.9.0`);
+    expect(request.headers.get("user-agent")).toBe(`GeminiCLI/0.73.0/fixture-model (${platform()}; ${arch()}; terminal) google-api-nodejs-client/10.9.0`);
     expect(request.headers.get("x-goog-api-client")).toBe(`gl-node/${process.version.replace(/^v/, "")}`);
     expect(request.headers.get("authorization")).toBe("Bearer fixture-google-oauth");
     expect(JSON.parse(request.body)).toEqual(expectedPayload);
@@ -177,7 +177,7 @@ describe("unchanged primary client boundaries", () => {
     await new AntigravityExecutor().execute({ model: "gemini-4-argon", body: { model: "gemini-4-argon", requestId, request }, stream: false, credentials: { accessToken: "fixture-antigravity-oauth", projectId: "caller-project" } });
     const captured = outbound();
     expect(captured.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent");
-    expect(captured.headers.get("user-agent")).toBe("antigravity/cli/1.5.6");
+    expect(captured.headers.get("user-agent")).toBe("antigravity/cli/1.5.30");
     expect(captured.headers.get("authorization")).toBe("Bearer fixture-antigravity-oauth");
     expect(captured.headers.has("x-goog-user-project")).toBe(false);
     expect(captured.headers.has("x-goog-api-client")).toBe(false);

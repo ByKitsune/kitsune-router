@@ -10,7 +10,7 @@ import { resolveKiroModels, clearKiroModelCache } from "../../open-sse/services/
 import geminiOAuth from "../../src/lib/oauth/providers/gemini-cli.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "../../open-sse/config/clientVersions.js";
 
-// Literal metadata from the integrity-checked Gemini CLI 0.68.0 core setup,
+// Literal metadata from the integrity-checked Gemini CLI 0.73.0 core setup,
 // independent of Antigravity's numeric IDE/platform/plugin enum profile.
 const geminiMetadata = { ideType: "IDE_UNSPECIFIED", platform: "PLATFORM_UNSPECIFIED", pluginType: "GEMINI" };
 const connectionIds = [];

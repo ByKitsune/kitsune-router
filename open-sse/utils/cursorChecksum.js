@@ -130,7 +130,7 @@ export function buildCursorHeaders(accessToken, machineId = null, ghostMode = tr
     "x-client-key": clientKey,
     "x-cursor-checksum": checksum,
     "x-cursor-client-version": CURSOR_VERSION,
-    // Native 3.29.15 sends client commit only for Anysphere users. Ordinary
+    // Native 3.29.15+ sends client commit only for Anysphere users. Ordinary
     // gateway accounts must not fabricate that employee/canary identity.
     "x-cursor-client-type": "ide",
     "x-cursor-client-os": os,
