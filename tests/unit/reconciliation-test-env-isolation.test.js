@@ -16,6 +16,8 @@ function runFixture({ files = envFiles, fromTests = false, explicit = false } = 
   writeFileSync(resolve(directory, "package.json"), '{"type":"module"}\n');
   writeFileSync(resolve(directory, "tests/package.json"), '{"type":"module"}\n');
   copyFileSync(resolve(root, "tests/vitest.config.js"), resolve(directory, "tests/vitest.config.js"));
+  mkdirSync(resolve(directory, "tests/setup"), { recursive: true });
+  copyFileSync(resolve(root, "tests/setup/env-scrub.js"), resolve(directory, "tests/setup/env-scrub.js"));
   symlinkSync(resolve(root, "tests/node_modules"), resolve(directory, "tests/node_modules"), "dir");
   writeFileSync(resolve(directory, "src/env-fixture.js"), 'export default "source alias resolved";\n');
   writeFileSync(resolve(directory, "open-sse/env-fixture.js"), 'export default "engine alias resolved";\n');
@@ -68,7 +70,7 @@ it('discovers the fixture and records its actual environment without starting pr
   });
   const report = resolve(directory, "vitest.json");
   const result = spawnSync(process.execPath, [
-    resolve(root, "tests/node_modules/vitest/vitest.mjs"), "run", "--config", fromTests ? "vitest.config.js" : "tests/vitest.config.js",
+    "--no-env-file", resolve(root, "tests/node_modules/vitest/vitest.mjs"), "run", "--config", fromTests ? "vitest.config.js" : "tests/vitest.config.js",
     "--maxWorkers=1", "--reporter=json", `--outputFile=${report}`,
   ], { cwd: fromTests ? resolve(directory, "tests") : directory, env, encoding: "utf8", timeout: 15000 });
   expect(result.status, result.stdout + result.stderr).toBe(0);

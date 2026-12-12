@@ -242,9 +242,24 @@ const expectedWarningsByTest = {
 
 afterEach(() => {
   try {
+    // JSON.parse and Date error wording differs between Node and Bun
+    // ("Unexpected token ... is not valid JSON" vs "JSON Parse error: ...";
+    // "Invalid time value" vs "Invalid Date"): canonicalize before comparing.
+    const canonicalMessage = message => /Unexpected token|not valid JSON|JSON Parse error/.test(message)
+      ? "<json-parse-error>"
+      : /^Invalid (time value|Date)$/.test(message) ? "<invalid-date>" : message;
+    const canonical = value => {
+      if (value instanceof Error) return { name: value.name, message: canonicalMessage(value.message) };
+      if (value && typeof value === "object" && typeof value.message === "string") {
+        return { ...value, message: canonicalMessage(value.message) };
+      }
+      if (typeof value === "string") return canonicalMessage(value);
+      return value;
+    };
+    const normalize = list => list.map(args => args.map(canonical));
     const warnings = warningSpy.mock.calls.map(args => args.map(value => value instanceof Error
       ? { name: value.name, message: value.message } : value));
-    expect(warnings).toEqual(expectedWarningsByTest[expect.getState().currentTestName] || []);
+    expect(normalize(warnings)).toEqual(normalize(expectedWarningsByTest[expect.getState().currentTestName] || []));
     expect(errorSpy).not.toHaveBeenCalled();
   } finally {
     warningSpy.mockRestore();

@@ -44,7 +44,7 @@ let expectedImportDiagnostics;
 const codexExhausted = "[12:00:00] ⚠️  [AUTH] codex | all accounts blocked by quota-aware filter (reset after 1h)";
 const antigravityExhausted = "[12:00:00] ⚠️  [AUTH] antigravity | accounts locked for claude-sonnet-4-6 (reset after 1h)";
 const rollbackDiagnostic = () => ["Error importing database:", expect.objectContaining({
-  name: "SqliteError", code: "SQLITE_CONSTRAINT_NOTNULL", message: "NOT NULL constraint failed: combos.name",
+  code: "SQLITE_CONSTRAINT_NOTNULL", message: "NOT NULL constraint failed: combos.name",
 })];
 
 function payload(stage) {

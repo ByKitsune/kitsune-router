@@ -6,8 +6,8 @@
   "description": "Regression and compatibility tests for the Kitsune Router provider-neutral AI gateway",
   "scripts": {
     "pretest": "bun ../scripts/check-installed-dependencies.mjs .. .",
-    "test": "bun node_modules/vitest/vitest.mjs run --config vitest.config.js --reporter=verbose",
-    "test:watch": "bun node_modules/vitest/vitest.mjs --config vitest.config.js --reporter=verbose"
+    "test": "bun --no-env-file node_modules/vitest/vitest.mjs run --config vitest.config.js --reporter=verbose",
+    "test:watch": "bun --no-env-file node_modules/vitest/vitest.mjs --config vitest.config.js --reporter=verbose"
   },
   "devDependencies": {
     "vite": "^8.4.2",

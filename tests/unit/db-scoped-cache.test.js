@@ -33,12 +33,14 @@ afterEach(async () => {
 async function childWrite(code, dataDir = directory) {
   const root = pathToFileURL(`${process.cwd()}/`).href;
   const script = `
-    import { registerHooks } from "node:module";
-    registerHooks({ resolve(specifier, context, nextResolve) {
-      if (specifier.startsWith("@/")) specifier = new URL("src/" + specifier.slice(2), ${JSON.stringify(root)}).href;
-      else if (specifier.startsWith("open-sse/")) specifier = new URL(specifier, ${JSON.stringify(root)}).href;
-      return nextResolve(specifier, context);
-    } });
+    import { fileURLToPath } from "node:url";
+    Bun.plugin({
+      name: "test-alias-loader",
+      setup(build) {
+        build.onResolve({ filter: /^@\\// }, (args) => ({ path: fileURLToPath(new URL("src/" + args.path.slice(2), ${JSON.stringify(root)})) }));
+        build.onResolve({ filter: /^open-sse\\// }, (args) => ({ path: fileURLToPath(new URL(args.path, ${JSON.stringify(root)})) }));
+      },
+    });
     const { getAdapter, closeDb } = await import(new URL("src/lib/db/driver.js", ${JSON.stringify(root)}));
     const db = await getAdapter();
     const repos = await import(new URL("src/lib/db/index.js", ${JSON.stringify(root)}));

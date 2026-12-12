@@ -12,7 +12,8 @@ async function findings(source, ruleId, options) {
   return results.flatMap(result => result.messages).filter(message => message.ruleId === ruleId);
 }
 
-describe("patched matcher at actual legacy ESLint rule boundaries", () => {
+const hasRegisterHooks = typeof (await import("node:module")).registerHooks === "function";
+describe.skipIf(!hasRegisterHooks)("patched matcher at actual legacy ESLint rule boundaries", () => {
   it.each([["DemoCard", true], ["SafeCard", false]])("preserves React custom-component danger checks for %s", async (name, rejected) => {
     const source = `const ${name} = () => null; export default function App() { return <${name} dangerouslySetInnerHTML={{ __html: "fixture" }} />; }`;
     const messages = await findings(source, "react/no-danger", { customComponentNames: ["Demo*"] });

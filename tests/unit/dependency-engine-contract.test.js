@@ -7,8 +7,10 @@ function manifest(relativePath) {
 
 describe("stable dependency runtime contract", () => {
   for (const file of ["package.json", "cli/package.json", "tests/package.json", "gitbook/package.json"]) {
-    it(`${file} declares the Node floor required by the upgraded gateway`, () => {
-      expect(manifest(file).engines?.node).toBe(">=22.19.0");
+    it(`${file} declares the Bun floor and no Node engine`, () => {
+      const engines = manifest(file).engines;
+      expect(engines?.bun).toBe(">=1.4.4");
+      expect(engines).not.toHaveProperty("node");
     });
   }
 
@@ -24,7 +26,7 @@ describe("stable dependency runtime contract", () => {
   });
 
   it("uses the installed test workspace runner instead of an unbounded npx lookup", () => {
-    expect(manifest("package.json").scripts.test).toBe("node tests/node_modules/vitest/vitest.mjs run --config tests/vitest.config.js");
+    expect(manifest("package.json").scripts.test).toBe("bun --no-env-file tests/node_modules/vitest/vitest.mjs run --config tests/vitest.config.js");
   });
 
   it("does not declare proxy packages with no source consumers", () => {
@@ -33,8 +35,9 @@ describe("stable dependency runtime contract", () => {
     expect(deps).not.toHaveProperty("socks-proxy-agent");
   });
 
-  it("compiles the MITM bundle for the supported Node major", () => {
+  it("compiles the MITM bundle for the supported Bun runtime", () => {
     const source = readFileSync(new URL("../../cli/scripts/buildMitm.js", import.meta.url), "utf8");
-    expect(source).toMatch(/target:\s*["']node22["']/);
+    expect(source).toMatch(/platform:\s*["']bun["']/);
+    expect(source).toMatch(/target:\s*["']bun1\.4\.4["']/);
   });
 });

@@ -137,7 +137,7 @@ describe("published container verification guards", () => {
     for (const [, args] of probes) {
       const launch = args[8];
       expect(launch.indexOf('exec bun --no-env-file - "$1"')).toBeGreaterThan(-1);
-      expect(launch.indexOf('exec node --input-type=module - "$1"')).toBeGreaterThan(launch.indexOf("exec bun"));
+      expect(launch).not.toContain('exec node');
     }
     expect(fixture.docker.mock.calls.every(([, , options]) => options.killSignal === "SIGKILL")).toBe(true);
     assertPrivateAbsent();

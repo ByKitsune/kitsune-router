@@ -92,6 +92,25 @@ jobs:
         run: bun audit --cwd=tests --audit-level=low
       - name: Audit documentation dependencies
         run: bun audit --cwd=gitbook --audit-level=low
+      # The ESLint minimatch shim (node:module.registerHooks) and the MITM
+      # SNICallback TLS fixture are Node-only mechanisms: Bun 1.4.5 lacks
+      # registerHooks and does not dispatch SNICallback secure contexts.
+      # These suites therefore run under Node here; everywhere else CI is Bun.
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+      - name: Install locked test dependencies for Node-only suites
+        run: |
+          bun install --frozen-lockfile
+          bun install --cwd=tests --frozen-lockfile
+      - name: Run Node-only ESLint shim and MITM TLS suites under Node
+        env:
+          JWT_SECRET: test-jwt-secret-at-least-32-chars-long-for-ci-simulation
+          KITSUNE_ROUTER_PEER_TOKEN: test-peer-token-for-ci-1234567890abcdef
+          MODEL_CATALOG_SYNC: "off"
+          DISABLE_BACKGROUND_TOKEN_REFRESH: "1"
+          KITSUNE_ROUTER_DISABLE_MITM: "1"
+        run: node tests/node_modules/vitest/vitest.mjs run tests/unit/eslint-minimatch-compat.test.js tests/unit/eslint-minimatch-legacy-policy.test.js tests/unit/mitm-upstream-tls.test.js --config tests/vitest.config.js
   docs:
     runs-on: ubuntu-24.04
     steps:

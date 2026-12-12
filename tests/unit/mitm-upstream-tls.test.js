@@ -43,7 +43,7 @@ async function forward(protocol, scenario, trust) {
 }
 
 for (const protocol of ["http/1.1", "h2"]) {
-  describe(`MITM native ${protocol} upstream trust`, () => {
+  describe.skipIf(Boolean(process.versions.bun))(`MITM native ${protocol} upstream trust`, () => {
     it("rejects an untrusted upstream before forwarding credentials or body, without protocol retry", async () => {
       const result = await forward(protocol, "untrusted", false);
       expect(result.first).toMatchObject({ status: 502, body: "Bad Gateway" });

@@ -14,7 +14,8 @@ const registration = installLegacyMinimatchCompatibility();
 const pluginFile = name => join(dirname(require.resolve(`${name}/package.json`)), "lib", "compatibility-fixture.js");
 const legacy = createRequire(pluginFile("eslint-plugin-react"))("minimatch");
 
-describe("scoped compatibility for the patched publisher matcher", () => {
+const hasRegisterHooks = typeof (await import("node:module")).registerHooks === "function";
+describe.skipIf(!hasRegisterHooks)("scoped compatibility for the patched publisher matcher", () => {
   it("uses the pinned patched matcher and preserves modern named exports", () => {
     const pinnedVersion = appPackage.devDependencies.minimatch;
     expect(pinnedVersion).toMatch(/^\d+\.\d+\.\d+$/);

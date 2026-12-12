@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import vm from "node:vm";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,9 +47,17 @@ describe("Scoped source ESM package boundaries", () => {
   });
 
   it("keeps CommonJS custom-server and updater parseable", () => {
+    // Parse-only check. The previous spawnSync(process.execPath, ["--check", ...])
+    // relied on Node's --check; under Bun, --check is a TypeScript check that
+    // rejects this jsconfig. Parse as CJS (wrapped, allowing top-level return)
+    // or as ESM (SourceTextModule) depending on the file's own syntax.
     for (const file of ["custom-server.js", "cli/cli.js", "src/lib/updater/updater.js", "src/mitm/server.js", "src/lib/mcp/stdioSseBridge.js"]) {
-      const result = spawnSync(process.execPath, ["--check", file], { cwd: root, env, encoding: "utf8", timeout: 10000 });
-      expect(result.status, result.stderr).toBe(0);
+      const source = readFileSync(file, "utf8").replace(/^#!.*\n/, "");
+      const parse = () => {
+        try { new vm.Script(`(function() {\n${source}\n})`, { filename: file }); }
+        catch { new vm.SourceTextModule(source, { identifier: file }); }
+      };
+      expect(parse, file).not.toThrow();
     }
   });
 });
