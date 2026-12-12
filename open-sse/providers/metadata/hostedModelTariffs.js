@@ -5,6 +5,11 @@ import { siliconFlowTariffs } from "./siliconFlowTariffs.js";
 import { VENICE_PRICING_DOCUMENTATION, VENICE_TOKEN_PRICING_CAPTURES } from "./veniceTokenPricing.js";
 
 const unknownTokenRates = Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
+const nebiusTokenFactorySource = {
+  url: "https://tokenfactory.nebius.com/api/public/models_info", verifiedAtUtc: "2026-12-12T06:37:03.000Z",
+  sha256: "7043854f282011e815275493850d4ddc3681e4d5ea5508f6f5e1a67d529bc51b",
+};
+const nebiusDocumentation = "https://tokenfactory.nebius.com/model-catalog.md";
 // The Agent API quotes cache writes without specifying a cache lifetime.
 function agentGptRate(input, output, longOutput, cachedFraction, flex = false) {
   const rates = multiple => ({
@@ -372,14 +377,25 @@ const captures = [
   })),
   {
     provider: "nebius", retainPrevious: true,
-    source: {
-      url: "https://tokenfactory.nebius.com/api/public/models_info", verifiedAtUtc: "2026-12-12T06:37:03.000Z",
-      sha256: "7043854f282011e815275493850d4ddc3681e4d5ea5508f6f5e1a67d529bc51b",
-    },
-    documentation: "https://tokenfactory.nebius.com/model-catalog.md",
+    source: nebiusTokenFactorySource, documentation: nebiusDocumentation,
     billing: { unit: "1M input tokens", region: "eu-north1" },
     note: "Public Token Factory serverless embedding quote for the exact regional flavor. Account access remains unverified.",
     models: { "Qwen/Qwen3-Embedding-8B": { input: 0.01, output: 0 } },
+  },
+  {
+    provider: "nebius", source: nebiusTokenFactorySource, documentation: nebiusDocumentation,
+    billing: { region: "us-north1" },
+    note: "Public Token Factory serverless quote for the exact regional flavor. Account access remains unverified.",
+    models: {
+      "zai-org/GLM-5.3-Flash": { input: 0.15, output: 0.5, cached: 0.03 },
+      "nvidia/Nemotron-3.5-Super-VL": { input: 0.3, output: 0.9, cached: 0.06 },
+    },
+  },
+  {
+    provider: "nebius", source: nebiusTokenFactorySource, documentation: nebiusDocumentation,
+    billing: { region: "eu-north1" },
+    note: "Public Token Factory serverless quote for the exact regional flavor. Account access remains unverified.",
+    models: { "nvidia/Nemotron-3_5-Lightning": { input: 0.06, output: 0.24, cached: 0.03 } },
   },
   {
     provider: "perplexity-agent",

@@ -33,6 +33,15 @@ describe("verified provider billing rates", () => {
     expect(getPricingForModel("nebius", "Qwen/Qwen3-Embedding-8B", { timestamp: "2026-12-12T06:37:03Z" })).toMatchObject({ input: 0.01, output: 0 });
   });
 
+  it.each([
+    ["zai-org/GLM-5.3-Flash", "us-north1", 0.15, 0.5, 0.03],
+    ["nvidia/Nemotron-3.5-Super-VL", "us-north1", 0.3, 0.9, 0.06],
+    ["nvidia/Nemotron-3_5-Lightning", "eu-north1", 0.06, 0.24, 0.03],
+  ])("keeps the exact regional model quote for %s", (model, region, input, output, cached) => {
+    expect(getReviewedModelMetadata("nebius", model).billing).toMatchObject({ region, invoiceVerified: false });
+    expect(getPricingForModel("nebius", model, { timestamp: "2026-12-12T06:37:03Z" })).toMatchObject({ input, output, cached });
+  });
+
   it("uses the Perplexity Agent Astra tier quote only for delivered priority", () => {
     const quote = getPricingForModel("perplexity-agent", "openai/gpt-6.3-astra", { timestamp: "2026-12-12T06:37:35Z" });
     expect(quote).toMatchObject({ input: 8, output: 40, cached: 0.4, tier: { threshold: 272000, input: 16, output: 60, cached: 0.8 } });
