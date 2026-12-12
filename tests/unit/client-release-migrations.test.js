@@ -34,7 +34,7 @@ afterEach(() => vi.unstubAllGlobals());
 // pins retain their independent compatibility contracts.
 // All I/O is fixture-only; SDK/API versions stay independent of app versions.
 describe("verified client release migrations", () => {
-  it("emits the latest-channel Claude release and its bundled Stainless version", async () => {
+  it("keeps the reviewed Claude account profile and its bundled Stainless version paired", async () => {
     await new DefaultExecutor("claude").execute({ model: "claude-sonnet-4-6", body: { messages: [{ role: "user", content: "fixture" }], max_tokens: 16 }, stream: false, credentials: { accessToken: "fixture-oauth" } });
     const headers = lastHeaders(proxyAwareFetch);
     expect(headers.get("user-agent")).toBe("claude-cli/2.1.322 (external, sdk-cli)");
@@ -64,7 +64,7 @@ describe("verified client release migrations", () => {
       version: "5.0.0", channel: "IDE release notes",
       source: "https://www.codebuddy.ai/docs/ide/release-notes/release-notes#_5-0-0",
     });
-    expect(releases["codebuddy-cn"].version).toBe("2.189.0");
+    expect(releases["codebuddy-cn"].version).toBe("2.191.0");
     expect(versions.CODEBUDDY_INTL_WIRE_VERSION).toBe("2.161.1");
   });
 
