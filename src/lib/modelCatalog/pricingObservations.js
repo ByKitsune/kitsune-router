@@ -17,6 +17,7 @@ const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
 export function createPricingObservationStore(directory) {
   const folder = path.resolve(directory);
   let cachedStamp = null;
+  let cachedNamesKey = null;
   let history = [];
   let loaded = new Map();
   let names = [];
@@ -33,20 +34,27 @@ export function createPricingObservationStore(directory) {
     let stat;
     try { stat = directoryStat(folder); }
     catch (error) {
-      cachedStamp = null; history = []; loaded = new Map();
+      cachedStamp = null; cachedNamesKey = null; history = []; loaded = new Map();
       if (error.code === "ENOENT") return history;
       throw error;
     }
     const stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    if (stamp !== cachedStamp) {
-      names = fs.readdirSync(folder).filter(name => FILE_NAME.test(name))
-        .sort((a, b) => Number(b.split("-")[0]) - Number(a.split("-")[0]) || a.localeCompare(b));
+    // Directory timestamps have coarse granularity on common filesystems
+    // (current_time ticks), so a same-tick append can reuse the cached stamp
+    // and hide a newly published or corrupted observation. Refreshing the
+    // name list on every read is cheap; parsed observations stay cached by
+    // their content-addressed names below.
+    names = fs.readdirSync(folder).filter(name => FILE_NAME.test(name))
+      .sort((a, b) => Number(b.split("-")[0]) - Number(a.split("-")[0]) || a.localeCompare(b));
+    const namesKey = names.join(";");
+    if (namesKey !== cachedNamesKey) {
       namesAtInstant = new Map();
       for (const name of names) {
         const instant = name.split("-")[0];
         if (!namesAtInstant.has(instant)) namesAtInstant.set(instant, []);
         namesAtInstant.get(instant).push(name);
       }
+      cachedNamesKey = namesKey;
     }
     let selected = names.slice(0, MAX_LOADED_OBSERVATIONS);
     if (options.latestOnly || options.timestamp != null) {
