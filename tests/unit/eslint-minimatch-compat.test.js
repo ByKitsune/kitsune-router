@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import appPackage from "../../package.json" with { type: "json" };
 import { installLegacyMinimatchCompatibility, isLegacyMinimatchImport } from "../../scripts/eslint/minimatch-compat.mjs";
 
 const require = createRequire(import.meta.url);
@@ -15,7 +16,9 @@ const legacy = createRequire(pluginFile("eslint-plugin-react"))("minimatch");
 
 describe("scoped compatibility for the patched publisher matcher", () => {
   it("uses the pinned patched matcher and preserves modern named exports", () => {
-    expect(require("minimatch/package.json").version).toBe("11.0.10");
+    const pinnedVersion = appPackage.devDependencies.minimatch;
+    expect(pinnedVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(require("minimatch/package.json").version).toBe(pinnedVersion);
     expect(typeof modern).toBe("object");
     expect(Reflect.ownKeys(modern)).toEqual(modernKeys);
     expect(modern.minimatch).toBe(modernFunction);
