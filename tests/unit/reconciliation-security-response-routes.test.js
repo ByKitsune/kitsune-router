@@ -365,6 +365,29 @@ describe("settings secret response boundary", () => {
     expect(bcrypt.compareSync("synthetic-new-password", (await db.getSettings()).password)).toBe(true);
     expect(await sessions.verifyDashboardAuthToken(authToken)).toBe(false);
   });
+
+  it("requires INITIAL_PASSWORD when no password hash is stored yet", async () => {
+    vi.stubEnv("INITIAL_PASSWORD", "synthetic-initial-password");
+    // Fresh fixture settings carry no password hash: verification must fall
+    // back to INITIAL_PASSWORD, never skip the current-password check.
+    expect((await db.getSettings()).password).toBeFalsy();
+    vi.useRealTimers();
+    const { POST } = await import("@/app/api/auth/change-password/route.js");
+    const wrong = await dispatch(POST, "/api/auth/change-password", "POST", {
+      currentPassword: "synthetic-wrong-password", newPassword: "synthetic-new-password",
+    });
+    expect(wrong.status).toBe(401);
+    expect((await wrong.json()).error).toMatch(/Invalid current password/);
+    expect((await db.getSettings()).password).toBeFalsy();
+
+    const response = await dispatch(POST, "/api/auth/change-password", "POST", {
+      currentPassword: "synthetic-initial-password", newPassword: "synthetic-new-password",
+    });
+    expect(response.status).toBe(200);
+    expect(bcrypt.compareSync("synthetic-new-password", (await db.getSettings()).password)).toBe(true);
+    // Setting the first hash rotates the session epoch like any other change.
+    expect(await sessions.verifyDashboardAuthToken(authToken)).toBe(false);
+  });
 });
 
 describe("dashboard security operations", () => {

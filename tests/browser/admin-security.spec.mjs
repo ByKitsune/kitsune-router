@@ -34,3 +34,46 @@ test("downloads a database backup after the operator supplies both credentials",
     expect(cleanup.ok()).toBe(true);
   }
 });
+
+test("restores a database backup after the operator supplies both credentials", async ({ page }) => {
+  const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(login.ok()).toBe(true);
+  const keyResponse = await page.request.post("/api/keys", { data: { name: "Database restore browser fixture" } });
+  expect(keyResponse.status()).toBe(201);
+  const gatewayKey = await keyResponse.json();
+
+  try {
+    const exportResponse = await page.request.post("/api/settings/database/export", {
+      headers: { "x-api-key": gatewayKey.key }, data: { password: UI_TEST_PASSWORD },
+    });
+    expect(exportResponse.ok()).toBe(true);
+    const payload = await exportResponse.json();
+    expect(payload.apiKeys.some(({ id }) => id === gatewayKey.id)).toBe(true);
+
+    await page.goto("/dashboard/profile");
+    await page.locator('input[type="file"][accept*="application/json"]').setInputFiles({
+      name: "kitsunerouter-backup-fixture.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(payload)),
+    });
+    const dialog = page.getByRole("dialog", { name: "Confirm Database Access" });
+    const confirm = dialog.getByRole("button", { name: "Confirm", exact: true });
+    await dialog.getByLabel("Current password").fill(UI_TEST_PASSWORD);
+    await expect(confirm).toBeDisabled();
+    await dialog.getByLabel("Gateway API key").fill(gatewayKey.key);
+
+    const response = page.waitForResponse(result => result.url().endsWith("/api/settings/database") && result.request().method() === "POST");
+    await confirm.click();
+    const result = await response;
+    expect(result.ok()).toBe(true);
+    await expect(page.getByText("Database imported successfully")).toBeVisible();
+  } finally {
+    let cleanup = await page.request.delete(`/api/keys/${gatewayKey.id}`);
+    if (!cleanup.ok()) {
+      // A restore may rotate the dashboard session; sign in again and retry.
+      await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+      cleanup = await page.request.delete(`/api/keys/${gatewayKey.id}`);
+    }
+    expect(cleanup.ok()).toBe(true);
+  }
+});
