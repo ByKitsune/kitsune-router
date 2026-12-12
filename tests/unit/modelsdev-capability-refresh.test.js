@@ -115,7 +115,7 @@ describe("pinned exact-product capability refresh", () => {
     });
     expect(JSON.stringify(result.capabilityCatalog)).not.toMatch(/[a-f0-9]{40,64}/);
     expect(MODELS_DEV_CAPABILITY_SOURCE.retrieval).toBe("validated-https-response");
-    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("a879d93108d059b88275b9ee6992aea81d110b0c611f5916aa0fc83de71a43ad");
+    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("fc101841aeec6f0e2625941fe0ffe655094bd5165d7641dea77c792169cdeea5");
   });
 
   it("stores one valid record per exact provider/model identity", () => {
