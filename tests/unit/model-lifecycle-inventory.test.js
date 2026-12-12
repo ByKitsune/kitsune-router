@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   buildLifecycleInventory,
   DISPOSITIONS,
@@ -61,6 +65,33 @@ describe("whole-catalog lifecycle inventory", () => {
   it("does not infer shutdown from a display name or deprecation date", () => {
     const report = fixture({ providerModels: { v: [{ id: "old", name: "Old (Deprecated)", deprecationDate: "2020-01-01" }] } });
     expect(report.rows[0]).toMatchObject({ disposition: "unverified", shutdownConfirmed: false, sourceFlags: { deprecated: false, deprecationDate: "2020-01-01" } });
+  });
+
+  it("projects the route's shutdown policy on model rows without applying it to voices or metadata references", () => {
+    const effectiveAtMs = Date.parse("2026-12-12T12:00:00Z");
+    const source = "https://vendor.test/shutdown";
+    const options = {
+      providerModels: { v: [{ id: "old", kind: "llm" }, { id: "old", kind: "embedding" }], "vendor-tts-models": ["old"] },
+      ttsConfig: { vendor: { models: ["old"], allVoices: ["old"] } },
+      reviewedMetadata: { vendor: { historical: { limits: { kind: "llm" } } } },
+    };
+    const getModelLifecycle = (provider, id, instant, kind) => {
+      if (provider !== "vendor" || kind === "embedding" || !["old", "historical"].includes(id)) return null;
+      return { status: instant >= effectiveAtMs ? "retired" : "scheduled", shutdownDate: "2026-12-11", effectiveAtMs, source };
+    };
+    const before = fixture({ ...options, asOf: "2026-12-12T11:59:59.999Z", getModelLifecycle });
+    expect(before.rows[0]).toMatchObject({ shutdownConfirmed: false, lifecycle: { status: "scheduled",
+      shutdownDate: "2026-12-11", effectiveAtUtc: "2026-12-12T12:00:00.000Z", source } });
+    const after = fixture({ ...options, asOf: "2026-12-12T12:00:00Z", getModelLifecycle });
+    expect(after.rows[0]).toMatchObject({ shutdownConfirmed: true, lifecycle: { status: "retired" } });
+    expect(after.rows[1].lifecycle).toBeNull();
+    expect(after.auxiliaryTables.find(({ role }) => role === "model").rows[0]).toMatchObject({
+      identity: { kind: "tts" }, lifecycle: { status: "retired" },
+    });
+    expect(after.auxiliaryTables.find(({ role }) => role === "voice").rows[0].lifecycle).toBeNull();
+    expect(after.metadataReferences[0].lifecycle).toBeNull();
+    expect(after.summary.byLifecycleStatus).toEqual({ scheduled: 0, retired: 2 });
+    expect(after.sourceEvidenceUrls).toContain(source);
   });
 
   it("flags only boolean model deprecation, not string or inherited flags", () => {
@@ -262,5 +293,61 @@ describe("whole-catalog lifecycle inventory", () => {
     expect(report.rows[0].disposition).toBe("unverified");
     expect(report.methodology.inferencePerformed).toBe(false);
     expect(report.unresolvedProviders.map((provider) => provider.id)).toContain("vendor");
+  });
+
+  it("runs offline with a historical baseline and the current revision's exact branding, manifest and lifecycle imports", () => {
+    const root = mkdtempSync(join(tmpdir(), "kitsune-lifecycle-audit-"));
+    const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+    const write = (filename, contents) => {
+      const destination = join(root, filename);
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, contents);
+    };
+    try {
+      write("package.json", JSON.stringify({ version: "1.0.0", type: "module" }));
+      write("open-sse/providers/registry/index.js", 'export default [{ id: "fixture", models: [{ id: "old" }] }];');
+      write("open-sse/providers/index.js", "export const PROVIDER_MODELS = {};");
+      write("open-sse/providers/catalogProviders.js", "export const getModelsDevProviderId = id => id;");
+      write("open-sse/providers/models/schema.js", 'export const modelKind = model => model.kind || "llm";');
+      write("open-sse/config/ttsModels.js", "export const TTS_MODELS_CONFIG = {};");
+      write("open-sse/providers/metadata/reviewed.js", "export const REVIEWED_MODEL_METADATA = {};");
+      for (const filename of ["scripts/audit-model-lifecycle.mjs", "open-sse/config/timeOfUsePricing.js"]) {
+        mkdirSync(dirname(join(root, filename)), { recursive: true });
+        copyFileSync(new URL(`../../${filename}`, import.meta.url), join(root, filename));
+      }
+      git("init", "--quiet");
+      git("add", ".");
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "-m", "Fixture baseline");
+      const baseline = git("rev-parse", "HEAD");
+      write("branding/identity.mjs", 'export const BRAND = { binary: "test" };');
+      write("open-sse/providers/registry/index.js", `
+        import { release } from "node:os";
+        import { BRAND } from "../../../branding/identity.mjs";
+        import manifest from "../../../package.json" with { type: "json" };
+        const name = [BRAND.binary, manifest.version, typeof release()].join("/");
+        export default [{ id: "fixture", models: [{ id: "old", name }] }];
+      `);
+      write("open-sse/providers/modelLifecycle.js", `
+        export function getModelLifecycle(provider, id, instant, kind) {
+          if (provider !== "fixture" || id !== "old" || kind !== "llm") return null;
+          const effectiveAtMs = Date.parse("2026-12-12T12:00:00Z");
+          return { status: instant >= effectiveAtMs ? "retired" : "scheduled", effectiveAtMs,
+            shutdownDate: "2026-12-11", source: "https://vendor.test/shutdown" };
+        }
+      `);
+      const run = (asOf) => execFileSync(process.execPath, ["scripts/audit-model-lifecycle.mjs", "--baseline", baseline, "--as-of", asOf],
+        { cwd: root, encoding: "utf8", env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+      const output = run("2026-12-12T19:00:00+07:00");
+      const report = JSON.parse(output);
+      expect(run("2026-12-12T12:00:00Z")).toEqual(output);
+      expect(report.asOf).toBe("2026-12-12T12:00:00.000Z");
+      expect(report.rows[0]).toMatchObject({ name: "test/1.0.0/string", lifecycle: { status: "retired" } });
+      expect(report.baseline.rows[0].lifecycle).toBeNull();
+      expect(report.comparison.changed).toHaveLength(1);
+      expect(report.provenance.sourceFiles).toContain("open-sse/providers/modelLifecycle.js");
+      expect(report.baseline.provenance.sourceFiles).not.toContain("open-sse/providers/modelLifecycle.js");
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
   });
 });

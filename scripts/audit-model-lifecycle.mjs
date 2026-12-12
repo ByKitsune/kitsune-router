@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Offline lifecycle inventory, not an inference/entitlement check.
-// Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--baseline SHA]
-import { readFileSync, readdirSync, statSync } from "node:fs";
+// Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--baseline SHA] [--as-of ISO_DATE]
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
@@ -10,9 +10,11 @@ import * as vm from "node:vm";
 import { platform, arch } from "node:os";
 import { modelKind } from "../open-sse/providers/models/schema.js";
 import { getModelsDevProviderId } from "../open-sse/providers/catalogProviders.js";
+import { parsePricingTimestamp } from "../open-sse/config/timeOfUsePricing.js";
 
 const BASELINE_SHA = "4e89e102e339dcaef4511ea43af19cabc2cb9c4a";
 const MODELS_DEV_URL = "https://models.dev/api.json";
+const LIFECYCLE_MODULE = "open-sse/providers/modelLifecycle.js";
 export const DISPOSITIONS = Object.freeze([
   "source-flagged-deprecated", "eligibility-restricted",
   "modelsdev-deprecated-candidate", "metadata-reference-only", "unverified",
@@ -145,7 +147,7 @@ function compareRows(before, after, byTable = false) {
   };
   const previous = group(before), current = group(after);
   const result = { added: [], removed: [], changed: [], unchangedRows: 0 };
-  const signature = (row) => JSON.stringify([row.disposition, row.sourceFlags, row.upstreamModelId, row.metadata]);
+  const signature = (row) => JSON.stringify([row.disposition, row.sourceFlags, row.upstreamModelId, row.metadata, row.lifecycle]);
   for (const key of new Set([...previous.keys(), ...current.keys()])) {
     const oldRows = previous.get(key) || [], newRows = current.get(key) || [];
     for (let i = 0; i < Math.max(oldRows.length, newRows.length); i++) {
@@ -163,9 +165,11 @@ function compareRows(before, after, byTable = false) {
 export function buildLifecycleInventory({
   registry, providerModels = {}, ttsConfig = {}, reviewedMetadata = {}, diskDefinitions = [],
   modelsDev = null, providerMap = DEFAULT_PROVIDER_MAP, officialEvidence = OFFICIAL_LIFECYCLE_EVIDENCE,
-  baseline = null, provenance = {}, generatedAt = null,
+  baseline = null, provenance = {}, generatedAt = null, asOf = generatedAt, getModelLifecycle = null,
 }) {
   if (!Array.isArray(registry)) throw new Error("registry must be an array");
+  const instant = parsePricingTimestamp(asOf);
+  if (asOf !== null && !instant) throw new Error("Invalid lifecycle audit instant");
   const { ids, canonical } = registryIdentities(registry);
   const metadata = new Map();
   for (const [token, records] of Object.entries(reviewedMetadata)) {
@@ -183,6 +187,12 @@ export function buildLifecycleInventory({
     const match = matchModelsDev(provider, model.id, modelsDev, providerMap);
     const isReference = surface === "metadata-reference";
     const isVoice = surface === "voice";
+    const shutdown = instant && provider && typeof model.id === "string" && model.id && !isReference && !isVoice
+      ? getModelLifecycle?.(provider, model.id, instant.getTime(), identity.kind) : null;
+    const lifecycle = shutdown ? {
+      status: shutdown.status, shutdownDate: shutdown.shutdownDate,
+      effectiveAtUtc: new Date(shutdown.effectiveAtMs).toISOString(), source: shutdown.source,
+    } : null;
     let disposition = "unverified";
     if (isReference) disposition = "metadata-reference-only";
     else if (!isVoice && evidence.length) disposition = "eligibility-restricted";
@@ -192,11 +202,12 @@ export function buildLifecycleInventory({
     return {
       identity, key: identityKey(identity), recordKey: JSON.stringify([surface, tableKey, index, identityKey(identity)]),
       surface, tableKey, name: model.name ?? null, upstreamModelId: model.upstreamModelId ?? null,
-      sourceFlags, disposition, shutdownConfirmed: false,
-      lifecycleMeaning: disposition === "eligibility-restricted" ? "account-eligibility"
+      sourceFlags, disposition, lifecycle, shutdownConfirmed: lifecycle?.status === "retired",
+      lifecycleMeaning: lifecycle ? "reviewed-route-shutdown"
+        : disposition === "eligibility-restricted" ? "account-eligibility"
         : sourceFlags.deprecated && model.upstreamModelId && model.upstreamModelId !== model.id ? "compatibility-alias"
           : sourceFlags.deprecated ? "unspecified-deprecation" : "unknown",
-      needsCorroboration: disposition === "modelsdev-deprecated-candidate" || disposition === "source-flagged-deprecated",
+      needsCorroboration: !lifecycle && (disposition === "modelsdev-deprecated-candidate" || disposition === "source-flagged-deprecated"),
       conflicts: [
         ...(evidence.length && sourceFlags.deprecated ? ["source-deprecated-vs-official-eligibility"] : []),
         ...(evidence.length && match.deprecated ? ["modelsdev-deprecated-vs-official-eligibility"] : []),
@@ -261,7 +272,8 @@ export function buildLifecycleInventory({
   for (const [tableKey, values] of Object.entries(providerModels)) {
     if (activeTableKeys.has(tableKey)) continue;
     const { owner = null, role = "unassigned" } = ttsOwners.get(tableKey) || {};
-    auxiliaryTables.push({ tableKey, ownerProvider: owner, role, rows: tableRows(values, owner, tableKey, role.includes("voice") ? "voice" : "auxiliary-model") });
+    auxiliaryTables.push({ tableKey, ownerProvider: owner, role,
+      rows: tableRows(values, owner, tableKey, role.includes("voice") ? "voice" : "auxiliary-model", owner ? "tts" : null) });
   }
   const listed = new Set(rows.map((row) => JSON.stringify([row.identity.provider, row.identity.id])));
   const metadataReferences = [];
@@ -280,21 +292,23 @@ export function buildLifecycleInventory({
     const owned = rows.filter((row) => row.identity.provider === provider.id);
     return { id: provider.id, modelRows: owned.length, byDisposition: counts(owned),
       reasons: [...new Set(owned.length ? owned.flatMap((row) => [
-        ...(row.disposition === "eligibility-restricted" ? ["individual-account-eligibility-unverified"] : ["no-corroborated-global-lifecycle-decision"]),
+        ...(row.disposition === "eligibility-restricted" ? ["individual-account-eligibility-unverified"]
+          : row.lifecycle ? [] : ["no-corroborated-global-lifecycle-decision"]),
         ...(row.modelsDev.status !== "exact-match" ? [row.modelsDev.status] : []),
       ]) : ["no-static-catalog-rows"])] };
-  });
+  }).filter((provider) => provider.reasons.length > 0);
   const report = {
-    schemaVersion: 1, generatedAt, provenance: clone(provenance),
+    schemaVersion: 1, generatedAt, asOf: instant?.toISOString() ?? null, provenance: clone(provenance),
     methodology: {
       classifier: "open-sse/providers/models/schema.js:modelKind; same current classifier for baseline and final",
       identity: ["canonical registry provider", "service kind", "literal model ID"],
       join: "explicit mapped provider + literal model ID only; no upstream/leaf/punctuation fallback",
       inferencePerformed: false, numericEquivalenceAssumed: false,
       sourceFlagIsShutdownProof: false, missingMatchMeans: "unknown, not retired",
+      routeShutdowns: "Projected from each source snapshot's shared router lifecycle policy when present. The effective UTC cutoff is the router's policy, which may differ from a date-only publisher notice.",
       voiceRowsAreModelIds: false, diskOnlyModulesEvaluated: false,
       counting: "Counts are source-row occurrences, not unique models. Per-model voice assignments and flat voice lists remain separate. Zero-row providers have no rows in their main PROVIDER_MODELS table, even if auxiliary config models exist.",
-      baselineEvidence: "The same supplied upstream snapshot and reviewed official evidence are applied to both inventories; baseline source flags are preserved, not treated as historical lifecycle verification.",
+      baselineEvidence: "The same upstream snapshot, official eligibility evidence and evaluation instant are applied to both inventories. Each revision contributes its own router lifecycle policy, if present.",
       availabilityWarning: "Inventory coverage is not service-availability verification. models.dev flags need independent corroboration; matching rows without flags remain unverified.",
     },
     summary: {
@@ -303,6 +317,10 @@ export function buildLifecycleInventory({
       auxiliaryRows: auxiliaryTables.reduce((sum, table) => sum + table.rows.length, 0),
       metadataReferenceRows: metadataReferences.length, totalRows: allRows.length,
       byDisposition: counts(allRows), sourceFlaggedRows: allRows.filter((row) => row.sourceFlags.deprecated).length,
+      byLifecycleStatus: {
+        scheduled: allRows.filter((row) => row.lifecycle?.status === "scheduled").length,
+        retired: allRows.filter((row) => row.lifecycle?.status === "retired").length,
+      },
       bySurface: Object.fromEntries([...new Set(allRows.map((row) => row.surface))].sort().map((surface) => {
         const owned = allRows.filter((row) => row.surface === surface);
         return [surface, { rows: owned.length, byDisposition: counts(owned) }];
@@ -317,11 +335,12 @@ export function buildLifecycleInventory({
     sourceEvidenceUrls: [...new Set([...(modelsDev ? [MODELS_DEV_URL] : []),
       ...officialEvidence.flatMap((entry) => [entry.url, entry.modelUrl].filter(Boolean)),
       ...[...metadata.values()].flatMap((record) => record.sources || []),
+      ...allRows.flatMap((row) => row.lifecycle?.source ? [row.lifecycle.source] : []),
     ])].sort(),
     baseline: null, comparison: null,
   };
   if (baseline) {
-    report.baseline = buildLifecycleInventory({ ...baseline, modelsDev, providerMap, officialEvidence, generatedAt });
+    report.baseline = buildLifecycleInventory({ ...baseline, modelsDev, providerMap, officialEvidence, generatedAt, asOf });
     report.comparison = compareRows(report.baseline.rows, rows);
     report.comparison.auxiliary = compareRows(report.baseline.auxiliaryTables.flatMap((table) => table.rows), auxiliaryTables.flatMap((table) => table.rows), true);
     report.comparison.metadataReferences = compareRows(report.baseline.metadataReferences, metadataReferences);
@@ -338,8 +357,14 @@ const git = (root, ...args) => execFileSync("git", args, { cwd: root, encoding: 
 // context without fetch, filesystem access, real environment values or DB imports.
 async function loadSnapshot(root, ref) {
   const sources = new Map(), modules = new Map();
-  const context = vm.createContext({ process: { env: {}, version: process.version }, console: { log: console.error, warn: console.error, error: console.error } });
-  const allowed = (file) => file === "open-sse/translator/formats.js"
+  const context = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
+  vm.runInContext(`globalThis.process = Object.freeze({ env: Object.freeze({}), version: ${JSON.stringify(process.version)}, versions: Object.freeze({ node: ${JSON.stringify(process.versions.node)} }) })`, context);
+  const hasLifecycle = ref ? git(root, "ls-tree", "--name-only", ref, "--", LIFECYCLE_MODULE) === LIFECYCLE_MODULE
+    : existsSync(path.join(root, LIFECYCLE_MODULE));
+  const allowed = (file) => file === "open-sse/translator/formats.js" || file === "open-sse/translator/schema/roles.js"
+    || file === "open-sse/providers/catalogProviders.js"
+    || file === "branding/identity.mjs" || file === "package.json"
+    || file === LIFECYCLE_MODULE || file === "open-sse/utils/modelMarkers.js"
     || /^(?:open-sse\/(?:config\/|providers\/(?:registry\/|models\/|metadata\/))[^\0]*\.js|open-sse\/providers\/(?:index|schema|shared|identity)\.js)$/.test(file);
   function source(file) {
     if (!sources.has(file)) sources.set(file, ref ? execFileSync("git", ["show", `${ref}:${file}`], { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }) : readFileSync(path.join(root, file), "utf8"));
@@ -347,7 +372,15 @@ async function loadSnapshot(root, ref) {
   }
   function load(file) {
     if (!allowed(file)) throw new Error(`Refusing non-inert snapshot import: ${file}`);
-    if (!modules.has(file)) modules.set(file, new vm.SourceTextModule(source(file), { context, identifier: file }));
+    if (modules.has(file)) return modules.get(file);
+    if (file === "package.json") {
+      // clientVersions needs only the selected revision's public release value.
+      const { version } = JSON.parse(source(file));
+      const manifest = vm.runInContext(`Object.freeze(${JSON.stringify({ version })})`, context);
+      modules.set(file, new vm.SyntheticModule(["default"], function() { this.setExport("default", manifest); }, { context, identifier: file }));
+    } else {
+      modules.set(file, new vm.SourceTextModule(source(file), { context, identifier: file }));
+    }
     return modules.get(file);
   }
   const entry = new vm.SourceTextModule(`
@@ -356,8 +389,14 @@ async function loadSnapshot(root, ref) {
     import { TTS_MODELS_CONFIG } from "./config/ttsModels.js";
     import { REVIEWED_MODEL_METADATA } from "./providers/metadata/reviewed.js";
     export { registry, PROVIDER_MODELS, TTS_MODELS_CONFIG, REVIEWED_MODEL_METADATA };
+    ${hasLifecycle ? 'export { getModelLifecycle } from "./providers/modelLifecycle.js";' : ""}
   `, { context, identifier: "open-sse/lifecycle-entry.js" });
-  const os = new vm.SyntheticModule(["platform", "arch"], function() { this.setExport("platform", platform); this.setExport("arch", arch); }, { context });
+  const facts = { platform: platform(), arch: arch(), release: "unavailable-in-offline-audit" };
+  const os = new vm.SyntheticModule(Object.keys(facts), function() {
+    for (const [name, value] of Object.entries(facts)) {
+      this.setExport(name, vm.runInContext(`() => ${JSON.stringify(value)}`, context));
+    }
+  }, { context });
   await entry.link((specifier, parent) => {
     if (specifier === "os" || specifier === "node:os") return os;
     if (!specifier.startsWith(".")) throw new Error(`Refusing external snapshot import: ${specifier}`);
@@ -376,7 +415,7 @@ async function loadSnapshot(root, ref) {
   return {
     registry: entry.namespace.registry, providerModels: entry.namespace.PROVIDER_MODELS,
     ttsConfig: entry.namespace.TTS_MODELS_CONFIG, reviewedMetadata: entry.namespace.REVIEWED_MODEL_METADATA,
-    diskDefinitions,
+    diskDefinitions, getModelLifecycle: entry.namespace.getModelLifecycle,
     provenance: { kind: ref ? "git-commit" : "working-tree", commit: ref || git(root, "rev-parse", "HEAD"),
       sourceSha256: sha256(files.map((file) => `${file}\0${sources.get(file)}\0`).join("")), sourceFiles: files,
       environment: "empty process.env; no network or account state", },
@@ -384,17 +423,20 @@ async function loadSnapshot(root, ref) {
 }
 
 async function main(args) {
-  let modelsDevPath = null, baselineRef = BASELINE_SHA;
+  let modelsDevPath = null, baselineRef = BASELINE_SHA, asOf;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--help") {
-      console.log("Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--models-dev PATH] [--baseline SHA]\nNetwork-free JSON report to stdout. Missing upstream matches stay unknown. Default baseline: " + BASELINE_SHA);
+      console.log("Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--models-dev PATH] [--baseline SHA] [--as-of ISO_DATE]\nNetwork-free JSON report to stdout. Missing upstream matches stay unknown. --as-of accepts a UTC calendar date or an ISO timestamp with an explicit offset. Default baseline: " + BASELINE_SHA);
       return;
     }
-    if (args[i] === "--baseline" || args[i] === "--models-dev") {
+    if (["--baseline", "--models-dev", "--as-of"].includes(args[i])) {
       const option = args[i], value = args[++i];
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${option}`);
       if (option === "--baseline") baselineRef = value;
-      else modelsDevPath = value;
+      else if (option === "--as-of") {
+        asOf = parsePricingTimestamp(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00Z` : value);
+        if (!asOf) throw new Error("--as-of must be a valid ISO date or timestamp with an explicit offset");
+      } else modelsDevPath = value;
     } else if (!args[i].startsWith("-") && !modelsDevPath) modelsDevPath = args[i];
     else throw new Error(`Unknown argument: ${args[i]}`);
   }
@@ -418,7 +460,8 @@ async function main(args) {
       fileModifiedAt: statSync(file).mtime.toISOString(), retrievedAt: null,
       note: "File modification time is not an authenticated retrieval timestamp.", };
   }
-  const report = buildLifecycleInventory({ ...current, baseline, modelsDev, generatedAt: new Date().toISOString(),
+  const generatedAt = asOf ? null : new Date().toISOString();
+  const report = buildLifecycleInventory({ ...current, baseline, modelsDev, generatedAt, asOf: asOf?.toISOString() ?? generatedAt,
     provenance: { ...current.provenance, baselineSha, classifierSha256: sha256(readFileSync(new URL("../open-sse/providers/models/schema.js", import.meta.url))),
       catalogProviderMapSha256: sha256(readFileSync(new URL("../open-sse/providers/catalogProviders.js", import.meta.url))),
       auditScriptSha256: sha256(readFileSync(fileURLToPath(import.meta.url))), modelsDevSnapshot },
