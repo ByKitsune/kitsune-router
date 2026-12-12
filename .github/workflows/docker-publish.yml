@@ -31,6 +31,9 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
 
+      # Node is retained ONLY as the ESLint subprocess runtime for the lint
+      # gate inside verify-source (ESLint 10 requires node:module.registerHooks,
+      # absent in Bun 1.4.5). Everything else runs on Bun.
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24.24.0
@@ -44,7 +47,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           test "$GITHUB_REPOSITORY" = "ByKitsune/kitsune-router"
-          node scripts/check-release-version.mjs "$RELEASE_TAG"
+          bun scripts/check-release-version.mjs "$RELEASE_TAG"
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
           test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
           git show-ref --verify "refs/tags/$RELEASE_TAG"
@@ -53,7 +56,7 @@ jobs:
           printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Isolate application state before dependency lifecycle scripts
-        run: node scripts/release-publication-helpers.mjs isolate
+        run: bun scripts/release-publication-helpers.mjs isolate
 
       - name: Install locked test and application dependencies
         run: |
@@ -61,13 +64,13 @@ jobs:
           bun install --cwd=tests --frozen-lockfile
 
       - name: Install Chromium for isolated browser checks
-        run: node node_modules/playwright/cli.js install --with-deps chromium
+        run: bun node_modules/playwright/cli.js install --with-deps chromium
 
       - name: Run synthetic Usage browser regressions first
-        run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
+        run: bun run test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
 
       - name: Verify exact source with shared CI gates
-        run: node scripts/release-publication-helpers.mjs verify-source
+        run: bun scripts/release-publication-helpers.mjs verify-source
 
       - uses: docker/setup-buildx-action@v4.4.1
 
@@ -84,7 +87,7 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: node scripts/publish-canonical-container.mjs prepare
+        run: bun scripts/publish-canonical-container.mjs prepare
 
       - name: Check current registry latest versions before promotion
         id: latest
@@ -93,7 +96,7 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: node scripts/publish-canonical-container.mjs latest
+        run: bun scripts/publish-canonical-container.mjs latest
 
       - name: Extract metadata
         id: meta
@@ -137,13 +140,13 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}
-        run: node scripts/publish-canonical-container.mjs verify
+        run: bun scripts/publish-canonical-container.mjs verify
 
       - name: Verify the published immutable image with its default entrypoint
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}
-        run: node scripts/verify-published-container.mjs "$GHCR_IMAGE@$RELEASE_DIGEST" "$RELEASE_VERSION" "$GITHUB_SHA"
+        run: bun scripts/verify-published-container.mjs "$GHCR_IMAGE@$RELEASE_DIGEST" "$RELEASE_VERSION" "$GITHUB_SHA"
 
       - name: Promote latest from the original verified digest without rebuilding
         env:
@@ -152,7 +155,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           RELEASE_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}
-        run: node scripts/publish-canonical-container.mjs promote
+        run: bun scripts/publish-canonical-container.mjs promote
 
       - name: Preserve exact-SHA source verification evidence
         if: always()

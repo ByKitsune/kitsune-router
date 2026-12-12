@@ -43,6 +43,10 @@ jobs:
           path: release-source
           fetch-depth: 0
 
+      # Node/npm are retained ONLY to run the immutable tagged source's own
+      # original gates (npm ci + its verify-source) exactly as published;
+      # recovery tooling itself runs on Bun. Retro-fitting Bun-only gates onto
+      # a historical tag would falsify the verification being recovered.
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24.24.0
@@ -51,10 +55,10 @@ jobs:
           bun-version: 1.4.5
 
       - name: Validate separate tooling and release source boundaries
-        run: node release-tools/scripts/recover-container-release.mjs validate
+        run: bun release-tools/scripts/recover-container-release.mjs validate
 
       - name: Isolate application state before dependency lifecycle scripts
-        run: node release-source/scripts/release-publication-helpers.mjs isolate
+        run: bun release-source/scripts/release-publication-helpers.mjs isolate
 
       - name: Install locked release-source dependencies
         working-directory: release-source
@@ -70,6 +74,7 @@ jobs:
             printf 'KITSUNE_REQUIRE_BROWSER_TESTS=1\n' >> "$GITHUB_ENV"
           fi
 
+      # Tagged source installs its own locked Chromium with its original Node-based tooling.
       - name: Install the tagged source's locked Chromium when required
         if: steps.source-browser.outputs.required == 'true'
         working-directory: release-source
@@ -81,7 +86,7 @@ jobs:
         run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
 
       - name: Verify exact immutable release source with its original gates
-        run: node release-tools/scripts/recover-container-release.mjs source-gate
+        run: bun release-tools/scripts/recover-container-release.mjs source-gate
 
       - uses: docker/setup-buildx-action@v4.4.1
 
@@ -97,7 +102,7 @@ jobs:
         env:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node release-tools/scripts/recover-container-release.mjs prepare
+        run: bun release-tools/scripts/recover-container-release.mjs prepare
 
       - name: Build only confirmed absent exact release source
         if: steps.immutable.outputs.build == 'true'
@@ -123,7 +128,7 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RECOVERY_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}
-        run: node release-tools/scripts/recover-container-release.mjs verify
+        run: bun release-tools/scripts/recover-container-release.mjs verify
 
       - name: Promote latest only from the verified original digest
         env:
@@ -131,7 +136,7 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RECOVERY_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}
-        run: node release-tools/scripts/recover-container-release.mjs promote
+        run: bun release-tools/scripts/recover-container-release.mjs promote
 
       - name: Preserve exact source and separate recovery evidence
         if: always()

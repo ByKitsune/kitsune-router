@@ -11,17 +11,17 @@ describe("publication browser prerequisites", () => {
     const install = blocks.find(block => block.includes("- name: Install Chromium for isolated browser checks\n"));
     const first = blocks.find(block => block.includes("- name: Run synthetic Usage browser regressions first\n"));
     expect(workflow).toContain('KITSUNE_REQUIRE_BROWSER_TESTS: "1"');
-    expect(install).toContain("run: node node_modules/playwright/cli.js install --with-deps chromium\n");
-    expect(first).toContain("run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js\n");
+    expect(install).toContain("run: bun node_modules/playwright/cli.js install --with-deps chromium\n");
+    expect(first).toContain("run: bun run test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js\n");
     for (const block of [install, first]) {
       expect(block).not.toMatch(/\n        (?:if|continue-on-error):/);
       expect(block).not.toMatch(/\bHOME:|PLAYWRIGHT_BROWSERS_PATH|--skip|--passWithNoTests/);
     }
-    const isolated = workflow.indexOf("run: node scripts/release-publication-helpers.mjs isolate\n");
+    const isolated = workflow.indexOf("run: bun scripts/release-publication-helpers.mjs isolate\n");
     const dependencies = workflow.indexOf("bun install --cwd=tests --frozen-lockfile\n");
     const browserInstall = workflow.indexOf("- name: Install Chromium for isolated browser checks\n");
     const browserFirst = workflow.indexOf("- name: Run synthetic Usage browser regressions first\n");
-    const sourceGate = workflow.indexOf("run: node scripts/release-publication-helpers.mjs verify-source\n");
+    const sourceGate = workflow.indexOf("run: bun scripts/release-publication-helpers.mjs verify-source\n");
     expect(isolated).toBeGreaterThan(-1);
     expect(isolated).toBeLessThan(dependencies);
     expect(dependencies).toBeLessThan(browserInstall);
@@ -45,7 +45,7 @@ describe("publication browser prerequisites", () => {
     }
     expect(install).toContain("run: node node_modules/playwright/cli.js install --with-deps chromium\n");
     expect(first).toContain("run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js\n");
-    expect(gate).toContain("run: node release-tools/scripts/recover-container-release.mjs source-gate\n");
+    expect(gate).toContain("run: bun release-tools/scripts/recover-container-release.mjs source-gate\n");
     expect(gate).not.toMatch(/\n        if:|GITHUB_SHA:|--skip/);
     const dependencies = workflow.indexOf("- name: Install locked release-source dependencies\n");
     expect(dependencies).toBeGreaterThan(-1);
@@ -57,7 +57,7 @@ describe("publication browser prerequisites", () => {
     expect(workflow).toContain('default: "65c8b97d783becab3f1e1210d2ab9ce67992e13b"');
     expect(workflow).toContain("ref: ${{ github.sha }}");
     expect(workflow).toContain("ref: refs/tags/${{ inputs.tag }}");
-    expect(workflow).toContain("run: node release-tools/scripts/recover-container-release.mjs validate");
+    expect(workflow).toContain("run: bun release-tools/scripts/recover-container-release.mjs validate");
   });
 
   it.each([false, true])("executes actual recovery detection with tagged-source fixture present=%s, independently of tooling contents", present => {

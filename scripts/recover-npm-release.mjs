@@ -139,7 +139,7 @@ export async function finishRelease(bundle, { run = command, wait = sleep, attem
   const release = findRelease(bundle, run);
   assert(release && release.draft === false, "Verified public GitHub release missing");
   checkedAssets(release.id, bundle.files, run, true);
-  const npmLatest = await promoteNpm(bundle.version, run, { wait });
+  const npmLatest = await promoteNpm(bundle.version, { wait });
   const current = githubCurrentVersion(repo, run);
   const advance = npmLatest && canPromote(bundle.version, current) && current !== bundle.version;
   if (advance || !sameNotes(release.body, bundle.notes)) {

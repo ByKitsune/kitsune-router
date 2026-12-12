@@ -35,13 +35,13 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
-          node-version: 24.24.0
+          bun-version: 1.4.5
       - name: Verify original CI artifact and publish versioned GitHub assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/recover-npm-release.mjs stage
+        run: bun scripts/recover-npm-release.mjs stage
 
   registry:
     needs: github-release
@@ -53,12 +53,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
-          node-version: 24.24.0
-          registry-url: https://registry.npmjs.org
+          bun-version: 1.4.5
       - name: Verify public npm package against original bytes and reconcile latest
         env:
           GH_TOKEN: ${{ github.token }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node scripts/recover-npm-release.mjs finish
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bun scripts/recover-npm-release.mjs finish

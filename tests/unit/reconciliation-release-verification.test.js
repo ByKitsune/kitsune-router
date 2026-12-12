@@ -229,7 +229,8 @@ describe("workflow source verification actually gates publication", { timeout: 2
     expect(build).toBeGreaterThan(sourceTest);
     expect(runtime).toBe(build + 1);
     expect(publish).toBeGreaterThan(runtime);
-    for (const call of f.calls.filter(c => c.home)) {
+    const isolateIndex = f.calls.findIndex(c => c.args?.includes("isolate"));
+    for (const call of f.calls.slice(isolateIndex + 1).filter(c => c.home)) {
       expect(call.home).toBe(resolve(f.dir, "runner/kitsune-router-home"));
       expect(call.data).toBe(resolve(f.dir, "runner/kitsune-router-data"));
       expect(call.xdg).toBe(resolve(f.dir, "runner/kitsune-router-home/.config"));

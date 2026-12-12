@@ -37,24 +37,21 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
 
-      - name: Setup Node.js
+      # Node is retained ONLY as the ESLint subprocess runtime for the lint
+      # gate inside verify-source (ESLint 10 requires node:module.registerHooks,
+      # absent in Bun 1.4.5). Publishing uses bun publish + the registry HTTP
+      # API with NPM_TOKEN; no npm CLI is involved.
+      - name: Setup Node.js for ESLint gate
         uses: actions/setup-node@v7.2.0
         with:
           node-version: 24.24.0
-          registry-url: "https://registry.npmjs.org"
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            tests/package-lock.json
-            cli/package-lock.json
-            gitbook/package-lock.json
 
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
 
       - name: Isolate application state before dependency lifecycle scripts
-        run: node scripts/release-publication-helpers.mjs isolate
+        run: bun scripts/release-publication-helpers.mjs isolate
 
       - name: Validate release source and required credentials
         env:
@@ -62,7 +59,7 @@ jobs:
         run: |
           test -n "$NPM_TOKEN" || { printf '%s\n' 'NPM_TOKEN is required; refusing a release without npm publication.'; exit 1; }
           test "$GITHUB_REPOSITORY" = "ByKitsune/kitsune-router"
-          node scripts/check-release-version.mjs "$RELEASE_TAG"
+          bun scripts/check-release-version.mjs "$RELEASE_TAG"
           test -f "releases/RELEASE_NOTES_${RELEASE_TAG}.md"
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
           test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
@@ -74,29 +71,28 @@ jobs:
           bun install --frozen-lockfile
           bun install --cwd=tests --frozen-lockfile
           bun install --cwd=cli --frozen-lockfile --ignore-scripts
-          npm --prefix gitbook ci
+          bun install --cwd=gitbook --frozen-lockfile
 
       - name: Install Chromium for isolated browser checks
-        run: node node_modules/playwright/cli.js install --with-deps chromium
+        run: bun node_modules/playwright/cli.js install --with-deps chromium
 
       - name: Run synthetic Usage browser regressions first
-        run: npm test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
+        run: bun run test -- --maxWorkers=1 tests/unit/upstream-usage-dashboard-browser.test.js
 
       - name: Verify exact source with shared CI gates
-        run: node scripts/release-publication-helpers.mjs verify-source
+        run: bun scripts/release-publication-helpers.mjs verify-source
 
       - name: Test documentation
-        run: npm --prefix gitbook test
+        run: bun --cwd=gitbook run test
 
       - name: Build documentation export
-        run: npm --prefix gitbook run build
+        run: bun --bun --cwd=gitbook run build
 
       - name: Recover original tarball or plan a fresh build
         id: tarball
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node scripts/release-publication-helpers.mjs prepare "${RELEASE_TAG#v}"
+        run: bun scripts/release-publication-helpers.mjs prepare "${RELEASE_TAG#v}"
 
       - name: Build and pack CLI package
         if: steps.tarball.outputs.build == 'true'
@@ -107,7 +103,7 @@ jobs:
           NODE_ENV: production
         run: |
           bun run cli:pack
-          node scripts/check-release-version.mjs "$RELEASE_TAG"
+          bun scripts/check-release-version.mjs "$RELEASE_TAG"
           mv "bykitsune-router-${RELEASE_TAG#v}.tgz" "$TARBALL_FILE"
 
       - name: Verify Bun SQLite in the packed CLI
@@ -129,16 +125,16 @@ jobs:
 
       - name: Publish exact CLI tarball to npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           TARBALL_FILE: ${{ steps.tarball.outputs.file }}
-        run: node scripts/release-publication-helpers.mjs publish "${RELEASE_TAG#v}" "$TARBALL_FILE"
+        run: bun scripts/release-publication-helpers.mjs publish "${RELEASE_TAG#v}" "$TARBALL_FILE"
 
       - name: Advance latest without rolling back a newer release
         id: latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node scripts/release-publication-helpers.mjs latest "${RELEASE_TAG#v}"
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bun scripts/release-publication-helpers.mjs latest "${RELEASE_TAG#v}"
 
       - name: Create GitHub Release and upload assets
         uses: softprops/action-gh-release@v3.0.5

@@ -195,7 +195,7 @@ describe("separate immutable source and reviewed tooling boundaries", () => {
     expect(workflow).toContain("ref: ${{ github.sha }}");
     expect(workflow).toContain("ref: refs/tags/${{ inputs.tag }}");
     expect(workflow).toContain("context: ${{ steps.immutable.outputs.context }}");
-    expect(workflow).toContain("run: node release-tools/scripts/recover-container-release.mjs source-gate");
+    expect(workflow).toContain("run: bun release-tools/scripts/recover-container-release.mjs source-gate");
     expect(workflow).not.toContain("GITHUB_SHA: ${{ inputs.source_sha }}");
     expect(workflow).toContain("provenance: mode=min");
     expect(workflow).toContain("sbom: true");

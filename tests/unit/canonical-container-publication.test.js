@@ -177,7 +177,7 @@ describe("canonical source and workflow boundaries", () => {
     const workflow = readFileSync(resolve(import.meta.dirname, "../../.github/workflows/docker-publish.yml"), "utf8");
     const blocks = workflow.split(/(?=      - name: )/);
     for (const mode of ["prepare", "latest", "verify", "promote"]) {
-      const block = blocks.find(block => block.includes(`run: node scripts/publish-canonical-container.mjs ${mode}\n`));
+      const block = blocks.find(block => block.includes(`run: bun scripts/publish-canonical-container.mjs ${mode}\n`));
       expect(block, mode).toBeTruthy();
       expect(block).toContain("GHCR_USERNAME: ${{ github.actor }}");
       expect(block).toContain("GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}");
@@ -188,8 +188,8 @@ describe("canonical source and workflow boundaries", () => {
     expect(workflow).toContain("context: ${{ steps.immutable.outputs.context }}");
     expect(workflow).toContain("provenance: mode=min");
     expect(workflow).toContain("sbom: true");
-    const verify = blocks.find(block => block.includes("run: node scripts/publish-canonical-container.mjs verify\n"));
-    const smoke = blocks.find(block => block.includes("run: node scripts/verify-published-container.mjs "));
+    const verify = blocks.find(block => block.includes("run: bun scripts/publish-canonical-container.mjs verify\n"));
+    const smoke = blocks.find(block => block.includes("run: bun scripts/verify-published-container.mjs "));
     expect(verify).not.toContain("        if:");
     expect(smoke).not.toContain("        if:");
     for (const block of [verify, smoke]) expect(block).toContain("RELEASE_DIGEST: ${{ steps.immutable.outputs.digest || steps.build.outputs.digest }}");
