@@ -2,7 +2,7 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 import { inflateRawSync } from "node:zlib";
 vi.mock("../../src/lib/db/repos/settingsRepo.js", () => ({ getSettings: async () => ({}) }));
 import { preserveLegacyBrandSettings } from "../../src/lib/db/helpers/brandSettings.js";
@@ -57,8 +57,8 @@ describe("rebrand preserves authentication configuration", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-saml-settings-"));
     directories.push(directory);
     const file = path.join(directory, "state.sqlite");
-    const first = new DatabaseSync(file);
-    const second = new DatabaseSync(file);
+    const first = new Database(file);
+    const second = new Database(file);
     try {
       first.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       first.prepare("INSERT INTO settings VALUES (1, ?)").run(JSON.stringify({ ssoType: "saml", samlIssuer: "", password: "synthetic-old-hash" }));

@@ -3,25 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { createRequire } from "node:module";
 
-const require = createRequire(import.meta.url);
-const rootPackage = require("../../package.json");
+// Pure-Bun runtime provisioning: SQLite is the built-in bun:sqlite driver, so
+// ensureSqliteRuntime must never install packages or mutate runtime state.
 const tempDirs = [];
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function runtimeProvisioning({ node = process.versions.node, existingSqlJs, runtime } = {}) {
+function runtimeProvisioning({ runtime } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "kitsune-router-runtime-pins-"));
   tempDirs.push(dataDir);
-  if (existingSqlJs) {
-    const installed = path.join(dataDir, "runtime", "node_modules", "sql.js");
-    fs.mkdirSync(path.join(installed, "dist"), { recursive: true });
-    fs.writeFileSync(path.join(installed, "package.json"), JSON.stringify({ version: existingSqlJs }));
-    fs.writeFileSync(path.join(installed, "dist", "sql-wasm.wasm"), "synthetic existing WASM");
-  }
   const fixtureModule = { exports: {} };
   const calls = [];
   const filename = new URL("../../cli/hooks/sqliteRuntime.js", import.meta.url);
@@ -30,12 +23,13 @@ function runtimeProvisioning({ node = process.versions.node, existingSqlJs, runt
     exports: fixtureModule.exports,
     __dirname: path.join(dataDir, "hooks"),
     console,
-    process: { env: { HOME: dataDir, DATA_DIR: dataDir }, platform: process.platform, arch: process.arch, versions: { node }, report: process.report },
+    process: { env: { HOME: dataDir, DATA_DIR: dataDir }, platform: process.platform, arch: process.arch, versions: { bun: "1.4.5" }, report: process.report },
     require(name) {
       if (name === "./dataDirectory") return { resolveDataDirectory: () => dataDir };
       if (name === "child_process") return {
         spawnSync(command, args) { calls.push({ command, args }); return { status: 0, stdout: "", stderr: "" }; },
       };
+      if (name === "./serverRuntime") return { probeBuiltinBunSqlite: () => true };
       return require(name);
     },
   }, { filename: filename.pathname });
@@ -46,40 +40,28 @@ function runtimeProvisioning({ node = process.versions.node, existingSqlJs, runt
   return { calls, ...(error ? { error } : { result }), manifest: fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")) : null };
 }
 
-describe("CLI runtime dependency pins", () => {
-  it("installs the same sql.js stable version as the app fallback", () => {
-    const { calls } = runtimeProvisioning();
-    expect(calls.some(({ args }) => args.includes(`sql.js@${rootPackage.dependencies["sql.js"].replace(/^\^/, "")}`))).toBe(true);
-  });
-
-  it("repairs a managed fallback with a version older than the current pin", () => {
-    const { calls } = runtimeProvisioning({ existingSqlJs: "1.16.0" });
-    expect(calls.some(({ args }) => args.includes("sql.js@1.17.0"))).toBe(true);
-  });
-
-  it("keeps the optional bundled N-API SQLite release and skips lifecycle builds", () => {
-    const sqlite = runtimeProvisioning().calls.find(({ args }) => args.some((arg) => arg.startsWith("better-sqlite3@")));
-    expect(sqlite.args).toEqual(expect.arrayContaining([
-      `better-sqlite3@${rootPackage.optionalDependencies["better-sqlite3"].replace(/^\^/, "")}`,
-      "--ignore-scripts", "--save-optional", "--save-exact",
-    ]));
-  });
-
-  it("keeps the legacy Node 20 branch on reviewed 12.x without treating it as N-API", () => {
-    const sqlite = runtimeProvisioning({ node: "20.20.0" }).calls.find(({ args }) => args.some(arg => arg.startsWith("better-sqlite3@")));
-    expect(sqlite.args).toEqual(expect.arrayContaining(["better-sqlite3@12.11.1", "--save-optional", "--save-exact"]));
-    expect(sqlite.args).not.toContain("--ignore-scripts");
-  });
-
+describe("CLI runtime dependency pins (pure Bun)", () => {
   it("skips all SQLite installs when the selected Bun server has a healthy built-in engine", () => {
     const runtime = { command: "/fixture/bin/bun", bun: true, bunSqlite: true };
-    expect(runtimeProvisioning({ runtime })).toEqual({ calls: [], manifest: null, result: { bunSqlite: true, sqlJs: false } });
+    expect(runtimeProvisioning({ runtime })).toEqual({ calls: [], manifest: null, result: { bunSqlite: true } });
   });
 
-  it("requires Bun's built-in engine before installing dependencies or changing runtime state", () => {
+  it("uses the built-in Bun engine by default without installing anything", () => {
+    expect(runtimeProvisioning()).toEqual({ calls: [], manifest: null, result: { bunSqlite: true } });
+  });
+
+  it("requires Bun's built-in engine before changing runtime state", () => {
     const runtime = { command: "/fixture/bin/bun", bun: true, bunSqlite: false };
-    expect(runtimeProvisioning({ node: "20.20.0", runtime })).toEqual({
+    expect(runtimeProvisioning({ runtime })).toEqual({
       calls: [], manifest: null, error: "Built-in bun:sqlite is required when the gateway runs on Bun",
     });
+  });
+
+  it("refuses to provision SQLite without the Bun runtime", () => {
+    const runtime = { command: "/fixture/bin/node", bun: false, bunSqlite: false };
+    const outcome = runtimeProvisioning({ runtime });
+    expect(outcome.calls).toEqual([]);
+    expect(outcome.manifest).toBeNull();
+    expect(outcome.error).toMatch(/requires the Bun runtime/);
   });
 });

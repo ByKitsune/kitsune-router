@@ -33,7 +33,6 @@ export function migrateLegacyCatalogPricing(db) {
     }
     setMetaSync(db, IMPORTED, "1");
   });
-  db.flushDurable?.();
   importedAdapters.add(db);
   if (unavailable) console.warn(`[modelCatalog] ${unavailable} legacy pricing observations could not be verified. Their timestamps remain unavailable.`);
 }

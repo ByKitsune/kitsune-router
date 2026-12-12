@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import vm from "node:vm";
 
@@ -21,7 +21,7 @@ function fixture(name = "zenrouter") {
   homes.push(home);
   const source = path.join(home, `.${name}`);
   fs.mkdirSync(path.join(source, "db"), { recursive: true });
-  const db = new DatabaseSync(path.join(source, "db", "data.sqlite"));
+  const db = new Database(path.join(source, "db", "data.sqlite"));
   db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); INSERT INTO settings VALUES ('theme', 'dark')");
   db.close();
   fs.mkdirSync(path.join(source, "auth"));
@@ -65,7 +65,7 @@ function loadResolver(f, { filesystem = {}, platform = process.platform, version
       } };
       if (name === "node:child_process") return { execFileSync: execute };
       if (name === "bun:sqlite") return sqlite;
-      if (["node:path", "node:crypto", "node:sqlite"].includes(name)) return require(name);
+      if (["node:path", "node:crypto"].includes(name)) return require(name);
       throw new Error(`Unexpected migration dependency: ${name}`);
     },
   });
@@ -86,7 +86,7 @@ describe("Kitsune Router state migration", () => {
     }
     const original = fs.readFileSync(path.join(f.source, "db", "data.sqlite"));
     expect(f.resolve()).toBe(f.target);
-    const migrated = new DatabaseSync(path.join(f.target, "db", "data.sqlite"), { readOnly: true });
+    const migrated = new Database(path.join(f.target, "db", "data.sqlite"), { readonly: true, create: false });
     expect(migrated.prepare("SELECT value FROM settings WHERE key = 'theme'").get().value).toBe("dark");
     migrated.close();
     for (const name of ["secrets.json", "machine-id", "auth/mitm-password.key", "auth/cli-secret", "mitm/rootCA.key", "mitm/rootCA.crt", "mitm/aliases.json", "db/backups/data.sqlite.backup", "db/backups/archived.sqlite-wal", "tunnel/config.json"]) {
@@ -135,7 +135,7 @@ describe("Kitsune Router state migration", () => {
       return stat;
     } } });
     const database = nativeStat(path.join(f.source, "db", "data.sqlite"));
-    const open = new DatabaseSync(path.join(f.source, "db", "data.sqlite"));
+    const open = new Database(path.join(f.source, "db", "data.sqlite"));
     try {
       expect(() => resolver.resolveDataDirectory({ home: f.home, env: {} })).toThrow(/open in another process/);
       expect(inspected.some(stat => stat.ino === database.ino && stat.dev === database.dev)).toBe(true);
@@ -382,7 +382,7 @@ describe("Kitsune Router state migration", () => {
       expect(fs.statSync(path.join(f.target, file)).ino).toBe(originalInodes[index]);
     });
     expect(fs.readFileSync(path.join(f.target, "secrets.json"))).toEqual(fs.readFileSync(path.join(f.source, "secrets.json")));
-    const db = new DatabaseSync(path.join(f.target, "db", "data.sqlite"), { readOnly: true });
+    const db = new Database(path.join(f.target, "db", "data.sqlite"), { readonly: true, create: false });
     try { expect(db.prepare("SELECT value FROM settings WHERE key='theme'").get().value).toBe("dark"); }
     finally { db.close(); }
   });
@@ -534,7 +534,7 @@ describe("Kitsune Router state migration", () => {
     const f = fixture();
     const database = path.join(f.source, "db", "data.sqlite");
     // SIGKILL prevents runtime shutdown hooks from checkpointing the WAL.
-    const code = `const Database = process.versions.bun ? require('bun:sqlite').Database : require('node:sqlite').DatabaseSync;
+    const code = `const { Database } = require('bun:sqlite');
       const db = new Database(process.argv[1]);
       db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO settings VALUES ('wal-setting','committed')");
       process.kill(process.pid, 'SIGKILL');`;
@@ -544,7 +544,7 @@ describe("Kitsune Router state migration", () => {
     expect(files).toContain(`${database}-wal`);
     const originals = files.map(file => fs.readFileSync(file));
     f.resolve();
-    const migrated = new DatabaseSync(path.join(f.target, "db", "data.sqlite"), { readOnly: true });
+    const migrated = new Database(path.join(f.target, "db", "data.sqlite"), { readonly: true, create: false });
     try { expect(migrated.prepare("SELECT value FROM settings WHERE key='wal-setting'").get().value).toBe("committed"); }
     finally { migrated.close(); }
     files.forEach((file, index) => expect(fs.readFileSync(file)).toEqual(originals[index]));
@@ -573,8 +573,8 @@ describe("Kitsune Router state migration", () => {
   it("uses the Bun SQLite read-only constructor without a Node-only dependency", () => {
     const f = fixture();
     const options = [];
-    const resolver = loadResolver(f, { versions: { ...process.versions, bun: "synthetic" }, sqlite: { Database: class {
-      constructor(file, config) { options.push(config); return new DatabaseSync(file, { readOnly: config.readonly }); }
+    const resolver = loadResolver(f, { sqlite: { Database: class {
+      constructor(file, config) { options.push(config); return new Database(file, { readonly: config.readonly, create: false }); }
     } } });
     expect(resolver.migrateDirectory(f.source, f.target)).toBe(f.target);
     expect(options).toEqual([{ readonly: true, create: false }, { readonly: true, create: false }]);

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_statsEmitter", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitTimers", "_requestFailureCounts"];
 const events = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
@@ -61,7 +61,7 @@ describe("legacy migration recovery without losing credentials", () => {
     }
     expect(fs.readFileSync(damaged, "utf8")).toBe(bytes);
     expect(fs.existsSync(path.join(directory, "db", ".migrated-from-json"))).toBe(false);
-    const before = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    const before = new Database(path.join(directory, "db", "data.sqlite"));
     expect(before.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toEqual([]);
     before.close();
     fs.writeFileSync(damaged, JSON.stringify(name === "db.json" ? legacy : {}));
@@ -196,7 +196,7 @@ describe("safe additive upgrade and indexed account creation", () => {
   async function previousDatabase(version = "2", target = 3) {
     const { TABLES, buildCreateTableSql } = await import("@/lib/db/schema.js");
     fs.mkdirSync(path.join(directory, "db"));
-    const old = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    const old = new Database(path.join(directory, "db", "data.sqlite"));
     for (const [name, definition] of Object.entries(TABLES)) {
       old.exec(buildCreateTableSql(name, definition));
       for (const index of definition.indexes || []) {
@@ -236,7 +236,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     expect(db.get("SELECT value FROM _meta WHERE key='totalRequestsLifetime'").value).toBe("2");
     const backups = fs.readdirSync(path.join(directory, "db", "backups"));
     expect(backups).toHaveLength(1);
-    const before = new DatabaseSync(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readOnly: true });
+    const before = new Database(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readonly: true, create: false });
     expect(before.prepare("SELECT payload FROM usageOutbox").get().payload).toBe(serialized);
     expect(before.prepare("PRAGMA index_list(usageOutbox)").all().map(row => row.name)).not.toContain("idx_uo_fifo");
     expect(before.prepare("SELECT cost FROM usageHistory").get().cost).toBeNull();
@@ -255,7 +255,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     old.close();
     const { getAdapter } = await import("@/lib/db/driver.js");
     await expect(getAdapter()).rejects.toThrow("synthetic migration failure");
-    const preserved = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    const preserved = new Database(path.join(directory, "db", "data.sqlite"));
     expect(preserved.prepare("SELECT key FROM apiKeys").get().key).toBe("synthetic-client-key");
     expect(preserved.prepare("SELECT COUNT(*) AS n FROM usageHistory").get().n).toBe(1);
     expect(preserved.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("1");
@@ -272,7 +272,7 @@ describe("safe additive upgrade and indexed account creation", () => {
   it("upgrades a pre-outbox schema automatically while retaining credentials, usage and a readable pre-change backup", async () => {
     const { TABLES, buildCreateTableSql, SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     fs.mkdirSync(path.join(directory, "db"));
-    const old = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    const old = new Database(path.join(directory, "db", "data.sqlite"));
     for (const [name, definition] of Object.entries(TABLES)) {
       if (["usageOutbox", "connectionRuntime"].includes(name)) continue;
       const columns = { ...definition.columns };
@@ -296,7 +296,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     expect(plan).toContain("provider=? AND authType=? AND name=?");
     const backups = fs.readdirSync(path.join(directory, "db", "backups"));
     expect(backups).toHaveLength(1);
-    const snapshot = new DatabaseSync(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readOnly: true });
+    const snapshot = new Database(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readonly: true, create: false });
     expect(snapshot.prepare("PRAGMA quick_check").get()).toEqual({ quick_check: "ok" });
     expect(snapshot.prepare("SELECT key FROM apiKeys").get().key).toBe("synthetic-client-key");
     expect(snapshot.prepare("SELECT tokens,cost FROM usageHistory").get()).toMatchObject({ tokens: '{"prompt_tokens":12}', cost: 0.04 });
@@ -333,7 +333,7 @@ describe("safe additive upgrade and indexed account creation", () => {
       expect(fs.readdirSync(path.join(backupRoot, generation)).sort()).toEqual([".complete.json", "data.sqlite"]);
       const rollback = path.join(directory, "rollback.sqlite");
       fs.copyFileSync(path.join(backupRoot, generation, "data.sqlite"), rollback);
-      const restored = new DatabaseSync(rollback, { readOnly: true });
+      const restored = new Database(rollback, { readonly: true, create: false });
       try {
         expect(restored.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
         expect(restored.prepare("PRAGMA user_version").get()).toEqual({ user_version: 19 });
@@ -368,7 +368,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     const db = await getAdapter();
     await closeDb();
     const file = path.join(directory, "db", "data.sqlite");
-    const previous = new DatabaseSync(file);
+    const previous = new Database(file);
     previous.exec("DROP INDEX idx_pc_provider_auth_name; ALTER TABLE providerConnections DROP COLUMN name");
     previous.prepare("INSERT INTO providerConnections(id,provider,authType,data,createdAt,updatedAt) VALUES(?,?,?,?,?,?)")
       .run("retained-id", "openai", "apikey", '{"apiKey":"synthetic-preserved"}', "2026-12-01", "2026-12-01");
@@ -379,7 +379,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     expect(reopened.all("PRAGMA index_list(providerConnections)").map(row => row.name)).toContain("idx_pc_provider_auth_name");
     const backupRoot = path.join(directory, "db", "backups");
     const [generation] = fs.readdirSync(backupRoot);
-    const backup = new DatabaseSync(path.join(backupRoot, generation, "data.sqlite"), { readOnly: true });
+    const backup = new Database(path.join(backupRoot, generation, "data.sqlite"), { readonly: true, create: false });
     try {
       expect(backup.prepare("PRAGMA table_info(providerConnections)").all().map(row => row.name)).not.toContain("name");
       expect(backup.prepare("SELECT data FROM providerConnections").get().data).toBe('{"apiKey":"synthetic-preserved"}');
@@ -396,7 +396,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     const backupRoot = path.join(directory, "db", "backups");
     const [generation] = fs.readdirSync(backupRoot);
     for (const file of [path.join(directory, "db", "data.sqlite"), path.join(backupRoot, generation, "data.sqlite")]) {
-      const check = new DatabaseSync(file, { readOnly: true });
+      const check = new Database(file, { readonly: true, create: false });
       try {
         expect(check.prepare(`SELECT ${policy} AS policy, key, isActive FROM apiKeys`).get()).toEqual({
           policy: 1, key: "synthetic-client-key", isActive: 1,
@@ -405,7 +405,7 @@ describe("safe additive upgrade and indexed account creation", () => {
       } finally { check.close(); }
     }
 
-    const repaired = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
+    const repaired = new Database(path.join(directory, "db", "data.sqlite"));
     try { repaired.exec("UPDATE apiKeys SET isActive = 0 WHERE id = 'retained-client'"); }
     finally { repaired.close(); }
     expect((await getAdapter()).get("SELECT isActive FROM apiKeys")).toEqual({ isActive: 0 });
@@ -416,7 +416,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     old.close();
     const { getAdapter } = await import("@/lib/db/driver.js");
     await expect(getAdapter()).rejects.toMatchObject({ code: "DB_SCHEMA_TOO_NEW" });
-    const database = new DatabaseSync(path.join(directory, "db", "data.sqlite"), { readOnly: true });
+    const database = new Database(path.join(directory, "db", "data.sqlite"), { readonly: true, create: false });
     try {
       expect(database.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("99");
       expect(database.prepare("SELECT key FROM apiKeys").get().key).toBe("synthetic-client-key");

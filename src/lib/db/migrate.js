@@ -355,14 +355,12 @@ export async function runMigrationOnce(adapter) {
   };
   // Schema changes and their stamps commit together for both fresh and
   // established databases. Failed initialization can be retried after repair.
-  const synchronous = (fresh || schemaChanging) && !adapter.singleProcessOnly ? adapter.get("PRAGMA main.synchronous").synchronous : null;
+  const synchronous = (fresh || schemaChanging) ? adapter.get("PRAGMA main.synchronous").synchronous : null;
   const strengthenCommit = synchronous !== null && synchronous < 2;
   if (strengthenCommit) adapter.exec("PRAGMA main.synchronous = FULL");
   let appliedMigrations;
   try {
     appliedMigrations = adapter.transaction(initialize);
-    // The JSON marker must never be written ahead of SQL.js's debounced disk save.
-    if (fresh || schemaChanging) adapter.flushDurable?.();
   } catch (error) {
     if (error instanceof MigrationAborted) console.error(`[DB][migrate] aborted: ${error.message} | legacy JSON kept | backup: ${backupDir}`);
     throw error;

@@ -1,6 +1,5 @@
 import { assertNoDataDirRelocation, ensureBackupDirs, ensurePrivateDbFile, DATA_FILE } from "./paths.js";
 import { asDatabaseCorruptionError } from "./integrity.js";
-import { assertNoSqlJsOwner } from "./helpers/engineOwnership.js";
 
 // Use global to survive Next.js dev hot-reload (module state resets on reload)
 if (!global._dbAdapter) global._dbAdapter = { instance: null, initPromise: null, logged: false };
@@ -16,7 +15,7 @@ function stopOnNativeOpenError(error) {
   // The driver loaded, but SQLite could not open or configure this database.
   // Switching engines cannot resolve problems like lock contention or disk I/O.
   const code = String(error?.code ?? "");
-  if (code.startsWith("SQLITE_") || code === "ERR_SQLITE_ERROR" || code === "SQLJS_EXCLUSIVE_OWNER") throw error;
+  if (code.startsWith("SQLITE_") || code === "ERR_SQLITE_ERROR") throw error;
 }
 
 const sqliteFileOptions = {
@@ -43,54 +42,16 @@ async function openBunSqlite() {
   }
 }
 
-async function tryBetterSqlite() {
-  try {
-    const { createBetterSqliteAdapter } = await import("./adapters/betterSqliteAdapter.js");
-    return createBetterSqliteAdapter(DATA_FILE, sqliteFileOptions);
-  } catch (e) {
-    stopOnNativeOpenError(e);
-    console.warn(`[DB] better-sqlite3 unavailable: ${e.message}`);
-    return null;
-  }
-}
-
-async function tryNodeSqlite() {
-  // Built-in since Node 22.5.0.
-  const [maj, min] = process.versions.node.split(".").map(Number);
-  if (maj < 22 || (maj === 22 && min < 5)) return null;
-  try {
-    const { createNodeSqliteAdapter } = await import("./adapters/nodeSqliteAdapter.js");
-    return await createNodeSqliteAdapter(DATA_FILE, sqliteFileOptions);
-  } catch (e) {
-    stopOnNativeOpenError(e);
-    console.warn(`[DB] node:sqlite unavailable: ${e.message}`);
-    return null;
-  }
-}
-
-async function trySqlJs() {
-  try {
-    if (process.env.KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS !== "true") {
-      throw Object.assign(new Error("sql.js requires KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true and exclusive single-process DATA_DIR ownership; use a native SQLite driver for workers"), { code: "SQLJS_SINGLE_PROCESS_REQUIRED" });
-    }
-    const { createSqlJsAdapter } = await import("./adapters/sqljsAdapter.js");
-    return await createSqlJsAdapter(DATA_FILE, sqliteFileOptions);
-  } catch (e) {
-    if (["SQLJS_SINGLE_PROCESS_REQUIRED", "SQLJS_NATIVE_OWNER", "SQLJS_WAL_RECOVERY_REQUIRED"].includes(e.code)) throw e;
-    stopOnNativeOpenError(e);
-    console.warn(`[DB] sql.js unavailable: ${e.message}`);
-    return null;
-  }
-}
-
+// Pure-Bun runtime: bun:sqlite is the only supported driver. There is no
+// fallback engine; a missing/unusable built-in driver is a hard startup
+// failure rather than a silent switch to a different SQLite implementation.
 async function initAdapter() {
   assertNoDataDirRelocation();
   ensureBackupDirs();
-  assertNoSqlJsOwner(DATA_FILE);
-  const adapter = process.versions.bun
-    ? await openBunSqlite()
-    : await tryBetterSqlite() ?? await tryNodeSqlite() ?? await trySqlJs();
-  if (!adapter) throw new Error("[DB] No SQLite driver available on Node");
+  if (!process.versions.bun) {
+    throw new Error("[DB] Kitsune Router requires the Bun runtime (>=1.4.4): bun:sqlite is the only supported SQLite driver");
+  }
+  const adapter = await openBunSqlite();
 
   if (!state.logged) {
     console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);
@@ -137,7 +98,6 @@ export async function closeDb() {
     const adapter = state.instance || (state.initPromise ? await state.initPromise : null);
     if (!adapter) return;
     adapter.checkpoint?.();
-    adapter.flushDurable?.();
     await adapter.close();
     state.instance = null;
     state.initPromise = null;

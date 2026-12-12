@@ -304,17 +304,12 @@ function assertStopped(source) {
 function snapshotDatabase(source, destination) {
   let openDatabase;
   try {
-    // Keep Node's built-in literal/external for tracing. Only Bun needs a
-    // runtime loader: Node-targeted bundlers cannot resolve bun:sqlite, and a
+    // Runtime loader: bundlers cannot resolve bun:sqlite statically, and a
     // dynamic require(expression) creates an unsafe webpack context module.
-    const sqlite = process.versions.bun
-      ? nodeModule.createRequire(process.execPath)("bun:sqlite")
-      : require("node:sqlite");
-    openDatabase = process.versions.bun
-      ? (file) => new sqlite.Database(file, { readonly: true, create: false })
-      : (file) => new sqlite.DatabaseSync(file, { readOnly: true });
+    const sqlite = nodeModule.createRequire(process.execPath)("bun:sqlite");
+    openDatabase = (file) => new sqlite.Database(file, { readonly: true, create: false });
   } catch {
-    throw new Error("Automatic SQLite migration needs Node.js with node:sqlite enabled or Bun; no state was replaced");
+    throw new Error("Automatic SQLite migration needs the Bun runtime with bun:sqlite; no state was replaced");
   }
   const header = Buffer.alloc(16);
   const fd = fs.openSync(source, "r");

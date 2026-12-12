@@ -47,7 +47,6 @@ export function installSqlitePricingObservationStore() {
       const db = await getAdapter();
       signal?.throwIfAborted();
       insertObservation(db, { observedAt: Date.parse(observation.source.verifiedAtUtc), digest: observationDigest(payload), payload });
-      db.flushDurable?.();
       return observation;
     },
   };

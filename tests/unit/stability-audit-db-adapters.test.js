@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createNodeSqliteAdapter } from "@/lib/db/adapters/nodeSqliteAdapter.js";
-import { createBetterSqliteAdapter } from "@/lib/db/adapters/betterSqliteAdapter.js";
 import { createBunSqliteAdapter } from "@/lib/db/adapters/bunSqliteAdapter.js";
-import { createSqlJsAdapter } from "@/lib/db/adapters/sqljsAdapter.js";
 
+// Pure-Bun runtime: bun:sqlite is the only supported driver, so the adapter
+// contract suite covers exactly one adapter.
 const fixtures = [];
 
 afterEach(() => {
@@ -30,12 +29,10 @@ async function open(factory) {
 }
 
 const nativeAdapters = [
-  ["node:sqlite", createNodeSqliteAdapter],
-  ["better-sqlite3", createBetterSqliteAdapter],
-  ...(process.versions.bun ? [["bun:sqlite", createBunSqliteAdapter]] : []),
+  ["bun:sqlite", createBunSqliteAdapter],
 ];
 
-describe.each([...nativeAdapters, ["sql.js", createSqlJsAdapter]])("%s synchronous transaction contract", (_name, factory) => {
+describe.each(nativeAdapters)("%s synchronous transaction contract", (_name, factory) => {
   it("rolls back writes when a transaction callback returns a promise", async () => {
     const adapter = await open(factory);
     expect(() => adapter.transaction(() => {
@@ -100,20 +97,7 @@ describe.each(nativeAdapters)("%s deferred read snapshots", (_name, factory) => 
   }, 10000);
 });
 
-it("does not schedule SQL.js database export for a read snapshot", async () => {
-  const adapter = await open(createSqlJsAdapter);
-  adapter.flushDurable();
-  const exported = vi.spyOn(adapter.raw, "export");
-  expect(adapter.readTransaction(() => adapter.all("SELECT value FROM ledger"))).toEqual([]);
-  adapter.flushDurable();
-  expect(exported).not.toHaveBeenCalled();
-});
-
-describe.each([
-  ["node:sqlite", createNodeSqliteAdapter],
-  ["better-sqlite3", createBetterSqliteAdapter],
-  ...(process.versions.bun ? [["bun:sqlite", createBunSqliteAdapter]] : []),
-])("%s prepared statement retention", (_name, factory) => {
+describe.each(nativeAdapters)("%s prepared statement retention", (_name, factory) => {
   it("reuses hot queries and evicts old templates during a long-running workload", async () => {
     const adapter = await open(factory);
     const prepare = vi.spyOn(adapter.raw, "prepare");

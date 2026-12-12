@@ -26,7 +26,7 @@ const CRED_ISSUE = [401, 402, 403, 429];
 
 // API key from the local DB connection (no dashboard/DB writes — read-only).
 function readApiKey() {
-  const Database = require("better-sqlite3");
+  const { Database } = require("bun:sqlite");
   const path = require("path");
   const dbPath = path.join(process.env.APPDATA, "9router", "db", "data.sqlite");
   const db = new Database(dbPath, { readonly: true });

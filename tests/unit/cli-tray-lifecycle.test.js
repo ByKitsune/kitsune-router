@@ -76,27 +76,21 @@ async function runLauncher({ tray, crash, shutdown = false }) {
     process.stdin.on('data', () => setTimeout(() => process.exit(0), 50));
     setInterval(() => {}, 1000);
   `);
-  const preload = path.join(dir, "isolate.cjs");
+  const preload = path.join(dir, "isolate.js");
   writeFileSync(preload, `
-    const Module = require('module');
-    const fs = require('fs');
-    const cp = require('child_process');
-    const originalLoad = Module._load;
-    cp.execSync = () => '';
-    cp.exec = (_command, _options, callback) => { if (callback) callback(null, ''); };
-    require('os').homedir = () => ${JSON.stringify(dir)};
-    const originalExists = fs.existsSync;
-    fs.existsSync = (name) => String(name).endsWith('hosts') ? false : originalExists(name);
+    import { mock } from "bun:test";
+    import cp from "node:child_process";
+    try { cp.execSync = () => ''; } catch {}
+    try { cp.exec = (_command, _options, callback) => { if (callback) callback(null, ''); }; } catch {}
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
-    let trayChild;
-    Module._load = function(request, parent, isMain) {
-      if (request === './hooks/dataDirectory') return { resolveDataDirectory: () => process.env.DATA_DIR };
-      if (request === './hooks/sqliteRuntime') return { ensureSqliteRuntime() {}, buildEnvWithRuntime: env => env };
-      if (request === './hooks/runtimeSecrets') return { buildSecretsEnv: () => ({}), getSecretsPath: () => '' };
-      if (request === './hooks/nodeFlags') return { resolveHeapFlags: () => [] };
-      if (request === './hooks/trayRuntime') return { ensureTrayRuntime() {} };
-      if (request === './src/cli/tray/autostart') return { migrateLegacyAutoStart: () => ({ migrated: false, warnings: [] }) };
-      if (request === './src/cli/tray/tray') return {
+    mock.module('./hooks/dataDirectory', () => ({ resolveDataDirectory: () => process.env.DATA_DIR }));
+    mock.module('./hooks/sqliteRuntime', () => ({ ensureSqliteRuntime() {}, buildEnvWithRuntime: env => env }));
+    mock.module('./hooks/runtimeSecrets', () => ({ buildSecretsEnv: () => ({}), getSecretsPath: () => '' }));
+    mock.module('./hooks/trayRuntime', () => ({ ensureTrayRuntime() {} }));
+    mock.module('./src/cli/tray/autostart', () => ({ migrateLegacyAutoStart: () => ({ migrated: false, warnings: [] }) }));
+    mock.module('./src/cli/tray/tray', () => {
+      let trayChild;
+      return {
         initTray() {
           if (trayChild) return;
           trayChild = cp.spawn(process.execPath, [${JSON.stringify(trayScript)}], {
@@ -112,15 +106,14 @@ async function runLauncher({ tray, crash, shutdown = false }) {
           });
         },
       };
-      if (request === './src/cli/utils/input') return { selectMenu: () => new Promise(() => {}) };
-      if (request === './src/cli/utils/display') return { clearScreen() {} };
-      if (request === './src/cli/utils/endpoint') return { getEndpoint: async () => ({ tunnelEnabled: false }) };
-      return originalLoad.call(this, request, parent, isMain);
-    };
+    });
+    mock.module('./src/cli/utils/input', () => ({ selectMenu: () => new Promise(() => {}) }));
+    mock.module('./src/cli/utils/display', () => ({ clearScreen() {} }));
+    mock.module('./src/cli/utils/endpoint', () => ({ getEndpoint: async () => ({ tunnelEnabled: false }) }));
   `);
-  // The fixture isolates system calls through Node's CommonJS loader.
-  const node = process.versions.bun ? "node" : process.execPath;
-  const child = spawn(node, ["--require", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
+  // The fixture isolates system calls through Bun plugin module stubs.
+  const node = process.execPath;
+  const child = spawn(node, ["--preload", preload, path.join(dir, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(tray ? ["--tray"] : [])], {
     env: {
       PATH: process.env.PATH, HOME: dir, APPDATA: dir, DATA_DIR: dir, SystemRoot: dir,
       NODE_ENV: "test", RUN_REAL: "0", RUN_E2E: "0", RUN_LIVE_TESTS: "0", AG_CACHE_TEST: "0",

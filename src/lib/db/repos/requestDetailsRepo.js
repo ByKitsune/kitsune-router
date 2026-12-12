@@ -176,7 +176,6 @@ async function flushDetailBatch(db) {
         const count = db.get(`SELECT COUNT(*) AS c FROM requestDetails`)?.c || 0;
         if (count > config.maxRecords) db.run(`DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails ORDER BY timestamp ASC LIMIT ?)`, [count - config.maxRecords]);
       });
-      db.flushDurable?.();
       queue.items.splice(0, items.length);
       queue.bytes -= batchBytes;
       queue.written += items.length;

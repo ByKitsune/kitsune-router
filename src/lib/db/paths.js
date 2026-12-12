@@ -112,6 +112,6 @@ export function ensureBackupDirs() {
 export function ensureDirs() {
   ensureBackupDirs();
   // Native SQLite derives WAL/SHM modes from the main DB. The private directory
-  // also protects sql.js replacement images and schema/legacy backup files.
+  // also protects database replacement images and schema/legacy backup files.
   ensurePrivateDbFile();
 }

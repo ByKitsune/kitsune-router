@@ -17,9 +17,7 @@ afterEach(() => {
   try { global._dbAdapter?.instance?.close?.(); } catch {}
   delete global._dbAdapter;
   vi.restoreAllMocks();
-  vi.doUnmock("@/lib/db/adapters/betterSqliteAdapter.js");
-  vi.doUnmock("@/lib/db/adapters/nodeSqliteAdapter.js");
-  vi.doUnmock("@/lib/db/adapters/sqljsAdapter.js");
+  vi.doUnmock("@/lib/db/adapters/bunSqliteAdapter.js");
   vi.resetModules();
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
@@ -41,12 +39,11 @@ function createBackupSentinels(count = 5) {
 
 describe("database startup integrity gate", () => {
   it.each([
-    ["SQLITE_BUSY", 5, "database is locked"],
-    ["SQLITE_IOERR_READ", 266, "disk I/O error"],
-    ["ERR_SQLITE_ERROR", 5, "database is locked"],
-  ])("stops startup and preserves the operational result %s", async (code, errcode, message) => {
+    ["SQLITE_BUSY", "database is locked"],
+    ["SQLITE_IOERR_READ", "disk I/O error"],
+  ])("stops startup and preserves the operational result %s", async (code, message) => {
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
-    const failure = Object.assign(new Error(message), { code, errcode });
+    const failure = Object.assign(new Error(message), { code });
     const transaction = vi.fn();
     const adapter = { all() { throw failure; }, transaction };
     await expect(runMigrationOnce(adapter)).rejects.toBe(failure);
@@ -54,12 +51,12 @@ describe("database startup integrity gate", () => {
   });
 
   it.each([
-    ["SQLITE_CORRUPT_INDEX", 779],
-    ["ERR_SQLITE_ERROR", 779],
-    ["ERR_SQLITE_ERROR", 26],
-  ])("diagnoses a native corruption result %s / %d", async (code, errcode) => {
+    ["SQLITE_CORRUPT_INDEX"],
+    ["SQLITE_CORRUPT"],
+    ["SQLITE_NOTADB"],
+  ])("diagnoses a native corruption result %s", async (code) => {
     const { assertDatabaseIntegrity } = await import("@/lib/db/integrity.js");
-    const failure = Object.assign(new Error("synthetic SQLite failure"), { code, errcode });
+    const failure = Object.assign(new Error("synthetic SQLite failure"), { code });
     const adapter = { all() { throw failure; } };
     expect(() => assertDatabaseIntegrity(adapter)).toThrow(expect.objectContaining({ code: "SQLITE_CORRUPT", cause: failure }));
   });
@@ -115,20 +112,13 @@ describe("database startup integrity gate", () => {
     fs.mkdirSync(dbDir, { recursive: true });
     fs.writeFileSync(path.join(dbDir, "data.sqlite"), "damaged sqlite database");
 
-    const nodeFactory = vi.fn();
-    const sqlJsFactory = vi.fn();
-    vi.doMock("@/lib/db/adapters/betterSqliteAdapter.js", () => ({
-      createBetterSqliteAdapter() {
-        const error = new Error("database disk image is malformed");
-        error.code = "SQLITE_CORRUPT";
-        throw error;
-      },
-    }));
-    vi.doMock("@/lib/db/adapters/nodeSqliteAdapter.js", () => ({
-      createNodeSqliteAdapter: nodeFactory,
-    }));
-    vi.doMock("@/lib/db/adapters/sqljsAdapter.js", () => ({
-      createSqlJsAdapter: sqlJsFactory,
+    const bunFactory = vi.fn(() => {
+      const error = new Error("database disk image is malformed");
+      error.code = "SQLITE_CORRUPT";
+      throw error;
+    });
+    vi.doMock("@/lib/db/adapters/bunSqliteAdapter.js", () => ({
+      createBunSqliteAdapter: bunFactory,
     }));
 
     const { getAdapter } = await import("@/lib/db/driver.js");
@@ -137,7 +127,6 @@ describe("database startup integrity gate", () => {
       name: "DatabaseCorruptionError",
       code: "SQLITE_CORRUPT",
     });
-    expect(nodeFactory).not.toHaveBeenCalled();
-    expect(sqlJsFactory).not.toHaveBeenCalled();
+    expect(bunFactory).toHaveBeenCalledTimes(1);
   });
 });

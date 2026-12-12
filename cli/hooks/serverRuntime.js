@@ -12,10 +12,16 @@ function probeBuiltinBunSqlite() {
   } catch { return false; }
 }
 
+// Pure-Bun launcher: the server interpreter is always Bun. When the CLI
+// itself is not already running on Bun, a `bun` binary on PATH is probed for
+// version >=1.4.4 and a working built-in bun:sqlite; there is no Node
+// fallback (KITSUNE_ROUTER_RUNTIME is no longer consulted).
+function bunRequiredError() {
+  return new Error("Kitsune Router requires the Bun runtime (>=1.4.4) with built-in bun:sqlite. Install Bun (https://bun.sh/install) or run the CLI with Bun (for example: env bun cli.js).");
+}
+
 function resolveServerInterpreter(env = process.env) {
   if (process.versions.bun) return { command: process.execPath, bun: true, bunSqlite: probeBuiltinBunSqlite() };
-  const node = { command: process.execPath, bun: false, bunSqlite: false };
-  if (env.KITSUNE_ROUTER_RUNTIME === "node") return node;
 
   const executable = process.platform === "win32" ? "bun.exe" : "bun";
   const probe = spawnSync(executable, ["--no-env-file", "-e", `
@@ -24,14 +30,18 @@ function resolveServerInterpreter(env = process.env) {
   `, __filename], {
     env, encoding: "utf8", timeout: 3000, windowsHide: true,
   });
-  if (probe.status !== 0 || !probe.stdout) return node;
+  if (probe.status !== 0 || !probe.stdout) throw bunRequiredError();
+  let parsed;
   try {
-    const { version, command, bunSqlite } = JSON.parse(probe.stdout);
-    if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version) || typeof command !== "string" || !path.isAbsolute(command)) return node;
-    const [major, minor, patch] = version.split(".").map(Number);
-    if (major < 1 || (major === 1 && (minor < 4 || (minor === 4 && patch < 4)))) return node;
-    return { command, bun: true, bunSqlite: bunSqlite === true };
-  } catch { return node; }
+    parsed = JSON.parse(probe.stdout);
+  } catch { throw bunRequiredError(); }
+  const { version, command, bunSqlite } = parsed;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version) || typeof command !== "string" || !path.isAbsolute(command)) {
+    throw bunRequiredError();
+  }
+  const [major, minor, patch] = version.split(".").map(Number);
+  if (major < 1 || (major === 1 && (minor < 4 || (minor === 4 && patch < 4)))) throw bunRequiredError();
+  return { command, bun: true, bunSqlite: bunSqlite === true };
 }
 
 function isFile(file) {

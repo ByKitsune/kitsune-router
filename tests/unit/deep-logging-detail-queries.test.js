@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 const fixture = vi.hoisted(() => ({ adapter: null }));
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => fixture.adapter }));
 
 let sqlite;
 beforeEach(() => {
-  sqlite = new DatabaseSync(":memory:");
+  sqlite = new Database(":memory:");
   sqlite.exec("CREATE TABLE requestDetails(id TEXT PRIMARY KEY, timestamp TEXT, provider TEXT, model TEXT, connectionId TEXT, status TEXT, data TEXT)");
   const insert = sqlite.prepare("INSERT INTO requestDetails VALUES(?, ?, ?, ?, ?, ?, ?)");
   for (let i = 0; i < 120; i++) insert.run(`detail-${i}`, "2026-11-17T00:00:00.000Z", "synthetic-provider", "model", "connection", "success", JSON.stringify({ id: `detail-${i}` }));

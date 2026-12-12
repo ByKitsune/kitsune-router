@@ -186,41 +186,35 @@ async function publicLauncherFixture({ handshake, hide = false, headless = false
     server.listen(Number(process.env.PORT), '127.0.0.1');
     process.on('SIGTERM', () => server.close(() => process.exit(0)));
   `);
-  const preload = path.join(directory, "preload.cjs");
+  const preload = path.join(directory, "preload.js");
   writeFileSync(preload, `
-    const Module = require('module'), fs = require('fs'), cp = require('child_process');
-    const originalLoad = Module._load;
-    cp.execSync = () => '';
-    cp.exec = (_command, _options, callback) => callback?.(null, '');
-    require('os').homedir = () => ${JSON.stringify(directory)};
-    const exists = fs.existsSync;
-    fs.existsSync = name => String(name).endsWith('hosts') ? false : exists(name);
+    import { mock } from "bun:test";
+    import cp from "node:child_process";
+    import fs from "node:fs";
+    try { cp.execSync = () => ''; } catch {}
+    try { cp.exec = (_command, _options, callback) => callback?.(null, ''); } catch {}
     Object.defineProperty(process.stdin, 'isTTY', { value: ${!headless} });
-    let selected = false;
-    Module._load = function(request, parent, isMain) {
-      if (request === './hooks/dataDirectory') return { resolveDataDirectory: () => process.env.DATA_DIR };
-      if (request === './hooks/sqliteRuntime') return { ensureSqliteRuntime() {}, buildEnvWithRuntime: value => value };
-      if (request === './hooks/runtimeSecrets') return { buildSecretsEnv: () => ({}), getSecretsPath: () => '' };
-      if (request === './hooks/nodeFlags') return { resolveHeapFlags: () => [] };
-      if (request === './hooks/trayRuntime') return { ensureTrayRuntime() { console.log('Tray setup requested'); } };
-      if (request === './src/cli/tray/tray') return {
-        initTray(options) { setTimeout(() => {
-          ${handshake === "ready" ? "options.onReady?.();" : "options.onError?.(new Error('synthetic native tray failed'));"}
-        }, 30); },
-        killTray: () => Promise.resolve(),
-      };
-      if (request === './src/cli/utils/input') return {
+    mock.module('./hooks/dataDirectory', () => ({ resolveDataDirectory: () => process.env.DATA_DIR }));
+    mock.module('./hooks/sqliteRuntime', () => ({ ensureSqliteRuntime() {}, buildEnvWithRuntime: value => value }));
+    mock.module('./hooks/runtimeSecrets', () => ({ buildSecretsEnv: () => ({}), getSecretsPath: () => '' }));
+    mock.module('./hooks/trayRuntime', () => ({ ensureTrayRuntime() { console.log('Tray setup requested'); } }));
+    mock.module('./src/cli/tray/tray', () => ({
+      initTray(options) { setTimeout(() => { ${handshake === "ready" ? "options.onReady?.();" : "options.onError?.(new Error('synthetic native tray failed'));"} }, 30); },
+      killTray: () => Promise.resolve(),
+    }));
+    mock.module('./src/cli/utils/input', () => {
+      let selected = false;
+      return {
         selectMenu: () => ${hide ? "!selected ? (selected = true, Promise.resolve(2)) : new Promise(() => {})" : "new Promise(() => {})"},
         pause: () => { fs.writeFileSync(${JSON.stringify(paused)}, 'menu remains active'); return new Promise(() => {}); },
       };
-      if (request === './src/cli/utils/display') return { clearScreen() {} };
-      if (request === './src/cli/utils/endpoint') return { getEndpoint: async () => ({ tunnelEnabled: false }) };
-      return originalLoad.call(this, request, parent, isMain);
-    };
+    });
+    mock.module('./src/cli/utils/display', () => ({ clearScreen() {} }));
+    mock.module('./src/cli/utils/endpoint', () => ({ getEndpoint: async () => ({ tunnelEnabled: false }) }));
   `);
-  // The fixture isolates system calls through Node's CommonJS loader.
-  const node = process.versions.bun ? "node" : process.execPath;
-  const child = spawn(node, ["--require", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide || headless ? [] : ["--tray"])], {
+  // The fixture isolates system calls through Bun plugin module stubs.
+  const node = process.execPath;
+  const child = spawn(node, ["--preload", preload, path.join(directory, "cli.cjs"), "--skip-update", "--no-browser", "--host", "127.0.0.1", "--port", String(port), ...(hide || headless ? [] : ["--tray"])], {
     env: { PATH: process.env.PATH, HOME: directory, DATA_DIR: directory, APPDATA: directory,
       KITSUNE_ROUTER_MIGRATION: "skip", KITSUNE_ROUTER_DISABLE_MITM: "1", KITSUNE_ROUTER_SHUTDOWN_DEADLINE_MS: "1000" },
     stdio: ["ignore", "pipe", "pipe"],

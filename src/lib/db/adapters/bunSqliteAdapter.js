@@ -4,7 +4,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { PRAGMA_SQL } from "../schema.js";
 import { registerAdapterShutdown } from "../helpers/adapterLifecycle.js";
 import { createStatementCache } from "../helpers/statementCache.js";
-import { openManagedNativeDatabase } from "../helpers/engineOwnership.js";
 
 const CHECKPOINT_INTERVAL_MS = 60 * 1000;
 const WAL_STARTUP_RETRY_MS = 1000;
@@ -23,7 +22,7 @@ async function configureDatabase(database, filePath) {
       const remaining = deadline - performance.now();
       if (error.code !== "SQLITE_BUSY" || remaining <= 0) throw error;
       // Simultaneous Bun opens can race the first WAL transition. Retry only
-      // the idempotent startup settings while retaining this handle's owner.
+      // the idempotent startup settings on this handle.
       await delay(Math.min(backoff, remaining));
       if (performance.now() >= deadline) throw error;
       backoff = Math.min(backoff * 2, 100);
@@ -34,11 +33,15 @@ async function configureDatabase(database, filePath) {
 export async function createBunSqliteAdapter(filePath, { prepareFile } = {}) {
   // Dynamic import — only resolves under Bun runtime
   const { Database } = await import("bun:sqlite");
-  const { db, close: closeDatabase } = openManagedNativeDatabase(filePath, {
-    prepareFile,
-    open: () => new Database(filePath, { create: true }),
-    closeDatabase: database => database.close(true),
-  });
+  prepareFile?.();
+  const db = new Database(filePath, { create: true });
+  let closed = false;
+  const closeDatabase = () => {
+    if (!closed) {
+      closed = true;
+      db.close(true);
+    }
+  };
   try { await configureDatabase(db, filePath); }
   catch (error) { closeDatabase(); throw error; }
 

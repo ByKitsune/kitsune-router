@@ -7,7 +7,7 @@ afterEach(() => { diagnostics.verify(); });
 import fs from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 const shutdownEvents = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 let root;
@@ -58,8 +58,8 @@ function legacyFile() {
 }
 
 async function nativeAdapter() {
-  const { createNodeSqliteAdapter } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
-  const adapter = await createNodeSqliteAdapter(path.join(root, "source.sqlite"));
+  const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+  const adapter = await createBunSqliteAdapter(path.join(root, "source.sqlite"));
   adapters.push(adapter);
   adapter.exec("CREATE TABLE synthetic_state(id TEXT PRIMARY KEY, value TEXT); CREATE TABLE requestDetails(id TEXT PRIMARY KEY, data TEXT)");
   adapter.run("INSERT INTO synthetic_state VALUES (?, ?)", ["fixture", "synthetic-only-secret"]);
@@ -191,7 +191,7 @@ describe.skipIf(process.platform === "win32")("private backup writers before any
     expect(backups.backupDatabase(adapter, directory)).toBe(destination);
     expect(beforeVacuum).toEqual({ mode: 0o600, size: 0 });
     expect(fs.statSync(destination).mode & 0o777).toBe(0o600);
-    const copy = new DatabaseSync(destination, { readOnly: true });
+    const copy = new Database(destination, { readonly: true, create: false });
     try {
       expect(copy.prepare("PRAGMA quick_check").get().quick_check).toBe("ok");
       expect(copy.prepare("SELECT value FROM synthetic_state WHERE id = ?").get("fixture").value).toBe("synthetic-only-secret");
@@ -232,13 +232,13 @@ describe.skipIf(process.platform === "win32")("private backup writers before any
     expect(adapter.get("SELECT value FROM synthetic_state WHERE id = ?", ["fixture"]).value).toBe("synthetic-only-secret");
   });
 
-  it("flushes and verifies a SQL.js backup on the host outside its virtual filesystem", async () => {
-    const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
-    const adapter = await createSqlJsAdapter(path.join(root, "fallback.sqlite"));
+  it("backs up and verifies a native adapter database on the host filesystem", async () => {
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const adapter = await createBunSqliteAdapter(path.join(root, "fallback.sqlite"));
     adapters.push(adapter);
     adapter.exec("CREATE TABLE synthetic_state(value TEXT); INSERT INTO synthetic_state VALUES ('retained')");
     const directory = backups.makeBackupDir("synthetic-fallback");
-    const copy = new DatabaseSync(backups.backupDatabase(adapter, directory), { readOnly: true });
+    const copy = new Database(backups.backupDatabase(adapter, directory), { readonly: true, create: false });
     try {
       expect(copy.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
       expect(copy.prepare("SELECT value FROM synthetic_state").get()).toEqual({ value: "retained" });
@@ -292,8 +292,8 @@ describe.skipIf(process.platform === "win32")("legacy migration restart safety",
     fs.writeFileSync(detailsSource, '{"records":[]}');
     if (kind === "symlink") fs.symlinkSync(detailsSource, details);
     else fs.linkSync(detailsSource, details);
-    const { createNodeSqliteAdapter } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
-    const first = await createNodeSqliteAdapter(DATA_FILE);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const first = await createBunSqliteAdapter(DATA_FILE);
     adapters.push(first);
     const inode = fs.statSync(DATA_FILE).ino;
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
@@ -309,7 +309,7 @@ describe.skipIf(process.platform === "win32")("legacy migration restart safety",
     fs.unlinkSync(details);
     fs.writeFileSync(details, '{"records":[]}');
     vi.resetModules();
-    const { createNodeSqliteAdapter: reopen } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
+    const { createBunSqliteAdapter: reopen } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
     const second = await reopen(DATA_FILE);
     adapters.push(second);
     const { runMigrationOnce: migrateAfterRestart } = await import("@/lib/db/migrate.js");
@@ -332,8 +332,8 @@ describe.skipIf(process.platform === "win32")("legacy migration restart safety",
     const details = path.join(process.env.DATA_DIR, "request-details.json");
     fs.writeFileSync(source, '{"records":[]}');
     fs.symlinkSync(source, details);
-    const { createNodeSqliteAdapter } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
-    const adapter = await createNodeSqliteAdapter(DATA_FILE);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const adapter = await createBunSqliteAdapter(DATA_FILE);
     adapters.push(adapter);
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
     await expect(runMigrationOnce(adapter)).rejects.toThrow(/backup source/i);
@@ -356,8 +356,8 @@ describe.skipIf(process.platform === "win32")("legacy migration restart safety",
     const original = JSON.stringify(legacy);
     const source = path.join(process.env.DATA_DIR, "db.json");
     fs.writeFileSync(source, original);
-    const { createNodeSqliteAdapter } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
-    const first = await createNodeSqliteAdapter(DATA_FILE);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const first = await createBunSqliteAdapter(DATA_FILE);
     adapters.push(first);
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
     diagnostics.expectWarn("[DB][migrate] combos row-count mismatch: expected 1, got 0. Dropped:", [
@@ -376,7 +376,7 @@ describe.skipIf(process.platform === "win32")("legacy migration restart safety",
     // takes its own snapshot rather than reusing/overwriting that timestamp.
     vi.advanceTimersByTime(1000);
     vi.resetModules();
-    const { createNodeSqliteAdapter: reopen } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
+    const { createBunSqliteAdapter: reopen } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
     const second = await reopen(DATA_FILE);
     adapters.push(second);
     const { runMigrationOnce: migrateAfterRestart } = await import("@/lib/db/migrate.js");

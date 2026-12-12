@@ -106,7 +106,7 @@ describe("published container verification guards", () => {
     ["warning marker", { stdout: "⚠️ [AUTH] upstream unavailable\n" }, "warnings"],
     ["error marker", { stdout: "❌ [AUTH] upstream unavailable\n" }, "errors"],
     ["ordinary Error diagnostic", { stdout: "Error: upstream unavailable\n" }, "errors"],
-    ["unlabeled stderr warning", { stderr: "[DB] better-sqlite3 unavailable: synthetic fallback\n" }, "stderrLines"],
+    ["unlabeled stderr warning", { stderr: "[DB] synthetic unavailable: fallback\n" }, "stderrLines"],
   ])("rejects %s from actual logger channels", (_name, settings, counter) => {
     fixture.settings = settings;
     expect(run).toThrow(/Published image emitted/);
@@ -117,7 +117,7 @@ describe("published container verification guards", () => {
   it.each([
     [["bun:sqlite"], ["bun:sqlite", "bun:sqlite"], true],
     [["bun:sqlite"], ["bun:sqlite", "sql.js"], false],
-    [["better-sqlite3"], ["better-sqlite3", "better-sqlite3"], false],
+    [["node:sqlite"], ["node:sqlite", "node:sqlite"], false],
     [["bun:sqlite", "bun:sqlite"], ["bun:sqlite", "bun:sqlite"], false],
   ])("requires native database evidence from both boots for Bun releases", (first, second, passed) => {
     fixture.settings.bootLogs = [first, second].map(entries => entries.map(driver => `[DB] Driver: ${driver} | file: db\n`).join(""));

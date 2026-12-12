@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 import { captureExpectedDiagnostics } from "../helpers/expectedDiagnostics.js";
 
 vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async request => request.headers.get("x-kitsune-router-cli-token") === "synthetic-history-token", isAuthenticated: async () => false }));
 const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_statsEmitter", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitTimers", "_requestFailureCounts"];
 const events = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 let directory, previousGlobals, previousListeners, adapters, diagnostics;
-const historicalDrivers = ["better-sqlite3", "node:sqlite", "sql.js"];
+const historicalDrivers = ["bun:sqlite"];
 if (process.versions.bun) historicalDrivers.push("bun:sqlite");
 
 beforeEach(() => {
@@ -67,7 +67,7 @@ async function previousDatabase(rows = examples) {
   const { TABLES, buildCreateTableSql } = await import("@/lib/db/schema.js");
   fs.mkdirSync(path.join(directory, "db"));
   const file = path.join(directory, "db", "data.sqlite");
-  const old = new DatabaseSync(file);
+  const old = new Database(file);
   for (const [name, definition] of Object.entries(TABLES)) {
     const columns = { ...definition.columns };
     if (name === "usageHistory") delete columns.sourceTimestamp;
@@ -82,11 +82,9 @@ async function previousDatabase(rows = examples) {
 }
 
 async function directAdapter(driver, file) {
-  let adapter;
-  if (driver === "better-sqlite3") adapter = (await import("@/lib/db/adapters/betterSqliteAdapter.js")).createBetterSqliteAdapter(file);
-  else if (driver === "node:sqlite") adapter = await (await import("@/lib/db/adapters/nodeSqliteAdapter.js")).createNodeSqliteAdapter(file);
-  else if (driver === "bun:sqlite") adapter = await (await import("@/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(file);
-  else adapter = await (await import("@/lib/db/adapters/sqljsAdapter.js")).createSqlJsAdapter(file);
+  // Pure-Bun runtime: bun:sqlite is the only historical driver still relevant;
+  // the SQLite file format is identical across the retired engines.
+  const adapter = await (await import("@/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(file);
   adapters.add(adapter);
   return adapter;
 }
@@ -115,7 +113,7 @@ describe.each(historicalDrivers)("%s historical timestamp upgrade", driver => {
     expect(await response.json()).toMatchObject({ totalRequests: 3, totalPromptTokens: 21, totalCost: null });
     const names = fs.readdirSync(path.join(directory, "db", "backups"));
     expect(names).toHaveLength(1);
-    const backup = new DatabaseSync(path.join(directory, "db", "backups", names[0], "data.sqlite"), { readOnly: true });
+    const backup = new Database(path.join(directory, "db", "backups", names[0], "data.sqlite"), { readonly: true, create: false });
     try {
       expect(backup.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
       expect(backup.prepare("SELECT timestamp,cost,meta FROM usageHistory WHERE model='retained-model'").get()).toMatchObject({ timestamp: rawOffset, cost: 0.125, meta: rawQuote });
@@ -137,12 +135,12 @@ describe.each(historicalDrivers)("%s historical timestamp upgrade", driver => {
 
 it("retries a rolled-back timestamp migration without changing original amounts or schema stamps", async () => {
   const file = await previousDatabase();
-  const original = new DatabaseSync(file);
+  const original = new Database(file);
   original.exec("CREATE TRIGGER synthetic_refuse_time BEFORE UPDATE OF timestamp ON usageHistory WHEN OLD.model='retained-null' BEGIN SELECT RAISE(ABORT, 'synthetic timestamp failure'); END");
   original.close();
   const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
   await expect(getAdapter()).rejects.toThrow("synthetic timestamp failure");
-  const retained = new DatabaseSync(file);
+  const retained = new Database(file);
   expect(retained.prepare("SELECT timestamp,cost,meta FROM usageHistory WHERE model='retained-model'").get()).toMatchObject({ timestamp: rawOffset, cost: 0.125, meta: rawQuote });
   expect(retained.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("2");
   expect(retained.prepare("PRAGMA table_info(usageHistory)").all().map(column => column.name)).not.toContain("sourceTimestamp");
@@ -162,7 +160,7 @@ it("retries a rolled-back timestamp migration without changing original amounts 
 it("bounds backfill batches on a large history and does not reread all earlier IDs for every batch", async () => {
   const rows = Array.from({ length: 1201 }, (_, index) => ({ timestamp: rawOffset, model: `synthetic-${index}`, tokens: 1, cost: 0 }));
   const file = await previousDatabase(rows);
-  const db = await directAdapter("node:sqlite", file);
+  const db = await directAdapter("bun:sqlite", file);
   const reads = [];
   const all = db.all.bind(db);
   vi.spyOn(db, "all").mockImplementation((sql, parameters = []) => {
@@ -202,7 +200,7 @@ it("normalizes legacy JSON instants while retaining unknown times and distinguis
 it("normalizes queued pre-upgrade events on projection without rewriting their frozen quotes", async () => {
   vi.useFakeTimers();
   const file = await previousDatabase([]);
-  const previous = new DatabaseSync(file);
+  const previous = new Database(file);
   const event = { eventId: "queued-before-upgrade", timestamp: rawOffset, dateKey: "2026-11-17", provider: "openai", model: "queued", tokens: { prompt_tokens: 4 }, cost: 0.0125, quote: { timestamp: rawOffset, pricing: { input: 25 }, totalCost: 0.0125 } };
   const payload = JSON.stringify(event);
   previous.prepare("INSERT INTO usageOutbox(eventId,payload,bytes,acceptedAt) VALUES(?,?,?,?)").run(event.eventId, payload, Buffer.byteLength(payload), Date.now());

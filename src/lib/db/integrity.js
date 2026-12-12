@@ -1,7 +1,6 @@
 import { BACKUPS_DIR, DATA_FILE } from "./paths.js";
 
 const CORRUPTION_CODES = /^SQLITE_(?:CORRUPT(?:_[A-Z0-9_]+)?|NOTADB)$/;
-const CORRUPTION_PRIMARY_CODES = new Set([11, 26]); // SQLITE_CORRUPT, SQLITE_NOTADB
 const CORRUPTION_PATTERNS = [
   /database disk image is malformed/i,
   /database corruption/i,
@@ -32,10 +31,7 @@ export function asDatabaseCorruptionError(error, filePath = DATA_FILE) {
 
   const code = String(error?.code || "").toUpperCase();
   const message = String(error?.message || error || "unknown SQLite error");
-  // node:sqlite reports the generic JS error code and supplies SQLite's
-  // possibly extended result in errcode. Its low byte is the primary code.
-  const primaryCode = code === "ERR_SQLITE_ERROR" && Number.isInteger(error.errcode) ? error.errcode & 0xff : null;
-  const isCorruption = CORRUPTION_CODES.test(code) || CORRUPTION_PRIMARY_CODES.has(primaryCode)
+  const isCorruption = CORRUPTION_CODES.test(code)
     || CORRUPTION_PATTERNS.some((pattern) => pattern.test(message));
 
   if (!isCorruption) return null;

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 const shutdownEvents = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 let dataDir;
@@ -48,7 +48,7 @@ describe("TTFT schema safety backup", () => {
     const { latestVersion } = await import("@/lib/db/migrations/index.js");
     const dbDir = join(dataDir, "db");
     await mkdir(dbDir, { recursive: true });
-    const fixture = new DatabaseSync(join(dbDir, "data.sqlite"));
+    const fixture = new Database(join(dbDir, "data.sqlite"));
     try {
       for (const [name, definition] of Object.entries(TABLES)) {
         const columns = { ...definition.columns };
@@ -73,7 +73,7 @@ describe("TTFT schema safety backup", () => {
     const backupDirectories = await readdir(backupRoot);
 
     expect(backupDirectories).toHaveLength(1);
-    const backup = new DatabaseSync(join(backupRoot, backupDirectories[0], "data.sqlite"), { readOnly: true });
+    const backup = new Database(join(backupRoot, backupDirectories[0], "data.sqlite"), { readonly: true, create: false });
     try {
       const backupColumns = backup.prepare("PRAGMA table_info(usageHistory)").all().map((column) => column.name);
       expect(backupColumns).not.toContain("ttftMs");

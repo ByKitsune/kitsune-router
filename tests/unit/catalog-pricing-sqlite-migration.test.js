@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let directory;
-const DatabaseSync = process.versions.bun ? (await import("bun:sqlite")).Database : (await import("node:sqlite")).DatabaseSync;
+const DatabaseSync = (await import("bun:sqlite")).Database;
 const model = "catalog-upgrade-fixture";
 const at = day => `2030-01-${day}T00:00:00.000Z`;
 const source = (day, hash = "a") => ({ url: "https://models.dev/api.json", verifiedAtUtc: at(day), sha256: hash.repeat(64) });
@@ -91,25 +91,4 @@ describe("SQLite catalog pricing upgrades", () => {
     expect(getModelsDevPricingEstimate("openrouter", model, { timestamp: at("03") })).toMatchObject({ input: 3 });
   });
 
-  it("flushes imported observations before a SQL.js database reopens", async () => {
-    vi.stubEnv("KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS", "true");
-    const { ensureBackupDirs, DATA_FILE } = await import("../../src/lib/db/paths.js");
-    const { createSqlJsAdapter } = await import("../../src/lib/db/adapters/sqljsAdapter.js");
-    const { migrateLegacyCatalogPricing } = await import("../../src/lib/db/helpers/catalogPricingImport.js");
-    const { runMigrationOnce } = await import("../../src/lib/db/migrate.js");
-    const { createPricingObservationStore } = await import("../../src/lib/modelCatalog/pricingObservations.js");
-    createPricingObservationStore(path.join(directory, "model-pricing-observations")).publish(catalog(0), source("01"));
-    ensureBackupDirs();
-    const db = await createSqlJsAdapter(DATA_FILE);
-    try {
-      await runMigrationOnce(db);
-      migrateLegacyCatalogPricing(db);
-    } finally { db.close(); }
-    const reopened = await createSqlJsAdapter(DATA_FILE);
-    try {
-      const saved = reopened.get("SELECT observedAt, payload FROM catalogPricingObservations");
-      expect(saved.observedAt).toBe(Date.parse(at("01")));
-      expect(JSON.parse(saved.payload).references.openrouter[model].cost).toEqual({ input: 0, output: 0 });
-    } finally { reopened.close(); }
-  });
 });

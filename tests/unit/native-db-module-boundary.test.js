@@ -83,11 +83,11 @@ describe("native database module boundary", () => {
   it("opens and closes native SQLite without replacing the process warning/event emitter", () => {
     const directory = mkdtempSync(join(tmpdir(), "kitsune-native-db-emitter-"));
     directories.push(directory);
-    const adapter = new URL("../../src/lib/db/adapters/nodeSqliteAdapter.js", import.meta.url).href;
+    const adapter = new URL("../../src/lib/db/adapters/bunSqliteAdapter.js", import.meta.url).href;
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
       const originalEmit = process.emit;
-      const { createNodeSqliteAdapter } = await import(${JSON.stringify(adapter)});
-      const adapter = await createNodeSqliteAdapter(":memory:");
+      const { createBunSqliteAdapter } = await import(${JSON.stringify(adapter)});
+      const adapter = await createBunSqliteAdapter(":memory:");
       adapter.exec("CREATE TABLE fixture (value TEXT)");
       adapter.run("INSERT INTO fixture VALUES (?)", ["synthetic-only"]);
       const row = adapter.get("SELECT value FROM fixture");

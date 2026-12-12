@@ -1,14 +1,13 @@
-// Bun uses its built-in SQLite. Node's optional addon lives under
-// USER_DATA_DIR/runtime/node_modules
-// to avoid native file locks when the global CLI package is updated.
+// Pure-Bun runtime: SQLite is the built-in bun:sqlite driver, so there is no
+// managed SQLite addon to provision. The DATA_DIR/runtime directory remains
+// only for the optional systray2 tray binary (see trayRuntime.js), installed
+// with Bun into a user-writable location to avoid native file locks when the
+// global CLI package is updated.
 const { spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
 const { resolveDataDirectory } = require("./dataDirectory");
-
-const [NODE_MAJOR] = process.versions.node.split(".").map(Number);
-const SQL_JS_VERSION = "1.17.0";
 
 function getDataDir(env = process.env) {
   return resolveDataDirectory({ env });
@@ -26,41 +25,33 @@ function ensureRuntimeDir() {
   const dir = getRuntimeDir();
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-  // Minimal package.json so npm treats it as a project root
+  // Minimal package.json so Bun treats the runtime dir as a project root.
   const pkgPath = path.join(dir, "package.json");
   if (!fs.existsSync(pkgPath)) {
     fs.writeFileSync(pkgPath, JSON.stringify({
       name: "kitsune-router-runtime",
       version: "1.0.0",
       private: true,
-      description: "User-writable runtime deps for Kitsune Router (better-sqlite3 native binary)",
+      description: "User-writable runtime deps for Kitsune Router (system tray)",
     }, null, 2));
   }
   return dir;
 }
 
-// npm prunes packages installed with --no-save when a sibling is installed.
+// Bun prunes packages installed with --no-save when a sibling is installed.
 // Retain existing managed packages too: older installations may already have
-// both binaries and take the no-install fast paths below. Only this managed
-// dependency is changed; malformed manifests are left untouched.
+// them and take the no-install fast paths. Only this managed dependency is
+// changed; malformed manifests are left untouched.
 function retainRuntimeDependency(name, version) {
   const pkgPath = path.join(ensureRuntimeDir(), "package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
   const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
   if (!isObject(pkg) || (pkg.dependencies !== undefined && !isObject(pkg.dependencies))
-      || (pkg.optionalDependencies !== undefined && !isObject(pkg.optionalDependencies))
-      || (pkg.allowScripts !== undefined && (!isObject(pkg.allowScripts)
-        || Object.values(pkg.allowScripts).some(value => typeof value !== "boolean")))) {
-    throw new Error("Runtime package.json must contain valid dependency and script-policy objects");
+      || (pkg.optionalDependencies !== undefined && !isObject(pkg.optionalDependencies))) {
+    throw new Error("Runtime package.json must contain valid dependency objects");
   }
-  // New npm releases also review the implicit binding.gyp lifecycle after a
-  // later sibling install. This managed N-API pin uses its bundled prebuild:
-  // deny only that exact build lifecycle, retaining all other user decisions.
-  const deniedScript = name === "better-sqlite3" && Number(version.split(".")[0]) >= 13 ? `${name}@${version}` : null;
-  if (pkg.optionalDependencies?.[name] === version && !Object.hasOwn(pkg.dependencies || {}, name)
-      && (!deniedScript || pkg.allowScripts?.[deniedScript] === false)) return;
+  if (pkg.optionalDependencies?.[name] === version && !Object.hasOwn(pkg.dependencies || {}, name)) return;
   const next = { ...pkg, optionalDependencies: { ...pkg.optionalDependencies, [name]: version } };
-  if (deniedScript) next.allowScripts = { ...pkg.allowScripts, [deniedScript]: false };
   if (Object.hasOwn(pkg.dependencies || {}, name)) {
     next.dependencies = { ...pkg.dependencies };
     delete next.dependencies[name];
@@ -76,44 +67,7 @@ function retainRuntimeDependency(name, version) {
   }
 }
 
-function hasModule(name, version) {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(getRuntimeNodeModules(), name, "package.json"), "utf8"));
-    return !version || manifest.version === version;
-  } catch { return false; }
-}
-
-function isGlibcRuntime() {
-  try { return Boolean(process.report?.getReport()?.header?.glibcVersionRuntime); } catch { return true; }
-}
-
-// 12.x compiles/downloads into build/Release; 13.x ships prebuilds/<platform>-<arch>.node.
-function getBetterSqliteBinary() {
-  const root = path.join(getRuntimeNodeModules(), "better-sqlite3");
-  const platform = process.platform === "linux" && !isGlibcRuntime() ? "linuxmusl" : process.platform;
-  return [
-    path.join(root, "build", "Release", "better_sqlite3.node"),
-    path.join(root, "prebuilds", `${platform}-${process.arch}.node`),
-  ].find((file) => fs.existsSync(file));
-}
-
-function isBetterSqliteBinaryValid() {
-  const binary = getBetterSqliteBinary();
-  if (!binary) return false;
-  try {
-    const fd = fs.openSync(binary, "r");
-    const buf = Buffer.alloc(4);
-    fs.readSync(fd, buf, 0, 4, 0);
-    fs.closeSync(fd);
-    const magic = buf.toString("hex");
-    if (process.platform === "linux") return magic.startsWith("7f454c46");
-    if (process.platform === "darwin") return magic.startsWith("cffaedfe") || magic.startsWith("cefaedfe");
-    if (process.platform === "win32") return magic.startsWith("4d5a");
-    return true;
-  } catch { return false; }
-}
-
-// Extract a short, user-friendly reason from npm stderr.
+// Extract a short, user-friendly reason from installer stderr.
 function summarizeNpmError(stderr = "") {
   const text = String(stderr);
   if (/ENOTFOUND|ETIMEDOUT|EAI_AGAIN|network|getaddrinfo/i.test(text)) return "No internet connection or registry unreachable";
@@ -127,43 +81,11 @@ function summarizeNpmError(stderr = "") {
   return lastLine ? lastLine.slice(0, 200) : "Unknown error";
 }
 
-function runNpmInstall({ cwd, pkgs, extraArgs = [], timeout = 180000 }) {
-  const installDir = path.resolve(cwd);
-  const env = { ...process.env };
-  // A global npm install passes its global mode/prefix to postinstall. cwd
-  // alone does not make the nested install local (#5443). Replace the child
-  // destination selectors. A one-time global transaction's allow-scripts
-  // selector also cannot authorize this different project (npm rejects it).
-  // Its persistent package/user policy, auth, proxy, TLS and ignore-scripts
-  // settings survive; the managed project's exact native denial stays active.
-  // Remove case variants too: Windows env keys are case-insensitive, and Node
-  // otherwise may choose the inherited uppercase spelling over our override.
-  for (const key of Object.keys(env)) {
-    if (/^npm_config_(global|prefix|location|allow[-_]scripts)$/i.test(key)) delete env[key];
-  }
-  env.npm_config_global = "false";
-  env.npm_config_prefix = installDir;
-  env.npm_config_location = "project";
-  // Keep the directory out of shell-parsed argv on Windows (paths may contain
-  // spaces); the child-only prefix above and cwd select the same local project.
-  const args = ["install", ...pkgs, "--no-audit", "--no-fund", "--prefer-online", ...extraArgs, "--global=false", "--location=project"];
-  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-  const res = spawnSync(npmCmd, args, {
-    cwd: installDir,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout,
-    shell: process.platform === "win32",
-    encoding: "utf8",
-  });
-  return { ok: res.status === 0, code: res.status, stderr: res.stderr || "", stdout: res.stdout || "" };
-}
-
-function runRuntimeInstall({ cwd, pkgs, extraArgs = [], timeout = 180000, runtime }) {
-  const bun = runtime?.bun ?? Boolean(process.versions.bun);
-  if (!bun) return runNpmInstall({ cwd, pkgs, extraArgs, timeout });
-  // The manifest already contains the exact runtime dependencies. An install
-  // keeps sibling packages while using the bundled N-API and tray binaries.
+// The runtime manifest already contains the exact managed dependencies; a
+// Bun install keeps sibling packages while using the bundled tray binaries.
+// pkgs/extraArgs are accepted for call-site compatibility and ignored: the
+// manifest (maintained by retainRuntimeDependency) is authoritative.
+function runRuntimeInstall({ cwd, timeout = 180000, runtime } = {}) {
   const res = spawnSync(runtime?.command ?? process.execPath, ["--no-env-file", "install", "--production", "--ignore-scripts"], {
     cwd: path.resolve(cwd),
     stdio: ["ignore", "pipe", "pipe"],
@@ -173,73 +95,19 @@ function runRuntimeInstall({ cwd, pkgs, extraArgs = [], timeout = 180000, runtim
   return { ok: res.status === 0, code: res.status, stderr: res.stderr || "", stdout: res.stdout || "" };
 }
 
-function installSqliteDependencies(pkgs, opts = {}) {
-  const cwd = ensureRuntimeDir();
-  const extra = [opts.optional ? "--save-optional" : "--save-prod", "--save-exact"];
-  if (opts.ignoreScripts) extra.push("--ignore-scripts");
-  if (!opts.silent) console.log("⏳ Installing SQLite engine (first run)...");
-  const res = runRuntimeInstall({ cwd, pkgs, extraArgs: extra, timeout: opts.timeout || 180000, runtime: opts.runtime });
-  if (!res.ok && !opts.silent) {
-    const reason = summarizeNpmError(res.stderr);
-    console.warn("⚠️  SQLite engine install failed — using fallback");
-    console.warn(`   Reason: ${reason}`);
-    const bun = opts.runtime?.bun ?? Boolean(process.versions.bun);
-    const repair = bun ? "bun install --production --ignore-scripts" : `npm install ${pkgs.join(" ")}`;
-    console.warn(`   Retry:  cd "${cwd}" && ${repair}`);
-  }
-  return res.ok;
-}
-
-function isSqlJsWasmValid() {
-  const bundledWasm = path.join(__dirname, "..", "app", "node_modules", "sql.js", "dist", "sql-wasm.wasm");
-  if (fs.existsSync(bundledWasm)) return true;
-  const runtimeWasm = path.join(getRuntimeNodeModules(), "sql.js", "dist", "sql-wasm.wasm");
-  return hasModule("sql.js", SQL_JS_VERSION) && fs.existsSync(runtimeWasm);
-}
-
 function ensureSqliteRuntime({ silent = false, runtime } = {}) {
   const bun = runtime?.bun ?? Boolean(process.versions.bun);
-  if (bun) {
-    const builtinBun = runtime?.bunSqlite ?? require("./serverRuntime").probeBuiltinBunSqlite();
-    if (!builtinBun) throw new Error("Built-in bun:sqlite is required when the gateway runs on Bun");
-    if (!silent) console.log("✅ SQLite engine ready (built-in Bun SQLite)");
-    return { bunSqlite: true, sqlJs: isSqlJsWasmValid() };
+  if (!bun) {
+    throw new Error("Kitsune Router requires the Bun runtime (>=1.4.4): bun:sqlite is the only supported SQLite driver");
   }
-
-  let sqlJsOk = isSqlJsWasmValid();
-  // 13.x uses bundled N-API prebuilds on Node >=22. The older
-  // compatibility branch preserves 12.x without extending CLI support.
-  const useNapiBuild = NODE_MAJOR >= 22;
-  const betterSqliteVersion = useNapiBuild ? "13.2.0" : "12.11.1";
-  const installOptions = { silent, ignoreScripts: useNapiBuild, runtime };
-  retainRuntimeDependency("better-sqlite3", betterSqliteVersion);
-
-  if (!sqlJsOk) {
-    // Older packages may lack the traced WASM. Repair the fallback without
-    // running the managed native addon's implicit rebuild lifecycle.
-    const installed = installSqliteDependencies([`sql.js@${SQL_JS_VERSION}`], installOptions);
-    sqlJsOk = installed && isSqlJsWasmValid();
-  }
-
-  if (hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid()) {
-    if (!silent) console.log("✅ SQLite engine ready");
-    return { betterSqlite: true, sqlJs: sqlJsOk };
-  }
-
-  // npm injects an implicit `node-gyp rebuild` for any package carrying a
-  // binding.gyp, which would demand build tools even though 13.x already bundles
-  // the binary — skip scripts so the bundled prebuild is used as-is.
-  const ok = installSqliteDependencies([`better-sqlite3@${betterSqliteVersion}`], { ...installOptions, optional: true });
-  const betterSqlite = ok && hasModule("better-sqlite3", betterSqliteVersion) && isBetterSqliteBinaryValid();
-  if (ok && !betterSqlite && !silent) console.warn("⚠️  SQLite engine unavailable — using fallback");
-  return {
-    betterSqlite,
-    sqlJs: sqlJsOk,
-  };
+  const builtinBun = runtime?.bunSqlite ?? require("./serverRuntime").probeBuiltinBunSqlite();
+  if (!builtinBun) throw new Error("Built-in bun:sqlite is required when the gateway runs on Bun");
+  if (!silent) console.log("✅ SQLite engine ready (built-in Bun SQLite)");
+  return { bunSqlite: true };
 }
 
 // Inject runtime + bundled node_modules into NODE_PATH so server processes
-// resolve sql.js (bundled in bin/app/node_modules) and better-sqlite3 (runtime).
+// resolve the managed tray package from the runtime directory.
 function buildEnvWithRuntime(baseEnv = process.env) {
   const runtimeNm = getRuntimeNodeModules(baseEnv);
   const bundledNm = path.join(__dirname, "..", "app", "node_modules");
@@ -254,7 +122,6 @@ module.exports = {
   getRuntimeDir,
   getRuntimeNodeModules,
   retainRuntimeDependency,
-  runNpmInstall,
   runRuntimeInstall,
   summarizeNpmError,
 };

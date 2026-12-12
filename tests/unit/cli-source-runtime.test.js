@@ -9,12 +9,10 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const runtimeHook = fileURLToPath(new URL("../../cli/hooks/serverRuntime.js", import.meta.url));
 const { resolveServerRuntime, resolveServerInterpreter } = require(runtimeHook);
-const nodeCommand = process.versions.bun ? "node" : process.execPath;
 const bunCommand = process.platform === "win32" ? "bun.exe" : "bun";
 const bunVersion = spawnSync(bunCommand, ["--version"], { encoding: "utf8", timeout: 3000 }).stdout?.trim();
 const [bunMajor, bunMinor, bunPatch] = bunVersion?.split(".").map(Number) ?? [];
 const supportedBun = bunMajor > 1 || (bunMajor === 1 && (bunMinor > 4 || (bunMinor === 4 && bunPatch >= 4)));
-const nodeAvailable = spawnSync(nodeCommand, ["--version"], { timeout: 3000 }).status === 0;
 const fixtures = [];
 
 afterEach(() => {
@@ -46,42 +44,38 @@ function build(directory, dist = ".next", custom = true) {
 }
 
 describe("source and packaged CLI production runtime resolution", () => {
-  it("allows a Node launcher to retain Node explicitly or when Bun is unavailable", () => {
-    const usingBun = Boolean(process.versions.bun);
-    const current = { command: process.execPath, bun: usingBun, bunSqlite: usingBun };
-    expect(resolveServerInterpreter({ ...process.env, KITSUNE_ROUTER_RUNTIME: "node" })).toEqual(current);
-    expect(resolveServerInterpreter({ ...process.env, PATH: "" })).toEqual(current);
+  it("requires Bun: without a Bun binary on PATH it fails instead of falling back to Node", () => {
+    const result = spawnSync(process.execPath, ["--eval", `
+      Object.defineProperty(process.versions, "bun", { configurable: true, value: undefined });
+      const { resolveServerInterpreter } = require(${JSON.stringify(runtimeHook)});
+      try {
+        resolveServerInterpreter({ PATH: "" });
+        console.log("NO-THROW");
+      } catch (error) {
+        console.log(error.message);
+      }
+    `], { encoding: "utf8", timeout: 5000 });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("requires the Bun runtime");
   });
 
-  it.skipIf(!supportedBun || !nodeAvailable)("probes the selected Bun executable once and prepares SQLite without installs from Node", () => {
+  it.skipIf(!supportedBun)("uses the current Bun interpreter and prepares SQLite without installs", () => {
     const { root } = fixture();
     const data = path.join(root, "data");
     const env = { ...process.env, HOME: root, DATA_DIR: data, KITSUNE_ROUTER_MIGRATION: "skip" };
-    delete env.KITSUNE_ROUTER_RUNTIME;
     const sqliteHook = path.join(path.dirname(runtimeHook), "sqliteRuntime.js");
-    const result = spawnSync(nodeCommand, ["--eval", `
-      const assert = require("node:assert/strict");
-      const childProcess = require("node:child_process");
-      const originalSpawn = childProcess.spawnSync;
-      let probes = 0;
-      childProcess.spawnSync = (command, args, options) => {
-        assert.equal(command, ${JSON.stringify(bunCommand)});
-        assert.deepEqual(args.slice(0, 2), ["--no-env-file", "-e"]);
-        probes++;
-        return originalSpawn(command, args, options);
-      };
+    const result = spawnSync(process.execPath, ["--eval", `
       const { resolveServerInterpreter } = require(${JSON.stringify(runtimeHook)});
       const { ensureSqliteRuntime } = require(${JSON.stringify(sqliteHook)});
       const runtime = resolveServerInterpreter();
       const sqlite = ensureSqliteRuntime({ silent: true, runtime });
-      process.stdout.write(JSON.stringify({ runtime, sqlite, probes }));
+      process.stdout.write(JSON.stringify({ runtime, sqlite }));
     `], { cwd: root, env, encoding: "utf8", timeout: 5000 });
     expect(result.status, result.stderr).toBe(0);
-    const { runtime, sqlite, probes } = JSON.parse(result.stdout);
+    const { runtime, sqlite } = JSON.parse(result.stdout);
     expect(runtime).toMatchObject({ bun: true, bunSqlite: true });
     expect(path.isAbsolute(runtime.command)).toBe(true);
-    expect(sqlite.bunSqlite).toBe(true);
-    expect(probes).toBe(1);
+    expect(sqlite).toEqual({ bunSqlite: true });
     expect(fs.existsSync(path.join(data, "runtime"))).toBe(false);
   });
 

@@ -113,7 +113,6 @@ catch (error) {
 }
 const { ensureSqliteRuntime, buildEnvWithRuntime } = require("./hooks/sqliteRuntime");
 const { buildSecretsEnv, getSecretsPath } = require("./hooks/runtimeSecrets");
-const { resolveHeapFlags } = require("./hooks/nodeFlags");
 const { ensureTrayRuntime } = require("./hooks/trayRuntime");
 const { stopOwnedServer } = require("./hooks/serverShutdown");
 
@@ -134,10 +133,8 @@ if (videoCommand) {
 const runtime = resolveServerInterpreter();
 try { ensureSqliteRuntime({ silent: true, runtime }); }
 catch (error) {
-  if (runtime.bun) {
-    console.error(`[kitsune-router] SQLite startup stopped: ${error.message}`);
-    process.exit(1);
-  }
+  console.error(`[kitsune-router] SQLite startup stopped: ${error.message}`);
+  process.exit(1);
 }
 
 // Auto-setup: generate + persist the runtime secrets (JWT_SECRET, API_KEY_SECRET,
@@ -169,9 +166,7 @@ try {
 }
 
 // Configuration constants
-const INSTALL_CMD_LATEST = process.versions.bun
-  ? "curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/master/install.sh | bash"
-  : `npm i -g ${pkg.name}@latest --prefer-online`;
+const INSTALL_CMD_LATEST = "curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/master/install.sh | bash";
 
 const DEFAULT_PORT = 20128;
 const DEFAULT_HOST = "0.0.0.0";
@@ -239,7 +234,7 @@ if (!headless) {
   }
 }
 
-const RUNTIME_FLAGS = [...(runtime.bun ? ["--no-env-file"] : []), "--dns-result-order=ipv4first"];
+const RUNTIME_FLAGS = ["--no-env-file", "--dns-result-order=ipv4first"];
 
 // Compare semver versions: returns 1 if a > b, -1 if a < b, 0 if equal
 function compareVersions(a, b) {
@@ -717,8 +712,7 @@ function startServer(updatePromise) {
   function spawnServer() {
     serverStartTime = Date.now();
     crashLog = [];
-    const heapFlags = runtime.bun ? [] : resolveHeapFlags(process.env);
-    const child = spawn(runtime.command, [...RUNTIME_FLAGS, ...heapFlags, serverPath], {
+    const child = spawn(runtime.command, [...RUNTIME_FLAGS, serverPath], {
       cwd: standaloneDir,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
       detached: true,
@@ -998,17 +992,9 @@ function startServer(updatePromise) {
       if (fs.existsSync(sqlitePath)) {
         let db = null;
         try {
-          const BuiltinDatabase = process.versions.bun ? require("bun:sqlite").Database : require("node:sqlite").DatabaseSync;
+          const BuiltinDatabase = require("bun:sqlite").Database;
           db = new BuiltinDatabase(sqlitePath);
         } catch {}
-
-        if (!db && !runtime.bun) {
-          try {
-            const runtimeBetter = path.join(dataDir, "runtime", "node_modules", "better-sqlite3");
-            const BetterSqlite = require(fs.existsSync(runtimeBetter) ? runtimeBetter : "better-sqlite3");
-            db = new BetterSqlite(sqlitePath);
-          } catch {}
-        }
 
         if (db) {
           try {

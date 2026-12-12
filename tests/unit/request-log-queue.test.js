@@ -112,19 +112,17 @@ describe("bounded async request logs", () => {
     expect(await db.getRequestDetailById("threshold-two")).toMatchObject({ id: "threshold-two" });
   });
 
-  it("lets a managed coordinator own adapter signal exits and refuses a second sql.js owner", async () => {
+  it("lets a managed coordinator own adapter signal exits and reopens the same file", async () => {
     const { configureDbLifecycle } = await import("@/lib/db/helpers/adapterLifecycle.js");
     configureDbLifecycle({ managed: true });
     const before = process.listenerCount("SIGTERM");
-    const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
-    const file = join(directory, "sqljs.sqlite");
-    adapter = await createSqlJsAdapter(file);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const file = join(directory, "bun.sqlite");
+    adapter = await createBunSqliteAdapter(file);
     expect(process.listenerCount("SIGTERM")).toBe(before);
     adapter.run("CREATE TABLE durable(id INTEGER PRIMARY KEY)");
     adapter.run("INSERT INTO durable(id) VALUES(1)");
-    adapter.flushDurable();
-    await expect(createSqlJsAdapter(file)).rejects.toMatchObject({ code: "SQLJS_EXCLUSIVE_OWNER" });
-    adapter.close(); adapter = await createSqlJsAdapter(file);
+    adapter.close(); adapter = await createBunSqliteAdapter(file);
     expect(adapter.get("SELECT COUNT(*) AS n FROM durable").n).toBe(1);
   });
 });

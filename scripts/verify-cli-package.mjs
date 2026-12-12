@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -9,21 +8,16 @@ import { assertNoRuntimeState } from "./copy-standalone-assets.mjs";
 
 // Exercise the actual npm tarball, not the pre-pack build directory. No real
 // application state, inherited credentials, or background network jobs are used.
-assert(process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--bun"), "Expected one CLI package tarball and optionally --bun");
-const bun = process.argv[3] === "--bun";
-assert.equal(Boolean(process.versions.bun), bun, "Invoke the package verifier with the intended runtime");
-const driver = bun ? "bun:sqlite" : "sql.js";
+assert(process.argv.length === 3, "Expected one CLI package tarball");
+assert(process.versions.bun, "Invoke the package verifier with Bun (--no-env-file)");
+const driver = "bun:sqlite";
 const archive = path.resolve(process.argv[2]);
 assert(existsSync(archive), "CLI package tarball is missing");
 const runnerTemp = process.env.RUNNER_TEMP;
 assert(runnerTemp && path.isAbsolute(runnerTemp), "Absolute RUNNER_TEMP required");
-const fixture = mkdtempSync(path.join(runnerTemp, "kitsune-packed-sqljs-"));
+const fixture = mkdtempSync(path.join(runnerTemp, "kitsune-packed-bun-"));
 let child;
 let output = "";
-
-function hash(file) {
-  return createHash("sha256").update(readFileSync(file)).digest("hex");
-}
 
 async function freePort() {
   const server = createServer();
@@ -90,13 +84,8 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   assert.equal(packagedApp.version, sourceApp.version, "Bundled application version differs from release");
   assert.equal(manifest(path.join(app, "node_modules/next")).version, manifest("node_modules/next").version,
     "Bundled Next.js version differs from the release dependency");
-  const packagedSql = path.join(app, "node_modules/sql.js");
-  const installedSql = path.resolve("node_modules/sql.js");
-  assert.equal(manifest(packagedSql).version, manifest(installedSql).version, "Packaged SQL.js version differs from the build dependency");
-  for (const file of ["dist/sql-wasm.js", "dist/sql-wasm.wasm"]) {
-    assert(existsSync(path.join(packagedSql, file)), `Packaged SQL.js is missing ${file}`);
-    assert.equal(hash(path.join(packagedSql, file)), hash(path.join(installedSql, file)), `Packaged SQL.js ${file} differs from the build dependency`);
-  }
+  assert(!existsSync(path.join(app, "node_modules/sql.js")), "Packed CLI must not bundle the retired sql.js fallback");
+  assert(!existsSync(path.join(app, "node_modules/better-sqlite3")), "Packed CLI must not bundle the retired better-sqlite3 addon");
   const data = path.join(fixture, "data");
   const home = path.join(fixture, "home");
   const runtimeModules = path.join(data, "runtime/node_modules");
@@ -104,22 +93,21 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   mkdirSync(home, { recursive: true });
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
-  const password = "synthetic-sqljs-test-password";
+  const password = "synthetic-bun-test-password";
   const env = {
     PATH: process.env.PATH, HOME: home, DATA_DIR: data, PORT: String(port), HOSTNAME: "127.0.0.1",
     NODE_ENV: "production", NODE_PATH: `${runtimeModules}${path.delimiter}${path.join(app, "node_modules")}`,
-    ...(bun ? {} : { KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS: "true" }),
     MODEL_CATALOG_SYNC: "off", DISABLE_BACKGROUND_TOKEN_REFRESH: "1",
     KITSUNE_ROUTER_DISABLE_MITM: "1", KITSUNE_ROUTER_MIGRATION: "skip", NEXT_TELEMETRY_DISABLED: "1", TZ: "UTC",
     INITIAL_PASSWORD: password, JWT_SECRET: "synthetic-jwt-secret-01234567890123456789",
     API_KEY_SECRET: "synthetic-api-key-secret-0123456789012345", MACHINE_ID_SALT: "synthetic-machine-salt-0123456789012345",
   };
-  if (bun) {
+  {
     const hook = path.join(fixture, "package/hooks/sqliteRuntime.js");
     const verifyBuiltin = `
       const assert = require('node:assert/strict');
       const { ensureSqliteRuntime } = require(process.argv[1]);
-      assert.deepEqual(ensureSqliteRuntime({ silent: true }), { bunSqlite: true, sqlJs: true });
+      assert.deepEqual(ensureSqliteRuntime({ silent: true }), { bunSqlite: true });
     `;
     execFileSync(process.execPath, ["--no-env-file", "--no-addons", "--eval", verifyBuiltin, hook], {
       cwd: path.join(fixture, "package"), env, timeout: 5000, stdio: "pipe",
@@ -128,7 +116,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   }
   async function start(expectedAccounts) {
     output = "";
-    const flags = bun ? ["--no-env-file", "--no-addons"] : ["--no-experimental-sqlite"];
+    const flags = ["--no-env-file", "--no-addons"];
     child = spawn(process.execPath, [...flags, path.join(app, "custom-server.js")], {
       cwd: path.join(fixture, "package"), env, stdio: ["ignore", "pipe", "pipe"],
     });
@@ -172,7 +160,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   const cookie = await login();
   const created = (await request("/api/providers", {
     method: "POST", headers: { cookie, "content-type": "application/json" },
-    body: JSON.stringify({ provider: "openai", name: "synthetic-sqljs", apiKey: "synthetic-sqljs-key" }),
+    body: JSON.stringify({ provider: "openai", name: "synthetic-bun", apiKey: "synthetic-bun-key" }),
   }, 201)).body.connection;
   assert(created.id);
   assert.equal(created.apiKey, undefined);
@@ -180,9 +168,9 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   await start(1);
   const newCookie = await login();
   const connections = (await request("/api/providers", { headers: { cookie: newCookie } })).body.connections;
-  assert(connections.some(connection => connection.id === created.id && connection.name === "synthetic-sqljs"));
+  assert(connections.some(connection => connection.id === created.id && connection.name === "synthetic-bun"));
   await stop();
-  console.log(bun ? "Packed Bun runtime passed: bun:sqlite without addons, persistence and restart." : "Packed SQL.js fallback passed: matching JS/WASM, forced fallback, persistence and restart.");
+  console.log("Packed Bun runtime passed: bun:sqlite without addons, persistence and restart.");
 } catch (error) {
   if (output) console.error(output.slice(-12000));
   throw error;

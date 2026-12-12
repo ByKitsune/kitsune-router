@@ -42,8 +42,7 @@ COPY --from=builder /app/node_modules/next ./node_modules/next
 # node-machine-id is createRequire-loaded at runtime; tracing omits it.
 COPY --from=builder /app/node_modules/node-machine-id ./node_modules/node-machine-id
 
-RUN test ! -e /app/node_modules/better-sqlite3 && test ! -e /app/node_modules/sql.js && \
-  mkdir -p /app/data /app/data-home && chown -R bun:bun /app
+RUN mkdir -p /app/data /app/data-home && chown -R bun:bun /app
 
 # Fix mounted-volume ownership, then exec the actual command as the bun user.
 # The Bun command preloads the shared JSON/legacy-env secret resolver;

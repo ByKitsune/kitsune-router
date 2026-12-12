@@ -24,8 +24,7 @@ export function createStatementCache(database) {
         const oldest = statements.keys().next().value;
         const evicted = statements.get(oldest);
         statements.delete(oldest);
-        // Bun exposes explicit finalization. Node and better-sqlite3 release
-        // native statements when the removed references are garbage-collected.
+        // Bun exposes explicit finalization for evicted statements.
         evicted.finalize?.();
       }
       return statement;

@@ -7,7 +7,7 @@ afterEach(() => { diagnostics.verify(); });
 import fs from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 
 const shutdownEvents = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 let root;
@@ -44,100 +44,11 @@ afterEach(async () => {
   }
 });
 
-async function sqlJs() {
-  const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
-  const file = path.join(root, "state.sqlite");
-  const adapter = await createSqlJsAdapter(file);
-  adapters.push(adapter);
-  return { adapter, file };
-}
-
-describe.skipIf(process.platform === "win32")("sql.js private atomic replacement", () => {
-  it("creates owner-only replacement files before any bytes are written and keeps them private after rename", async () => {
-    const { adapter, file } = await sqlJs();
-    const write = fs.writeFileSync;
-    const observedModes = [];
-    vi.spyOn(fs, "writeFileSync").mockImplementation((target, ...args) => {
-      if (typeof target === "number") observedModes.push(fs.fstatSync(target).mode & 0o777);
-      return write(target, ...args);
-    });
-    adapter.exec("CREATE TABLE synthetic_state(value TEXT)");
-    adapter.run("INSERT INTO synthetic_state VALUES (?)", ["synthetic-secret-state"]);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(observedModes).toEqual([0o600]);
-    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    adapter.run("INSERT INTO synthetic_state VALUES (?)", ["synthetic-secret-second"]);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    const check = new DatabaseSync(file, { readOnly: true });
-    try {
-      expect(check.prepare("SELECT value FROM synthetic_state").all()).toEqual([
-        { value: "synthetic-secret-state" }, { value: "synthetic-secret-second" },
-      ]);
-    } finally {
-      check.close();
-    }
-  });
-
-  it("refuses a pre-existing temporary symlink without truncating its target or deleting the link", async () => {
-    const { adapter, file } = await sqlJs();
-    const target = path.join(root, "sentinel");
-    fs.writeFileSync(target, "synthetic-sentinel");
-    const collision = path.join(root, `.state.sqlite.tmp-${process.pid}-0`);
-    fs.symlinkSync(target, collision);
-    diagnostics.expectError("[sqljs] save failed:", expect.objectContaining({ code: "EEXIST", path: collision }));
-    adapter.exec("CREATE TABLE synthetic_state(value TEXT)");
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fs.readFileSync(target, "utf8") === "synthetic-sentinel").toBe(true);
-    expect(fs.lstatSync(collision).isSymbolicLink()).toBe(true);
-    expect(fs.existsSync(file)).toBe(false);
-  });
-
-  it("preserves the prior persisted image if a replacement write fails", async () => {
-    const { adapter, file } = await sqlJs();
-    adapter.exec("CREATE TABLE synthetic_state(value TEXT)");
-    adapter.run("INSERT INTO synthetic_state VALUES (?)", ["synthetic-old-value"]);
-    await vi.advanceTimersByTimeAsync(100);
-    const before = fs.readFileSync(file);
-    const write = fs.writeFileSync;
-    diagnostics.expectError("[sqljs] save failed:", expect.objectContaining({ code: "ENOSPC", message: "synthetic disk failure" }));
-    const failing = vi.spyOn(fs, "writeFileSync").mockImplementation((target, ...args) => {
-      if (typeof target === "number") throw Object.assign(new Error("synthetic disk failure"), { code: "ENOSPC" });
-      return write(target, ...args);
-    });
-    adapter.run("INSERT INTO synthetic_state VALUES (?)", ["synthetic-new-value"]);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fs.readFileSync(file)).toEqual(before);
-    expect(fs.readdirSync(root).filter(name => name.includes(".tmp-"))).toEqual([]);
-    expect(() => adapter.flushDurable()).toThrow("synthetic disk failure");
-    expect(fs.readFileSync(file)).toEqual(before);
-    expect(fs.readdirSync(root).filter(name => name.includes(".tmp-"))).toEqual([]);
-    failing.mockRestore();
-  });
-
-  it("does not publish when a filesystem fails to apply private replacement permissions", async () => {
-    const { adapter, file } = await sqlJs();
-    diagnostics.expectError("[sqljs] save failed:", expect.objectContaining({ message: "synthetic permission failure" }));
-    const failing = vi.spyOn(fs, "fchmodSync").mockImplementation(() => { throw new Error("synthetic permission failure"); });
-    try {
-      adapter.exec("CREATE TABLE synthetic_state(value TEXT)");
-      await vi.advanceTimersByTimeAsync(100);
-      expect(fs.existsSync(file)).toBe(false);
-      expect(fs.readdirSync(root).filter(name => name.includes(".tmp-"))).toEqual([]);
-      expect(() => adapter.flushDurable()).toThrow("synthetic permission failure");
-      expect(fs.existsSync(file)).toBe(false);
-      expect(fs.readdirSync(root).filter(name => name.includes(".tmp-"))).toEqual([]);
-    } finally {
-      failing.mockRestore();
-    }
-  });
-});
-
 async function nativeMigrationFixture() {
   const { ensureDirs, DATA_FILE, BACKUPS_DIR } = await import("@/lib/db/paths.js");
   ensureDirs();
-  const { createNodeSqliteAdapter } = await import("@/lib/db/adapters/nodeSqliteAdapter.js");
-  const adapter = await createNodeSqliteAdapter(DATA_FILE);
+  const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+  const adapter = await createBunSqliteAdapter(DATA_FILE);
   adapters.push(adapter);
   return { adapter, file: DATA_FILE, backups: BACKUPS_DIR };
 }
@@ -188,7 +99,7 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     const file = path.join(backups, directories[0], "data.sqlite");
     expect(fs.statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    const check = new DatabaseSync(file, { readOnly: true });
+    const check = new Database(file, { readonly: true, create: false });
     try {
       expect(check.prepare("SELECT data FROM settings WHERE id = 1").get().data).toBe('{"synthetic":"preserved"}');
       expect(check.prepare("PRAGMA table_info(usageHistory)").all().map(column => column.name)).not.toContain("eventId");
@@ -225,7 +136,7 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     adapter.run("INSERT INTO _meta VALUES (?, ?)", ["backupSchemaVersion", "1"]);
     adapter.run("INSERT INTO _meta VALUES (?, ?)", ["schemaVersion", "1"]);
     adapter.run("INSERT INTO settings VALUES (?, ?)", [1, '{"writer":"earlier"}']);
-    const writer = new DatabaseSync(file);
+    const writer = new Database(file);
     const all = adapter.all.bind(adapter);
     const duringCheck = vi.spyOn(adapter, "all").mockImplementation(sql => {
       if (sql === "PRAGMA migration_backup.integrity_check") {
@@ -298,11 +209,11 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     expect(fs.readFileSync(backup, "utf8")).toBe("synthetic-prior-legacy-backup");
   });
 
-  it("verifies a host backup before SQL.js schema synchronization", async () => {
+  it("verifies a host backup before schema synchronization", async () => {
     const { ensureDirs, DATA_FILE, BACKUPS_DIR } = await import("@/lib/db/paths.js");
     ensureDirs();
-    const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
-    const adapter = await createSqlJsAdapter(DATA_FILE);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const adapter = await createBunSqliteAdapter(DATA_FILE);
     adapters.push(adapter);
     await seedVersionOneSchema(adapter);
     adapter.run("INSERT INTO _meta VALUES (?, ?)", ["backupSchemaVersion", "1"]);
@@ -313,24 +224,24 @@ describe.skipIf(process.platform === "win32")("migration backup permissions and 
     expect(adapter.get("SELECT data FROM settings WHERE id = 1").data).toBe('{"synthetic":"preserved"}');
     expect(adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(row => row.name)).toContain("usageHistory");
     const [backupDir] = fs.readdirSync(BACKUPS_DIR);
-    const snapshot = new DatabaseSync(path.join(BACKUPS_DIR, backupDir, "data.sqlite"), { readOnly: true });
+    const snapshot = new Database(path.join(BACKUPS_DIR, backupDir, "data.sqlite"), { readonly: true, create: false });
     try {
       expect(snapshot.prepare("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("1");
       expect(snapshot.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     } finally { snapshot.close(); }
   });
 
-  it("flushes the SQL.js import before writing the one-time marker", async () => {
+  it("persists the import before writing the one-time marker", async () => {
     const { ensureDirs, DATA_FILE, DB_DIR } = await import("@/lib/db/paths.js");
     ensureDirs();
     fs.writeFileSync(path.join(process.env.DATA_DIR, "db.json"), '{"settings":{"synthetic":"flushed"}}');
-    const { createSqlJsAdapter } = await import("@/lib/db/adapters/sqljsAdapter.js");
-    const adapter = await createSqlJsAdapter(DATA_FILE);
+    const { createBunSqliteAdapter } = await import("@/lib/db/adapters/bunSqliteAdapter.js");
+    const adapter = await createBunSqliteAdapter(DATA_FILE);
     adapters.push(adapter);
     const { runMigrationOnce } = await import("@/lib/db/migrate.js");
     await runMigrationOnce(adapter);
     expect(fs.existsSync(path.join(DB_DIR, ".migrated-from-json"))).toBe(true);
-    const persisted = new DatabaseSync(DATA_FILE, { readOnly: true });
+    const persisted = new Database(DATA_FILE, { readonly: true, create: false });
     try {
       expect(persisted.prepare("SELECT data FROM settings WHERE id=1").get().data).toBe('{"synthetic":"flushed"}');
     } finally { persisted.close(); }

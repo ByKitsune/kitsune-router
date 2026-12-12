@@ -1,22 +1,17 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import initSqlJs from "sql.js";
 import { execFileSync } from "node:child_process";
 
 let Database = null;
 try {
-  const NativeDatabase = process.versions.bun
-    ? (await import("bun:sqlite")).Database
-    : createRequire(import.meta.url)("better-sqlite3");
+  const NativeDatabase = (await import("bun:sqlite")).Database;
   const probe = new NativeDatabase(":memory:");
   probe.close();
   Database = NativeDatabase;
 } catch {
-  // The native dependency is optional; loading its JS wrapper alone is not
-  // enough to establish that its platform-specific binding can open databases.
+  // bun:sqlite is built in; a failed probe means this runtime has no SQLite.
 }
 const credentialsUrl = new URL("../../src/lib/oauth/utils/zedCredentials.js", import.meta.url).href;
 
@@ -50,7 +45,7 @@ import { getZedGlobalDbPaths, readZedSystemId } from "../../src/lib/oauth/utils/
 
 async function createKvStore(path, value, { missingTable = false } = {}) {
   await mkdir(dirname(path), { recursive: true });
-  const db = new fixture.SQL.Database();
+  const db = new Database(path);
   try {
     if (!missingTable) {
       db.run("CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT)");
@@ -58,17 +53,12 @@ async function createKvStore(path, value, { missingTable = false } = {}) {
     } else {
       db.run("CREATE TABLE unrelated (value TEXT)");
     }
-    await writeFile(path, db.export());
   } finally {
     db.close();
   }
 }
 
 describe("Zed native system ID lookup", () => {
-  beforeAll(async () => {
-    fixture.SQL = await initSqlJs();
-  });
-
   beforeEach(async () => {
     fixture.home = await mkdtemp(join(tmpdir(), "kitsunerouter-zed-native-"));
     fixture.cliCalls = [];

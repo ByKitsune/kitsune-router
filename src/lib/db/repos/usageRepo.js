@@ -583,7 +583,6 @@ async function recoverUsagePricing(db, signal) {
       });
       checked += result.checked;
       recovered += result.recovered;
-      if (result.recovered) db.flushDurable?.();
       if (result.checked < PRICING_RECOVERY_BATCH_SIZE) break;
       afterId = result.lastId;
       await yieldToEventLoop();
@@ -648,7 +647,7 @@ export async function enqueueRequestUsage(entry) {
   // retry quote) while it waits. Only the active pricing group can expand it.
   const bytes = Buffer.byteLength(JSON.stringify(snapshot));
   const operation = admitUsage(state, eventId, bytes, async () => {
-    if (hasAcceptedUsage(db, eventId)) { db.flushDurable?.(); state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
+    if (hasAcceptedUsage(db, eventId)) { state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
     if (!Object.hasOwn(snapshot, "quote")) {
       const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
       snapshot.cost = cost;
@@ -713,7 +712,6 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
       db.run(`UPDATE usageDaily SET data = ? WHERE dateKey = ?`, [stringifyJson(day), dateKey]);
     }
   });
-  db.flushDurable?.();
   return { ...row, endpoint };
 }
 

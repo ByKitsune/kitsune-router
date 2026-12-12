@@ -204,15 +204,6 @@ export function backupFile(srcPath, destDir, destName = null) {
 
 export function backupDatabase(adapter, destDir) {
   const dest = path.join(destDir, "data.sqlite");
-  if (adapter.singleProcessOnly) {
-    // The SQL.js owner lock makes its flushed host image a stable snapshot.
-    adapter.flushDurable();
-    const snapshot = backupFile(adapter.persistedPath, destDir, "data.sqlite");
-    if (!snapshot) throw new Error("SQLite backup source is missing");
-    adapter.verifyBackup(snapshot);
-    return snapshot;
-  }
-
   validateBackupDir(destDir);
   const created = createPrivateBackup(dest);
   const escaped = dest.replace(/'/g, "''");

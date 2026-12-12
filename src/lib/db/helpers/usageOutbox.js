@@ -164,7 +164,6 @@ function commitOutboxRecords(db, state, records) {
       return { eventId, accepted: true, duplicate: false };
     });
   });
-  if (outcomes.some(outcome => outcome.accepted)) db.flushDurable?.();
   let accepted = 0;
   for (const outcome of outcomes) {
     if (outcome.accepted) {
@@ -314,7 +313,6 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
   });
 
   if (processed || retries) {
-    db.flushDurable?.();
     state.projected += projected;
     state.retries += retries;
     if (projected) {

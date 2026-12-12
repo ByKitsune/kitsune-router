@@ -67,9 +67,9 @@ describe.skipIf(process.platform === "win32")("private database filesystem bound
   it("keeps native SQLite journals and shared memory owner-only", () => {
     const result = runWithPermissiveUmask(`
       const { ensureDirs, DATA_FILE } = await import(${JSON.stringify(pathsUrl)});
-      const { DatabaseSync } = await import('node:sqlite');
+      const { Database } = await import('bun:sqlite');
       ensureDirs();
-      const db = new DatabaseSync(DATA_FILE);
+      const db = new Database(DATA_FILE);
       db.exec('PRAGMA journal_mode = WAL; CREATE TABLE secrets(value TEXT)');
       db.prepare('INSERT INTO secrets VALUES (?)').run('synthetic-only');
       const modes = [DATA_FILE, DATA_FILE + '-wal', DATA_FILE + '-shm'].map(file => fs.statSync(file).mode & 0o777);

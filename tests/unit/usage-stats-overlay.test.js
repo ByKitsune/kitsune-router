@@ -52,9 +52,7 @@ describe("getUsageStats overlay aggregation", () => {
     const { initializeUsagePersistence, enqueueRequestUsage } = await import("../../src/lib/db/repos/usageRepo.js");
     const { projectOutboxBatch } = await import("../../src/lib/db/helpers/usageOutbox.js");
     const db = await getAdapter();
-    const writer = db.driver === "bun:sqlite"
-      ? await (await import("../../src/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(DATA_FILE)
-      : await (await import("../../src/lib/db/adapters/nodeSqliteAdapter.js")).createNodeSqliteAdapter(DATA_FILE);
+    const writer = await (await import("../../src/lib/db/adapters/bunSqliteAdapter.js")).createBunSqliteAdapter(DATA_FILE);
     try {
       for (const connection of [db, writer]) {
         const state = initializeUsagePersistence(connection);

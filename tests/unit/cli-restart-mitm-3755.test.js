@@ -30,14 +30,8 @@ describe("CLI restart crash MITM disabling (#3755)", () => {
   });
 
   it("disables mitmEnabled in sqlite settings table when sqlite exists", async () => {
-    // Create a temporary SQLite database with settings table using node:sqlite
-    let DatabaseSync;
-    try {
-      ({ DatabaseSync } = await import("node:sqlite"));
-    } catch {
-      // If node:sqlite is not available, skip sqlite test
-      return;
-    }
+    // Create a temporary SQLite database with settings table using bun:sqlite
+    const { Database: DatabaseSync } = await import("bun:sqlite");
 
     const db = new DatabaseSync(sqlitePath);
     db.exec(`CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL DEFAULT '{}')`);

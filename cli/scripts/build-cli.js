@@ -176,30 +176,6 @@ function assertRequiredApiArtifacts(cliAppDir) {
   }
 }
 
-function ensureSqlJsWasm(appDir, rootDir, cliAppDir) {
-  const candidates = [path.join(appDir, "node_modules/sql.js"), path.join(rootDir, "node_modules/sql.js")];
-  const source = candidates.find((directory) => fs.existsSync(path.join(directory, "package.json")));
-  if (!source) throw new Error("sql.js source package is missing; cannot bundle WebAssembly fallback");
-  const destination = path.join(cliAppDir, "node_modules/sql.js");
-  const sourceWasm = path.join(source, "dist/sql-wasm.wasm");
-  const sourceJs = path.join(source, "dist/sql-wasm.js");
-  const destinationJs = path.join(destination, "dist/sql-wasm.js");
-  if (!fs.existsSync(sourceWasm) || !fs.existsSync(sourceJs)) {
-    throw new Error("sql.js source JavaScript or WebAssembly is missing");
-  }
-  if (!fs.existsSync(path.join(destination, "package.json")) || !fs.existsSync(destinationJs)) {
-    throw new Error("sql.js traced package is incomplete");
-  }
-  const sourceVersion = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8")).version;
-  const destinationVersion = JSON.parse(fs.readFileSync(path.join(destination, "package.json"), "utf8")).version;
-  if (!sourceVersion || sourceVersion !== destinationVersion || !fs.readFileSync(sourceJs).equals(fs.readFileSync(destinationJs))) {
-    throw new Error("sql.js source and traced runtime mismatch");
-  }
-  // Next's trace can contain the JS but omit its adjacent WebAssembly file.
-  // npm pack includes both when they are present under the CLI app directory.
-  fs.copyFileSync(sourceWasm, path.join(destination, "dist/sql-wasm.wasm"));
-}
-
 async function buildCliPackage() {
   console.log("📦 Building Kitsune Router CLI package with Next.js...\n");
 
@@ -223,11 +199,8 @@ async function buildCliPackage() {
   // Step 1: Build app with Next.js (workspace tracing root → traced node_modules in standalone).
   console.log("1️⃣  Building Next.js app...");
   try {
-    const build = process.versions.bun ? "build" : "build:node";
-    const command = process.versions.bun ? process.execPath : process.platform === "win32" ? "npm.cmd" : "npm";
-    execFileSync(command, ["run", build], {
+    execFileSync(process.execPath, ["run", "build"], {
       stdio: "inherit",
-      shell: !process.versions.bun && process.platform === "win32",
       cwd: appDir,
       env: {
         ...process.env,
@@ -273,11 +246,9 @@ async function buildCliPackage() {
 
   copyStandaloneRuntimeAssets({ projectRoot: appDir, standaloneDir: cliAppDir });
 
-  // Step 3b: Ensure sql.js (pure JS fallback) bundled in app/cli/app/node_modules.
-  // Strip better-sqlite3 (native) — it lives in ~/.kitsune-router/runtime to avoid
-  // Windows EBUSY during global CLI updates. node:sqlite (Node ≥22.5) is also
-  // available as a no-install middle tier.
-  console.log("3️⃣ b Configuring SQLite drivers...");
+  // Step 3b: SQLite is the built-in bun:sqlite driver; no SQLite package is
+  // bundled or provisioned at runtime.
+  console.log("3️⃣ b SQLite driver: built-in bun:sqlite (nothing to bundle)");
   function ensureModuleInBundle(pkg) {
     const dest = path.join(cliAppDir, "node_modules", pkg);
     if (fs.existsSync(dest)) {
@@ -290,24 +261,17 @@ async function buildCliPackage() {
     ];
     const src = candidates.find((p) => fs.existsSync(p));
     if (!src) {
-      console.warn(`⚠️  ${pkg} not found locally — bundle will rely on node:sqlite or runtime install`);
+      console.warn(`⚠️  ${pkg} not found locally — bundle will rely on runtime resolution`);
       return;
     }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     copyRecursive(src, dest);
     console.log(`✅ Bundled ${pkg}`);
   }
-  ensureModuleInBundle("sql.js");
-  ensureSqlJsWasm(appDir, rootDir, cliAppDir);
   // `open` is external (see serverExternalPackages in next.config.mjs), so it must exist in
   // the bundle's node_modules or every importer throws MODULE_NOT_FOUND at runtime. Output
-  // tracing normally copies it; this is the same belt-and-braces guard used for sql.js.
+  // tracing normally copies it; this is the same belt-and-braces guard.
   ensureModuleInBundle("open");
-  const betterDir = path.join(cliAppDir, "node_modules", "better-sqlite3");
-  if (fs.existsSync(betterDir)) {
-    fs.rmSync(betterDir, { recursive: true, force: true });
-    console.log("✅ Stripped better-sqlite3 (lives in ~/.kitsune-router/runtime)");
-  }
   console.log("");
 
   // Step 4: Copy static files
@@ -391,7 +355,6 @@ async function buildCliPackage() {
 module.exports = {
   assertRequiredApiArtifacts,
   copyStandaloneBuild,
-  ensureSqlJsWasm,
   mergeServerArtifacts,
 };
 

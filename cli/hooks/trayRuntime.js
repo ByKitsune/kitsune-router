@@ -81,7 +81,7 @@ function installTrayDependencies(pkgs, { silent = false } = {}) {
     const reason = summarizeNpmError(res.stderr);
     console.warn("⚠️  System tray install failed — tray disabled");
     console.warn(`   Reason: ${reason}`);
-    const repair = process.versions.bun ? "bun install --production --ignore-scripts" : `npm install ${pkgs.join(" ")}`;
+    const repair = "bun install --production --ignore-scripts";
     console.warn(`   Retry:  cd "${cwd}" && ${repair}`);
   }
   return res.ok;

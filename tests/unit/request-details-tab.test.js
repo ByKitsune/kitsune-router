@@ -186,8 +186,8 @@ describe("pre-schema database backup", () => {
     const dest = backupDatabase(adapter, backupDir);
     expect(fs.existsSync(dest)).toBe(true);
 
-    const { DatabaseSync } = await import("node:sqlite");
-    const bak = new DatabaseSync(dest);
+    const { Database } = await import("bun:sqlite");
+    const bak = new Database(dest);
     try {
       expect(bak.prepare("SELECT id FROM requestDetails WHERE id = ?").get("bk-1")).toEqual({ id: "bk-1" });
       const st = bak.prepare("SELECT COUNT(*) c FROM settings").get();
