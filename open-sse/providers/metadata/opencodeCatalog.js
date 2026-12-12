@@ -10,6 +10,7 @@ const unknownCashRates = { input: null, output: null, cached: null, reasoning: n
 export function applyOpenCodeCatalog(metadata) {
   for (const [product, snapshot] of [["zen", openCodeZenCatalog], ["go", openCodeGoCatalog]]) {
     for (const model of snapshot.models) {
+      const source = model.retainedSource || snapshot.source;
       const free = isFreeOpenCodeModel(model);
       const provider = product === "go" ? "opencode-go" : free ? "opencode" : "opencode-zen";
       const table = metadata[provider] ||= {};
@@ -26,7 +27,7 @@ export function applyOpenCodeCatalog(metadata) {
         description: model.description || previous.description,
         capabilities: legacyRoute ? previous.capabilities : { ...previous.capabilities, ...model.capabilities },
         pricing,
-        sources: [...new Set([snapshot.source.url, goPlan ? goDocs : catalogDocs, ...(previous.sources || [])])],
+        sources: [...new Set([source.url, goPlan ? goDocs : catalogDocs, ...(previous.sources || [])])],
         billing: {
           ...previous.billing,
           kind: goPlan ? "subscription-reference" : free ? previous.billing?.kind || "free" : "api",
@@ -48,14 +49,14 @@ export function applyOpenCodeCatalog(metadata) {
           ...previous.limits,
           ...(!legacyRoute && {
             scope: "publisher-hosted-catalog", catalogProvider: product === "go" ? "opencode-go" : "opencode",
-            catalogModelId: model.id, catalogAsOf: snapshot.source.verifiedAtUtc.slice(0, 10), unverifiedCapabilityFields: [],
+            catalogModelId: model.id, catalogAsOf: source.verifiedAtUtc.slice(0, 10), unverifiedCapabilityFields: [],
           }),
           authenticatedRouteVerified: false,
           publisherCatalogCapabilities: model.capabilities,
           ...(model.canonicalId && { canonicalModelId: model.canonicalId }),
         },
         provenance: {
-          ...previous.provenance, catalog: snapshot.source,
+          ...previous.provenance, catalog: source,
           ...(!goPlan && model.tariffHistory && { tariffHistory: model.tariffHistory }),
         },
       };

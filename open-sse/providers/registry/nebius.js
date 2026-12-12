@@ -24,6 +24,10 @@ export default {
     // Public Token Factory models_info; account/region entitlement is not verified.
     { id: "deepseek-ai/DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash", supportedFormats: ["openai"] },
     { id: "MiniMaxAI/MiniMax-M3", name: "MiniMax M3" },
+    // Publisher's replacements for December 2026 Token Factory Serverless routes.
+    { id: "zai-org/GLM-5.3-Flash", name: "GLM-5.3 Flash", supportedFormats: ["openai"] },
+    { id: "nvidia/Nemotron-3.5-Super-VL", name: "Nemotron 3.5 Super VL", supportedFormats: ["openai"] },
+    { id: "nvidia/Nemotron-3_5-Lightning", name: "Nemotron 3.5 Lightning", supportedFormats: ["openai"] },
     { id: "Qwen/Qwen3-Embedding-8B", name: "Qwen3 Embedding 8B", kind: "embedding" },
   ],
   serviceKinds: ["llm", "embedding"],

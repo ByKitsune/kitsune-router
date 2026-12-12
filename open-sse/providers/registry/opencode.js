@@ -15,6 +15,7 @@ const provider = {
     icon: "terminal",
     color: "#E87040",
     textIcon: "OC",
+    notice: { text: "OpenCode requires an eligible OpenCode client session for free chat models." },
   },
   category: "free",
   noAuth: true,

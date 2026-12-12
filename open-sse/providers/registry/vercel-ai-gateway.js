@@ -33,6 +33,10 @@ export default {
   models: withGatewayChatModels("vercel-ai-gateway", [
     { id: "recursive/flint-v1.1", name: "Flint v1.1", supportedFormats: ["openai"] },
     { id: "subquadratic/subq-savant-1.4", name: "SubQ Savant 1.4", supportedFormats: ["openai"] },
+    // Chat routes verified in the December 12 publisher catalog.
+    { id: "meta/muse-ember-1.1", name: "Muse Ember 1.1", kind: "llm", catalogFallback: true },
+    { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", kind: "llm", catalogFallback: true },
+    { id: "openai/gpt-6.3-astra-fast", name: "GPT-6.3 Astra (Fast)", kind: "llm", catalogFallback: true },
   ]),
   serviceKinds: ["llm","embedding","image","imageToText","webSearch"],
   embeddingConfig: { baseUrl: "https://ai-gateway.vercel.sh/v1/embeddings" },

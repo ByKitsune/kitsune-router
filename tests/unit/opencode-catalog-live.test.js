@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { getProviderModels, getModelTargetFormat } from "../../open-sse/config/providerModels.js";
 import { isFreeOpenCodeModel, normalizeOpenCodeChatModels, normalizeOpenCodeModel } from "../../open-sse/config/opencodeCatalog.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
+import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
 import { openCodeGoCatalog, openCodeZenCatalog } from "../../open-sse/providers/metadata/opencodeCatalogData.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getPricingForModel, resolveEffectivePricing } from "../../open-sse/providers/pricing.js";
@@ -26,10 +27,35 @@ describe("first-party OpenCode catalogs", () => {
       api: { "chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" } },
     };
     const embedding = { id: "vector", type: "embedding", api: { embeddings: {} } };
-    expect(normalizeOpenCodeChatModels([embedding, chat], "go").map(row => row.id)).toEqual(["fixture"]);
+    const speech = { id: "speech", type: "speech", api: { speech: {} } };
+    expect(normalizeOpenCodeChatModels([embedding, chat, speech], "go").map(row => row.id)).toEqual(["fixture"]);
     for (const rows of [[embedding], [chat, chat], [chat, { type: "unknown" }], [chat, { type: "chat" }]]) {
       expect(() => normalizeOpenCodeChatModels(rows, "go")).toThrow(/Unrecognized/);
     }
+  });
+
+  it("retains the earlier source and wire format of a saved ID absent from the newer listing", () => {
+    const id = "claude-sonnet-4-5";
+    const row = openCodeZenCatalog.models.find(model => model.id === id);
+    expect(row.retainedSource.verifiedAtUtc).not.toBe(openCodeZenCatalog.source.verifiedAtUtc);
+    expect(getProviderModels("opencode-zen").map(model => model.id)).toContain(id);
+    expect(getModelTargetFormat("opencode-zen", id)).toBe("claude");
+    expect(getReviewedModelMetadata("opencode-zen", id).provenance.catalog).toEqual(row.retainedSource);
+  });
+
+  it.each([
+    ["muse-ember-1.1-free", "openai-responses", "responses"],
+    ["deepseek-v4.1-flash-fast", "openai", "chat/completions"],
+  ])("uses the published Go transport for %s", (id, format, path) => {
+    expect(getModelTargetFormat("opencode-go", id)).toBe(format);
+    expect(resolveTransport("opencode-go", format, id).baseUrl).toBe(`https://opencode.ai/inference/go/openai/v1/${path}`);
+  });
+
+  it("uses the publisher endpoints for the new OpenCode Free routes", () => {
+    const executor = new OpenCodeExecutor();
+    expect(executor.buildUrl("flint-v1.1-free")).toBe("https://opencode.ai/inference/openai/v1/chat/completions");
+    expect(executor.buildUrl("muse-ember-1.1-free")).toBe("https://opencode.ai/inference/openai/v1/responses");
+    expect(executor.buildUrl("big-pickle")).toBe("https://opencode.ai/zen/v1/chat/completions");
   });
   it("registers every captured route under its own billing product", () => {
     const free = new Set(getProviderModels("oc").map(model => model.id));

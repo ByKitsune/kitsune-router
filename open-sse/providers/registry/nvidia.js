@@ -30,6 +30,7 @@ export default {
     { id: "nvidia/nemotron-3.5-bolt-e4b", name: "Nemotron 3.5 Bolt E4B" },
     { id: "nvidia/nemotron-3.5-content-safety", name: "Nemotron 3.5 Content Safety" },
     { id: "nvidia/nemotron-3.5-lightning-30b-a3b", name: "Nemotron 3.5 Lightning 30B A3B" },
+    { id: "nvidia/cosmos3-nano-reasoner", name: "Cosmos3 Nano Reasoner", supportedFormats: ["openai"] },
     { id: "nvidia/riva-translate-4b-instruct-v2", name: "Riva Translate 4B Instruct v2" },
     { id: "poolside/laguna-xs-2.1", name: "Laguna XS 2.1" },
     { id: "stepfun-ai/step-5-preview", name: "Step 5 Preview" },

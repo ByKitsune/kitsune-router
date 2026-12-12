@@ -31,8 +31,14 @@ async function capture(product, url) {
       if (history.length) model.tariffHistory = history;
     }
   }
+  // An ID missing from public discovery has no verified shutdown date.
+  // Preserve its prior route, pricing history and source for saved requests.
+  const publishedIds = new Set(models.map(model => model.id));
+  for (const model of previous.models) {
+    if (!publishedIds.has(model.id)) models.push({ ...model, retainedSource: model.retainedSource || previous.source });
+  }
   const name = product === "zen" ? "openCodeZenCatalog" : "openCodeGoCatalog";
-  console.log(`${name}: ${models.length} models`);
+  console.log(`${name}: ${publishedIds.size} listed, ${models.length - publishedIds.size} retained`);
   return [`export const ${name} = {`, `  source: ${JSON.stringify(source)},`, "  models: [",
     ...models.map(model => `    ${JSON.stringify(model)},`), "  ],", "};", ""].join("\n");
 }

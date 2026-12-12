@@ -3,6 +3,9 @@ export const OPENCODE_CATALOG_URLS = Object.freeze({
   go: "https://opencode.ai/zen/go/v1/models",
 });
 
+// Verified with the Console model table. Existing Free Chat routes keep their legacy aliases.
+export const OPENCODE_FREE_PUBLISHED_CHAT_MODELS = new Set(["flint-v1.1-free"]);
+
 const formats = {
   "chat-completions": { format: "openai", path: "openai/v1", suffix: "/chat/completions", auth: "Authorization", scheme: "bearer" },
   responses: { format: "openai-responses", path: "openai/v1", suffix: "/responses", auth: "Authorization", scheme: "bearer" },
@@ -89,7 +92,7 @@ export function isFreeOpenCodeModel(model) {
   );
 }
 
-const NON_CHAT_TYPES = new Set(["decision", "embedding", "image", "realtime", "transcription", "video"]);
+const NON_CHAT_TYPES = new Set(["decision", "embedding", "image", "realtime", "speech", "transcription", "video"]);
 
 export function normalizeOpenCodeChatModels(rows, product) {
   const models = Array.isArray(rows) ? rows

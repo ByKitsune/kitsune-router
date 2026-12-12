@@ -47,6 +47,8 @@ export default {
     { id: "venice-sd35", name: "Venice SD3.5", params: ["n", "size"], kind: "image" },
     { id: "flux-2-pro", name: "FLUX.2 Pro", params: ["n", "size"], kind: "image" },
     { id: "gpt-image-2", name: "GPT Image 2 (via Venice)", params: ["n", "size", "quality"], kind: "image" },
+    // Chat routes verified in the December 12 publisher catalog.
+    { id: "openai-gpt-63-astra", name: "GPT-6.3 Astra", kind: "llm", catalogFallback: true },
   ]),
   serviceKinds: ["llm", "embedding", "image"],
   embeddingConfig: {

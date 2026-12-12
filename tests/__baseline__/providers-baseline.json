@@ -871,7 +871,8 @@
           "hy4-flash",
           "beam-contributor",
           "glm-5.4",
-          "minimax-m4"
+          "minimax-m4",
+          "deepseek-v4.1-flash-fast"
         ]
       },
       {
@@ -886,7 +887,8 @@
           "scheme": "bearer"
         },
         "modelIds": [
-          "subq-savant-1.4-free"
+          "subq-savant-1.4-free",
+          "muse-ember-1.1-free"
         ]
       },
       {

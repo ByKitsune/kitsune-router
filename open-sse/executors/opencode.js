@@ -1,5 +1,5 @@
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
-import { isFreeOpenCodeModel, openCodeTransports } from "../config/opencodeCatalog.js";
+import { isFreeOpenCodeModel, OPENCODE_FREE_PUBLISHED_CHAT_MODELS, openCodeTransports } from "../config/opencodeCatalog.js";
 import { openCodeZenCatalog } from "../providers/metadata/opencodeCatalogData.js";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
@@ -9,7 +9,9 @@ import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 const publishedResponsesModels = new Set(openCodeZenCatalog.models
   .filter(model => model.targetFormat === "openai-responses" && isFreeOpenCodeModel(model))
   .map(model => model.id));
-const publishedResponsesUrl = openCodeTransports("zen").find(transport => transport.format === "openai-responses").baseUrl;
+const publishedTransports = openCodeTransports("zen");
+const publishedResponsesUrl = publishedTransports.find(transport => transport.format === "openai-responses").baseUrl;
+const publishedChatUrl = publishedTransports.find(transport => transport.format === "openai").baseUrl;
 
 // Strip the thinking suffix "model(level)" so registry lookups hit the base id.
 function baseModelId(model) {
@@ -78,7 +80,9 @@ export class OpenCodeExecutor extends BaseExecutor {
   }
 
   buildUrl(model) {
-    if (publishedResponsesModels.has(baseModelId(model))) return publishedResponsesUrl;
+    const id = baseModelId(model);
+    if (publishedResponsesModels.has(id)) return publishedResponsesUrl;
+    if (OPENCODE_FREE_PUBLISHED_CHAT_MODELS.has(id)) return publishedChatUrl;
     const base = this.config.baseUrl;
     return isResponsesModel(model)
       ? `${base}/zen/v1/responses`

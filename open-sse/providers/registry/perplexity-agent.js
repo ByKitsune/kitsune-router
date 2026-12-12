@@ -29,6 +29,7 @@ export default {
     { id: "anthropic/claude-fable-5", name: "claude fable 5" },
     { id: "openai/gpt-6.2-sol", name: "GPT-6.2 Sol" },
     { id: "openai/gpt-6.2-astra", name: "GPT-6.2 Astra" },
+    { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", targetFormat: "openai-responses" },
     { id: "anthropic/claude-fable-5-2", name: "Claude Fable 5.2 (requires non-ZDR access)" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "anthropic/claude-haiku-5-5", name: "Claude Haiku 5 5"},
