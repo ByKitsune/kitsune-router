@@ -11,6 +11,7 @@ import {
   setModelsDevPricingObservationSource, validateModelsDevPricingObservation,
 } from "../../open-sse/providers/metadata/modelsDevPricing.js";
 import current from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
+import december6 from "../../open-sse/providers/metadata/modelsDevPricing20261206.js";
 import december3 from "../../open-sse/providers/metadata/modelsDevPricing20261203.js";
 import december2 from "../../open-sse/providers/metadata/modelsDevPricing20261202.js";
 import november17 from "../../open-sse/providers/metadata/modelsDevPricing20261117.js";
@@ -45,6 +46,9 @@ describe("versioned models.dev pricing observations", () => {
     });
     expect(getModelsDevPricingReference("openrouter", model, october30At).retrieval).toMatch(/not an HTTP API (?:response )?capture/);
     expect(getModelsDevPricingReference("openrouter", model)).toMatchObject({
+      retrieval: "validated-https-response", sha256: "a879d93108d059b88275b9ee6992aea81d110b0c611f5916aa0fc83de71a43ad",
+    });
+    expect(getModelsDevPricingReference("openrouter", model, { timestamp: december6.source.verifiedAtUtc })).toMatchObject({
       retrieval: "validated-https-response", sha256: "afc3b2fba9ee5025ad6f7e5646f786e8194ae8d102d97fe2b0c39dbb5bf576d6",
     });
     expect(getModelsDevPricingReference("openrouter", model, { timestamp: december3.source.verifiedAtUtc })).toMatchObject({
@@ -67,7 +71,9 @@ describe("versioned models.dev pricing observations", () => {
     expect(Object.values(december2.estimates).flat()).toHaveLength(456);
     expect(Object.values(december3.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2212);
     expect(Object.values(december3.estimates).flat()).toHaveLength(453);
-    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2231);
+    expect(Object.values(december6.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2231);
+    expect(Object.values(december6.estimates).flat()).toHaveLength(442);
+    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2261);
     expect(Object.values(current.estimates).flat()).toHaveLength(442);
     expect(getPricingForModel("mistral", "devstral-2512", after)).toMatchObject({ input: 0.4, output: 2 });
     expect(getPricingForModel("unknown-host", "devstral-2512", after)).toBeNull();
@@ -92,6 +98,30 @@ describe("versioned models.dev pricing observations", () => {
     expect(getModelsDevPricingStatus("byteplus", "seed-2-0-pro-260328", currentAt).reference).toBeNull();
     expect(getModelsDevPricingReference("codex", "gpt-6.2-sol", currentAt)).toBeNull();
     expect(getPricingForModel("openai", "gpt-6.2-sol", currentAt)).toMatchObject({ input: 2, output: 10 });
+  });
+
+  it("selects refreshed rates without rewriting older quotes or filling in an absent cache rate", () => {
+    const id = "qwen/qwen3-235b-a22b-2507";
+    const earlier = { timestamp: december6.source.verifiedAtUtc };
+    const currentTime = { timestamp: current.source.verifiedAtUtc };
+    expect(getPricingForModel("openrouter", id, earlier)).toMatchObject({
+      input: 0.14, output: 0.8, cached: 0.05, provenance: { sha256: december6.source.sha256 },
+    });
+    expect(getPricingForModel("openrouter", id, currentTime)).toMatchObject({
+      input: 0.09, output: 0.55, cached: null, provenance: { sha256: current.source.sha256 },
+    });
+    expect(getModelsDevPricingReference("kilo-gateway", id, currentTime)).toMatchObject({
+      product: "kilo", cost: { input: 0.072, output: 0.44 },
+    });
+  });
+
+  it("keeps the GPT-6.3 Astra direct API catalog separate from the Codex plan", () => {
+    const id = "gpt-6.3-astra";
+    expect(getModelsDevPricingStatus("openai", id, currentAt)).toMatchObject({
+      status: "reference-only", reference: { product: "openai", cost: { input: 8, output: 40, cache_read: 0.4 } },
+    });
+    expect(getModelsDevPricingReference("codex", id, currentAt)).toBeNull();
+    expect(getModelsDevPricingEstimate("codex", id, currentAt)).toBeNull();
   });
 
   it("uses a current explicit cached rate but does not invent reasoning or speed tariffs", () => {

@@ -1,0 +1,197 @@
+{
+  "sourceUrl": "https://models.dev/api.json",
+  "repository": "https://github.com/anomalyco/models.dev",
+  "retrievedAtUtc": "2026-12-12T06:04:24.000Z",
+  "sha256": "a879d93108d059b88275b9ee6992aea81d110b0c611f5916aa0fc83de71a43ad",
+  "bytes": 6942615,
+  "retrieval": "validated-https-response",
+  "products": 330,
+  "modelRows": 10094,
+  "reviewedRepository": {
+    "commit": "7d8b4ab993ac610a33f011a721fc11622c7ec76d",
+    "relationship": "Source inspected separately from the direct public HTTP snapshot. Deployment revision was not announced.",
+    "gpt63AstraOpenAiPricingCommit": "b73d94632480f2819a9c61cf9e62751a1480e369",
+    "gpt63AstraCodexCommit": "19c7dd93b12bdaf974602186cb42d0ee0912dae6",
+    "gpt63AstraChatGptCommit": "19c7dd93b12bdaf974602186cb42d0ee0912dae6"
+  },
+  "v2": {
+    "index": {
+      "url": "https://models.dev/experimental/v2.0/index.json?include=openai-codex,openai-chatgpt,google-ai-plan",
+      "responseDateUtc": "2026-12-12T06:04:43.000Z",
+      "bytes": 70419,
+      "sha256": "70e6c5d86eb6c8b9ba1f471f3c36f214bde1db0f1dcc6529f3d0ee198b0381e4"
+    },
+    "shards": {
+      "openai": {
+        "url": "https://models.dev/experimental/v2.0/providers/openai.json",
+        "bytes": 112744,
+        "sha256": "1170d112aa4e62351af136078f60225a02282a3e59ddb6d6c5bfc36a3587788e",
+        "responseDateUtc": "2026-12-12T06:04:43.000Z",
+        "numberOfModels": 75,
+        "gpt63Astra": {
+          "recommendedApi": "responses",
+          "limit": {
+            "context": 1050000,
+            "input": 922000,
+            "output": 128000
+          },
+          "cost": {
+            "text": {
+              "input": {
+                "price": 8,
+                "cache": {
+                  "read": 0.4,
+                  "write": {
+                    "30m": 10,
+                    "12h": 20
+                  }
+                },
+                "overrides": [
+                  {
+                    "when": {
+                      "context": {
+                        "gt": 272000
+                      }
+                    },
+                    "price": 16,
+                    "cache": {
+                      "read": 0.8,
+                      "write": {
+                        "30m": 20,
+                        "12h": 40
+                      }
+                    }
+                  }
+                ]
+              },
+              "output": {
+                "price": 40,
+                "overrides": [
+                  {
+                    "when": {
+                      "context": {
+                        "gt": 272000
+                      }
+                    },
+                    "price": 60
+                  }
+                ]
+              }
+            },
+            "audio": {
+              "input": {
+                "price": 8,
+                "cache": {
+                  "read": 0.4
+                }
+              }
+            },
+            "web_search": {
+              "price": 10
+            },
+            "multipliers": [
+              {
+                "when": {
+                  "service_tier": {
+                    "equals": "priority"
+                  }
+                },
+                "factor": {
+                  "text": 2,
+                  "audio": 2
+                }
+              },
+              {
+                "when": {
+                  "not": {
+                    "region": {
+                      "equals": "global"
+                    }
+                  }
+                },
+                "factor": {
+                  "text": 1.1,
+                  "audio": 1.1
+                }
+              },
+              {
+                "when": {
+                  "batch": {
+                    "equals": true
+                  }
+                },
+                "factor": {
+                  "text": 0.5,
+                  "audio": 0.5
+                }
+              }
+            ]
+          }
+        }
+      },
+      "openai-codex": {
+        "url": "https://models.dev/experimental/v2.0/providers/openai-codex.json",
+        "bytes": 13100,
+        "sha256": "6c2f19f7ffd7664dd8b2112b88bd496cc99a1bc5d462a116433dd72768043800",
+        "responseDateUtc": "2026-12-12T06:04:43.000Z",
+        "numberOfModels": 10,
+        "gpt63Astra": {
+          "recommendedApi": "responses",
+          "limit": {
+            "context": 1050000,
+            "input": 922000,
+            "output": 128000
+          },
+          "cost": {
+            "text": {
+              "input": {
+                "price": 0,
+                "cache": {
+                  "read": 0
+                }
+              },
+              "output": {
+                "price": 0
+              }
+            }
+          }
+        }
+      },
+      "openai-chatgpt": {
+        "url": "https://models.dev/experimental/v2.0/providers/openai-chatgpt.json",
+        "bytes": 12472,
+        "sha256": "9974d2dbdf41501c3f085744c864714e782fdd417863c39e090324918cc808c6",
+        "responseDateUtc": "2026-12-12T06:04:43.000Z",
+        "numberOfModels": 9,
+        "gpt63Astra": {
+          "recommendedApi": "responses",
+          "limit": {
+            "context": 1050000,
+            "input": 922000,
+            "output": 128000
+          },
+          "cost": {
+            "text": {
+              "input": {
+                "price": 0,
+                "cache": {
+                  "read": 0
+                }
+              },
+              "output": {
+                "price": 0
+              }
+            }
+          }
+        }
+      },
+      "google-ai-plan": {
+        "url": "https://models.dev/experimental/v2.0/providers/google-ai-plan.json",
+        "bytes": 7985,
+        "sha256": "c6b322c81e42c67c1739ccd45057cc6a3dd6c599dddf6af48d3e1f72dec9096a",
+        "responseDateUtc": "2026-12-12T06:04:43.000Z",
+        "numberOfModels": 5
+      }
+    }
+  }
+}
