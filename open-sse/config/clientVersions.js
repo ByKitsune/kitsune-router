@@ -6,6 +6,7 @@
 // docs/audit/data/client-refresh-20261112-*.json
 // docs/audit/2026-12-06-client-release-inventory.md compares these account
 // profiles with the publisher releases recorded in clientReleases.json.
+// docs/audit/2026-12-13-client-wire-refresh.md records the latest alignment.
 // Publisher release/tag and integrity-checked artifact evidence must back each
 // changed pin. Keep OAuth, model discovery, validation and execution aligned.
 // Host/runtime metadata describes the executing gateway where upstream derives
