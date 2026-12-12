@@ -10,6 +10,21 @@ The capability generator produced 1,788 references for exact registered product 
 
 The experimental v2 index confirms the byte counts, hash prefixes and model counts of the direct OpenAI, Codex and Sign in with ChatGPT provider files. All three list `gpt-6.3-astra` with 1,050,000 context tokens, 922,000 input tokens and 128,000 output tokens. The Codex and Sign in with ChatGPT zero token entries are plan catalog values. The direct OpenAI feed describes a distinct API-key tariff with USD text and audio prices, a text tier above 272,000 tokens, separate 30-minute and 12-hour cache writes, and separate priority, regional and batch pricing. The validated manifest records the complete v2 Astra price objects and the associated source commits. [OpenAI shard](https://models.dev/experimental/v2.0/providers/openai.json) · [Codex shard](https://models.dev/experimental/v2.0/providers/openai-codex.json) · [Sign in with ChatGPT shard](https://models.dev/experimental/v2.0/providers/openai-chatgpt.json)
 
+## First-party tariff checks
+
+The Chutes catalog confirms updated rates for four previously priced routes and provides complete input, output and cached-input rates for ten other registered routes. Together confirms updated GLM-5.3 pricing in its standard serverless table and lists a different US-only tariff. Both changes apply from their first-party capture times and preserve available prior pricing. Eight registered rows gained a known input/output quote. [Chutes catalog](https://llm.chutes.ai/v1/models) · [Together model table](https://docs.together.ai/docs/serverless/models.md#chat-models)
+
+The audit compared the effective input, output and cached-input values with the same literal models.dev products. Twenty-four rows still differ after the first-party updates. Each group below retains the publisher or unit observed for its serving route.
+
+| Rows | Route | Reason |
+| --- | --- | --- |
+| 9 | Cloudflare Workers AI | The provider bills in Neurons and publishes rounded comparison prices per million tokens. The router retains the native-unit conversion. [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/) |
+| 7 | Morph | The first-party online rows match the existing rates. Batch rows can reuse model IDs and have their own tariffs. [Morph catalog](https://www.morphllm.com/api/models/json) |
+| 4 | Alibaba Model Studio | The registered endpoint uses Singapore International list rates. The general models.dev product reports different Global rates for these models. [Regional pricing](https://www.alibabacloud.com/help/en/model-studio/model-pricing) |
+| 2 | ClinePass | The publisher lists peak and off-peak subscription rates for DeepSeek V4.1 Flash and V4 Pro. The models.dev reference matches the lower schedule. The router retains its existing peak list reference. [ClinePass terms](https://docs.cline.bot/getting-started/clinepass) |
+| 1 | Perplexity Agent | The Agent GPT-5.6 Sol standard tariff still starts at USD 5 input and 30 output per million tokens. [Agent model table](https://docs.perplexity.ai/docs/agent-api/models.md) |
+| 1 | SiliconFlow | The Kimi K2.5 product page still quotes USD 0.50 input, 0.15 cached input and 2.50 output per million tokens. [SiliconFlow model card](https://www.siliconflow.com/models/kimi-k2-5) |
+
 ## Reproducing the bundle
 
 Use the archived HTTP response whose SHA-256 matches the manifest. The entry records the public GET response separately from the inspected models.dev repository commit. Review and record a new capture if the current live response bytes differ. [Inspected models.dev source](https://github.com/anomalyco/models.dev/tree/7d8b4ab993ac610a33f011a721fc11622c7ec76d)

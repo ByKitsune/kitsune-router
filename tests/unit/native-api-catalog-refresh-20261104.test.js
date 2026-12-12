@@ -70,8 +70,8 @@ describe("provider-owned November catalog refresh", () => {
   it.each([
     ["moonshotai/Kimi-K2.6-TEE", 0.39, 1.8, 0.039],
     ["zai-org/GLM-5.1-TEE", 0.9, 2.9, 0.09],
-  ])("reconciles %s with its current Chutes tariff", (id, input, output, cached) => {
-    expect(getPricingForModel("chutes", id)).toMatchObject({ input, output, cached });
+  ])("reconciles %s with its November Chutes tariff", (id, input, output, cached) => {
+    expect(getPricingForModel("chutes", id, { timestamp: "2026-11-18T08:00:00Z" })).toMatchObject({ input, output, cached });
   });
 
   it("does not expose decision-only or unready models as ordinary chat", async () => {

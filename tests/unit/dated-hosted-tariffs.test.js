@@ -14,6 +14,9 @@ describe("hosted model price changes by observation time", () => {
     ["groq", "openai/gpt-oss-20b", "2026-12-03T15:47:28.912Z", [0.075, 0.3, 0.0375], [0.17, 0.36, 0.09]],
     ["chutes", "moonshotai/Kimi-K3-TEE", "2026-12-06T09:23:20.015Z", [1.85, 9.5, 0.185], [1.85, 9.5, 0.140045]],
     ["siliconflow", "moonshotai/Kimi-K2.5", "2026-12-06T09:29:53.006Z", [0.45, 2.25, 0.07], [0.5, 2.5, 0.15]],
+    ["chutes", "zai-org/GLM-5.1-TEE", "2026-12-12T06:07:20.000Z", [0.9, 2.9, 0.09], [0.94, 2.95, 0.17014]],
+    ["chutes", "Qwen/Qwen3.6-27B-TEE", "2026-12-12T06:07:20.000Z", [0.25, 2, 0.025], [0.249, 2.43, 0.09462]],
+    ["together", "zai-org/GLM-5.3", "2026-12-12T06:07:21.000Z", [1.4, 4.4, 0.26], [1.26, 3.96, 0.234]],
   ])("retains previous %s/%s rates up to the observed change", (provider, model, boundary, previous, current) => {
     for (const [timestamp, [input, output, cached]] of [[Date.parse(boundary) - 1, previous], [boundary, current]]) {
       const price = getPricingForModel(provider, model, { timestamp });
@@ -32,6 +35,18 @@ describe("hosted model price changes by observation time", () => {
     expect(nanCache.cached).toBeUndefined();
     expect(getPublicModelMetadata("siliconflow", "Qwen/Qwen3.8-27B")).toMatchObject({
       capabilities: { contextWindow: 262144, maxOutput: 262144 }, limits: { unverifiedCapabilityFields: ["maxInput"] },
+    });
+  });
+
+  it("keeps unavailable historical Chutes components unknown while applying the verified quote", () => {
+    const model = "Qwen/Qwen4-Max";
+    const at = "2026-12-12T06:07:20.000Z";
+    expect(getPricingForModel("chutes", model, { timestamp: Date.parse(at) - 1 })).toMatchObject({
+      input: null, output: null, cached: null,
+    });
+    expect(getPricingForModel("chutes", model, { timestamp: at })).toMatchObject({ input: 1.5, output: 4.5, cached: 0.075 });
+    expect(getPublicModelMetadata("chutes", model).billing).toMatchObject({
+      currency: "USD", effectiveFrom: at, invoiceVerified: false,
     });
   });
 

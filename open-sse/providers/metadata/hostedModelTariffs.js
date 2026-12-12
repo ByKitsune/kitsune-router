@@ -326,6 +326,41 @@ const captures = [
       "anthropic/claude-fable-5-2": { input: 8, output: 40, cached: 0.2 },
     },
   },
+  {
+    provider: "chutes", retainPrevious: true, preserveCatalogHistory: true,
+    source: {
+      url: "https://llm.chutes.ai/v1/models", verifiedAtUtc: "2026-12-12T06:07:20.000Z",
+      sha256: "069094b0b34017ab6bd300271a7f635d43b61d84100f84e5a9d0d0323a771e34",
+    },
+    documentation: "https://chutes.ai/pricing",
+    note: "Public Chutes prompt, completion and cached-input rates in USD per million tokens at the catalog observation. Account charges and cache-write rates are separate.",
+    models: {
+      "Amazon-FMR/Ergo-TEE": { input: 0.85, output: 2.65, cached: 0.028475 },
+      "coder3101/gemma-4-31B-it-heretic-TEE": { input: 0.4, output: 1.2, cached: 0.2 },
+      "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE": { input: 0.35, output: 1.4, cached: 0.049 },
+      "dealignai/GLM-5.3-Flash-UNCENSORED-TEE": { input: 0.165, output: 0.55, cached: 0.076065 },
+      "google/gemma-4-26B-A4B-it-TEE": { input: 0.032, output: 0.117, cached: 0.00864 },
+      "google/gemma-4-31B-turbo-TEE": { input: 0.12, output: 0.37, cached: 0.0708 },
+      "orcarouter/Qwen3.8-27B-Uncensored-TEE": { input: 0.06, output: 1.5, cached: 0.03 },
+      "Qwen/Qwen3.5-27B-TEE": { input: 0.18, output: 1.5, cached: 0.045 },
+      "Qwen/Qwen3.6-27B-TEE": { input: 0.249, output: 2.43, cached: 0.09462 },
+      "Qwen/Qwen3.8-27B-TEE": { input: 0.06, output: 1.25, cached: 0.01632 },
+      "Qwen/Qwen4-35B-A3B-TEE": { input: 0.039, output: 0.29, cached: 0.002925 },
+      "Qwen/Qwen4-Max": { input: 1.5, output: 4.5, cached: 0.075 },
+      "thinkingmachines/Inkling-2-Mini-TEE": { input: 0.0241, output: 0.0965, cached: 0.0113993 },
+      "zai-org/GLM-5.1-TEE": { input: 0.94, output: 2.95, cached: 0.17014 },
+    },
+  },
+  {
+    provider: "together", retainPrevious: true,
+    source: {
+      url: "https://docs.together.ai/docs/serverless/models.md", verifiedAtUtc: "2026-12-12T06:07:21.000Z",
+      sha256: "66347715fa215e0ffc8962905bafc6b8daf6e12bc0f8b6309151774baf796590",
+    },
+    documentation: "https://docs.together.ai/docs/serverless/models.md#chat-models",
+    note: "The ordinary serverless chat endpoint uses the standard published list. US-only inference and dedicated deployments have separate pricing.",
+    models: { "zai-org/GLM-5.3": { input: 1.26, output: 3.96, cached: 0.234 } },
+  },
 ];
 
 export function applyHostedModelTariffs(metadata) {
