@@ -25,44 +25,46 @@ const buildExaMcpEntry = () => ({
   url: EXA_PLUGIN.url,
 });
 
-// Get claude settings path based on OS
-const getClaudeSettingsPath = () => {
+function getClaudeConfigPaths() {
   const homeDir = os.homedir();
-  return path.join(homeDir, ".claude", "settings.json");
-};
+  const configuredDir = process.env.CLAUDE_CONFIG_DIR;
+  const profileDir = configuredDir ? path.resolve(configuredDir) : path.join(homeDir, ".claude");
+  return {
+    settingsPath: path.join(profileDir, "settings.json"),
+    // Personal MCP servers live in .claude.json alongside a custom profile.
+    configPath: path.join(configuredDir ? profileDir : homeDir, ".claude.json"),
+  };
+}
 
-// Claude Code CLI reads mcpServers from ~/.claude.json (NOT settings.json).
-const getClaudeJsonPath = () => path.join(os.homedir(), ".claude.json");
-
-const readClaudeJson = async () => {
+const readClaudeJson = async (configPath) => {
   try {
-    const content = await fs.readFile(getClaudeJsonPath(), "utf-8");
+    const content = await fs.readFile(configPath, "utf-8");
     return JSON.parse(content.replace(/,(\s*[}\]])/g, "$1"));
   } catch {
     return null;
   }
 };
 
-const writeClaudeJsonMcp = async (mcpServers) => {
-  const filePath = getClaudeJsonPath();
+const writeClaudeJsonMcp = async (configPath, mcpServers) => {
   let data = {};
   try {
-    data = JSON.parse(await fs.readFile(filePath, "utf-8"));
+    data = JSON.parse(await fs.readFile(configPath, "utf-8"));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  if (mcpServers && Object.keys(mcpServers).length > 0) {
+  if (mcpServers) {
     data.mcpServers = { ...(data.mcpServers || {}), ...mcpServers };
-  } else if (data.mcpServers) {
+  } else {
+    if (!Object.hasOwn(data.mcpServers || {}, "exa")) return;
     delete data.mcpServers.exa;
     if (Object.keys(data.mcpServers).length === 0) delete data.mcpServers;
   }
-  await fs.writeFile(filePath, JSON.stringify(data, null, 2));
+  await fs.writeFile(configPath, JSON.stringify(data, null, 2), { mode: 0o600 });
 };
 
 
 // Check if claude CLI is installed (via which/where or config file exists)
-const checkClaudeInstalled = async () => {
+const checkClaudeInstalled = async (settingsPath) => {
   try {
     const isWindows = os.platform() === "win32";
     const command = isWindows ? "where claude" : "which claude";
@@ -73,7 +75,7 @@ const checkClaudeInstalled = async () => {
     return true;
   } catch {
     try {
-      await fs.access(getClaudeSettingsPath());
+      await fs.access(settingsPath);
       return true;
     } catch {
       return false;
@@ -82,9 +84,8 @@ const checkClaudeInstalled = async () => {
 };
 
 // Read current settings
-const readSettings = async () => {
+const readSettings = async (settingsPath) => {
   try {
-    const settingsPath = getClaudeSettingsPath();
     const content = await fs.readFile(settingsPath, "utf-8");
     // Tolerate JSONC (trailing commas) and treat unparseable files as "no config"
     // rather than throwing a 500 that the UI misreads as "tool not installed".
@@ -98,7 +99,8 @@ const readSettings = async () => {
 // GET - Check claude CLI and read current settings
 export async function GET() {
   try {
-    const isInstalled = await checkClaudeInstalled();
+    const { settingsPath, configPath } = getClaudeConfigPaths();
+    const isInstalled = await checkClaudeInstalled(settingsPath);
     
     if (!isInstalled) {
       return NextResponse.json({
@@ -108,13 +110,13 @@ export async function GET() {
       });
     }
 
-    const settings = await readSettings();
+    const settings = await readSettings(settingsPath);
     const env = settings?.env || {};
     const safeBaseUrl = normalizeProviderNodeBaseUrl(env.ANTHROPIC_BASE_URL);
     const publicEnv = Object.fromEntries(STATUS_MODEL_KEYS
       .filter((key) => typeof env[key] === "string").map((key) => [key, env[key]]));
     if (safeBaseUrl) publicEnv.ANTHROPIC_BASE_URL = safeBaseUrl;
-    const claudeJson = await readClaudeJson();
+    const claudeJson = await readClaudeJson(configPath);
 
     return NextResponse.json({
       installed: true,
@@ -122,7 +124,7 @@ export async function GET() {
       hasKitsuneRouter: Boolean(safeBaseUrl),
       hasAuthToken: Boolean(env.ANTHROPIC_AUTH_TOKEN),
       exaMcpEnabled: !!claudeJson?.mcpServers?.exa,
-      settingsPath: getClaudeSettingsPath(),
+      settingsPath,
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.log("Error checking claude settings:", error.code || error.name);
@@ -152,11 +154,8 @@ export async function POST(request) {
       env.ANTHROPIC_BASE_URL = endpoint;
     }
 
-    const settingsPath = getClaudeSettingsPath();
-    const claudeDir = path.dirname(settingsPath);
-
-    // Ensure .claude directory exists
-    await fs.mkdir(claudeDir, { recursive: true });
+    const { settingsPath, configPath } = getClaudeConfigPaths();
+    await fs.mkdir(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
 
     // Read current settings
     let currentSettings = {};
@@ -212,9 +211,9 @@ export async function POST(request) {
     // Write new settings
     await fs.writeFile(settingsPath, JSON.stringify(newSettings, null, 2), { mode: 0o600 });
 
-    // Exa MCP toggle — write to ~/.claude.json (CLI reads mcpServers from here).
+    // Keep the MCP entry in the same Claude profile as the edited settings.
     if (EXA_PLUGIN && typeof exaMcpEnabled === "boolean") {
-      await writeClaudeJsonMcp(exaMcpEnabled ? { exa: buildExaMcpEntry() } : null);
+      await writeClaudeJsonMcp(configPath, exaMcpEnabled ? { exa: buildExaMcpEntry() } : null);
     }
 
     return NextResponse.json({
@@ -242,7 +241,7 @@ const RESET_ENV_KEYS = [
 // DELETE - Reset settings (remove env fields)
 export async function DELETE() {
   try {
-    const settingsPath = getClaudeSettingsPath();
+    const { settingsPath, configPath } = getClaudeConfigPaths();
 
     // Read current settings
     let currentSettings = {};
@@ -271,8 +270,8 @@ export async function DELETE() {
       }
     }
 
-    // Remove injected MCP servers (Exa) from ~/.claude.json
-    await writeClaudeJsonMcp(null);
+    // Remove the injected MCP entry from the current profile only.
+    await writeClaudeJsonMcp(configPath, null);
 
     // Write updated settings
     await fs.writeFile(settingsPath, JSON.stringify(currentSettings, null, 2));

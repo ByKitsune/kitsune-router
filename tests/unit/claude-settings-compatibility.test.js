@@ -7,11 +7,11 @@ import { normalizeClaudeCodeBaseUrl } from "../../open-sse/utils/providerNodeUrl
 vi.mock("next/server", () => ({ NextResponse: { json: (body, init) => Response.json(body, init) } }));
 const getApiKeys = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeys }));
-import { GET, POST } from "../../src/app/api/cli-tools/claude-settings/route.js";
+import { DELETE, GET, POST } from "../../src/app/api/cli-tools/claude-settings/route.js";
 
 let home, file;
-const request = (env) => POST(new Request("http://dashboard.example/settings", {
-  method: "POST", body: JSON.stringify({ env }),
+const request = (env, options = {}) => POST(new Request("http://dashboard.example/settings", {
+  method: "POST", body: JSON.stringify({ env, ...options }),
 }));
 const read = async () => JSON.parse(await readFile(file, "utf8"));
 
@@ -19,6 +19,7 @@ beforeEach(async () => {
   home = await mkdtemp(path.join(os.tmpdir(), "kitsune-claude-settings-"));
   file = path.join(home, ".claude", "settings.json");
   vi.spyOn(os, "homedir").mockReturnValue(home);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
   vi.stubEnv("BASE_URL", "https://dashboard.example/proxy/gateway");
   vi.stubEnv("NEXT_PUBLIC_BASE_URL", "");
   vi.stubEnv("PORT", "20128");
@@ -96,5 +97,44 @@ describe("Claude Code gateway settings", () => {
     expect((await (await GET()).json()).settings).toEqual({ env: {} });
     expect((await request({ ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_AUTH_TOKEN: "fixture-explicit" })).status).toBe(409);
     expect(await readFile(file, "utf8")).toBe(content);
+  });
+
+  it("reads, applies, and resets the configured profile while preserving the default profile", async () => {
+    const profile = path.join(home, "work-profile");
+    const profileSettings = path.join(profile, "settings.json");
+    const profileConfig = path.join(profile, ".claude.json");
+    const defaultConfig = path.join(home, ".claude.json");
+    const endpoint = "https://gateway.example/team";
+    const unrelatedSettings = { model: "fixture-model", env: { ANTHROPIC_BASE_URL: "https://default.example", ENV_UNRELATED: "preserved" } };
+    const unrelatedConfig = { mcpServers: { exa: { url: "https://default-mcp.example" } } };
+    const profileMcp = { mcpServers: { other: { type: "http", url: "https://other-mcp.example" } } };
+    await mkdir(path.dirname(file));
+    await mkdir(profile);
+    await writeFile(file, JSON.stringify(unrelatedSettings));
+    await writeFile(defaultConfig, JSON.stringify(unrelatedConfig));
+    await writeFile(profileSettings, JSON.stringify({ env: { ENV_UNRELATED: "preserved" } }));
+    await writeFile(profileConfig, JSON.stringify(profileMcp));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", profile);
+
+    expect(await (await GET()).json()).toMatchObject({ installed: true, settingsPath: profileSettings, exaMcpEnabled: false });
+    expect((await request({ ANTHROPIC_BASE_URL: endpoint, ANTHROPIC_AUTH_TOKEN: "fixture-profile-key" }, { exaMcpEnabled: true })).status).toBe(200);
+    expect(await (await GET()).json()).toMatchObject({ installed: true, settingsPath: profileSettings, hasAuthToken: true, exaMcpEnabled: true, settings: { env: { ANTHROPIC_BASE_URL: endpoint } } });
+    const readJson = async (filePath) => JSON.parse(await readFile(filePath, "utf8"));
+    expect((await readJson(profileConfig)).mcpServers).toMatchObject({ ...profileMcp.mcpServers, exa: { type: "http" } });
+    expect((await DELETE()).status).toBe(200);
+    expect((await readJson(profileSettings)).env).toEqual({ ENV_UNRELATED: "preserved" });
+    expect(await readJson(profileConfig)).toEqual(profileMcp);
+    expect(await read()).toEqual(unrelatedSettings);
+    expect(await readJson(defaultConfig)).toEqual(unrelatedConfig);
+  });
+
+  it("does not create an MCP config when applying or resetting with Exa disabled", async () => {
+    const profile = path.join(home, "new-profile");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", profile);
+    const response = await request({ ANTHROPIC_BASE_URL: "https://gateway.example", ANTHROPIC_AUTH_TOKEN: "fixture-profile-key" }, { exaMcpEnabled: false });
+    expect(response.status).toBe(200);
+    expect((await DELETE()).status).toBe(200);
+    await expect(stat(path.join(profile, ".claude.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
