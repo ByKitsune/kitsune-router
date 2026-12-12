@@ -84,10 +84,15 @@ export const CLAUDE_STAINLESS = {
 };
 
 // ─── OpenAI Codex ──────────────────────────────────────────────────────
-// 0.170.0 (official stable rust-v0.170.0, published 2026-11-18). Two surfaces:
+// 0.177.4 (official stable rust-v0.177.4). Two surfaces:
 //   - codex_cli_rs/<v>  → User-Agent header on /responses, /chat, /v1/chat
 //   - ?client_version=  → query param on /backend-api/codex/models (gating)
-export const CODEX_CLI_VERSION = "0.170.0";
+// The backend gates catalog entitlement on this version: gpt-6.3-astra
+// carries minimal_client_version 0.177.0 in the official catalog, so pins
+// below that are rejected as model_not_in_accessible_catalog even for
+// entitled (e.g. Pro) ChatGPT accounts. Verified live 2026-12-13: the same
+// minimal request succeeds with 0.177.4 and 400s with 0.170.0.
+export const CODEX_CLI_VERSION = "0.177.4";
 export const CODEX_USER_AGENT = `codex_cli_rs/${CODEX_CLI_VERSION}`;
 // Antigravity-style codex_cli_rs gating is identical.
 export const CODEX_MODELS_CLIENT_VERSION = CODEX_CLI_VERSION;
