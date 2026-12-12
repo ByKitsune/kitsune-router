@@ -8,6 +8,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { translate } from "@/i18n/runtime";
 import Card from "@/shared/components/Card";
 import PricingModal from "@/shared/components/PricingModal";
+import { getTokenEstimateStatus } from "@/shared/utils/pricingPresentation";
 
 function PricingSettingsPage() {
   const [showModal, setShowModal] = useState(false);
@@ -56,9 +57,11 @@ function PricingSettingsPage() {
   };
 
   const providers = Object.keys(currentPricing || {}).sort();
-  const rows = providers.flatMap(provider => Object.values(currentPricing[provider] || {}));
-  const fullyPriced = diagnostics?.summary?.priced ?? rows.filter(quote => Number.isFinite(quote?.input) && Number.isFinite(quote?.output)).length;
-  const incomplete = diagnostics?.summary ? diagnostics.summary.partial + diagnostics.summary.unknown : rows.length - fullyPriced;
+  const coverage = diagnostics?.summary || providers.flatMap(provider => Object.values(currentPricing[provider] || {}))
+    .reduce((counts, quote) => {
+      counts[getTokenEstimateStatus(quote)]++;
+      return counts;
+    }, { priced: 0, partial: 0, unknown: 0 });
 
   return (
     <div className="operations-page">
@@ -81,13 +84,13 @@ function PricingSettingsPage() {
 
       {loadError && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-danger/20 bg-danger/5 p-4 text-sm"><p>{loadError}</p><button type="button" onClick={handlePricingUpdated} className="min-h-11 rounded-xl border border-border px-4 py-2 font-semibold">Retry</button></div>}
       {/* Quick Stats */}
-      <div className="operations-stat-strip">
+      <div className="operations-stat-strip pricing-coverage">
         <div role="group" aria-label="Models with input and output rates">
           <div className="operations-stat-label">
             Models with input and output rates
           </div>
           <div className="operations-stat-value">
-            {loading || loadError ? "…" : fullyPriced}
+            {loading || loadError ? "…" : coverage.priced}
           </div>
         </div>
         <div role="group" aria-label="Providers">
@@ -98,12 +101,20 @@ function PricingSettingsPage() {
             {loading || loadError ? "…" : providers.length}
           </div>
         </div>
-        <div role="group" aria-label="Unknown or partial rates">
+        <div role="group" aria-label="Partial token rates">
           <div className="operations-stat-label">
-            Unknown or partial rates
+            Partial token rates
           </div>
           <div className="operations-stat-value">
-            {loading || loadError ? "…" : incomplete}
+            {loading || loadError ? "…" : coverage.partial}
+          </div>
+        </div>
+        <div role="group" aria-label="No known token rates">
+          <div className="operations-stat-label">
+            No known token rates
+          </div>
+          <div className="operations-stat-value">
+            {loading || loadError ? "…" : coverage.unknown}
           </div>
         </div>
       </div>

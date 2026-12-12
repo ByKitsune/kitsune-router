@@ -8,6 +8,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { Card, Button, Input, Toggle, ModelSelectModal } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
+import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
 import { ProviderPageHeader, ProviderLoadingState } from "../../../providers/components/ProviderWorkspace";
 import { AI_PROVIDERS, MEDIA_PROVIDER_KINDS } from "@/shared/constants/providers";
 
@@ -299,6 +300,7 @@ function ComboDetailPage() {
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium truncate">{p?.name || providerId}</div>
                     {model && <code className="text-[10px] text-text-muted font-mono truncate block">{model}</code>}
+                    <ModelLifecycleBadge route={entry} kind={combo.kind} />
                   </div>
                   <div className="flex items-center gap-0.5">
                     <button onClick={() => handleMove(idx, -1)} disabled={idx === 0} className={`flex size-9 items-center justify-center rounded ${idx === 0 ? "text-text-muted/20" : "text-text-muted hover:text-primary hover:bg-black/5"}`} title="Move up">

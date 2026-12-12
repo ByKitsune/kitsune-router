@@ -15,6 +15,7 @@ import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
+import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
 
 // Validate combo name: only a-z, A-Z, 0-9, -, _
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
@@ -375,6 +376,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
                 combo.models.slice(0, 3).map((model, index) => (
                   <code key={index} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-text-muted">
                     <span className="min-w-0 break-all">{model}</span>
+                    <ModelLifecycleBadge route={model} kind="llm" />
                     <CapacityBadges caps={
                       comboByName[model]
                         ? aggregateComboCapabilities(comboByName[model], comboByName, getCaps)
@@ -610,6 +612,7 @@ function CapacityAdapterCap({ cap, entry, onChange, activeProviders, getCaps }) 
                   <td className="px-3 py-2 text-text-main">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="truncate">{model}</span>
+                      <ModelLifecycleBadge route={model} kind="llm" />
                       <CapacityBadges caps={getCaps?.(model)} />
                       {model === DEFAULT_FALLBACK_MODEL && (
                         <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -752,6 +755,7 @@ function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMove
           {model}
         </div>
       )}
+      <ModelLifecycleBadge route={model} kind="llm" />
 
       {/* Priority arrows */}
       <div className="flex shrink-0 items-center gap-0.5">

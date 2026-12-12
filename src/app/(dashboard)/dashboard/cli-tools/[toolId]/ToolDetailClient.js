@@ -77,7 +77,8 @@ export default function ToolDetailClient({ toolId, machineId }) {
     const seenModels = new Set();
     activeProviders.forEach(conn => {
       const alias = PROVIDER_ID_TO_ALIAS[conn.provider] || conn.provider;
-      const providerModels = filterAdvertisedModels(conn.provider, getModelsByProviderId(conn.provider));
+      const registeredModels = getModelsByProviderId(conn.provider);
+      const providerModels = filterAdvertisedModels(conn.provider, registeredModels);
       providerModels.forEach(m => {
         const modelValue = `${alias}/${m.id}`;
         if (!seenModels.has(modelValue)) {
@@ -99,12 +100,12 @@ export default function ToolDetailClient({ toolId, machineId }) {
         (conn.providerSpecificData?.customModels || []).forEach(m => {
           if (m?.id && !fallbackModels.some(f => f.id === m.id)) fallbackModels.push({ id: m.id, name: m.name || m.id });
         });
-        if (fallbackModels.length === 0 && conn.testStatus === "active") {
+        if (fallbackModels.length === 0 && registeredModels.length === 0 && conn.testStatus === "active") {
           // Provider is confirmed reachable but exposes no model info anywhere;
           // still let the user apply so they aren't stuck on a permanently disabled button.
           fallbackModels.push({ id: "model-id", name: `${prefix}/model-id` });
         }
-        fallbackModels.forEach(m => {
+        filterAdvertisedModels(conn.provider, fallbackModels).forEach(m => {
           const modelValue = `${prefix}/${m.id}`;
           if (!seenModels.has(modelValue)) {
             seenModels.add(modelValue);

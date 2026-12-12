@@ -5,6 +5,7 @@ import PropTypes from "prop-types";
 import Modal from "./Modal";
 import ProviderIcon from "./ProviderIcon";
 import CapacityBadges from "./CapacityBadges";
+import ModelLifecycleBadge from "./ModelLifecycleBadge";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, AI_PROVIDERS, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, getProviderAlias } from "@/shared/constants/providers";
@@ -285,7 +286,7 @@ export default function ModelSelectModal({
       }
 
       if (providerInfo.passthroughModels) {
-        const liveModels = (liveModelsByProvider[providerId] || []).map((model) => ({
+        const liveModels = filterAdvertisedModels(providerId, liveModelsByProvider[providerId]).map((model) => ({
           id: model.id,
           name: model.name || model.id,
           value: `${alias}/${model.id}`,
@@ -314,14 +315,15 @@ export default function ModelSelectModal({
           const registeredTyped = customRegisteredModels.filter((m) => getModelKind(m) === kindFilter);
           combined = [
             ...registeredTyped,
-            ...getModelsByProviderId(providerId)
+            ...filterAdvertisedModels(providerId, getModelsByProviderId(providerId))
             .filter((m) => getModelKind(m) === kindFilter)
             .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
             .filter((m) => !registeredTyped.some((registered) => registered.value === m.value)),
             ...liveModels.filter((model) => getModelKind(model) === kindFilter),
           ];
           // Fallback: provider-as-model when no hardcoded models match (tts/image/webFetch only)
-          if (combined.length === 0 && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter)) {
+          if (combined.length === 0 && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter) &&
+            !getModelsByProviderId(providerId).some((model) => getModelKind(model) === kindFilter)) {
             const supports = (providerInfo.serviceKinds || ["llm"]).includes(kindFilter);
             if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
           }
@@ -329,7 +331,7 @@ export default function ModelSelectModal({
           // LLM/null kind: merge hardcoded models (e.g. mimo-free → mimo-auto) with user-added models
           const registeredLlms = customRegisteredModels.filter((m) => !getModelKind(m) || getModelKind(m) === "llm");
           const seen = new Set([...aliasModels, ...registeredLlms].map((m) => m.value));
-          const hardcoded = getModelsByProviderId(providerId)
+          const hardcoded = filterAdvertisedModels(providerId, getModelsByProviderId(providerId))
             .filter((m) => !getModelKind(m) || getModelKind(m) === "llm")
             .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
             .filter((m) => !seen.has(m.value));
@@ -395,7 +397,7 @@ export default function ModelSelectModal({
           }));
 
         // Merge live-discovered models from the provider endpoint (e.g. Ollama, LM Studio, vLLM) (#4177)
-        const liveModels = (liveModelsByProvider[providerId] || []).map((m) => ({
+        const liveModels = filterAdvertisedModels(providerId, liveModelsByProvider[providerId]).map((m) => ({
           id: m.id,
           name: m.name || m.id,
           value: `${nodePrefix}/${m.id}`,
@@ -469,7 +471,8 @@ export default function ModelSelectModal({
 
         // Provider-as-model fallback: providers that support the kind but have no hardcoded models
         // can still be picked (value = providerAlias). Skips embedding (always needs model).
-        if (allModels.length === 0 && kindFilter && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter)) {
+        if (allModels.length === 0 && kindFilter && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter) &&
+          !getModelsByProviderId(providerId).some((model) => getModelKind(model) === kindFilter)) {
           const supports = (providerInfo.serviceKinds || ["llm"]).includes(kindFilter);
           if (supports) {
             allModels = [{ id: providerId, name: providerInfo.name, value: alias }];
@@ -581,6 +584,7 @@ export default function ModelSelectModal({
         <span className="material-symbols-outlined text-primary shrink-0" style={{ fontSize: "14px" }}>info</span>
         <span>Click to add, click again to remove. Changes are saved automatically.</span>
       </div>
+      {selectedModel && <ModelLifecycleBadge route={modelAliases[selectedModel] || selectedModel} kind={kindFilter} showRoute />}
 
       {/* Search - compact */}
       <div className="mb-3">

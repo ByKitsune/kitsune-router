@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { translate } from "../../src/i18n/runtime.js";
+import { getTokenEstimateStatus } from "../../src/shared/utils/pricingPresentation.js";
 import { compileHydratedPageWrapper, renderHydratedPage } from "../helpers/hydrated-page-harness.js";
 
 const require = createRequire(import.meta.url);
@@ -51,6 +52,7 @@ function fixture(reply) {
       if (id === "@/i18n/withRuntimeI18nPage") return compileHydratedPageWrapper(jsx);
       if (id === "@/shared/components/Card") return { __esModule: true, default: Card };
       if (id === "@/shared/components/PricingModal") return { __esModule: true, default: () => null };
+      if (id === "@/shared/utils/pricingPresentation") return { getTokenEstimateStatus };
       throw new Error(`Unexpected import: ${id}`);
     },
   }, { filename });
@@ -81,12 +83,20 @@ describe("pricing settings show measured coverage rather than assumed readiness"
     const tree = await page.mount();
     const groups = nodes(tree).filter(node => node.props.role === "group");
     const priced = groups.find(group => group.props["aria-label"] === "Models with input and output rates");
-    const unpriced = groups.find(group => group.props["aria-label"] === "Unknown or partial rates");
+    const partial = groups.find(group => group.props["aria-label"] === "Partial token rates");
+    const unpriced = groups.find(group => group.props["aria-label"] === "No known token rates");
     expect(nodes(priced).some(node => node.type === "div" && text(node) === "1")).toBe(true);
-    expect(nodes(unpriced).some(node => node.type === "div" && text(node) === "2")).toBe(true);
+    expect(nodes(partial).some(node => node.type === "div" && text(node) === "1")).toBe(true);
+    expect(nodes(unpriced).some(node => node.type === "div" && text(node) === "1")).toBe(true);
     expect(text(tree)).not.toContain("Active");
     expect(text(tree)).toContain("not available accounts or provider entitlement");
     page.unmount();
+  });
+
+  it("does not count invalid values or provider billing units as dollar-per-token rates", () => {
+    expect(getTokenEstimateStatus({ input: -1, output: null, rate: 0.12, unit: "image" })).toBe("unknown");
+    expect(getTokenEstimateStatus({ cached: 0 })).toBe("partial");
+    expect(getTokenEstimateStatus({ input: 0, output: 0 })).toBe("priced");
   });
 
   it("shows failed loads honestly and permits retry without exposing an active status", async () => {

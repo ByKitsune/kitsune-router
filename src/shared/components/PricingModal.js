@@ -5,6 +5,8 @@ import { getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.j
 import { getProviderIdentityTokens } from "open-sse/providers/identity.js";
 import { PRICING_RATE_FIELDS } from "open-sse/config/pricingConfig.js";
 import { translate } from "@/i18n/runtime";
+import { getTokenEstimateStatus } from "@/shared/utils/pricingPresentation";
+import ModelLifecycleBadge from "./ModelLifecycleBadge";
 
 const PRICING_PAGE_SIZE = 40;
 
@@ -282,6 +284,7 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                             const reviewed = getReviewedModelMetadata(provider, model);
                             const billing = reviewed?.billing;
                             const diagnostic = diagnostics?.providers?.[provider]?.[model];
+                            const estimateStatus = getTokenEstimateStatus(pricingData[provider]?.[model]);
                             const catalog = diagnostic?.catalog?.reference;
                             const edited = Boolean(editedModels[JSON.stringify([provider, model])]);
                             const sourceLabel = edited ? "Unsaved override" : diagnostic?.source === "operator-override" ? "Operator override" : diagnostic?.source === "catalog-estimate" ? "Catalog estimate" : diagnostic?.source === "built-in-estimate" ? "Built-in estimate" : diagnostic?.source === "unpriced" ? "No effective token tariff" : null;
@@ -289,15 +292,18 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                               <tr key={model} className="hover:bg-surface-2/50">
                                 <td className="min-w-64 max-w-sm px-3 py-2 font-medium align-top">
                                   <span data-i18n-skip="true">{model}</span>
+                                  <ModelLifecycleBadge provider={provider} model={model} kind={reviewed?.limits?.kind} />
                                   {sourceLabel && <p className="mt-1.5 inline-flex rounded-full border border-border-subtle bg-surface-2 px-2 py-1 text-[10px] font-semibold text-text-muted">{sourceLabel}</p>}
                                   {diagnostic?.catalog?.status === "reference-only" && <p className="mt-1 text-xs font-normal text-text-muted">Catalog reference is not an eligible token tariff for this route.</p>}
                                   {diagnostic?.catalog?.status === "expired" && <p className="mt-1 text-xs font-normal text-warning">Catalog estimate expired; add a verified override or refresh its source.</p>}
                                   {diagnostic?.catalog?.status === "unmapped" && diagnostic.status !== "priced" && <p className="mt-1 text-xs font-normal text-text-muted">No exact catalog rate is mapped to this provider and model.</p>}
-                                  {diagnostic?.status === "partial" && <p className="mt-1 text-xs font-normal text-text-muted">Some token components remain unknown.</p>}
+                                  {estimateStatus === "partial" && <p className="mt-1 text-xs font-normal text-text-muted">Some token components remain unknown.</p>}
+                                  {estimateStatus === "unknown" && !sourceLabel && <p className="mt-1 text-xs font-normal text-text-muted">No effective token tariff.</p>}
                                   <div className="text-xs font-normal text-text-muted mt-1 max-w-sm">
                                     {billing ? (
                                       <>
-<p>{translate("Billing: {kind} · {unit}{currency}", { kind: billing.kind ? translate(billing.kind.replaceAll("_", " ")) : translate("unverified"), unit: billing.unit ? translate(billing.unit.replaceAll("_", " ")) : translate("unit unknown"), currency: billing.currency ? ` (${billing.currency})` : "" })}</p>
+                                        <p>{translate("Billing: {kind} · {unit}{currency}", { kind: billing.kind ? translate(billing.kind.replaceAll("_", " ")) : translate("unverified"), unit: billing.unit ? translate(billing.unit.replaceAll("_", " ")) : translate("unit unknown"), currency: billing.currency ? ` (${billing.currency})` : "" })}</p>
+                                        {billing.tokenPricingSupported === false && billing.unit && billing.unit !== "unverified" && <p>Provider rates for this billing unit require separate accounting.</p>}
                                         {(billing.note || reviewed.sources?.length > 0) && (
                                           <details className="mt-1">
                                             <summary className="cursor-pointer">Billing scope &amp; sources</summary>

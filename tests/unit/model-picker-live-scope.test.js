@@ -60,7 +60,7 @@ function picker(connections, catalogs = {}, custom = []) {
       if (id === "@/shared/constants/models") return models;
       if (id === "@/shared/utils/modelPickerFilter") return filtering;
       if (id === "@/shared/hooks/useModelCaps") return { useModelCaps: () => ({ getCaps }) };
-      if (["./Modal", "./ProviderIcon", "./CapacityBadges"].includes(id)) return { __esModule: true, default: id };
+      if (["./Modal", "./ProviderIcon", "./CapacityBadges", "./ModelLifecycleBadge"].includes(id)) return { __esModule: true, default: id };
       return require(id);
     },
   }, { filename });
@@ -93,6 +93,22 @@ const button = (tree, name) => nodes(tree).find(node => node.type === "button" &
 const connection = (id, provider, isActive = true) => ({ id, provider, isActive });
 
 describe("model picker live catalogs use enabled connection scope", () => {
+  it("preserves a selected retired route in the picker status without offering it as a new choice", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-14T00:00:00Z"));
+    const ui = picker([connection("native", "openai")], { native: { models: [{ id: "gpt-5", name: "Retired fixture" }, { id: "fixture-current", name: "Current fixture" }] } });
+    try {
+      ui.render({ selectedModel: "openai/gpt-5" });
+      const tree = await ui.flush({ selectedModel: "openai/gpt-5" });
+      expect(button(tree, "Retired fixture")).toBeUndefined();
+      expect(button(tree, "Current fixture")).toBeDefined();
+      const badge = nodes(tree).find(node => node.type === "./ModelLifecycleBadge");
+      expect(badge?.props).toMatchObject({ route: "openai/gpt-5", showRoute: true });
+    } finally {
+      ui.close();
+      clock.mockRestore();
+    }
+  });
+
   it("offers the no-auth SearXNG provider in Web Search without a stored account", async () => {
     const ui = picker([]);
     const options = { kindFilter: "webSearch" };

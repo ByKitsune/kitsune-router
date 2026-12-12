@@ -84,6 +84,7 @@
   .operations-skill-row { grid-template-columns: 2.25rem minmax(0, 1fr) auto; align-items: start; }
   .operations-skill-row > button { grid-column: auto; align-self: center; }
   .operations-stat-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .operations-stat-strip.pricing-coverage { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .operations-stat-strip > div { display: block; padding: 1.125rem 1.25rem; border-bottom: 0; border-right: 1px solid var(--color-border-subtle); }
   .operations-stat-label { min-height: 2.25rem; }
 }

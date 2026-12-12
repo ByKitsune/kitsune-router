@@ -5,6 +5,7 @@ import Image from "next/image";
 import { Badge, Button } from "@/shared/components";
 import { getModelsByProviderId, filterAdvertisedModels } from "@/shared/constants/models";
 import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers";
+import { isProviderCatalogModelSelectable } from "@/shared/utils/modelPickerFilter";
 import { OPENAI_BLOCK, RESPONSES_ITEM } from "open-sse/translator/schema/blocks.js";
 
 const STORAGE_KEYS = {
@@ -180,7 +181,7 @@ function normalizeStaticModel(model, connection) {
 
 function normalizeLiveModel(model, connection) {
   const rawId = typeof model === "string" ? model : model?.id || model?.name || model?.model || "";
-  if (!rawId) return null;
+  if (!isProviderCatalogModelSelectable(connection.provider, model)) return null;
 
   const displayName = typeof model === "string"
     ? model

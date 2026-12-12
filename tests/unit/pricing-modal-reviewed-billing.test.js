@@ -11,6 +11,7 @@ import vm from "node:vm";
 import { getProviderIdentityTokens } from "../../open-sse/providers/identity.js";
 import * as pricingConfig from "../../open-sse/config/pricingConfig.js";
 import { translate } from "../../src/i18n/runtime.js";
+import { getTokenEstimateStatus } from "../../src/shared/utils/pricingPresentation.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -56,6 +57,8 @@ function fixture(data, metadata = {}, { fallback = false, overrides = {}, diagno
     require(id) {
       if (id === "react") return hooks;
       if (id === "@/i18n/runtime") return { translate };
+      if (id === "@/shared/utils/pricingPresentation") return { getTokenEstimateStatus };
+      if (id === "./ModelLifecycleBadge") return { __esModule: true, default: id };
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "open-sse/providers/pricing.js") return { getDefaultPricing: () => data };
       if (id === "open-sse/providers/metadata/reviewed.js") return { getReviewedModelMetadata: (provider, model) => metadata[provider]?.[model] ?? null };
@@ -96,6 +99,17 @@ function fields(tree, model) {
 const sample = () => ({ fixture: { "known-model": { input: 1.5, output: 6, cached: 0 } } });
 
 describe("PricingModal reviewed billing behavior", () => {
+  it("shows verified non-token billing separately when diagnostic coverage is unavailable", async () => {
+    const modal = fixture({ fixture: { "media-model": {}, "partial-model": { input: 0 } } }, {
+      fixture: { "media-model": { billing: { currency: "USD", unit: "image", tokenPricingSupported: false, rates: { rate: 0.12 } } } },
+    });
+    const tree = await modal.mount();
+    const rows = nodes(tree).filter(node => node.type === "tr");
+    expect(text(rows.find(row => text(row).includes("media-model")))).toContain("Provider rates for this billing unit require separate accounting.");
+    expect(text(rows.find(row => text(row).includes("media-model")))).toContain("No effective token tariff.");
+    expect(text(rows.find(row => text(row).includes("partial-model")))).toContain("Some token components remain unknown.");
+    expect(fields(tree, "media-model").every(field => field.props.value === "")).toBe(true);
+  });
   it("bounds rendered rate inputs while retaining edits across pages and search", async () => {
     const rows = Object.fromEntries(Array.from({ length: 45 }, (_, index) => [`model-${String(index).padStart(3, "0")}`, { input: 1, output: 2 }]));
     const modal = fixture({ fixture: rows });

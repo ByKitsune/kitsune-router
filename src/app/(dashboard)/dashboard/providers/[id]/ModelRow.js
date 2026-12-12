@@ -1,5 +1,6 @@
 import PropTypes from "prop-types";
 import { CapacityBadges } from "@/shared/components";
+import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
 
 export default function ModelRow({ model, fullModel, alias, copied, onCopy, testStatus, isCustom, isFree, onDeleteAlias, onTest, isTesting, onDisable, caps, thinkingSuffix, onEditCaps, serviceTierWarning, testDisabledReason }) {
   const displayModel = thinkingSuffix ? `${fullModel}(${thinkingSuffix})` : fullModel;
@@ -25,6 +26,7 @@ export default function ModelRow({ model, fullModel, alias, copied, onCopy, test
           <code className="block break-all font-mono text-xs leading-5 text-text-main">{displayModel}</code>
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
             {model.name && <span className="break-words text-[11px] text-text-muted">{model.name}</span>}
+            <ModelLifecycleBadge route={fullModel} kind="llm" />
             <CapacityBadges caps={caps} colorOverride="text-text-muted/70" size={12} />
           </div>
         </div>

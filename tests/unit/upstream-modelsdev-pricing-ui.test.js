@@ -9,6 +9,7 @@ import { getModelsDevPricingReference } from "../../open-sse/providers/metadata/
 import currentObservation from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
 import * as pricingConfig from "../../open-sse/config/pricingConfig.js";
 import { translate } from "../../src/i18n/runtime.js";
+import { getTokenEstimateStatus } from "../../src/shared/utils/pricingPresentation.js";
 
 const require = createRequire(import.meta.url);
 const babel = require("next/dist/compiled/babel/core");
@@ -39,6 +40,8 @@ function fixture(data, overrides = {}, referenceFor = getModelsDevPricingReferen
     require(id) {
       if (id === "react") return hooks;
       if (id === "@/i18n/runtime") return { translate };
+      if (id === "@/shared/utils/pricingPresentation") return { getTokenEstimateStatus };
+      if (id === "./ModelLifecycleBadge") return { __esModule: true, default: id };
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "open-sse/providers/metadata/reviewed.js") return { getReviewedModelMetadata };
       if (id === "open-sse/providers/identity.js") return { getProviderIdentityTokens };

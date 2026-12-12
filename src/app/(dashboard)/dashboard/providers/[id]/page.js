@@ -11,6 +11,8 @@ import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/prov
 import { Card, Button, Badge, Input, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Toggle, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
+import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
+import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { getServiceTierOptions, isServiceTierMode } from "open-sse/providers/serviceTiers.js";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
@@ -1362,7 +1364,7 @@ function ProviderDetailPage() {
     // Exclude non-llm models (embedding, tts, etc.) — they have dedicated pages under media-providers
     const allModels = [
       ...models,
-      ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
+      ...filterAdvertisedModels(providerId, kiloFreeModels).filter((fm) => !models.some((m) => m.id === fm.id)),
     ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; });
     const lowerQuery = modelSearch.trim().toLowerCase();
     const matchesQuery = (m) =>
@@ -1372,7 +1374,9 @@ function ProviderDetailPage() {
     const displayModels = allModels
       .filter((m) => !isModelDisabled(m.id))
       .filter(matchesQuery);
-    const disabledDisplayModels = allModels
+    const storedDisabledModels = getModelsByProviderId(providerId).filter((m) =>
+      getModelKind(m, "llm") === "llm" && !allModels.some((current) => current.id === m.id));
+    const disabledDisplayModels = [...allModels, ...storedDisabledModels]
       .filter((m) => isModelDisabled(m.id))
       .filter(matchesQuery);
     const customModelRows = getProviderCustomModelRows({
@@ -1548,17 +1552,23 @@ function ProviderDetailPage() {
           <div className="w-full mt-2">
             <p className="text-xs text-text-muted mb-2">Disabled models ({disabledDisplayModels.length}):</p>
             <div className="flex flex-wrap gap-2">
-              {disabledDisplayModels.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => handleEnableModel(m.id)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
-                  title="Restore model"
-                >
-                  <span className="material-symbols-outlined text-[13px]">add</span>
-                  {m.id}
-                </button>
-              ))}
+              {disabledDisplayModels.map((m) => {
+                const retired = isModelRetired(providerId, m.id, undefined, "llm");
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleEnableModel(m.id)}
+                    disabled={retired}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted enabled:hover:text-primary enabled:hover:border-primary/40 enabled:hover:bg-primary/5 transition-colors"
+                    title={retired ? "Retired by the provider" : "Restore model"}
+                  >
+                    {!retired && <span className="material-symbols-outlined text-[13px]">add</span>}
+                    {m.id}
+                    <ModelLifecycleBadge provider={providerId} model={m.id} kind="llm" />
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -2026,7 +2036,7 @@ function ProviderDetailPage() {
           {!isCompatible && (() => {
             const allIds = [
               ...models,
-              ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
+              ...filterAdvertisedModels(providerId, kiloFreeModels).filter((fm) => !models.some((m) => m.id === fm.id)),
             ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
             const activeIds = allIds.filter((id) => !isModelDisabled(id));
             return (

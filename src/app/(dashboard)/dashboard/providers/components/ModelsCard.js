@@ -4,6 +4,7 @@ import { useState, useCallback, useEffect } from "react";
 import PropTypes from "prop-types";
 import { Card, Button, Modal } from "@/shared/components";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
+import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
 import { getProviderAlias } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
@@ -20,6 +21,7 @@ export function ModelRow({ model, fullModel, copied, onCopy, testStatus, isCusto
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <code className="block break-all font-mono text-xs leading-5 text-text-main">{fullModel}</code>
+          <ModelLifecycleBadge route={fullModel} kind={getModelKind(model)} />
           {model.name && <span className="break-words text-[11px] text-text-muted">{model.name}</span>}
         </div>
         {onTest && (
