@@ -251,8 +251,12 @@ export class DefaultExecutor extends BaseExecutor {
       endpoint = new URL(url || this.buildUrl(model, stream, 0, credentials));
     } catch { /* No valid endpoint: do not forward client identity. */ }
     if (credentials.apiKey && endpoint && endpoint.origin === PUBLIC_API_ORIGINS[this.provider]) {
+      // A public API request carries the gateway's identity. Discard SDK and
+      // product labels even when a configured transport supplied them.
       for (const name of Object.keys(headers)) {
-        if (name.toLowerCase() === "user-agent") delete headers[name];
+        const key = name.toLowerCase();
+        if (key === "user-agent" || key === "x-goog-api-client" || key === "x-openai-client-user-agent"
+          || key.startsWith("x-stainless-") || key.startsWith("x-claude-code-")) delete headers[name];
       }
       headers["User-Agent"] = KITSUNE_API_USER_AGENT;
     }

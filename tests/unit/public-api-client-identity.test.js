@@ -63,6 +63,41 @@ describe.each(["initial", "saved"])("%s public API-key credential probes", mode 
 });
 
 describe("public API executor product identity", () => {
+  it("drops stale client metadata from the configured transport while retaining API feature headers", async () => {
+    const endpoint = "https://api.openai.com/v1/responses";
+    const headers = {
+      "USER-AGENT": "old-client/1.2.3",
+      "X-Goog-Api-Client": "other-sdk/3.2.1",
+      "X-OpenAI-Client-User-Agent": "other-product",
+      "X-Stainless-Package-Version": "7.3.1",
+      "X-Claude-Code-Session-ID": "other-session",
+      "OpenAI-Organization": "org-fixture",
+    };
+    const credentials = { apiKey, runtimeTransport: { format: "openai-responses", baseUrl: endpoint, headers } };
+    await new DefaultExecutor("openai").execute({ model: "gpt-6.2-sol", body: {}, stream: false, credentials });
+    const request = new Headers(proxyAwareFetch.mock.calls[0][1].headers);
+    expect(Object.fromEntries(request)).toMatchObject({
+      authorization: `Bearer ${apiKey}`,
+      "openai-organization": "org-fixture",
+      "user-agent": `${BRAND.binary}/${appPackage.version}`,
+    });
+    for (const header of ["x-goog-api-client", "x-openai-client-user-agent", "x-stainless-package-version", "x-claude-code-session-id"]) {
+      expect(request.has(header), header).toBe(false);
+    }
+    expect(headers["X-Stainless-Package-Version"]).toBe("7.3.1");
+  });
+
+  it("does not follow an upstream redirect carrying public API credentials", async () => {
+    proxyAwareFetch.mockResolvedValueOnce(new Response(null, {
+      status: 307, headers: { Location: "https://other.example/v1/responses" },
+    }));
+    await expect(new DefaultExecutor("openai").execute({
+      model: "gpt-6.2-sol", body: {}, stream: false, credentials: { apiKey },
+    })).rejects.toMatchObject({ code: "ACCOUNT_REDIRECT_REFUSED" });
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+    expect(proxyAwareFetch.mock.calls[0][1].redirect).toBe("manual");
+  });
+
   it.each([
     ["openai", "gpt-6.2-sol", "openai", "https://api.openai.com/v1/chat/completions", "authorization", `Bearer ${apiKey}`],
     ["openai", "gpt-6.2-sol", "openai-responses", "https://api.openai.com/v1/responses", "authorization", `Bearer ${apiKey}`],
