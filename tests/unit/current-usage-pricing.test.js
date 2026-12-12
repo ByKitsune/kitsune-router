@@ -78,6 +78,22 @@ describe("historical usage at current prices", () => {
     expect(db.get("SELECT SUM(cost) AS amount FROM usageHistory").amount).toBe(524);
   });
 
+  it("requires a fresh observation for legacy catalog-only rates", async () => {
+    const { installSqlitePricingObservationStore } = await import("@/lib/db/repos/catalogPricingRepo.js");
+    const { createCurrentUsagePricingResolver, getPricingForModel } = await import("@/lib/db/repos/pricingRepo.js");
+    const id = "deepseek-ai/DeepSeek-V3.2";
+    const store = installSqlitePricingObservationStore();
+    await store.publish({ siliconflow: { models: {
+      [id]: { id, cost: { input: 2, output: 3 }, modalities: { input: ["text"], output: ["text"] } },
+    } } }, { url: "https://models.dev/api.json", verifiedAtUtc: first.toISOString(), sha256: "e".repeat(64) });
+
+    const fresh = await createCurrentUsagePricingResolver(first.toISOString());
+    expect(fresh("siliconflow", id)).toMatchObject({ input: 2, output: 3 });
+    const expired = await createCurrentUsagePricingResolver(second.toISOString());
+    expect(expired("siliconflow", id)).toBeNull();
+    expect(await getPricingForModel("siliconflow", id, { timestamp: second.toISOString() })).toMatchObject({ input: 0.27, output: 0.42 });
+  });
+
   it("protects the comparison endpoint and rejects unknown periods", async () => {
     const { GET } = await import("../../src/app/api/usage/current-pricing/route.js");
     const request = new Request("http://localhost/api/usage/current-pricing?period=bad");
