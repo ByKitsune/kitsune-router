@@ -374,15 +374,15 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
                 <span className="text-xs text-text-muted italic">No models</span>
               ) : (
                 combo.models.slice(0, 3).map((model, index) => (
-                  <code key={index} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-text-muted">
-                    <span className="min-w-0 break-all">{model}</span>
+                  <span key={index} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 text-xs text-text-muted">
+                    <code className="min-w-0 break-all font-mono">{model}</code>
                     <ModelLifecycleBadge route={model} kind="llm" />
                     <CapacityBadges caps={
                       comboByName[model]
                         ? aggregateComboCapabilities(comboByName[model], comboByName, getCaps)
                         : getCaps?.(model)
                     } />
-                  </code>
+                  </span>
                 ))
               )}
               {combo.models.length > 3 && (

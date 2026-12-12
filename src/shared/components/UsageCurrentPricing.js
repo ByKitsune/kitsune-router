@@ -1,0 +1,138 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import PropTypes from "prop-types";
+import UsageCost from "./UsageCost";
+import { fmt } from "@/shared/utils/format";
+import { translate } from "@/i18n/runtime";
+
+const REFRESH_INTERVAL_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 20_000;
+
+function ModelCosts({ models, recordedModels }) {
+  return (
+    <div className="mt-2 max-h-80 overflow-auto rounded-lg border border-border-subtle">
+      <table className="w-full min-w-[28rem] text-left text-xs">
+        <thead className="sticky top-0 bg-surface-2 text-text-muted">
+          <tr>
+            <th scope="col" className="px-3 py-2">Model</th>
+            <th scope="col" className="px-3 py-2 text-right">Requests</th>
+            <th scope="col" className="px-3 py-2 text-right">Recorded estimate</th>
+            <th scope="col" className="px-3 py-2 text-right">Estimate at current rates</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border-subtle">
+          {models.map((entry) => {
+            const key = entry.provider ? `${entry.model} (${entry.provider})` : entry.model;
+            const recorded = recordedModels?.[key];
+            return (
+              <tr key={JSON.stringify([entry.provider, entry.model])}>
+                <th scope="row" className="px-3 py-2 font-normal">
+                  <code className="break-all">{entry.model}</code>
+                  {entry.provider && <p className="text-text-muted" data-i18n-skip="true">{entry.provider}</p>}
+                </th>
+                <td className="px-3 py-2 text-right tabular-nums">{fmt(entry.totalRequests)}</td>
+                <td className="px-3 py-2 text-right tabular-nums"><UsageCost value={recorded?.totalCost === undefined ? recorded?.cost : recorded.totalCost} coverage={recorded?.costCoverage?.totalCost} /></td>
+                <td className="px-3 py-2 text-right tabular-nums"><UsageCost value={entry.totalCost} coverage={entry.costCoverage?.totalCost} /></td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export default function UsageCurrentPricing({ period, recordedUsage }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const [showModels, setShowModels] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let request = null;
+    let timeout = null;
+    const refresh = async () => {
+      if (!active || request || document.visibilityState === "hidden") return;
+      const controller = new AbortController();
+      request = controller;
+      let timedOut = false;
+      timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+      try {
+        const response = await fetch(`/api/usage/current-pricing?period=${encodeURIComponent(period)}`, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error("Current price estimate request failed");
+        const data = await response.json();
+        if (!Number.isSafeInteger(data?.totalRequests) || data.totalRequests < 0 || !Number.isFinite(Date.parse(data.pricedAt))) {
+          throw new Error("Invalid current price estimate");
+        }
+        if (active && !controller.signal.aborted) setSnapshot({ period, data, failed: false });
+      } catch {
+        if (active && (!controller.signal.aborted || timedOut)) {
+          setSnapshot((previous) => ({ period, data: previous?.period === period ? previous.data : null, failed: true }));
+        }
+      } finally {
+        clearTimeout(timeout);
+        request = null;
+      }
+    };
+    const interval = setInterval(refresh, REFRESH_INTERVAL_MS);
+    document.addEventListener("visibilitychange", refresh);
+    void refresh();
+    return () => {
+      active = false;
+      clearInterval(interval);
+      clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", refresh);
+      request?.abort();
+    };
+  }, [period, attempt]);
+
+  const current = snapshot?.period === period ? snapshot : null;
+  const data = current?.data;
+  const models = Array.isArray(data?.models) ? data.models : [];
+
+  return (
+    <section aria-label="Usage at current rates" className="min-w-0 rounded-xl border border-border-subtle bg-surface p-4 sm:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold">Usage at current rates</h2>
+          <p className="mt-1 text-xs leading-5 text-text-muted">Current rates apply to the stored usage for this period. Recorded estimates use the rates saved with the requests.</p>
+        </div>
+        <button type="button" onClick={() => setAttempt((value) => value + 1)} className="min-h-9 rounded-lg border border-border-subtle px-3 text-xs font-semibold hover:border-primary/40 hover:text-primary">
+          Refresh current rates
+        </button>
+      </div>
+      {!current && <p role="status" className="mt-3 text-xs text-text-muted">Estimating usage at current rates…</p>}
+      {current?.failed && <p role="status" className="mt-3 text-xs text-warning">{data ? "Current rates could not be refreshed. Showing the last estimate for this period." : "Current price estimate could not be loaded."}</p>}
+      {data && (data.totalRequests === 0 ? (
+        <p className="mt-3 text-xs text-text-muted">No stored usage to estimate for this period.</p>
+      ) : (
+        <>
+          <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div>
+              <dt className="text-xs text-text-muted">Recorded estimate</dt>
+              <dd className="mt-1 text-xl font-semibold tabular-nums"><UsageCost value={recordedUsage?.totalCost} coverage={recordedUsage?.costCoverage?.totalCost} /></dd>
+            </div>
+            <div>
+              <dt className="text-xs text-text-muted">Estimate at current rates</dt>
+              <dd className="mt-1 text-xl font-semibold text-primary tabular-nums"><UsageCost value={data.totalCost} coverage={data.costCoverage?.totalCost} /></dd>
+            </div>
+          </dl>
+          <p className="mt-2 text-xs leading-5 text-text-muted">
+            {translate("Rates as of {time}", { time: new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" }).format(new Date(data.pricedAt)) })}
+            {" · "}{translate("{count} stored requests", { count: fmt(data.totalRequests) })}
+          </p>
+          {models.length > 0 && (
+            <details className="mt-3 text-xs text-text-muted" open={showModels} onToggle={(event) => setShowModels(event.currentTarget.open)}>
+              <summary className="cursor-pointer font-semibold text-text-main">Compare estimates by model</summary>
+              {showModels && <ModelCosts models={models} recordedModels={recordedUsage?.byModel} />}
+            </details>
+          )}
+        </>
+      ))}
+    </section>
+  );
+}
+
+ModelCosts.propTypes = { models: PropTypes.arrayOf(PropTypes.object).isRequired, recordedModels: PropTypes.object };
+UsageCurrentPricing.propTypes = { period: PropTypes.string.isRequired, recordedUsage: PropTypes.object };

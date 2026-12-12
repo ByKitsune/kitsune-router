@@ -131,6 +131,16 @@ function fixturePlugin(state) {
           if (!res.destroyed) res.write(`data: ${JSON.stringify(mockData(999, state.recent))}\n\n`);
           return;
         }
+        if (url.pathname === "/api/usage/current-pricing") {
+          const period = url.searchParams.get("period");
+          const totalRequests = state.counts[period];
+          const totalCost = totalRequests * state.currentRate;
+          const costCoverage = { totalCost: { knownCost: totalCost, unknownRequests: 0 } };
+          const models = totalRequests ? [{ provider: "synthetic-provider", model: "synthetic-model", totalRequests, totalCost, costCoverage }] : [];
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ pricedAt: "2026-12-12T06:00:00Z", totalRequests, totalCost, costCoverage, models }));
+          return;
+        }
         if (url.pathname === "/api/usage/stats" || url.pathname === "/api/usage/chart") {
           const kind = url.pathname.endsWith("stats") ? "stats" : "chart";
           const period = url.searchParams.get("period");
@@ -187,6 +197,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
   beforeEach(async () => {
     Object.assign(state, { counts: { today: 0, "7d": 8 }, calls: [], aborts: [], delivered: [], recent: [], fail: {}, hold: null, streamHandler: null, streamGate: null });
     state.statsOverrides = {};
+    state.currentRate = 0.02;
     // These tests exercise request ordering, not count-up animation timing.
     page = await browser.newPage({ reducedMotion: "reduce" });
     page.on("pageerror", (error) => console.error("Synthetic browser error:", error.stack || error.message));
@@ -220,6 +231,22 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await expect.poll(() => requests("stats", "today")).toBeGreaterThanOrEqual(2);
     await expect.poll(() => requests("chart", "today")).toBeGreaterThanOrEqual(2);
   };
+
+  it("compares recorded usage with a separate current-rate estimate for the selected period", async () => {
+    const card = page.getByRole("region", { name: "Usage at current rates" });
+    await expect.poll(() => card.innerText()).toContain("No stored usage to estimate for this period.");
+    await page.getByRole("button", { name: "7D", exact: true }).click();
+    await expect.poll(() => card.innerText()).toContain("$0.16");
+    await expect.poll(() => card.innerText()).toContain("$0.08");
+    await card.locator("summary").click();
+    const modelRow = card.getByRole("row").filter({ hasText: "synthetic-model" });
+    await expect.poll(() => modelRow.innerText()).toContain("$0.16");
+    expect(await modelRow.innerText()).toContain("$0.08");
+    state.currentRate = 0.03;
+    await card.getByRole("button", { name: "Refresh current rates" }).click();
+    await expect.poll(() => modelRow.innerText()).toContain("$0.24");
+    expect(await modelRow.innerText()).toContain("$0.08");
+  });
   const waitForSettled = async (period = "today") => {
     const allDelivered = () => state.delivered.filter(item => item.period === period).length
       === requests("stats", period) + requests("chart", period);

@@ -16,6 +16,7 @@ import Card from "./Card";
 import { Skeleton } from "./Loading";
 import Tooltip from "./Tooltip";
 import OverviewCards from "@/app/(dashboard)/dashboard/usage/components/OverviewCards";
+import UsageCurrentPricing from "./UsageCurrentPricing";
 import UsagePricingCoverage from "./UsagePricingCoverage";
 import UsageTable, { fmt, fmtCompact, fmtTime } from "@/app/(dashboard)/dashboard/usage/components/UsageTable";
 import dynamic from "next/dynamic";
@@ -668,6 +669,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
 
       {/* Overview cards */}
       {stats ? <OverviewCards stats={stats} /> : fetching ? spinner : null}
+      <UsageCurrentPricing period={period} recordedUsage={statsSnapshot?.period === period ? statsSnapshot.data : null} />
 
       {/* Keep period-specific charts separate from independently streamed activity. */}
       <div className="usage-chart-activity grid min-w-0 grid-cols-1 items-stretch gap-4 xl:grid-cols-[minmax(0,2.2fr)_minmax(280px,1fr)]">
