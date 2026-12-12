@@ -134,8 +134,10 @@ Schema target 5 adds `idx_uo_fifo` on the acceptance timestamp and
 `idx_uo_failed` on rows with a positive attempt count. Startup installs them
 on the existing usage outbox and recomputes its depth and byte counters from
 stored rows. Queued payloads retain their original tokens, frozen prices,
-retry times and leases. The versioned migration ledger stays at 3. A verified
+retry times and leases. The versioned migration ledger for target 5 is 3. A verified
 pre-upgrade snapshot provides the rollback database for a version 4 install.
+
+Schema target 6 and migration 4 add `catalogPricingObservations`. On startup, valid observations in `DATA_DIR/model-pricing-observations/` are imported once with their original timestamps and checksums. The source files stay in place. A damaged record keeps its timestamp and marks pricing unavailable for that observation. Directory access failures leave the import pending for the next startup. Bundled prices remain available subject to their original validity window. Catalog updates keep operator overrides and previously accepted usage quotes. New observations append to SQLite, so rolling back to the schema 5 backup restores the earlier database state and its original files.
 
 The schema and its version stamps commit in one transaction. Startup checks
 the prepared schema again while holding the SQLite write lock. It can accept

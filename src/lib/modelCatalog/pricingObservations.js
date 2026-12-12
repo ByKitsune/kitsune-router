@@ -3,19 +3,17 @@
 // its observation through a read/modify/write race on a shared manifest.
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { parsePricingTimestamp } from "../../../open-sse/config/timeOfUsePricing.js";
 import {
   createModelsDevPricingObservation, validateModelsDevPricingObservation,
   setModelsDevPricingObservationSource,
 } from "../../../open-sse/providers/metadata/modelsDevPricing.js";
 
-const FILE_NAME = /^\d{1,16}-[a-f\d]{64}\.json$/;
-const MAX_OBSERVATION_BYTES = 8 * 1024 * 1024;
+import { directoryStat, FILE_NAME, MAX_OBSERVATION_BYTES, observationDigest, readLegacyRecord } from "./pricingObservationFiles.js";
+
 const MAX_LOADED_OBSERVATIONS = 64;
 const MAX_CATALOG_BYTES = 32 * 1024 * 1024;
-const digest = bytes => createHash("sha256").update(bytes).digest("hex");
-
 export function createPricingObservationStore(directory) {
   const folder = path.resolve(directory);
   let cachedStamp = null;
@@ -25,21 +23,15 @@ export function createPricingObservationStore(directory) {
   let namesAtInstant = new Map();
   let cachedSelection = null;
 
-  function directoryStat() {
-    const stat = fs.lstatSync(folder, { bigint: true });
-    if (!stat.isDirectory()) throw new Error("Pricing observations must use a real directory");
-    return stat;
-  }
-
   function prepare() {
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    directoryStat();
+    directoryStat(folder);
     if (process.platform !== "win32") fs.chmodSync(folder, 0o700);
   }
 
   function read(options = {}) {
     let stat;
-    try { stat = directoryStat(); }
+    try { stat = directoryStat(folder); }
     catch (error) {
       cachedStamp = null; history = []; loaded = new Map();
       if (error.code === "ENOENT") return history;
@@ -73,20 +65,7 @@ export function createPricingObservationStore(directory) {
     const next = new Map();
     for (const name of selected) {
       if (loaded.has(name)) { next.set(name, loaded.get(name)); continue; }
-      const filename = path.join(folder, name);
-      // NOFOLLOW plus the link count check also protects against a substituted
-      // symlink/hardlink between directory listing and opening the file.
-      const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-      try {
-        const file = fs.fstatSync(fd);
-        if (!file.isFile() || file.nlink !== 1 || file.size > MAX_OBSERVATION_BYTES) throw new Error("Invalid pricing observation file");
-        const bytes = fs.readFileSync(fd);
-        const hash = name.slice(name.indexOf("-") + 1, -5);
-        if (digest(bytes) !== hash) throw new Error("Pricing observation file checksum mismatch");
-        const observation = validateModelsDevPricingObservation(JSON.parse(bytes.toString("utf8")));
-        if (Date.parse(observation.source.verifiedAtUtc) !== Number(name.split("-")[0])) throw new Error("Pricing observation timestamp mismatch");
-        next.set(name, observation);
-      } finally { fs.closeSync(fd); }
+      next.set(name, readLegacyRecord(folder, name).observation);
     }
     history = Object.freeze([...next.values()]);
     loaded = next;
@@ -100,7 +79,7 @@ export function createPricingObservationStore(directory) {
     const bytes = Buffer.from(JSON.stringify(observation));
     if (bytes.byteLength > MAX_OBSERVATION_BYTES) throw new Error("Pricing observation is too large");
     prepare();
-    const name = `${Date.parse(observation.source.verifiedAtUtc)}-${digest(bytes)}.json`;
+    const name = `${Date.parse(observation.source.verifiedAtUtc)}-${observationDigest(bytes)}.json`;
     const destination = path.join(folder, name);
     const temporary = path.join(folder, `.${randomUUID()}.tmp`);
     let fd;

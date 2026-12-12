@@ -148,9 +148,8 @@ engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownersh
   `TOKEN_REFRESH_CAPACITY_EXCEEDED` until capacity is available. Existing waiters
   keep their shared result and independent cancellation semantics.
 - The later [deep stability audit](docs/audit/2026-11-17-deep-stability-audit.md)
-  starts from `c787fb45`; do not reuse that base's test counts as final proof.
-  Schema/backup target 5 adds the usage queue and retry indexes. The
-  separate versioned migration ledger remains at 3. Migration 3 canonicalizes valid explicit-zone historical index times
+  starts from `c787fb45`; use the current run's test counts for verification.
+  Schema/backup target 6 and migration 4 add the catalog pricing observation table. Legacy observations import separately from pricing overrides, with original timestamps and source files preserved. Target 5 added usage queue indexes. Migration 3 canonicalizes valid explicit-zone historical index times
   in bounded pages, retaining changed literals in `sourceTimestamp`; never
   reprice old costs/quotes or invent times for unknown legacy timestamps. Existing state upgrades additively; failed fresh JSON import must
   retain sources and withhold schema/import stamps. An established schema upgrade

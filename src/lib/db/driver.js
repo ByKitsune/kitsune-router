@@ -100,6 +100,9 @@ async function initAdapter() {
   try {
     const { runMigrationOnce } = await import("./migrate.js");
     await runMigrationOnce(adapter);
+    const { migrateLegacyCatalogPricing } = await import("./helpers/catalogPricingImport.js");
+    try { migrateLegacyCatalogPricing(adapter); }
+    catch { console.warn("[modelCatalog] Legacy pricing import could not complete. Original observations were retained for a later startup."); }
     const { initializeUsagePersistence } = await import("./repos/usageRepo.js");
     initializeUsagePersistence(adapter);
     return adapter;

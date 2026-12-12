@@ -74,15 +74,15 @@ describe("public catalog sync and pricing publication", { timeout: 20_000 }, () 
     const { createPricingObservationStore } = await import("../../src/lib/modelCatalog/pricingObservations.js");
     const timestamp = "2030-02-01T12:00:00Z";
     const request = { provider: "openrouter", model: id, tokens: { prompt_tokens: 1000, completion_tokens: 1000 } };
-    await saveRequestUsage({ ...request, timestamp: "2030-02-01T11:00:00Z" });
-    await saveRequestUsage({ ...request, timestamp });
-    expect((await getUsageHistory()).map(row => row.cost)).toEqual([null, null]);
-
     const catalog = payload(1);
     createPricingObservationStore(path.join(temporary, "model-pricing-observations")).publish(catalog, {
       url: "https://models.dev/api.json", verifiedAtUtc: timestamp,
       sha256: createHash("sha256").update(JSON.stringify(catalog)).digest("hex"),
     });
+    await saveRequestUsage({ ...request, timestamp: "2030-02-01T11:00:00Z" });
+    await saveRequestUsage({ ...request, timestamp });
+    expect((await getUsageHistory()).map(row => row.cost)).toEqual([null, null]);
+
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     sync.startModelCatalogSync();
@@ -121,11 +121,13 @@ describe("public catalog sync and pricing publication", { timeout: 20_000 }, () 
     ("does not extend or replace prices when refresh is incomplete", async response => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(payload(1)))).mockResolvedValueOnce(response));
       expect(await sync.syncModelCatalog()).toMatchObject({ status: "updated" });
-      const history = path.join(temporary, "model-pricing-observations");
-      const before = fs.readdirSync(history);
+      const { getAdapter } = await import("../../src/lib/db/driver.js");
+      const db = await getAdapter();
+      const before = db.all("SELECT observedAt, digest FROM catalogPricingObservations");
+      expect(before).toHaveLength(1);
       vi.setSystemTime(new Date("2030-02-02T13:00:00Z"));
       expect(await sync.syncModelCatalog()).toBeNull();
-      expect(fs.readdirSync(history)).toEqual(before);
+      expect(db.all("SELECT observedAt, digest FROM catalogPricingObservations")).toEqual(before);
       expect(pricing.getModelsDevPricingEstimate("openrouter", id, { timestamp: "2030-02-02T13:00:00Z" })).toBeNull();
     });
 });

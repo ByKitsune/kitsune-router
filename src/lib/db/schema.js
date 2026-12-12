@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const PRAGMA_SQL = `
 PRAGMA busy_timeout = 5000;
@@ -106,6 +106,14 @@ export const TABLES = {
     },
     primaryKey: "PRIMARY KEY (scope, key)",
     indexes: ["CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)"],
+  },
+  catalogPricingObservations: {
+    columns: {
+      observedAt: "INTEGER NOT NULL",
+      digest: "TEXT NOT NULL",
+      payload: "TEXT",
+    },
+    primaryKey: "PRIMARY KEY (observedAt, digest)",
   },
   connectionRuntime: {
     columns: {

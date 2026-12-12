@@ -16,14 +16,10 @@ For measured usage-admission limits, queue drain times and the workload used for
 
 ### Automatic schema updates
 
-Version 1.1.1 upgrades existing SQLite state at startup through
-additive synchronization to schema version 5. Existing version 4 databases gain two indexes for pending usage events and retries. Keep the same
-absolute `DATA_DIR` and installation secrets. No empty replacement database,
-manual model-name rewrite or historical usage repricing is required.
+The current source upgrades existing SQLite state to schema version 6 at startup. It retains the pending usage indexes from version 5 and adds a dedicated table for dated model pricing observations. Keep the same absolute `DATA_DIR` and installation secrets. Startup copies validated legacy pricing observations into SQLite with their original observation times. It keeps the original files, pricing overrides and settled usage. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
 
-Integrity checks run before mutation. Schema changes attempt a pre-change
-backup automatically; generic backup failures retain the existing best-effort
-policy, while unsafe backup permissions stop startup. Keep a separately verified
+Integrity checks run before mutation. Schema changes require a verified pre-change
+backup. Startup stops if it cannot create that backup. Keep a separately verified
 full-state backup, including auth keys/certificates. Fresh legacy JSON import
 refuses invalid/unreadable sources before stamping its one-time marker. Preserve
 and repair that source, then retry; an adapter initialization failure no longer
@@ -111,7 +107,7 @@ Health can fail with 503 when storage is unavailable. Successful health/catalog 
 
 The startup scheduler and manual models.dev refresh share one active fetch per process and catalog path. Manual refresh joins a refresh already in progress, and shutdown cancels the shared job. [OmniRoute #22427](https://github.com/cheaper-inference/OmniRoute/issues/22427)
 
-The bundled December 12 snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-12-modelsdev-refresh.md)
+The bundled December 12 snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. New validated refreshes append observations to SQLite. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-12-modelsdev-refresh.md)
 
 ## Diagnose safely
 

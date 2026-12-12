@@ -6,10 +6,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { DATA_DIR } from "@/lib/dataDir.mjs";
 import { CATALOG_FILE, CATALOG_RAW_FILE, CATALOG_VERSION, invalidateCatalog, installCatalogSource } from "open-sse/providers/catalogOverride.js";
 import { getModelsDevProviderId } from "open-sse/providers/catalogProviders.js";
-import { installPricingObservationStore, parseModelsDevCatalog, readModelsDevResponse } from "./pricingObservations.js";
+import { installSqlitePricingObservationStore } from "../db/repos/catalogPricingRepo.js";
+import { parseModelsDevCatalog, readModelsDevResponse } from "./pricingObservations.js";
 
 const CATALOG_URL = "https://models.dev/api.json";
 const FETCH_TIMEOUT_MS = 60000;
@@ -43,7 +43,7 @@ const runtime = catalogRuntimes.get(CATALOG_FILE);
 const { state } = runtime;
 
 function getPricingStore() {
-  return runtime.pricingStore ||= installPricingObservationStore(path.join(DATA_DIR, "model-pricing-observations"));
+  return runtime.pricingStore ||= installSqlitePricingObservationStore();
 }
 
 export function getSyncState() {
@@ -225,11 +225,11 @@ async function runSync(signal) {
       const syncedAt = Date.now();
       const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt, models, providers });
 
-      const pricing = getPricingStore().publish(catalog, {
+      const pricing = await getPricingStore().publish(catalog, {
         url: CATALOG_URL, verifiedAtUtc: new Date(syncedAt).toISOString(),
         sha256: createHash("sha256").update(bytes).digest("hex"),
         retrieval: "validated-https-response",
-      });
+      }, signal);
 
       writeAtomic(CATALOG_FILE, serialized);
       writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
