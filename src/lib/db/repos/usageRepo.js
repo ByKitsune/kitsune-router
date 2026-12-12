@@ -10,6 +10,7 @@ import { addNullableCost, mergeCostCoverage } from "../../../shared/utils/cost.j
 import { canonicalizeUsage } from "../../../../open-sse/utils/usageTracking.js";
 import { PRICING_RATE_FIELDS } from "../../../../open-sse/config/pricingConfig.js";
 import { canonicalUsageTimestamp, isValidCivilUsageTimestamp, CANONICAL_USAGE_TIMESTAMP_SQL } from "../helpers/usageTimestamp.js";
+import { USAGE_PERIODS, usagePeriodStart } from "../helpers/usagePeriod.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -45,7 +46,6 @@ const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const HOUR_MS = 3600000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
-const USAGE_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
 const USAGE_LABEL_SCOPES = ["connections", "apiKeys", "nodes"];
 const COMPONENT_COST_FIELDS = ["inputCost", "cachedCost", "outputCost"];
 const PRICING_RECOVERY_BATCH_SIZE = 128;
@@ -920,16 +920,7 @@ async function calculateUsageStats(period, db, release) {
   const tenMinutesAgo = new Date(currentMinuteStart - 9 * 60 * 1000);
   const useDailySummary = period !== "24h" && period !== "today";
   const maxDays = { "7d": 7, "30d": 30, "60d": 60 }[period] ?? null;
-  let dateStart = null;
-  if (period === "today") {
-    const startOfDay = new Date(now);
-    startOfDay.setHours(0, 0, 0, 0);
-    dateStart = startOfDay.toISOString();
-  } else if (period === "24h") {
-    dateStart = new Date(now.getTime() - PERIOD_MS["24h"]).toISOString();
-  } else if (maxDays) {
-    dateStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - maxDays + 1).toISOString();
-  }
+  const dateStart = usagePeriodStart(period, now);
   // Concurrent SSE subscribers can share pre-query work. Release the entry
   // before the snapshot so later callers get their own committed read.
   release();

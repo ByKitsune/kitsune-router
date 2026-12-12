@@ -166,6 +166,30 @@ export async function createHistoricalPricingResolver() {
   };
 }
 
+// A current-rate comparison holds the same operator overrides throughout a
+// scan. Historical compatible node IDs cannot prove a current publisher URL.
+export async function createCurrentUsagePricingResolver(timestamp) {
+  const [userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
+    getSavedPricing(), import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"),
+    import("open-sse/translator/concerns/thinkingUnified.js"),
+  ]);
+  const options = { timestamp };
+  const resolveDefaults = defaultResolver(resolveConst, null, options, getReviewedModelMetadata);
+  function comparableQuote(provider, model) {
+    if (/^(?:openai|anthropic)-compatible-/.test(provider)) return null;
+    const quote = resolveDefaults(provider, model);
+    if (quote?.provenance?.kind === "models-dev-catalog-estimate") return quote;
+    const billing = getReviewedModelMetadata(provider, model)?.billing;
+    if (billing && ((billing.currency && billing.currency !== "USD")
+      || /subscription|reference-only|credit|^plan$/.test(billing.kind || "")
+      || /credit|subscription|image|second|minute|character|request/i.test(billing.unit || ""))) return null;
+    return quote;
+  }
+
+  return (provider, model) => resolveModelPricing(userPricing, provider, model, comparableQuote, stripThinkingSuffix,
+    (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, null, options));
+}
+
 function hasLiteralQuote(providerPrices, provider, model, node, options = {}) {
   const reference = getCustomPricingProvider(node?.baseUrl) || provider;
   return getProviderIdentityTokens(reference).some(token => Object.hasOwn(providerPrices[token] || {}, model))

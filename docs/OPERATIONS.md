@@ -109,6 +109,8 @@ The startup scheduler and manual models.dev refresh share one active fetch per p
 
 The bundled December 12 snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. New validated refreshes append observations to SQLite. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-12-modelsdev-refresh.md)
 
+Usage Overview also estimates recorded requests at the rates available now. The comparison uses the latest catalog observations and saved overrides, then applies the original request's delivered tier, token counts and cache counters. It rechecks prices while the dashboard is open. The comparison uses individual request histories because a daily legacy total cannot establish each request's tier or token thresholds. Incomplete quotes remain unknown. Recorded cost and provider-reported charges stay available separately. The authenticated `/api/usage/current-pricing` endpoint supports `today`, `24h`, `7d`, `30d`, `60d` and `all` through its `period` query parameter.
+
 ## Diagnose safely
 
 ### Codex image requests
