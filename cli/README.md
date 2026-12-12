@@ -37,25 +37,18 @@ Historical 0.x packages retain their original ZenRouter identities.
 
 ## Install and start
 
-Install with npm on **Node.js >=22.19.0**. Installing Bun also makes it available to launch the server.
+Install with **Bun >=1.4.4**:
 
 ```sh
-npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.1
 # Or install once:
-npm install -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
-For npm clients that request lifecycle-script approval, review the package's
-`postinstall` hook. It prepares private state and managed runtime packages.
-The following global install approves the hook for this exact release.
-
-```sh
-npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
-```
-
-This option is specific to npm's global installation workflow. Other npm clients
-can use the standard commands above. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/INSTALLATION.md)
+Bun runs lifecycle scripts only for trusted packages. Review the package's
+`postinstall` hook (it prepares private state and the managed tray package)
+before approving trust for a global installation. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/INSTALLATION.md)
 
 Open `http://localhost:20128/dashboard`, connect the providers you choose, and
 generate a gateway key. No ByKitsune account or hosted API purchase is required.
@@ -108,13 +101,10 @@ synthetic process/HTTP fixtures, not a claim that a real Windows/macOS tray icon
 was tested in the Linux cloud environment. See the
 [source reconciliation audit](https://github.com/ByKitsune/kitsune-router/blob/v1.1.0/docs/audit/2026-11-17-upstream-reconciliation.md).
 
-The launcher prefers Bun >=1.4.4 for the gateway when available. Bun requires
-its built-in `bun:sqlite` engine. A Node launcher can use
-`KITSUNE_ROUTER_RUNTIME=node` to retain Node.js with optional `better-sqlite3`
-or built-in `node:sqlite`. The bundled SQL.js fallback for Node requires
-`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and exclusive data directory
-ownership. One data directory retains settings, credentials and history
-across runtime changes.
+The launcher requires Bun >=1.4.4 for the gateway. Bun's built-in `bun:sqlite`
+engine is the only supported SQLite driver; Node.js/npm runtimes are no
+longer supported. One data directory retains settings, credentials and history
+across upgrades.
 
 ## Existing installations
 

@@ -60,14 +60,14 @@ HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.
 ```
 
 - All ports are aligned to **20128** (dashboard at `/dashboard`, API at `/v1`). The standalone server reads `PORT` from its process environment and ignores CLI args; load the external env file explicitly and keep `DATA_DIR` ABSOLUTE when running the standalone/bun build (it chdirs into `.next/standalone`; a relative DATA_DIR silently creates a fresh empty DB).
-- Source development and builds use Bun >=1.4.4. Frozen Bun installs import the committed npm lockfiles. For Node compatibility, use `npm ci` and the `dev:node`, `build:node`, and `start:node` scripts.
-- Lint: `npm run lint -- --max-warnings=0`. The composed runner applies Oxlint's Next.js policies (`.oxlintrc.json`) and ESLint's React/import/accessibility policies (`eslint.config.mjs`). Running ESLint alone does not cover the Next.js rules. Run `npm run lint:policy` after changing either policy or the runner.
+- Source development and builds use Bun >=1.4.4. Frozen Bun installs import the committed npm lockfiles. Node.js/npm are no longer supported; do not reintroduce Node-only scripts or fallbacks.
+- Lint: `bun run lint -- --max-warnings=0`. The composed runner applies Oxlint's Next.js policies (`.oxlintrc.json`) and ESLint's React/import/accessibility policies (`eslint.config.mjs`). Running ESLint alone does not cover the Next.js rules. Run `bun run lint:policy` after changing either policy or the runner.
 
 CLI package (`cli/`):
 
 ```bash
 bun install --cwd=cli --frozen-lockfile --ignore-scripts
-bun run cli:pack       # Bun build plus npm tarball from root
+bun run cli:pack       # Bun build plus package tarball from root
 cd cli && bun run dev  # Bun watch mode
 ```
 
@@ -76,18 +76,18 @@ Tests (Vitest lives in `tests/`, an **independent** ESM package, also exposed by
 ```bash
 bun install --frozen-lockfile              # Install application dependencies first
 cd tests && bun install --frozen-lockfile  # Install the isolated Vitest project
-npx vitest run                          # all tests; auto-discovers tests/vitest.config.js
-npx vitest run unit/capabilities.test.js   # single file (path relative to tests/)
+bunx vitest run                       # all tests; auto-discovers tests/vitest.config.js
+bunx vitest run unit/capabilities.test.js   # single file (path relative to tests/)
 ```
 
-> From the repository root, use `npm test` after installing both dependency sets, or `npm --prefix tests test`. The committed Vitest configuration resolves the repository root and `open-sse`/`@/` aliases regardless of the invocation directory. It does not load repository `.env` files (`envDir: false`); supply synthetic configuration or deliberate live-test opt-ins explicitly through the process environment. Do not point test state at a production `DATA_DIR`.
-> Source `prebuild`/`pretest` hooks reject installed direct-dependency drift from the lockfile. `node scripts/check-installed-dependencies.mjs . tests cli gitbook` checks all four installed projects. Restore them with `bun install --frozen-lockfile` or `npm ci` for Node compatibility. Never lower locked versions to match a stale install. These metadata checks do not replace integrity checks or security audits.
+> From the repository root, use `bun run test` after installing both dependency sets, or `bun run --cwd=tests test`. The committed Vitest configuration resolves the repository root and `open-sse`/`@/` aliases regardless of the invocation directory. It does not load repository `.env` files (`envDir: false`); supply synthetic configuration or deliberate live-test opt-ins explicitly through the process environment. Do not point test state at a production `DATA_DIR`.
+> Source `prebuild`/`pretest` hooks reject installed direct-dependency drift from the lockfile. `bun scripts/check-installed-dependencies.mjs . tests cli gitbook` checks all four installed projects. Restore them with `bun install --frozen-lockfile`. Never lower locked versions to match a stale install. These metadata checks do not replace integrity checks or security audits.
 >
 > **Report actual case and suite failures from the current run**, rather than relying on an old expected count. Notes:
 > - `unit/embeddings.cloud.test.js.skip` targets the private `cloud/` worker — rename back to `.test.js` only when that checkout exists.
 > - Live-provider suites are opt-in (`RUN_LIVE_TESTS=1`) or self-skip without credentials.
 > - Judge regressions with `tests/__baseline__/verify-no-regression.mjs <vitest-json>`; count suite-level failures too (`numFailedTestSuites`), not just test counts.
-- Run `npm run test:compat` for the CJS HTTP/2-upgrade compatibility tests; they are not included in Vitest's `*.test.js` glob. The report gate rejects unsuccessful/empty/inconsistent reports and collection failures. CI retains SHA-bound JSON evidence; `it.fails` and skipped cases remain separate from verified working behavior.
+- Run `bun run test:compat` for the CJS HTTP/2-upgrade compatibility tests (Bun test runner); they are not included in Vitest's `*.test.js` glob. The report gate rejects unsuccessful/empty/inconsistent reports and collection failures. CI retains SHA-bound JSON evidence; `it.fails` and skipped cases remain separate from verified working behavior.
 - `*.real.test.js` under `tests/translator/real/` make live provider calls — skip unless credentials are set.
 - Regression baselines: `tests/__baseline__/verify-*.mjs` compare against committed snapshots (providers, aliases, OAuth URLs). Run these after touching provider registry / alias logic.
 
@@ -115,16 +115,12 @@ Two authoritative docs already exist — read them before working in these areas
 ### Provider registry (`open-sse/providers/registry/*`)
 - One file per provider. `providers/registry/index.js` is a checked-in static import list and array. When adding a provider, add both its import and array entry while preserving deliberately hidden entries. No checked-in index generator has been identified; `scripts/migrate-registry.mjs` and `scripts/injectDisplayToRegistry.mjs` do not generate it.
 - Add a provider: copy `providers/REGISTRY_TEMPLATE.js` and declare its models in the provider's registry entry. `providers/index.js` builds `PROVIDER_MODELS` from the registry plus special TTS tables, and `config/providerModels.js` re-exports it; do not maintain a separate model matrix there. Only add an executor for non-OpenAI-compatible upstreams.
-- After changing provider identities, aliases or declared upstream model IDs, run `node scripts/generate-provider-identity.mjs` and verify with `node scripts/generate-provider-identity.mjs --check`. This generates `open-sse/providers/identity.js`, not the registry index.
+- After changing provider identities, aliases or declared upstream model IDs, run `bun scripts/generate-provider-identity.mjs` and verify with `bun scripts/generate-provider-identity.mjs --check`. This generates `open-sse/providers/identity.js`, not the registry index.
 
 ### Persistence
-State uses SQLite under `src/lib/db/`. The driver order on Bun is
-`bun:sqlite`, optional `better-sqlite3`, then opt-in SQL.js. On Node the
-order is optional `better-sqlite3`, `node:sqlite`, then opt-in SQL.js.
-SQL.js requires `KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and sole database
-access. Native handle reservations and the SQL.js owner marker coordinate
-participating adapters. Stop old processes and external tools before switching
-engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownership-and-recovery)
+State uses SQLite under `src/lib/db/`. The only supported driver is Bun's
+built-in `bun:sqlite`; the gateway fails closed outside the Bun runtime. Stop
+old processes and external tools before switching engines/hosts. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownership-and-recovery)
 - `src/lib/localDb.js` is a **backward-compat shim** re-exporting `src/lib/db/index.js`. New code should import from `@/lib/db/index.js`; per-entity logic lives in `src/lib/db/repos/*`. Schema/migrations in `src/lib/db/migrations/`.
 - DB file location resolves via `src/lib/db/paths.js` (`DATA_DIR`, else `~/.kitsune-router/`).
 - Usage/request logs use the same SQLite repository layer and absolute `DATA_DIR`; `usage.json` is a legacy import source, not the active usage database.

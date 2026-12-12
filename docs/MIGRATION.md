@@ -55,8 +55,7 @@ An already completed migration may reopen only when its recorded source matches
 the selected source; `DATA_DIR` and the explicit `MIGRATION=skip` option remain
 authoritative. Keep the private migration record with the migrated installation.
 
-For SQLite migration use the supported Node runtime with `node:sqlite` enabled,
-or a supported Bun runtime with its native SQLite module.
+For SQLite migration use the Bun runtime with its native `bun:sqlite` module.
 There is no unsafe raw-file fallback if that snapshot API is unavailable.
 Keep the old gateway stopped throughout migration: an older process does not
 understand the new migration lock. Ownership and content are checked repeatedly,

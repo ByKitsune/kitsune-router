@@ -9,10 +9,7 @@ const IMAGE = "ghcr.io/bykitsune/kitsune-router";
 const REPOSITORY = "ByKitsune/kitsune-router";
 const SOURCE = `https://github.com/${REPOSITORY}`;
 const exact = (value, pattern) => typeof value === "string" && pattern.exec(value)?.[0] === value;
-const RUN_CONTAINER_JS = `if command -v bun >/dev/null 2>&1; then
-  exec bun --no-env-file - "$1"
-fi
-exec node --input-type=module - "$1"`;
+const RUN_CONTAINER_JS = `exec bun --no-env-file - "$1"`;
 
 export const RUNTIME_PROBE = String.raw`
 import assert from 'node:assert/strict';
@@ -42,13 +39,8 @@ assert.equal(health.version, process.env.SMOKE_EXPECT_VERSION);
 assert.equal(health.checks.accounts, 0, 'The fixture must have no provider accounts');
 assert.equal(JSON.parse(readFileSync('/app/package.json', 'utf8')).version, process.env.SMOKE_EXPECT_VERSION);
 const nativeBun = process.env.SMOKE_REQUIRE_NATIVE_BUN === '1';
-if (nativeBun) {
-  assert.ok(process.versions.bun, 'Bun probe runtime required');
-  assert.equal(basename(readlinkSync('/proc/1/exe')), 'bun', 'Expected Bun as the actual server executable');
-} else if (!process.versions.bun) {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  assert.ok(major > 22 || (major === 22 && minor >= 19), 'Unsupported image Node runtime');
-}
+assert.ok(process.versions.bun, 'Bun probe runtime required (the published image is Bun-only)');
+assert.equal(basename(readlinkSync('/proc/1/exe')), 'bun', 'Expected Bun as the actual server executable');
 async function verifyStoredKey(id, expected) {
   if (!nativeBun) return;
   const { Database } = await import('bun:sqlite');

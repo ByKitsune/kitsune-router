@@ -18,28 +18,21 @@ Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provid
 
 ## Quick start
 
-From source, use **Bun >=1.4.4**. The npm launcher supports **Node.js >=22.19.0**.
-The source container and CI pin Bun **1.4.5**. The CLI prefers Bun when it is installed.
+From source, use **Bun >=1.4.4** — Bun is the only supported runtime (Node.js/npm support was removed).
+The source container and CI pin Bun **1.4.5**.
 
 ```bash
 # Run the versioned CLI:
-npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.1
 
 # Or install the launcher globally:
-npm install -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
-npm 11.17 requires an explicit review of the exact CLI lifecycle. After reviewing
-its `postinstall`, use this one-time approval for the global installation:
-
-```bash
-npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
-```
-
-The selector approves only this exact CLI version in this global transaction.
-Do not append it to NPX or source/project installs; see the
-[npm 11.17 guidance](docs/INSTALLATION.md#npm-1117-script-review).
+Bun runs lifecycle scripts only for trusted packages. The CLI's `postinstall`
+prepares private state and the managed tray package; review that hook before
+approving trust for a global installation.
 
 For a source checkout, run these commands from the repository root (there is no `app/` subdirectory):
 
@@ -73,9 +66,9 @@ bun run check:deps
 bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 ```
 
-The canonical repository is available; an existing checkout can also be used. The launcher can bind beyond loopback by default; for a local-only session use `kitsune-router --host 127.0.0.1` (or append `--host 127.0.0.1` to NPX). Set a strong `INITIAL_PASSWORD` in your private environment before exposing the service. Open `http://localhost:20128/dashboard`, connect a permitted upstream, create/copy a gateway API key, and select a model actually listed by your installation.
+The canonical repository is available; an existing checkout can also be used. The launcher can bind beyond loopback by default; for a local-only session use `kitsune-router --host 127.0.0.1` (or append `--host 127.0.0.1` to bunx). Set a strong `INITIAL_PASSWORD` in your private environment before exposing the service. Open `http://localhost:20128/dashboard`, connect a permitted upstream, create/copy a gateway API key, and select a model actually listed by your installation.
 
-For a production build, run `bun run build` and start it with `bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Bun imports the committed npm lockfile during frozen installation. See the [source installation guide](docs/INSTALLATION.md#source-checkout) for the Node.js compatibility commands.
+For a production build, run `bun run build` and start it with `bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Bun imports the committed npm lockfile during frozen installation. See the [source installation guide](docs/INSTALLATION.md#source-checkout).
 
 Application and documentation fonts are included in their locked dependency trees; their builds do not fetch Google Fonts. Install dependencies before building.
 

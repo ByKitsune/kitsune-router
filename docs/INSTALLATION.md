@@ -4,7 +4,7 @@
 
 ## Availability
 
-Version 1.1.1 uses the npm package `@bykitsune/router` and the linux/amd64 image `ghcr.io/bykitsune/kitsune-router`. The package includes a production server. The CLI prefers Bun when installed. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Version 1.1.1 is distributed as the `@bykitsune/router` package (published to the npm registry, installed with Bun) and the linux/amd64 image `ghcr.io/bykitsune/kitsune-router`. The package includes a production server and requires Bun >=1.4.4. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
 ### Historical distribution records
 
@@ -14,51 +14,40 @@ Version 1.1.1 uses the npm package `@bykitsune/router` and the linux/amd64 image
 
 ## Launcher 1.1.1
 
-Use **Node.js >=22.19.0** and its supported npm. Check `node --version` first.
+Use **Bun >=1.4.4**. Check `bun --version` first. Node.js/npm installation is no
+longer supported; the package is published to the npm registry but installed
+and run with Bun only.
 
 ```bash
-npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.1
 ```
 
 Or install globally:
 
 ```bash
-npm install -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.1
 kitsune-router
 ```
 
-### npm 11.17 script review
+Bun runs lifecycle scripts only for trusted packages. The launcher's
+`postinstall` prepares private state and the managed tray package; review
+that hook before approving trust for a global installation.
 
-npm 11.17 reports when a package's lifecycle has not received an explicit review.
-The launcher's `postinstall` prepares private state and the managed SQLite/tray
-packages. After reviewing that hook, record a one-time approval for the exact
-registry release with this global installation command:
+The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `bunx @bykitsune/router@1.1.1 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
 
-```bash
-npm install -g --allow-scripts=@bykitsune/router@1.1.1 @bykitsune/router@1.1.1
-```
-
-The one-time selector belongs to the global installation transaction. The launcher
-keeps its local runtime project's script policy separate. Standard commands above
-remain available for other npm clients. Do not add this one-time selector to NPX
-or source/project installs; it approves only the exact CLI postinstall for the
-global transaction, not unrelated packages or persistent policy.
-
-The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `npx @bykitsune/router@1.1.1 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
-
-The package name and binary differ. Update/uninstall the **scoped package**, not a nonexistent bare `kitsune-router` npm package:
+The package name and binary differ. Update/uninstall the **scoped package**, not a nonexistent bare `kitsune-router` package:
 
 ```bash
-npm ls -g @bykitsune/router
-npm uninstall -g @bykitsune/router
+bun pm -g ls
+bun remove -g @bykitsune/router
 ```
 
-Removing the package does not remove your state. Do not delete data as a troubleshooting step. Use a user-owned npm installation/prefix rather than running arbitrary lifecycle scripts with sudo.
+Removing the package does not remove your state. Do not delete data as a troubleshooting step.
 
 ## Source checkout
 
 Use **Bun >=1.4.4** from the checkout root. `bun install --frozen-lockfile` imports the committed `package-lock.json` without rewriting it. npm and Bun share this lockfile.
-The installer provisions Bun 1.4.5 when it needs to install Bun. Current CI and source container builds use the same runtime pin. The CI suite also uses Node 24.24.0 for the tests that run under Node.
+The installer provisions Bun 1.4.5 when it needs to install Bun. Current CI and source container builds use the same runtime pin, and the test suite runs on Bun.
 
 The initialization below is for a **fresh source install** (POSIX shell and Bun). `next dev` does not run the CLI's secret generator, and source/standalone execution must not assume automatic secret provisioning. A strong `JWT_SECRET` of at least 32 characters is required; otherwise dashboard login fails. Generate it once into private external `kitsune-router.source.env`, reuse it on restarts, and never commit or print it. For existing state, retain the original effective `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and absolute `DATA_DIR` using [migration](MIGRATION.md), not new generated values.
 
@@ -101,7 +90,7 @@ HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.
 
 The standalone entry reads its environment, not launcher flags. Do not leave a private `.env` or `.env.*` in the checkout during a production build: Next can trace/copy it, and the postbuild guard correctly refuses embedded state or secrets. If upgrading a setup that already uses `.env`, preserve its exact effective values securely outside the checkout before changing the configuration path. Do not generate replacement credentials or delete the only copy.
 
-Use an **absolute `DATA_DIR`**: the standalone server changes working directory. Automatic SQLite migration requires a supported Node runtime with `node:sqlite`, or a supported Bun runtime with native SQLite; there is no unsafe raw-file fallback when the snapshot API is unavailable.
+Use an **absolute `DATA_DIR`**: the standalone server changes working directory. Automatic SQLite migration requires the Bun runtime with its built-in `bun:sqlite`; there is no unsafe raw-file fallback when the snapshot API is unavailable.
 
 Build-time page collection can initialize local SQLite state even though it does
 not need operator credentials. If the default home/state directory is read-only,
@@ -111,13 +100,11 @@ isolated build directory. For example,
 it does not change the runtime file's existing `DATA_DIR`. Do not point automated
 builds/tests at an operator database or copy runtime credentials into the build.
 
-The gateway requires built-in `bun:sqlite` when running on Bun. The Bun Docker
-image excludes the optional `better-sqlite3` addon. A Node installation can
-use the optional addon or built-in `node:sqlite`. Use the same absolute
+The gateway requires the built-in `bun:sqlite` driver and the Bun runtime; there is no alternative SQLite engine, and the Bun Docker image contains no SQLite addon. Use the same absolute
 `DATA_DIR` after stopping the old processes to switch runtimes.
 [Migration and recovery](MIGRATION.md)
 
-Node.js >=22.19.0 remains available for source compatibility. Install with `npm ci`, use `npm run build:node`, and start with `npm run start:node` after loading your existing configuration. For a CLI installed with npm, `KITSUNE_ROUTER_RUNTIME=node kitsune-router` keeps its server on Node.js when Bun is present.
+Node.js/npm installation is no longer supported. Existing Node-based installations must move their state to a Bun (>=1.4.4) install (see [Migration and recovery](MIGRATION.md)); `KITSUNE_ROUTER_RUNTIME` is no longer consulted.
 
 The current source CLI can also launch the completed root standalone build:
 
@@ -133,7 +120,7 @@ creating state, generating secrets, starting the gateway or calling an upstream.
 Version 1.1.1 includes this check. Normal CLI startup keeps its documented private
 secret setup. A version response alone does not establish a usable server build.
 
-The installer prefers Bun, uses Node.js where supported if Bun is unavailable, and tries the published CLI before the source build. `--runtime node` selects Node.js for installation. The source path stops on locked dependency or build failure. `--no-build`
+The installer requires Bun (installing it when allowed), tries the published CLI before the source build, and rejects `--runtime node` with a migration message. The source path stops on locked dependency or build failure. `--no-build`
 requires a completed existing production bundle; it does not enable development
 mode. A failed clone/build remains on disk for diagnosis. Review its error and
 retry after fixing it; preserve operator changes and state.
@@ -208,13 +195,10 @@ thread while waiting for a lock and may return `SQLITE_BUSY`. [SQLite WAL](https
 For shared WAL, verify the loaded engine in every participant, including backup
 or maintenance tools that write or checkpoint the database. Use SQLite 3.51.3
 or later, or a build with the vendor's WAL-reset fix such as 3.50.7 or 3.44.6.
-Node 22.19.0 satisfies the launcher runtime requirement, and its built-in
-`node:sqlite` uses SQLite 3.50.4. Node 22.22.3 bundles SQLite 3.51.3.
-Bun on macOS uses the system SQLite. Check the `[DB] Driver` startup message
-and query `SELECT sqlite_version()` through the engine actually in use.
+Bun 1.4.5 bundles SQLite 3.54.1 on Linux; Bun on macOS uses the system SQLite.
+Check the `[DB] Driver` startup message and query `SELECT sqlite_version()`
+through the engine actually in use.
 [SQLite WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug) ·
-[Node 22.19.0 SQLite source](https://github.com/nodejs/node/blob/v22.19.0/deps/sqlite/sqlite3.h) ·
-[Node 22.22.3 SQLite source](https://github.com/nodejs/node/blob/v22.22.3/deps/sqlite/sqlite3.h) ·
 [Bun SQLite](https://bun.com/docs/runtime/sqlite#wal-sidecar-file-cleanup)
 
 The CLI launcher can stop an existing Kitsune process when starting up. For
@@ -223,5 +207,4 @@ under a supervisor with its own listener and coordinate upgrades and auxiliary
 processes. Use the same time zone for all replicas so local-day usage buckets
 align. Each gateway tracks its own active requests and in-flight account
 coordination. An open usage dashboard detects committed usage from other
-gateways. The SQL.js fallback requires
-exclusive use of the database by one process. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)
+gateways. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)

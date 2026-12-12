@@ -197,13 +197,9 @@ The process-isolated regression harness does not relax this production boundary:
 
 Startup recognizes legacy-prefixed operator settings at the migration boundary without rewriting environment files; explicit current names win. Process-only trusted-peer proof tokens are never imported. An existing implicit legacy SAML entity ID is persisted when no custom issuer was saved; fresh installations use `urn:kitsunerouter:sp`. Do not replace an existing IdP configuration to make its name look new.
 
-Primary state is **SQLite** under `src/lib/db/`. Bun requires its built-in
-`bun:sqlite` driver. Node prefers the optional `better-sqlite3` addon and
-can fall back to `node:sqlite`. SQLite
-state retains the same schema across these engines. Pure-JS `sql.js` requires
-`KITSUNE_ROUTER_SQLJS_SINGLE_PROCESS=true` and sole access to the database.
-The ownership markers coordinate participating Kitsune adapters. SQLite's
-native locks serialize native writes. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)
+Primary state is **SQLite** under `src/lib/db/`, accessed exclusively through
+Bun's built-in `bun:sqlite` driver (the gateway requires the Bun runtime; there
+is no alternative engine). SQLite's native locks serialize writes. [SQLite ownership and recovery](MIGRATION.md#sqlite-engine-ownership-and-recovery)
 
 Native `BEGIN IMMEDIATE` transactions acquire the write lock before
 read-modify-write work. One transaction writes at a time, and WAL allows
