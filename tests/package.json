@@ -10,7 +10,7 @@
     "test:watch": "vitest --config vitest.config.js --reporter=verbose"
   },
   "devDependencies": {
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2",
     "xml-crypto": "^6.4.0"
   },

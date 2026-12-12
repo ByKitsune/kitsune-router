@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.23.0
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: |
             package-lock.json
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.23.0
+          node-version: 24.24.0
       - name: Audit application dependencies
         run: npm audit --audit-level=low
       - name: Audit CLI dependencies
@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.23.0
+          node-version: 24.24.0
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
@@ -124,7 +124,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.23.0
+          node-version: 24.24.0
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.5
@@ -152,7 +152,7 @@ jobs:
           const { readFileSync, writeFileSync } = require('node:fs');
           const version = require('./cli/package.json').version;
           assert.match(version, /^\d+\.\d+\.\d+$/);
-          assert.equal(process.version, 'v24.23.0');
+          assert.equal(process.version, 'v24.24.0');
           assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), process.env.GITHUB_SHA);
           const file = `bykitsune-router-${version}.tgz`;
           const metadata = {

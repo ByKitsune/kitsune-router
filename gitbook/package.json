@@ -5,7 +5,7 @@
   "private": true,
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261203.1": true
+    "workerd@1.20261208.1": true
   },
   "type": "module",
   "scripts": {
@@ -18,8 +18,8 @@
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",
-    "lucide-react": "^1.88.0",
-    "next": "^16.5.0",
+    "lucide-react": "^1.90.0",
+    "next": "^16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",
@@ -33,7 +33,7 @@
     "@tailwindcss/postcss": "^4.3.5",
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.5",
-    "wrangler": "4.171.1"
+    "wrangler": "4.173.1"
   },
   "engines": {
     "node": ">=22.19.0"
