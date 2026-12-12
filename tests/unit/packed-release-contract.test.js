@@ -38,7 +38,7 @@ it.each([
   const archive = path.join(fixture, "fixture.tgz");
   execFileSync("tar", ["-czf", archive, "-C", fixture, "package"]);
   const result = spawnSync(process.execPath, [
-    path.join(root, "scripts/verify-cli-sqljs-package.mjs"), archive, ...(process.versions.bun ? ["--bun"] : []),
+    path.join(root, "scripts/verify-cli-package.mjs"), archive,
   ], { cwd: root, env: { ...process.env, RUNNER_TEMP: fixture }, encoding: "utf8", timeout: 10000 });
   expect(result.status).toBe(1);
   expect(result.stderr).toContain(error);

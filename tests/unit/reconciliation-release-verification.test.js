@@ -99,9 +99,38 @@ if (args[0] === 'install') {
   if (process.env.SCENARIO !== 'browser-missing') fs.writeFileSync(path.join(browser, 'cli.js'), ${JSON.stringify(browserCli)});
   process.exit(0);
 }
-if (args[0] === 'run' && ['check:i18n', 'test:compat:bun', 'test:ui'].includes(args[1])) {
+if (args.some(arg => arg.startsWith('--cwd='))) process.exit(0);
+if (args[0].includes('playwright/cli.js')) {
+  const result = require('node:child_process').spawnSync(process.execPath, args, { stdio: 'inherit', timeout: 5000 });
+  process.exit(result.status ?? 1);
+}
+if (args[0].startsWith('scripts/') || args[0].endsWith('.mjs')) {
+  const result = require('node:child_process').spawnSync(process.execPath, args, { stdio: 'inherit', timeout: 10000 });
+  process.exit(result.status ?? 1);
+}
+if (args[0] === 'run' && args[1] === 'test') {
+  const browserFirst = args.includes('tests/unit/upstream-usage-dashboard-browser.test.js');
+  if (browserFirst && !browserReady) throw Error('Browser prerequisite was not ready before its test');
+  if (browserFirst && process.env.SCENARIO === 'browser-test') process.exit(1);
+  const output = args.find(a => a.startsWith('--outputFile='));
+  if (output) {
+    const report = { success: true, numTotalTests: 1, numPassedTests: 1, numFailedTests: 0, numPendingTests: 0, numFailedTestSuites: 0, testResults: [{ name: 'fixture.test.js', status: 'passed', assertionResults: [{ fullName: 'works', status: 'passed' }] }] };
+    if (process.env.SCENARIO === 'collection') { report.success = false; report.numFailedTestSuites = 1; }
+    if (process.env.SCENARIO === 'empty') { report.numTotalTests = report.numPassedTests = 0; report.testResults = []; }
+    if (process.env.SCENARIO === 'inconsistent') report.numTotalTests = 2;
+    fs.mkdirSync(path.dirname(output.slice(13)), { recursive: true });
+    fs.writeFileSync(output.slice(13), JSON.stringify(report));
+    if (process.env.SCENARIO === 'test-exit') process.exit(1);
+  }
+  process.exit(0);
+}
+if (args[0] === 'run' && ['check:i18n', 'test:compat', 'test:compat:bun', 'test:ui', 'check:brand', 'lint'].includes(args[1])) {
   if (args[1] === 'test:ui') assert(fs.existsSync('fixture-production-build'));
-  process.exit(args[1] === 'test:compat:bun' && process.env.SCENARIO === 'bun-compat' ? 1 : 0);
+  if (args[1] === 'test:compat' && (process.env.SCENARIO === 'compat' || process.env.SCENARIO === 'bun-compat')) process.exit(1);
+  if (args[1] === 'test:compat:bun' && process.env.SCENARIO === 'bun-compat') process.exit(1);
+  if (args[1] === 'check:brand' && process.env.SCENARIO === 'brand') process.exit(1);
+  if (args[1] === 'lint' && process.env.SCENARIO === 'lint') process.exit(1);
+  process.exit(0);
 }
 assert.deepEqual(args, ['run', 'build']);
 assert.equal(process.env.NODE_ENV, 'production');
@@ -182,8 +211,7 @@ describe("workflow source verification actually gates publication", { timeout: 2
     const report = readFileSync(resolve(f.dir, `verification/${f.sha}/vitest.json`));
     expect(metadata).toEqual({ sha: f.sha, ref: "refs/tags/v0.9.7", reportSha256: createHash("sha256").update(report).digest("hex") });
     expect(f.calls.filter(c => c.gate).map(c => c.gate)).toEqual(["identity", "providers", "aliases", "oauth", "runtime"]);
-    expect(f.calls.some(c => c.args?.includes("test:compat"))).toBe(true);
-    expect(f.calls.some(c => c.args?.includes("test:compat:bun"))).toBe(true);
+    expect(f.calls.filter(c => c.args?.includes("test:compat"))).toHaveLength(1);
     expect(f.calls.some(c => c.args?.includes("check:brand"))).toBe(true);
     const dependencies = f.calls.findIndex(c => c.args?.[0] === "install" && c.args.includes("--frozen-lockfile"));
     const browserInstall = f.calls.findIndex(c => c.prerequisite === "browser-install");

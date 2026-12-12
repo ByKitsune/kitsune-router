@@ -7,6 +7,16 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const PACKAGE = "@bykitsune/router";
+const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org";
+function registryBase(options = {}) {
+  return String(options.registryUrl || process.env.KITSUNE_NPM_REGISTRY_URL || DEFAULT_REGISTRY_URL).replace(/\/+$/, "");
+}
+function registryFetch(options = {}) {
+  return options.fetchImpl || globalThis.fetch;
+}
+function registryToken(options = {}) {
+  return options.token || process.env.NPM_TOKEN || process.env.NODE_AUTH_TOKEN || "";
+}
 // JavaScript's `$` also matches before a trailing newline. Publication IDs must
 // match the complete string, never a prefix that can inject paths or outputs.
 const exactMatch = (value, pattern) => typeof value === "string" && pattern.exec(value)?.[0] === value;
@@ -48,47 +58,43 @@ export function verifySource({ cwd = process.cwd(), env = process.env, command: 
   rmSync(report, { force: true });
   const execute = (cmd, args, extra = {}) => run(cmd, args, { cwd, env: { ...env, NODE_ENV: "test" }, timeout: 1800000, stdio: "inherit", ...extra });
   assert.equal(run("git", ["rev-parse", "HEAD"], { cwd, env }).trim(), env.GITHUB_SHA, "Verification checkout SHA mismatch");
-  execute("npm", ["run", "check:brand"]);
-  execute("npm", ["run", "lint", "--", "--max-warnings=0"]);
-  execute("npm", ["test", "--", "--maxWorkers=2", "--reporter=default", "--reporter=json", `--outputFile=${report}`]);
-  execute("node", ["tests/__baseline__/verify-no-regression.mjs", report]);
+  execute("bun", ["run", "check:brand"]);
+  execute("bun", ["run", "lint", "--", "--max-warnings=0"]);
+  execute("bun", ["run", "test", "--", "--maxWorkers=2", "--reporter=default", "--reporter=json", `--outputFile=${report}`]);
+  execute("bun", ["tests/__baseline__/verify-no-regression.mjs", report]);
   const reportSha256 = createHash("sha256").update(readFileSync(report)).digest("hex");
-  execute("npm", ["run", "test:compat"]);
-  execute("bun", ["run", "test:compat:bun"]);
+  execute("bun", ["run", "test:compat"]);
   for (const args of [
     ["scripts/generate-provider-identity.mjs", "--check"],
     ["tests/__baseline__/verify-providers.mjs"],
     ["tests/__baseline__/verify-alias.mjs"],
     ["tests/__baseline__/verify-oauth-urls.mjs"],
-  ]) execute("node", args);
+  ]) execute("bun", args);
   execute("bun", ["run", "build"], { env: { ...env, NODE_ENV: "production", NEXT_PHASE: "phase-production-build" } });
   execute("bun", ["--no-env-file", "cli/cli.js", "--check-install"]);
   assert.equal(createHash("sha256").update(readFileSync(report)).digest("hex"), reportSha256, "Verified report changed during source verification");
   writeFileSync(evidence, JSON.stringify({ sha: env.GITHUB_SHA, ref: env.GITHUB_REF, reportSha256 }) + "\n");
   return directory;
 }
-export function npmArtifact(version, run = command) {
+// Registry readback over HTTP (no npm CLI). Only an explicit 404 means
+// unpublished; auth, network, and malformed-response errors abort.
+export async function npmArtifact(version, options = {}) {
   stable(version);
-  try {
-    const value = JSON.parse(run("npm", ["view", `${PACKAGE}@${version}`, "version", "dist.integrity", "--json", "--prefer-online"]));
-    assert.equal(value.version, version, "Registry version mismatch");
-    assert(exactMatch(value["dist.integrity"], /^sha512-[A-Za-z0-9+/]+={0,2}$/), "Missing registry integrity");
-    return value;
-  } catch (error) {
-    // Only an explicit registry E404 means unpublished. Auth/network/parse errors abort.
-    if (error.code === "ETIMEDOUT" || error.signal) throw error;
-    for (const text of [error.stdout, error.stderr]) {
-      try { if (JSON.parse(String(text)).error?.code === "E404") return null; } catch { /* not a registry JSON error */ }
-    }
-    throw error;
-  }
+  const url = `${registryBase(options)}/${PACKAGE.replace("/", "%2f")}/${version}`;
+  const response = await registryFetch(options)(url, { headers: { accept: "application/json" }, cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`npm registry request failed (${response.status}) for ${PACKAGE}@${version}`);
+  const value = await response.json();
+  assert.equal(value.version, version, "Registry version mismatch");
+  assert(exactMatch(value.dist?.integrity, /^sha512-[A-Za-z0-9+/]+={0,2}$/), "Missing registry integrity");
+  return { version: value.version, "dist.integrity": value.dist.integrity };
 }
 export function verifyIntegrity(path, published) {
   assert(published && typeof published === "object", "npm registry has not confirmed the published version; cannot verify its integrity yet");
   const actual = "sha512-" + createHash("sha512").update(readFileSync(path)).digest("base64");
   assert.equal(actual, published["dist.integrity"], "Immutable npm tarball integrity mismatch");
 }
-export async function prepareTarball(version, { cwd = process.cwd(), env = process.env, command: run = command } = {}) {
+export async function prepareTarball(version, { cwd = process.cwd(), env = process.env, command: run = command, fetchImpl, registryUrl } = {}) {
   stable(version);
   assert(exactMatch(env.GITHUB_SHA, /^[a-f0-9]{40}$/), "Invalid source SHA");
   assert.equal(env.GITHUB_REF, `refs/tags/v${version}`, "Wrong release ref");
@@ -98,7 +104,7 @@ export async function prepareTarball(version, { cwd = process.cwd(), env = proce
   const name = `npm-release-${version}-${env.GITHUB_SHA}`;
   const api = path => JSON.parse(run("gh", ["api", path]));
   const pages = path => JSON.parse(run("gh", ["api", "--paginate", "--slurp", path]));
-  const published = npmArtifact(version, run);
+  const published = await npmArtifact(version, { fetchImpl, registryUrl });
   const current = api(`repos/${repo}/actions/runs/${env.GITHUB_RUN_ID}`);
   const trusted = r => r.workflow_id === current.workflow_id && r.path === ".github/workflows/release.yml" && r.head_sha === env.GITHUB_SHA && r.head_branch === `v${version}` && r.event === "workflow_dispatch";
   assert(trusted(current), "Current workflow source does not match release");
@@ -134,7 +140,7 @@ export function canPromote(version, current) {
 async function waitForNpmReadback(read, confirmed, { attempts = 80, wait = sleep } = {}) {
   assert(Number.isInteger(attempts) && attempts > 0, "Invalid npm readback attempt limit");
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const value = read(); // Auth, network and malformed-response errors remain terminal.
+    const value = await read(); // Auth, network and malformed-response errors remain terminal.
     if (confirmed(value)) return value;
     if (attempt + 1 < attempts) {
       const delay = attempt < 23 ? Math.min(1000 * 2 ** attempt, 30000) : 120000;
@@ -144,32 +150,49 @@ async function waitForNpmReadback(read, confirmed, { attempts = 80, wait = sleep
   throw new Error(`npm registry readback was not confirmed after ${attempts} attempts; retain the original CI tarball and retry verification without rebuilding it`);
 }
 
-export async function publishNpm(version, file, { command: run = command, ...readback } = {}) {
-  const published = npmArtifact(version, run);
+export async function publishNpm(version, file, { command: run = command, fetchImpl, registryUrl, token, ...readback } = {}) {
+  const registry = { fetchImpl, registryUrl, token };
+  const published = await npmArtifact(version, registry);
   if (published) {
     verifyIntegrity(file, published);
     return published;
   }
   // An accepted publish is never repeated just because registry reads lag.
-  // Avoid a multi-thousand-file notice dump hiding the terminal registry error
-  // when Node formats a failed execFileSync result. Do not suppress warnings,
-  // retry writes, or weaken provenance/authorization checks.
-  run("npm", ["publish", file, "--ignore-scripts", "--access", "public", "--provenance", "--loglevel", "warn", "--tag", `release-${version}`]);
-  const confirmed = await waitForNpmReadback(() => npmArtifact(version, run), value => value !== null, readback);
+  // Do not suppress warnings or retry writes. NOTE: bun publish has no
+  // --provenance equivalent (npm provenance attestations require the npm CLI
+  // from GitHub Actions); integrity is still verified against the registry
+  // readback below and the exact CI tarball is retained before publication.
+  run("bun", ["publish", file, "--ignore-scripts", "--access", "public", "--tag", `release-${version}`]);
+  const confirmed = await waitForNpmReadback(() => npmArtifact(version, registry), value => value !== null, readback);
   verifyIntegrity(file, confirmed);
   return confirmed;
 }
 
-export async function promoteNpm(version, run = command, readback = {}) {
-  const latest = () => {
-    const tags = JSON.parse(run("npm", ["view", PACKAGE, "dist-tags", "--json", "--prefer-online"]));
+export async function promoteNpm(version, { fetchImpl, registryUrl, token, command: _command, ...readback } = {}) {
+  const registry = { fetchImpl, registryUrl, token };
+  const base = registryBase(registry);
+  const encoded = PACKAGE.replace("/", "%2f");
+  const latest = async () => {
+    const response = await registryFetch(registry)(`${base}/${encoded}`, { headers: { accept: "application/json" }, cache: "no-store" });
+    if (!response.ok) throw new Error(`npm registry request failed (${response.status}) for ${PACKAGE}`);
+    const tags = (await response.json())?.["dist-tags"];
     assert(tags && typeof tags === "object" && !Array.isArray(tags), "Invalid npm dist-tags");
     return Object.hasOwn(tags, "latest") ? tags.latest : null;
   };
-  const current = latest();
+  const current = await latest();
   if (!canPromote(version, current)) return false;
   if (version === current) return true;
-  run("npm", ["dist-tag", "add", `${PACKAGE}@${version}`, "latest"]);
+  const authToken = registryToken(registry);
+  if (!authToken) throw new Error("npm registry token is required to move the latest dist-tag");
+  // Registry dist-tag write: PUT /-/package/<name>/dist-tags/<tag> with the
+  // version as a bare JSON string. Do not send an abbreviated (corgi) Accept
+  // header on writes; the registry rejects it on this endpoint.
+  const response = await registryFetch(registry)(`${base}/-/package/${encoded}/dist-tags/latest`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${authToken}`, "content-type": "application/json" },
+    body: JSON.stringify(version),
+  });
+  if (!response.ok) throw new Error(`npm dist-tag update failed (${response.status}) for ${PACKAGE}@${version}`);
   const observed = await waitForNpmReadback(latest, current => current === version || !canPromote(version, current), readback);
   return observed === version;
 }

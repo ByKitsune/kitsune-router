@@ -13,29 +13,46 @@ describe("monotonic latest publication", () => {
     expect(() => canPromote("0.9.7", current)).toThrow();
   });
   it("older npm retry does not mutate latest", async () => {
-    const calls = [];
-    const run = (cmd, args) => { calls.push([cmd, ...args]); return '{"latest":"0.9.8"}'; };
-    expect(await (await policy()).promoteNpm("0.9.7", run)).toBe(false);
-    expect(calls.some(c => c.includes("add"))).toBe(false);
+    const fetches = [];
+    const fetchImpl = async (url, options = {}) => {
+      fetches.push({ method: options.method || "GET", url });
+      return { ok: true, status: 200, json: async () => ({ "dist-tags": { latest: "0.9.8" } }) };
+    };
+    expect(await (await policy()).promoteNpm("0.9.7", { fetchImpl, token: "fixture-token" })).toBe(false);
+    expect(fetches.some(f => f.method === "PUT")).toBe(false);
   });
   it("new npm publication promotes only after querying latest and verifies readback", async () => {
-    const calls = [];
-    const run = (cmd, args) => { calls.push([cmd, ...args]); return JSON.stringify({ latest: calls.some(c => c.includes("add")) ? "0.9.7" : "0.9.6" }); };
-    expect(await (await policy()).promoteNpm("0.9.7", run)).toBe(true);
-    expect(calls[1]).toEqual(["npm", "dist-tag", "add", "@bykitsune/router@0.9.7", "latest"]);
-    expect(calls).toHaveLength(3);
-  });
-  it("uses npm view JSON because dist-tag ls ignores --json", async () => {
-    const { promoteNpm } = await policy();
-    const run = (cmd, args) => {
-      expect(args).toEqual(["view", "@bykitsune/router", "dist-tags", "--json", "--prefer-online"]);
-      return '{"latest":"0.9.8"}';
+    const fetches = [];
+    let putDone = false;
+    const fetchImpl = async (url, options = {}) => {
+      fetches.push({ method: options.method || "GET", url, body: options.body, headers: options.headers });
+      if (options.method === "PUT") {
+        putDone = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ({ "dist-tags": { latest: putDone ? "0.9.7" : "0.9.6" } }) };
     };
-    expect(await promoteNpm("0.9.7", run)).toBe(false);
+    expect(await (await policy()).promoteNpm("0.9.7", { fetchImpl, token: "fixture-token" })).toBe(true);
+    const put = fetches.find(f => f.method === "PUT");
+    expect(put.url).toContain("/-/package/@bykitsune%2frouter/dist-tags/latest");
+    expect(put.body).toBe(JSON.stringify("0.9.7"));
+    expect(put.headers.authorization).toBe("Bearer fixture-token");
+    expect(fetches).toHaveLength(3);
   });
-  it("npm auth/network errors never assume an empty latest", async () => {
+  it("reads latest from the registry package document without an npm CLI", async () => {
     const { promoteNpm } = await policy();
-    await expect(promoteNpm("0.9.7", () => { throw Error("E401"); })).rejects.toThrow("E401");
+    const fetchImpl = async (url, options = {}) => {
+      expect(url).toContain("%2f");
+      expect(options.method).toBeUndefined();
+      expect(options.cache).toBe("no-store");
+      return { ok: true, status: 200, json: async () => ({ "dist-tags": { latest: "0.9.8" } }) };
+    };
+    expect(await promoteNpm("0.9.7", { fetchImpl, token: "fixture-token" })).toBe(false);
+  });
+  it("registry auth/network errors never assume an empty latest", async () => {
+    const { promoteNpm } = await policy();
+    const fetchImpl = async () => { throw Error("E401"); };
+    await expect(promoteNpm("0.9.7", { fetchImpl, token: "fixture-token" })).rejects.toThrow("E401");
   });
   it("older GitHub release is not marked latest", async () => {
     expect((await policy()).githubLatest("0.9.7", "ByKitsune/kitsune-router", () => '{"tag_name":"v0.9.8"}')).toBe(false);

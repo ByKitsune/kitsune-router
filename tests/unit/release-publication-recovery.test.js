@@ -22,11 +22,6 @@ function fixture(options = {}) {
   const command = (cmd, args, execOptions) => {
     calls.push([cmd, ...args]);
     if (cmd === "python3") return execFileSync(cmd, args, { ...execOptions, stdio: ["pipe", "pipe", "pipe"] });
-    if (cmd === "npm") {
-      if (options.networkError) throw Error("E401 Unauthorized");
-      if (options.notPublished) { const e = Error("E404"); e.stderr = '{"error":{"code":"E404"}}'; throw e; }
-      return JSON.stringify({ version, "dist.integrity": options.badIntegrity ? integrity(Buffer.from("different BUILD_ID")) : integrity(bytes) });
-    }
     const path = args.find(a => a.startsWith("repos/"));
     if (path.endsWith("/actions/runs/12")) return JSON.stringify(run);
     if (path.includes("/workflows/3/runs?")) return JSON.stringify([{ workflow_runs: [options.wrongSHA ? { ...run, id: 11, head_sha: "b".repeat(40) } : { ...run, id: 11 }] }]);
@@ -35,12 +30,17 @@ function fixture(options = {}) {
     if (path.endsWith("/artifacts/8/zip")) return zip;
     throw Error("Unexpected command " + JSON.stringify([cmd, args]));
   };
-  return { dir, calls, command };
+  const fetchImpl = async () => {
+    if (options.networkError) throw Error("E401 Unauthorized");
+    if (options.notPublished) return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    return { ok: true, status: 200, json: async () => ({ version, dist: { integrity: options.badIntegrity ? integrity(Buffer.from("different BUILD_ID")) : integrity(bytes) } }) };
+  };
+  return { dir, calls, command, fetchImpl };
 }
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 async function prepare(f) {
   const { prepareTarball } = await import("../../scripts/release-publication-helpers.mjs");
-  return prepareTarball(version, { cwd: f.dir, env, command: f.command });
+  return prepareTarball(version, { cwd: f.dir, env, command: f.command, fetchImpl: f.fetchImpl });
 }
 describe("immutable original npm tarball recovery", () => {
   it("already published recovers same-run original bytes and skips rebuild", async () => {
@@ -85,7 +85,7 @@ describe("immutable original npm tarball recovery", () => {
   it("fresh unpublished version builds only when artifact absent", async () => {
     expect((await prepare(fixture({ notPublished: true, noArtifact: true }))).build).toBe(true);
   });
-  it("npm auth errors never fall through to a fresh build", async () => {
+  it("registry auth errors never fall through to a fresh build", async () => {
     await expect(prepare(fixture({ networkError: true }))).rejects.toThrow(/Unauthorized/);
   });
   it("persists the original artifact before npm publish and skips pack when recovered", () => {

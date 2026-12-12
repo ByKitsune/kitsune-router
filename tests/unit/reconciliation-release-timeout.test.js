@@ -11,7 +11,7 @@ afterEach(() => { for (const dir of directories.splice(0)) rmSync(dir, { recursi
 const helper = pathToFileURL(resolve(import.meta.dirname, "../../scripts/release-publication-helpers.mjs")).href;
 
 describe("publication subprocess wall-clock bounds", () => {
-  it.each(["npm", "gh", "docker"])("terminates an unresponsive %s even if it ignores SIGTERM", executable => {
+  it.each(["bun", "gh", "docker"])("terminates an unresponsive %s even if it ignores SIGTERM", executable => {
     const dir = mkdtempSync(resolve(process.env.RUNNER_TEMP || tmpdir(), "reconciliation-timeout-"));
     directories.push(dir);
     const path = resolve(dir, executable);
@@ -34,7 +34,7 @@ describe("publication subprocess wall-clock bounds", () => {
   });
 
   it.each([
-    ["npm", "npmArtifact('0.9.7')", "process.stderr.write('{\"error\":{\"code\":\"E404\"}}');"],
+    ["fetch", "await npmArtifact('0.9.7', { fetchImpl: async () => { const e = new Error('timed out'); e.code = 'ETIMEDOUT'; throw e; } })", ""],
     ["docker", "dockerLatest('bykitsune/kitsune-router', 'ByKitsune/kitsune-router')", "process.stderr.write('manifest unknown');"],
     ["gh", "githubLatest('0.9.7', 'ByKitsune/kitsune-router')", "if (!process.argv.at(-1).endsWith('/latest')) { console.log('[]'); process.exit(0); } process.stderr.write('HTTP 404');"],
   ])("never treats partial missing-artifact output from a timed-out %s as confirmed absence", (executable, expression, output) => {
