@@ -1999,7 +1999,7 @@
   "Updating…": "Updating…",
   "Compare estimates by model": "Compare estimates by model",
   "Current price estimate could not be loaded.": "Current price estimate could not be loaded.",
-  "Current rates apply to the stored usage for this period. Recorded estimates use the rates saved with the requests.": "Current rates apply to the stored usage for this period. Recorded estimates use the rates saved with the requests.",
+  "Current rates apply to requests retained in history for this period. Recorded totals can include older requests kept only in daily summaries.": "Current rates apply to requests retained in history for this period. Recorded totals can include older requests kept only in daily summaries.",
   "Current rates could not be refreshed. Showing the last estimate for this period.": "Current rates could not be refreshed. Showing the last estimate for this period.",
   "Deprecated": "Deprecated",
   "Estimate at current rates": "Estimate at current rates",
@@ -2016,5 +2016,7 @@
   "Retired by the provider": "Retired by the provider",
   "Retirement announced": "Retirement announced",
   "Usage at current rates": "Usage at current rates",
+  "Stored requests": "Stored requests",
+  "{count} recorded requests": "{count} recorded requests",
   "{count} stored requests": "{count} stored requests"
 }

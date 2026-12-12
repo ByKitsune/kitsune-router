@@ -16,7 +16,7 @@ function ModelCosts({ models, recordedModels }) {
         <thead className="sticky top-0 bg-surface-2 text-text-muted">
           <tr>
             <th scope="col" className="px-3 py-2">Model</th>
-            <th scope="col" className="px-3 py-2 text-right">Requests</th>
+            <th scope="col" className="px-3 py-2 text-right">Stored requests</th>
             <th scope="col" className="px-3 py-2 text-right">Recorded estimate</th>
             <th scope="col" className="px-3 py-2 text-right">Estimate at current rates</th>
           </tr>
@@ -96,7 +96,7 @@ export default function UsageCurrentPricing({ period, recordedUsage }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold">Usage at current rates</h2>
-          <p className="mt-1 text-xs leading-5 text-text-muted">Current rates apply to the stored usage for this period. Recorded estimates use the rates saved with the requests.</p>
+          <p className="mt-1 text-xs leading-5 text-text-muted">Current rates apply to requests retained in history for this period. Recorded totals can include older requests kept only in daily summaries.</p>
         </div>
         <button type="button" onClick={() => setAttempt((value) => value + 1)} className="min-h-9 rounded-lg border border-border-subtle px-3 text-xs font-semibold hover:border-primary/40 hover:text-primary">
           Refresh current rates
@@ -112,6 +112,9 @@ export default function UsageCurrentPricing({ period, recordedUsage }) {
             <div>
               <dt className="text-xs text-text-muted">Recorded estimate</dt>
               <dd className="mt-1 text-xl font-semibold tabular-nums"><UsageCost value={recordedUsage?.totalCost} coverage={recordedUsage?.costCoverage?.totalCost} /></dd>
+              {Number.isSafeInteger(recordedUsage?.totalRequests) && recordedUsage.totalRequests !== data.totalRequests && (
+                <dd className="mt-1 text-xs text-text-muted">{translate("{count} recorded requests", { count: fmt(recordedUsage.totalRequests) })}</dd>
+              )}
             </div>
             <div>
               <dt className="text-xs text-text-muted">Estimate at current rates</dt>

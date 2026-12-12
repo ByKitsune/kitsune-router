@@ -2543,7 +2543,7 @@
   "Updating…": "Memperbarui…",
   "Compare estimates by model": "Bandingkan estimasi per model",
   "Current price estimate could not be loaded.": "Estimasi dengan tarif saat ini tidak dapat dimuat.",
-  "Current rates apply to the stored usage for this period. Recorded estimates use the rates saved with the requests.": "Tarif saat ini diterapkan pada penggunaan yang tersimpan untuk periode ini. Estimasi tercatat memakai tarif yang disimpan bersama permintaan.",
+  "Current rates apply to requests retained in history for this period. Recorded totals can include older requests kept only in daily summaries.": "Tarif saat ini dihitung berdasarkan permintaan yang masih tersimpan dalam riwayat periode ini. Total tercatat bisa mencakup permintaan lama yang hanya tersimpan dalam ringkasan harian.",
   "Current rates could not be refreshed. Showing the last estimate for this period.": "Tarif saat ini tidak dapat diperbarui. Estimasi terakhir untuk periode ini ditampilkan.",
   "Deprecated": "Usang",
   "Estimate at current rates": "Estimasi dengan tarif saat ini",
@@ -2560,5 +2560,7 @@
   "Retired by the provider": "Dihentikan oleh penyedia",
   "Retirement announced": "Penghentian diumumkan",
   "Usage at current rates": "Penggunaan dengan tarif saat ini",
+  "Stored requests": "Permintaan tersimpan",
+  "{count} recorded requests": "{count} permintaan tercatat",
   "{count} stored requests": "{count} permintaan tersimpan"
 }

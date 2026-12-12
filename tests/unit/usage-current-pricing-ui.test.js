@@ -92,7 +92,7 @@ describe("historical usage estimated at current rates", () => {
   it("shows recorded costs separately and preserves incomplete coverage in total and model rows", async () => {
     const page = fixture();
     try {
-      const original = { totalCost: 1.25, byModel: { "route (provider)": { cost: 1.25 } } };
+      const original = { totalCost: 1.25, totalRequests: 3, byModel: { "route (provider)": { cost: 1.25 } } };
       const next = { ...complete, totalCost: null, costCoverage: tagged(5.5, 1), models: [{ provider: "provider", model: "route", totalRequests: 2, totalCost: null, costCoverage: tagged(5.5, 1) }] };
       page.render("30d", original);
       expect(page.requests[0].url).toBe("/api/usage/current-pricing?period=30d");
@@ -102,6 +102,7 @@ describe("historical usage estimated at current rates", () => {
       expect(text(tree)).toContain("Recorded estimate");
       expect(text(tree)).toContain("Estimate at current rates");
       expect(text(tree)).toContain("2 stored requests");
+      expect(text(tree)).toContain("3 recorded requests");
       const costs = nodes(tree).filter(node => node.type === "UsageCost");
       expect(costs.map(node => node.props.value)).toEqual([1.25, null]);
       expect(costs[1].props.coverage).toEqual(tagged(5.5, 1).totalCost);
