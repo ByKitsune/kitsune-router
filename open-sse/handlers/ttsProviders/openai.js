@@ -26,7 +26,9 @@ export default {
     if (model && model.includes("/")) {
       const parts = model.split("/");
       if (parts.length === 2) [ttsModel, voice] = parts;
-    } else if (SPEECH_MODELS.has(model)) {
+    } else if (SPEECH_MODELS.has(model) || (typeof options.voice === "string" && options.voice.trim())) {
+      // A separate voice option disambiguates an explicit (possibly
+      // unregistered) model from the legacy bare-voice model string.
       ttsModel = model;
       voice = typeof options.voice === "string" ? options.voice.trim() : "";
     } else if (model) {

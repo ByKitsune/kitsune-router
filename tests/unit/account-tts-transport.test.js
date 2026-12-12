@@ -120,6 +120,18 @@ describe("TTS account transport", () => {
     expect(JSON.parse(dispatch.mock.calls[0][1].body)).toMatchObject({ model: "tts-1", voice: "nova", response_format: "wav" });
   });
 
+  it("forwards a non-registry OpenAI model when voice is supplied separately", async () => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/wav" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("openai", "tts-custom-2026", undefined, { voice: "nova", response_format: "wav" }, ""));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("audio/wav");
+    expect(JSON.parse(dispatch.mock.calls[0][1].body)).toMatchObject({
+      model: "tts-custom-2026", voice: "nova", response_format: "wav",
+    });
+  });
+
   it("rejects an empty OpenAI Speech response without resetting account health", async () => {
     state.credentials = credentials({});
     vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array(), { headers: { "Content-Type": "audio/mpeg" } })));
