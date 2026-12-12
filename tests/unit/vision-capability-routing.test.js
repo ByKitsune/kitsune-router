@@ -90,6 +90,8 @@ async function dispatch(body, { provider = PROVIDER, model = "opaque", modelStr,
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-12T00:00:00Z"));
   vi.clearAllMocks();
   fixture.rows = [];
   fixture.aliases = {};
@@ -119,6 +121,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   setCatalogSource(null);
   invalidateDeclaredModelCaps();
   delete PROVIDER_CAPABILITIES[PROVIDER];

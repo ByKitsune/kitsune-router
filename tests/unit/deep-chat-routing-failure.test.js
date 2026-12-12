@@ -100,6 +100,8 @@ async function listen(handler) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-12T00:00:00Z"));
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
   resetRateLimiter();
@@ -136,6 +138,7 @@ afterEach(async () => {
     expect(io.unexpectedNetwork).not.toHaveBeenCalled();
     expect(io.unexpectedDb).not.toHaveBeenCalled();
   } finally {
+    vi.useRealTimers();
     for (const server of servers) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
     servers.clear(); resetRateLimiter(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   }

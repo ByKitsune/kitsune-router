@@ -87,12 +87,15 @@ const request = (provider, model, signal, fields = {}, query = "?response_format
   method: "POST", headers: { "Content-Type": "application/json" }, signal,
   body: JSON.stringify({ model: `${provider}/${model}`, input: "Synthetic speech fixture", ...fields }),
 });
+const FIXTURE_DATE = new Date("2026-12-12T00:00:00Z");
 
 beforeEach(() => {
+  vi.spyOn(Date, "now").mockReturnValue(FIXTURE_DATE.getTime());
   state.credentials = null; state.health = []; state.clearError.mockReset(); state.selections = 0; state.pool = null; state.poolCalls = 0;
 });
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const source of sources.splice(0)) { try { source.close(); } catch {} }
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -384,6 +387,7 @@ describe("TTS account transport", () => {
 
   it("maps the finite response-header deadline to a local 408 without account fallback", async () => {
     vi.useFakeTimers();
+    vi.setSystemTime(FIXTURE_DATE);
     let resolveFetch;
     vi.stubGlobal("fetch", vi.fn(() => new Promise(resolve => { resolveFetch = resolve; })));
     state.credentials = credentials({});

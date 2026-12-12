@@ -47,6 +47,8 @@ const request = (body, { signal, query = "" } = {}) => new Request(`http://local
 const readError = async (response) => (await response.json()).error.message;
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-12T00:00:00Z"));
   state.credentials = credentials();
   state.health = [];
   state.coreCalls = [];
@@ -54,7 +56,10 @@ beforeEach(() => {
   state.combo = null;
   vi.stubGlobal("fetch", vi.fn());
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("Ollama Local TTS", () => {
   it("registers the modality without changing the chat transport or pricing", () => {

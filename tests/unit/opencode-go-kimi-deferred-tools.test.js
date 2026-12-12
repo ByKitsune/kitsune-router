@@ -90,6 +90,8 @@ const healthWrites = () => io.updateProviderConnection.mock.calls.filter(([, pat
   Object.keys(patch).some(key => key.startsWith("modelLock_") || ["lastError", "lastErrorAt", "errorCode", "backoffLevel", "testStatus"].includes(key)));
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-12T00:00:00Z"));
   vi.clearAllMocks();
   io.connections = [connection("account-a"), connection("account-b")];
   io.combo = null;
@@ -112,7 +114,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   try { expect(io.unexpectedDb).not.toHaveBeenCalled(); expect(io.unexpectedNetwork).not.toHaveBeenCalled(); }
-  finally { vi.unstubAllGlobals(); }
+  finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
 });
 
 describe("Go Kimi deferred tools at the public Messages boundary", () => {

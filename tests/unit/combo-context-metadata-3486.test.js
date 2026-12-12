@@ -21,7 +21,8 @@ vi.mock("@/lib/disabledModelsDb", () => ({
   getDisabledModels: mocks.getDisabledModels,
 }));
 
-const { buildModelsList } = await import("../../src/app/api/v1/models/route.js");
+const { buildModelsList: buildModelsListAt } = await import("../../src/app/api/v1/models/route.js");
+const buildModelsList = kinds => buildModelsListAt(kinds, Date.parse("2026-12-12T00:00:00Z"));
 
 const MILLION_MEMBER = "ocg/deepseek-v4.1-flash";
 
