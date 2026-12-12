@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Build-only registry import. The generated runtime module has no dependencies.
 import { readFileSync, writeFileSync } from "node:fs";
 import REGISTRY from "../open-sse/providers/registry/index.js";

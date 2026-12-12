@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Offline extraction of USD token quotes from the two complete Venice catalogs.
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";

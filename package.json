@@ -9,9 +9,8 @@
   "scripts": {
     "dev": "bun --bun next dev --webpack --port 20128",
     "dev:webpack": "bun run dev",
-    "dev:node": "node node_modules/next/dist/bin/next dev --port 20128",
     "check:deps": "bun scripts/check-installed-dependencies.mjs",
-    "check:brand": "node scripts/rebrand-identity.mjs",
+    "check:brand": "bun scripts/rebrand-identity.mjs",
     "prebuild": "bun scripts/check-installed-dependencies.mjs",
     "build": "bun --bun next build --webpack",
     "postbuild": "bun scripts/copy-standalone-assets.mjs",
@@ -19,20 +18,16 @@
     "dev:bun": "bun run dev",
     "build:bun": "bun run build",
     "start:bun": "bun --no-env-file ./.next/standalone/custom-server.js",
-    "prebuild:node": "node scripts/check-installed-dependencies.mjs",
-    "build:node": "node node_modules/next/dist/bin/next build --webpack",
-    "postbuild:node": "node scripts/copy-standalone-assets.mjs",
-    "start:node": "node custom-server.js --port 20128",
     "cli:pack": "cd cli && bun run pack:cli",
     "cli:publish": "cd cli && bun run publish:cli",
-    "pretest": "node scripts/check-installed-dependencies.mjs . tests",
-    "test": "node tests/node_modules/vitest/vitest.mjs run --config tests/vitest.config.js",
-    "test:compat": "node --test tests/unit/*.test.cjs",
+    "pretest": "bun scripts/check-installed-dependencies.mjs . tests",
+    "test": "bun tests/node_modules/vitest/vitest.mjs run --config tests/vitest.config.js",
+    "test:compat": "bun --no-env-file test tests/unit/custom-server-h2c.test.cjs",
     "test:compat:bun": "bun --no-env-file test tests/unit/custom-server-h2c.test.cjs",
-    "lint": "node scripts/lint.mjs",
-    "lint:policy": "node tests/node_modules/vitest/vitest.mjs run tests/unit/eslint-policy.test.js tests/unit/next-lint-policy.test.js --config tests/vitest.config.js",
+    "lint": "bun scripts/lint.mjs",
+    "lint:policy": "bun tests/node_modules/vitest/vitest.mjs run tests/unit/eslint-policy.test.js tests/unit/next-lint-policy.test.js --config tests/vitest.config.js",
     "test:ui": "playwright test --config tests/browser/playwright.config.mjs",
-    "check:i18n": "node scripts/audit-ui-i18n.mjs --check"
+    "check:i18n": "bun scripts/audit-ui-i18n.mjs --check"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
@@ -119,7 +114,6 @@
     "url": "https://github.com/ByKitsune/kitsune-router.git"
   },
   "engines": {
-    "bun": ">=1.4.4",
-    "node": ">=22.19.0"
+    "bun": ">=1.4.4"
   }
 }

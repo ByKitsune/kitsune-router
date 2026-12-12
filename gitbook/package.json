@@ -10,11 +10,11 @@
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3001",
-    "prebuild": "node ../scripts/check-installed-dependencies.mjs",
+    "prebuild": "bun ../scripts/check-installed-dependencies.mjs",
     "build": "next build",
     "start": "next start -p 3001",
-    "test": "node --test tests/*.test.mjs",
-    "deploy": "npm run build && wrangler pages deploy out --project-name=kitsune-router-docs --commit-dirty=true"
+    "test": "bun test --timeout 120000 tests/",
+    "deploy": "bun run build && wrangler pages deploy out --project-name=kitsune-router-docs --commit-dirty=true"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",
@@ -36,6 +36,6 @@
     "wrangler": "4.173.1"
   },
   "engines": {
-    "node": ">=22.19.0"
+    "bun": ">=1.4.4"
   }
 }

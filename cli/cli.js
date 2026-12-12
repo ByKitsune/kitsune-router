@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 const { spawn, exec, execSync } = require("child_process");
 const path = require("path");

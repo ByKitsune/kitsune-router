@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Inventory source UI literals and measure actual dictionary coverage. Missing
 // strings remain explicit; this does not generate or claim verified translations.
 import fs from "node:fs";

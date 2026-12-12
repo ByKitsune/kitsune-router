@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Read-only identity gate. Old names are allowed only where they describe real
 // historical artifacts, upstream evidence, or the migration compatibility seam.
 // Never rewrite provenance or cryptographic salts to make this gate pass.

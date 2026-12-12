@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Reproducible dashboard assets from the retained official ByKitsune artwork.
 import fs from "node:fs/promises";
 import path from "node:path";

@@ -15,8 +15,16 @@ function executable(name) {
   return join(dirname(packagePath), metadata.bin[name]);
 }
 
-function run(name, config) {
-  const result = spawnSync(process.execPath, [executable(name), "--config", join(root, config), ...args], {
+// ESLint 10's config loader requires node:module.registerHooks, which Bun
+// 1.4.5 does not implement, so the ESLint stage runs under a Node binary
+// (KITSUNE_LINT_NODE overrides the lookup). Oxlint runs on the current
+// runtime (Bun in the pure-Bun toolchain). This is the one remaining Node
+// dependency in the lint path; it is a dev-only tool invocation, never a
+// product runtime dependency.
+const ESLINT_RUNTIME = process.env.KITSUNE_LINT_NODE || "node";
+
+function run(name, config, runtime = process.execPath) {
+  const result = spawnSync(runtime, [executable(name), "--config", join(root, config), ...args], {
     cwd: root,
     stdio: "inherit",
     shell: false,
@@ -30,7 +38,7 @@ function run(name, config) {
 // spelling of --max-warnings. Still report ESLint findings if Oxlint finds errors.
 try {
   const nativeStatus = run("oxlint", ".oxlintrc.json");
-  const eslintStatus = run("eslint", "eslint.config.mjs");
+  const eslintStatus = run("eslint", "eslint.config.mjs", ESLINT_RUNTIME);
   process.exitCode = Math.max(nativeStatus, eslintStatus);
 } catch (error) {
   console.error("Unable to complete composed lint:", error);

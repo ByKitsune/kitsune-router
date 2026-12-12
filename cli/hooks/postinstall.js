@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 // Postinstall: warm-up SQLite deps into ~/.kitsune-router/runtime so the first
 // `kitsune-router` start doesn't need network. Failure here is non-fatal —

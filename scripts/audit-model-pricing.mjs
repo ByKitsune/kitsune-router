@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Inventory every configured registry row, including unknown/subscription/media
 // cases. A missing dollar estimate is reported with its cause, never changed to zero.
 import { readFileSync, writeFileSync } from "node:fs";

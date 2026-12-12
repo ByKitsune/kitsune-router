@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Offline lifecycle inventory, not an inference/entitlement check.
 // Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--baseline SHA] [--as-of ISO_DATE]
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";

@@ -20,9 +20,9 @@
     "dev": "bun --watch cli.js",
     "prebuild": "bun ../scripts/check-installed-dependencies.mjs",
     "build": "bun scripts/build-cli.js",
-    "pack:cli": "bun run build && npm pack --pack-destination ..",
-    "publish:cli": "bun run build && npm publish --ignore-scripts",
-    "postinstall": "node hooks/postinstall.js",
+    "pack:cli": "bun run build && bun pm pack --destination ..",
+    "publish:cli": "bun run build && bun publish --ignore-scripts --access public",
+    "postinstall": "bun hooks/postinstall.js",
     "prepublishOnly": "bun run build"
   },
   "dependencies": {
@@ -34,7 +34,7 @@
   "comment_sqlite": "Bun uses its built-in SQLite. Node can install optional better-sqlite3 into DATA_DIR/runtime, with built-in SQLite and bundled sql.js as fallbacks. Legacy state is migrated before setup.",
   "comment_systray": "systray2 is NOT bundled here. It is lazy-installed into runtime directories by hooks/postinstall.js.",
   "engines": {
-    "node": ">=22.19.0"
+    "bun": ">=1.4.4"
   },
   "keywords": [
     "kitsune-router",

@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Offline import of an independently retrieved complete models.dev v1 payload.
 // Usage: node scripts/import-modelsdev-pricing.mjs SNAPSHOT.json SOURCE.json [--check]
 // SOURCE records the actual capture/reconstruction time, not a refreshed date

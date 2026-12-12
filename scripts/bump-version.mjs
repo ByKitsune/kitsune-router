@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // Single command to bump the project version everywhere it must stay in
 // lockstep: root, CLI, tests and gitbook manifests plus their lock metadata.
 //
