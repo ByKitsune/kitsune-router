@@ -181,7 +181,7 @@ export async function createCurrentUsagePricingResolver(timestamp) {
     if (quote?.provenance?.kind === "models-dev-catalog-estimate") return quote;
     const billing = getReviewedModelMetadata(provider, model)?.billing;
     if (billing && (billing.kind === "catalog-metadata-only" || (billing.currency && billing.currency !== "USD")
-      || /subscription|reference-only|credit|^plan$/.test(billing.kind || "")
+      || /subscription|reference-only|^api-reference$|credit|^plan$/.test(billing.kind || "")
       || /credit|subscription|image|second|minute|character|request/i.test(billing.unit || ""))) return null;
     return quote;
   }

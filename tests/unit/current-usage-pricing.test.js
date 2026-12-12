@@ -94,6 +94,19 @@ describe("historical usage at current prices", () => {
     expect(await getPricingForModel("siliconflow", id, { timestamp: second.toISOString() })).toMatchObject({ input: 0.27, output: 0.42 });
   });
 
+  it("keeps direct API comparisons out of the valuation for subscription routes", async () => {
+    const { createCurrentUsagePricingResolver, getPricingForModel, updatePricing } = await import("@/lib/db/repos/pricingRepo.js");
+    const resolver = await createCurrentUsagePricingResolver(first.toISOString());
+    for (const [provider, id] of [["codex", "gpt-6-astra"], ["claude", "claude-sonnet-5-5"], ["grok-cli", "grok-4.7"]]) {
+      expect(await getPricingForModel(provider, id, { timestamp: first.toISOString() })).toMatchObject({ input: expect.any(Number) });
+      expect(resolver(provider, id)).toBeNull();
+    }
+    await updatePricing({ codex: { "gpt-6-astra": { input: 1, output: 2 } } });
+    const withOverride = await createCurrentUsagePricingResolver(first.toISOString());
+    expect(withOverride("codex", "gpt-6-astra")).toMatchObject({ input: 1, output: 2 });
+    expect(withOverride("codex", "gpt-6-astra").cached).toBeUndefined();
+  });
+
   it("protects the comparison endpoint and rejects unknown periods", async () => {
     const { GET } = await import("../../src/app/api/usage/current-pricing/route.js");
     const request = new Request("http://localhost/api/usage/current-pricing?period=bad");
