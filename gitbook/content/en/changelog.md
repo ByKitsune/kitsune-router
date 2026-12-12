@@ -4,7 +4,9 @@
 
 This entry describes the candidate source ahead of publication. Dashboard database backups require the current password and an active gateway API key. Headroom extras use an isolated Python environment, and its dashboard links stay within the Kitsune proxy. Compatibility fixes preserve Kiro account catalogs, Codex tool results and Antigravity token usage. [Technical changelog](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
-The CLI Tools dashboard shows the reviewed publisher version. Model discovery includes additional Chat routes, provider retirement notices and updated input, output and cache pricing. [Client versions](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [Models and prices](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+The CLI Tools dashboard shows the reviewed publisher version. Model discovery includes additional Chat routes, provider retirement notices and updated input, output and cache pricing. [Client versions](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Models and prices](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+
+The December 12 catalog adds distinct GPT-6.3 Astra routes for Codex and the OpenAI API. The dependency refresh includes Next.js 16.5.1 and Playwright 1.66.0.
 
 ## Kitsune Router 1.1.1
 

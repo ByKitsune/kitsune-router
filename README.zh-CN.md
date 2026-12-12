@@ -6,7 +6,7 @@
 
 [English](README.md) · [仓库](https://github.com/ByKitsune/kitsune-router) · [更新日志](CHANGELOG.md) · [迁移指南](docs/MIGRATION.md)
 
-当前源码包含各客户端发布版本对照、模型上下文与输出限制、价格及退役信息。[客户端版本](docs/audit/2026-12-06-client-release-inventory.md) · [模型清单](docs/audit/2026-12-06-modelsdev-observations.md)
+当前源码包含 12 月 12 日核实的客户端版本、更新后的 models.dev 价格和模型能力，以及 GPT-6.3 Astra 的 Codex 与 OpenAI API 路由。[客户端版本](docs/audit/2026-12-12-client-releases.md) · [模型与价格](docs/audit/2026-12-12-modelsdev-refresh.md)
 
 ## 2026 年 11 月源码维护记录
 

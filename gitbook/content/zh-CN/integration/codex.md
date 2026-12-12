@@ -22,3 +22,5 @@ env_key = "KITSUNE_ROUTER_API_KEY"
 ## 检查
 
 使用 `/api/health` 和认证的 `/v1/models` 检查网关，然后 `codex --model my-route`。远程使用自己的 HTTPS `/v1` 端点，localhost 不是云服务。目录不证明权限、吞吐或账单；不支持的文档/参数可能明确拒绝。见 [速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md)、[完整集成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+
+使用 GPT-6.3 Astra 时，Codex 账户请选择 `cx/gpt-6.3-astra`，OpenAI API 密钥请选择 `openai/gpt-6.3-astra`。请确认该账户有权访问所选路由。

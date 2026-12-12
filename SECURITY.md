@@ -32,4 +32,6 @@ Log out to revoke the current dashboard session. Changing dashboard credentials 
 
 New gateway API keys use a 128-bit random identifier. Existing active keys retain their compatibility, so older keys can be replaced one client at a time.
 
-The 1.1.0 dependency review records the resolved packages, upstream changes and audit scope. The migration guide covers state backups and recovery. Earlier findings and mitigations remain available in the audit index. [Dependency review](docs/audit/2026-12-04-dependency-refresh.md) · [Migration and recovery](docs/MIGRATION.md) · [Audit index](docs/audit/README.md)
+Public API-key requests to configured native provider origins identify Kitsune Router and discard unrelated client identity headers. Credentialed account traffic refuses redirects. [Publisher and API identity review](docs/audit/2026-12-12-client-releases.md)
+
+The December 12 dependency review records the resolved packages and audit scope. The migration guide covers state backups and recovery. Earlier findings and mitigations remain available in the audit index. [Dependency review](docs/audit/2026-12-12-dependency-refresh.md) · [Migration and recovery](docs/MIGRATION.md) · [Audit index](docs/audit/README.md)

@@ -16,6 +16,8 @@ Integrasi ini tersedia pada source checkout saat ini.
 
 **Kitsune Router 1.1.1**. Sebelum memasang, periksa tag rilis, versi paket npm, dan tag image container. [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](../DOCKER.md#run-111)
 
+Kandidat sumber 1.1.2 memuat daftar versi klien yang diperiksa pada 12 Desember, pembaruan harga models.dev, dan rute GPT-6.3 Astra untuk Codex dan OpenAI API. [Versi klien](../docs/audit/2026-12-12-client-releases.md) · [Katalog dan harga](../docs/audit/2026-12-12-modelsdev-refresh.md)
+
 ### Riwayat rilis November 2026
 
 **Versi 1.0.8 telah dipublikasikan melalui npm, GitHub Release, dan GHCR resmi.** [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) memuat verifikasi integritas, provenance, serta instalasi dan runtime paket publik. Publikasi/runtime GHCR diverifikasi dengan autentikasi; grant pull anonim mengembalikan HTTP 401 tanpa membuktikan pengaturan visibilitas paket.

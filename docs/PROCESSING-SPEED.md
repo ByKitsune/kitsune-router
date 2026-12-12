@@ -115,6 +115,10 @@ estimate; subscription credit/usage multipliers do not become USD invoices.
 Existing Standard/default estimates remain estimates; use the upstream billing
 dashboard for actual charges. See the [October reconciliation](audit/17-october-reconciliation-2026-10.md).
 
+### GPT-6.3 Astra
+
+GPT-6.3 Astra exposes Standard and Fast on the public API and for eligible Codex accounts. OpenAI also publishes a separate Batch API rate. The gateway excludes Ultrafast and Flex from the public API route. The short-context Standard quote is $8 input, $0.40 cached input and $40 output per million text tokens. Requests above 272,000 input tokens use the long-context quote. Codex credits use a separate rate card. [Astra limits and tier pricing](audit/2026-12-12-gpt-6.3-astra.md)
+
 ### GPT-6.2 Sol and Astra
 
 For both models, the public API prices Fast at 2× Standard and Batch at half

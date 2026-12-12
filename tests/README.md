@@ -60,7 +60,7 @@ opt-in diagnostics; deterministic work-bound regressions belong in the test suit
 
 Use Bun to install the locked application and test packages. The test script invokes
 Vitest under Node.js. The [CI workflow](../.github/workflows/ci.yml) runs on Ubuntu
-24.04 with Bun 1.4.5 and Node 24.23.0. Use Node 24 LTS for the full test suite.
+24.04 with Bun 1.4.5 and Node 24.24.0. Use Node 24 LTS for the full test suite.
 The locked Vitest supports Node 22.12–22.x, 24.x and 26+, while the application
 still requires at least Node 22.19.0. The Vitest configuration sets UTC for
 timestamp fixtures. Tests for local-time behavior set their target zone explicitly.

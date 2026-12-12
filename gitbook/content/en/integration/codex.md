@@ -31,3 +31,5 @@ codex --model my-route
 ```
 
 For remote access replace the base with an operator-managed HTTPS `/v1` endpoint; localhost is not a cloud service. Health and model discovery do not verify account entitlement, live throughput or billing. Unsupported controls/documents may fail locally rather than be silently discarded. See [processing speed](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md), [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) and [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+
+For GPT-6.3 Astra, select `cx/gpt-6.3-astra` with a Codex account or `openai/gpt-6.3-astra` with an OpenAI API key. Check that the chosen route is available to your account.

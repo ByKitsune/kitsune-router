@@ -4,7 +4,9 @@
 
 この項目は公開に向けて準備中のソースコードについて記載しています。ダッシュボードからデータベースをバックアップするには、現在のパスワードと有効なゲートウェイの API キーが必要です。Headroom の追加機能は独立した Python 環境を使い、ダッシュボード内のリンクは Kitsune のプロキシ経由で開きます。互換性の修正により、Kiro のアカウント別モデルカタログ、Codex のツール実行結果、Antigravity が報告するトークン使用量を維持します。 [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
-CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-client-release-inventory.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)
+CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+
+12月12日のカタログでは、Codex と OpenAI API 向けにそれぞれ GPT-6.3 Astra のルートを追加しました。依存関係には Next.js 16.5.1 と Playwright 1.66.0 が含まれます。
 
 ## Kitsune Router 1.1.1
 

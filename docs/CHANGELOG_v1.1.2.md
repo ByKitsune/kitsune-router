@@ -10,6 +10,8 @@ These changes describe the source candidate. Package and container publication h
 
 ## Protocol and provider compatibility
 
+- Codex and OpenAI API discovery list GPT-6.3 Astra for their respective connections. The two products use separate capability limits and pricing. The refreshed models.dev references preserve the earlier snapshot for historical requests. [Astra evidence](audit/2026-12-12-gpt-6.3-astra.md) · [Catalog and pricing](audit/2026-12-12-modelsdev-refresh.md)
+- The CLI Tools view lists the latest reviewed publisher releases. Claude Code dashboard configuration uses the profile selected through `CLAUDE_CONFIG_DIR`. Public API-key requests carry Kitsune's user agent and discard stale client identity headers from transport configuration. [Release review](audit/2026-12-12-client-releases.md) · [Integration guide](INTEGRATIONS.md)
 - Inference handlers authenticate and apply the shared request budget before bounded decoding. Gemini reads the input once, and media handlers carry the caller's abort signal through account selection. OpenAI Speech forwards supported output formats and voices and validates streamed audio before clearing stale account health.
 - Kiro live discovery uses the API key's configured region and token type. Codex retains interleaved tool results and distinguishes Subscription Sharing quota from invalid requests. Antigravity keeps measured usage when a terminal frame carries a placeholder. [Upstream issues and publisher versions](audit/2026-12-07-provider-compatibility.md)
 - Codex keeps upstream retry timing, applies sharing limits across the serving credential, and avoids replay after Responses acceptance. Claude recognizes explicit access restrictions, and Antigravity stops routing when a typed refusal arrives in-band. Gemini exposes individual generation-model details with known token limits. Codex Images validates legacy stream output before returning it. [December 8 upstream follow-up](audit/2026-12-08-upstream-follow-up.md)
@@ -18,8 +20,9 @@ These changes describe the source candidate. Package and container publication h
 
 ## State, performance and packaging
 
+- Frozen dependency installations use the refreshed lockfiles. The application and GitBook use Next.js 16.5.1, browser tests use Playwright 1.66.0, and CI uses Node 24.24.0. Bun remains at 1.4.5. [Installation](INSTALLATION.md) · [Test guide](../tests/README.md)
 - The managed server closes dashboard and MCP subscriptions before draining HTTP and flushing accounting and SQLite. The Usage charts preserve local day boundaries and aggregate hourly buckets through indexed SQLite ranges. [Local measurements](PROCESSING-SPEED.md#local-runtime-work)
-- Headroom `0.45.0` uses isolated managed Python profiles and retains proxy dependencies while switching extras. Its embedded dashboard keeps navigation inside the configured proxy. GitBook deploys with its locked local Wrangler. [Operations](OPERATIONS.md)
-- The SSE parser allocates a data-line array for multiline events only. Token Saver adapts selected RTK `1.3.0` filter fixes, reconciles the Caveman `5.1.0` and Ponytail `5.3.3` rules, and pins the optional PXPIPE installer to `0.18.4`. [SSE measurements](audit/2026-12-08-upstream-follow-up.md#sse-parsing) · [Token Saver sources](audit/2026-12-07-token-saver-upstream.md)
+- Headroom `0.46.0` uses isolated managed Python profiles and retains proxy dependencies while switching extras. Older managed profiles can update from the Setup panel. Its embedded dashboard keeps navigation inside the configured proxy. GitBook deploys with its locked local Wrangler. [Operations](OPERATIONS.md)
+- The SSE parser allocates a data-line array for multiline events only. Token Saver adapts selected RTK `1.3.0` filter fixes, follows Caveman `5.1.0` and Ponytail `5.4.0` prompt sources, and pins the optional PXPIPE installer to `0.18.4`. [SSE measurements](audit/2026-12-08-upstream-follow-up.md#sse-parsing) · [Token Saver sources](audit/2026-12-12-token-saver-components.md)
 
 [Release notes](../releases/RELEASE_NOTES_v1.1.2.md)

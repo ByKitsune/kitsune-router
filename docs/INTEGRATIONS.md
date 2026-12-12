@@ -4,7 +4,7 @@ The executable is **`kitsune-router`**; the custom provider identifier in new to
 
 Use dashboard presets where supported, then review the proposed changes. Preserve unrelated providers, agents, comments and MCP settings. Back up client files; do not replace a complete configuration with a small example. Old provider keys are not silently rewritten or required as compatibility aliases. See [migration](MIGRATION.md).
 
-In **CLI Tools**, open a client to see its reviewed publisher version and release source. The installed client determines the version used on your machine. [Release comparison](audit/2026-12-06-client-release-inventory.md)
+In **CLI Tools**, open a client to see its reviewed publisher version and release source. The installed client determines the version used on your machine. [December 12 release comparison](audit/2026-12-12-client-releases.md)
 
 The current compatibility review covers Claude Code, Codex CLI, Antigravity IDE and CLI, and Gemini CLI release sources. Opaque provider signatures and protocol fields are carried by their existing account and request paths. [Provider compatibility](audit/2026-12-07-provider-compatibility.md)
 
@@ -72,7 +72,7 @@ env_key = "KITSUNE_ROUTER_API_KEY"
 
 Provide the gateway key in the process environment. The dashboard preset reads only the active model and gateway settings into the form. Applying a model to the same gateway reuses the saved credential unless you select a replacement. The preset saves the config with owner-only permissions. Applying or resetting the preset preserves the native sign-in in `auth.json`, other providers, and named agent roles.
 
-Codex 0.174.0 automatically probes compatible HTTPS gateways for a native model-picker catalog. Kitsune serves its OpenAI-compatible model list at `/v1/models`, so Codex retains its bundled picker. Select an enabled route with `model = "my-route"` in the config or `codex --model my-route` on the command line. [Codex 0.174.0](https://github.com/openai/codex/releases/tag/rust-v0.174.0) · [Upstream gateway catalog test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/tests/suite/v2/model_list.rs)
+Recent Codex versions probe compatible HTTPS gateways for a native model-picker catalog. Kitsune serves its OpenAI-compatible model list at `/v1/models`, so Codex retains its bundled picker. Select an enabled route with `model = "my-route"` in the config or `codex --model my-route` on the command line. Codex 0.177.3 includes GPT-6.3 Astra in its bundled picker. Kitsune lists `cx/gpt-6.3-astra` for Codex and `openai/gpt-6.3-astra` for the OpenAI API. Each route requires its corresponding account access. [Codex 0.177.3](https://github.com/openai/codex/releases/tag/rust-v0.177.3) · [Upstream gateway catalog test](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/tests/suite/v2/model_list.rs) · [OpenAI model reference](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 
 ## Claude Code
 

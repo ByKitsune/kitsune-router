@@ -168,7 +168,7 @@ engines. [SQLite ownership and recovery](docs/MIGRATION.md#sqlite-engine-ownersh
   success is not a successful job or evidence of an unhealthy account.
 
 ### Token Saver modules (`open-sse/rtk/`)
-The [upstream review](docs/audit/2026-12-07-token-saver-upstream.md) pins the RTK **v1.2.1** JavaScript baseline with selected **v1.3.0** fixes, Caveman **v5.1.0** and Ponytail **v5.3.3** prompt sources, managed Headroom **v0.45.0**, and optional PXPIPE **v0.18.4**. Final-provider-body hooks run after translation or native preparation and before dispatch. Mutations fail open, preserving the original body on compression or injection errors. RTK skips `is_error` and `status:"error"` results so the caller can inspect the trace. Caveman and Ponytail add gateway system instructions while preserving user prompts. Claude identity text stays first in a single cached system block to honor the OAuth-backed Opus and Sonnet provider contract.
+The [component review](docs/audit/2026-12-12-token-saver-components.md) tracks the RTK **v1.2.1** JavaScript baseline with selected **v1.3.0** fixes, Caveman **v5.1.0** and Ponytail **v5.4.0** prompt sources, and optional PXPIPE **v0.18.4**. Managed Headroom uses **v0.46.0**. Final-provider-body hooks run after translation or native preparation and before dispatch. Mutations fail open, preserving the original body on compression or injection errors. RTK skips `is_error` and `status:"error"` results so the caller can inspect the trace. Caveman and Ponytail add gateway system instructions while preserving user prompts. Claude identity text stays first in a single cached system block to honor the OAuth-backed Opus and Sonnet provider contract.
 
 ## Conventions & gotchas
 

@@ -12,7 +12,7 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
 
-The source branch includes a publisher-by-publisher client version comparison and a model inventory with limits, tariffs and retirement notices. [Client releases](docs/audit/2026-12-06-client-release-inventory.md) · [Model inventory](docs/audit/2026-12-06-modelsdev-observations.md)
+The source branch includes the December 12 publisher release review, updated models.dev pricing and capability references, and separate Codex and OpenAI API routes for GPT-6.3 Astra. [Client releases](docs/audit/2026-12-12-client-releases.md) · [Model inventory](docs/audit/2026-12-12-modelsdev-refresh.md)
 
 Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provider endpoint catalog. Leave additional origins empty for built-in endpoints or add an exact HTTPS origin for a custom host. To enable automatic routing on an existing installation, deploy a new relay and move its provider connections. [Release notes](releases/RELEASE_NOTES_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 
@@ -126,7 +126,7 @@ Set `INITIAL_PASSWORD` securely in the invoking environment first. The example u
 - **Multi-provider routing:** explicit model combos and account pools, with quota-aware fallback and cancellation/error handling. No bypass of provider quotas, regional restrictions or terms.
 - **Protocol translation:** Chat Completions, Responses, Anthropic Messages, Gemini and Ollama-compatible surfaces, with route-specific support. Unrepresentable controls or documents may be rejected rather than silently discarded.
 - **Local state:** SQLite configuration/usage plus installation secrets and optional auth/certificate files. Protect the whole data directory; do not assume all stored provider keys are encrypted at rest.
-- **Optional token-saving tools** include JavaScript RTK filters based on `v1.2.1` with selected `v1.3.0` fixes, Caveman `v5.1.0` and Ponytail `v5.3.3` prompt projections, managed Headroom `v0.45.0`, and opt-in PXPIPE `v0.18.4`. Savings, answer quality, and latency depend on the workload. [Release and integration details](docs/audit/2026-12-07-token-saver-upstream.md)
+- **Optional token-saving tools** include JavaScript RTK filters based on `v1.2.1` with selected `v1.3.0` fixes, Caveman `v5.1.0` and Ponytail `v5.4.0` prompt projections, managed Headroom `v0.46.0`, and opt-in PXPIPE `v0.18.4`. Savings, answer quality, and latency depend on the workload. [Component releases](docs/audit/2026-12-12-token-saver-components.md) · [Headroom setup](docs/OPERATIONS.md#local-and-remote-access)
 - **Usage visibility:** measured tokens, known cost subtotals and unknown prices are distinct. Estimates are not invoices; subscription credits are not API-dollar charges.
 
 ## Migrating from ZenRouter / 9Router

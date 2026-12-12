@@ -18,7 +18,7 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 
 ## 价格覆盖范围
 
-models.dev 参考值保留精确的提供商产品和模型 ID。只有兼容的公开按量付费文本 token 费率可用于目录估算；订阅、媒体单位、条件费率或询价产品不会自动成为 token 价格。调度器每六小时尝试获取并验证完整目录。每次观测仅从实际观测时刻起适用，有效时间不足24小时，并按请求的记录时间选择。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但保留已保存观测的读取。历史费用不会重新定价，缺失的费用组件仍为未知，参考值不是账单。参见[当前完整注册表审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-06-modelsdev-observations.md)。
+models.dev 参考值保留精确的提供商产品和模型 ID。只有兼容的公开按量付费文本 token 费率可用于目录估算；订阅、媒体单位、条件费率或询价产品不会自动成为 token 价格。调度器每六小时尝试获取并验证完整目录。每次观测仅从实际观测时刻起适用，有效时间不足24小时，并按请求的记录时间选择。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但保留已保存观测的读取。历史费用不会重新定价，缺失的费用组件仍为未知，参考值不是账单。参见[当前完整注册表审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)。
 
 用量账本目前不保存 OpenCode 返回的 `usage.cost` 和 Go 额度字段。请在提供商的仪表盘查看这些数值；额度不等于现金收费。
 
