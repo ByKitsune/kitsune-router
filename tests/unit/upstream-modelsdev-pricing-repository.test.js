@@ -97,7 +97,7 @@ describe("models.dev reference at the persistence and editor boundary", () => {
   });
 
   it("keeps a new plan reference separate from reviewed unknowns and saved overrides after expiry", async () => {
-    const id = "glm-5.2";
+    const id = "glm-5.4";
     const { getModelsDevPricingReference } = await import("../../open-sse/providers/metadata/modelsDevPricing.js");
     const reference = getModelsDevPricingReference("glm", id);
     expect(reference.cost).toMatchObject({ input: 0, output: 0 });
