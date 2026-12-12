@@ -10,6 +10,7 @@ These changes describe the source candidate. Package and container publication h
 
 ## Protocol and provider compatibility
 
+- Register 50 publisher-confirmed routes across chat, image, agent and video services. Discovery and request admission enforce reviewed provider-specific shutdown schedules. Existing combo definitions can use their remaining eligible routes. [Registered models](audit/2026-12-12-registered-model-discovery.md) · [Retirement policy](audit/2026-12-12-model-retirement-enforcement.md)
 - Codex and OpenAI API discovery list GPT-6.3 Astra for their respective connections. The two products use separate capability limits and pricing. The refreshed models.dev references preserve the earlier snapshot for historical requests. [Astra evidence](audit/2026-12-12-gpt-6.3-astra.md) · [Catalog and pricing](audit/2026-12-12-modelsdev-refresh.md)
 - The CLI Tools view lists the latest reviewed publisher releases. Claude Code dashboard configuration uses the profile selected through `CLAUDE_CONFIG_DIR`. Public API-key requests carry Kitsune's user agent and discard stale client identity headers from transport configuration. [Release review](audit/2026-12-12-client-releases.md) · [Integration guide](INTEGRATIONS.md)
 - Inference handlers authenticate and apply the shared request budget before bounded decoding. Gemini reads the input once, and media handlers carry the caller's abort signal through account selection. OpenAI Speech forwards supported output formats and voices and validates streamed audio before clearing stale account health.
@@ -20,6 +21,7 @@ These changes describe the source candidate. Package and container publication h
 
 ## State, performance and packaging
 
+- Import existing catalog pricing observations into SQLite during upgrade. Usage Overview compares retained requests at current model prices and refreshes the estimate while open. Recorded cost and provider-reported charges remain available to compare. [Migration](MIGRATION.md#sqlite-schema-upgrades) · [Pricing coverage](audit/2026-12-12-registered-pricing-coverage.md)
 - Frozen dependency installations use the refreshed lockfiles. The application and GitBook use Next.js 16.5.1, browser tests use Playwright 1.66.0, and CI uses Node 24.24.0. Bun remains at 1.4.5. [Installation](INSTALLATION.md) · [Test guide](../tests/README.md)
 - The managed server closes dashboard and MCP subscriptions before draining HTTP and flushing accounting and SQLite. The Usage charts preserve local day boundaries and aggregate hourly buckets through indexed SQLite ranges. [Local measurements](PROCESSING-SPEED.md#local-runtime-work)
 - Headroom `0.46.0` uses isolated managed Python profiles and retains proxy dependencies while switching extras. Older managed profiles can update from the Setup panel. Its embedded dashboard keeps navigation inside the configured proxy. GitBook deploys with its locked local Wrangler. [Operations](OPERATIONS.md)

@@ -9,6 +9,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
+- Migrate validated catalog price observations into SQLite. Compare recorded usage at automatically refreshed rates in the dashboard. Record price coverage for each built-in service route. [Usage and pricing](docs/OPERATIONS.md#health-and-model-discovery) · [Pricing coverage](docs/audit/2026-12-12-registered-pricing-coverage.md)
+- Add 50 publisher-confirmed service routes and remove models with verified shutdowns from active discovery and routing when their cutoffs arrive. [Model registrations](docs/audit/2026-12-12-registered-model-discovery.md) · [Retirement enforcement](docs/audit/2026-12-12-model-retirement-enforcement.md)
 - Add GPT-6.3 Astra to Codex and OpenAI API discovery, with route-specific limits, processing modes, and billing. Refresh the models.dev catalogue for December 12 and retain earlier pricing observations. [Astra model reference](docs/audit/2026-12-12-gpt-6.3-astra.md) · [Catalog refresh](docs/audit/2026-12-12-modelsdev-refresh.md)
 - Refresh reviewed publisher releases, including Codex 0.177.3, Claude Code 2.1.346, Gemini CLI 0.73.0, and the Copilot Chat extension bundled with VS Code 1.150.0. Honor `CLAUDE_CONFIG_DIR` in the dashboard. Requests to native public APIs identify Kitsune and omit unrelated client metadata. [Publisher releases](docs/audit/2026-12-12-client-releases.md) · [Integration guide](docs/INTEGRATIONS.md)
 - Update locked npm dependencies, including Next.js 16.5.1, Playwright 1.66.0, JOSE 6.3.1, and Vite 8.4.2. CI runs Node 24.24.0 with Bun 1.4.5. [Test guide](tests/README.md)
