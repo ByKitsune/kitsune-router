@@ -2,6 +2,7 @@
 // These records are independent of subscription quotas and upstream vendor rates.
 import { PRICING_RATE_FIELDS } from "../../config/pricingConfig.js";
 import { siliconFlowTariffs } from "./siliconFlowTariffs.js";
+import { VENICE_PRICING_DOCUMENTATION, VENICE_TOKEN_PRICING_CAPTURES } from "./veniceTokenPricing.js";
 
 const unknownTokenRates = Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
 // The Agent API quotes cache writes without specifying a cache lifetime.
@@ -360,6 +361,36 @@ const captures = [
     documentation: "https://docs.together.ai/docs/serverless/models.md#chat-models",
     note: "The ordinary serverless chat endpoint uses the standard published list. US-only inference and dedicated deployments have separate pricing.",
     models: { "zai-org/GLM-5.3": { input: 1.26, output: 3.96, cached: 0.234 } },
+  },
+  ...VENICE_TOKEN_PRICING_CAPTURES.map(({ kind, ...capture }) => ({
+    ...capture,
+    provider: "venice", retainPrevious: true, preserveCatalogHistory: true,
+    documentation: VENICE_PRICING_DOCUMENTATION,
+    billing: { unit: kind === "embedding" ? "1M input tokens" : "1M tokens" },
+    note: kind === "embedding" ? "Venice bills embedding input tokens in USD. Vector dimensions do not enter the quote."
+      : "Published Venice USD rates. Service fees, account credits and Diem are separate. The long-context rate applies to the full request above its threshold.",
+  })),
+  {
+    provider: "nebius", retainPrevious: true,
+    source: {
+      url: "https://tokenfactory.nebius.com/api/public/models_info", verifiedAtUtc: "2026-12-12T06:37:03.000Z",
+      sha256: "7043854f282011e815275493850d4ddc3681e4d5ea5508f6f5e1a67d529bc51b",
+    },
+    documentation: "https://tokenfactory.nebius.com/model-catalog.md",
+    billing: { unit: "1M input tokens", region: "eu-north1" },
+    note: "Public Token Factory serverless embedding quote for the exact regional flavor. Account access remains unverified.",
+    models: { "Qwen/Qwen3-Embedding-8B": { input: 0.01, output: 0 } },
+  },
+  {
+    provider: "perplexity-agent",
+    source: {
+      url: "https://docs.perplexity.ai/docs/agent-api/models.md", verifiedAtUtc: "2026-12-12T06:37:35.000Z",
+      sha256: "9c5876a90ac770d49e7d3727d25f6c729bce8a038e3fdfa7d465b468c9ebf09c",
+    },
+    documentation: "https://docs.perplexity.ai/docs/agent-api/models.md#service-tiers",
+    note: "Agent API standard USD rates with priority at twice the standard price. This model rejects explicit Flex. The document lists cache writes without a verified lifetime.",
+    cacheWriteReferences: { "openai/gpt-6.3-astra": { rate: 10, tier: { threshold: 272000, rate: 20 } } },
+    models: { "openai/gpt-6.3-astra": agentGptRate(8, 40, 60, 0.05) },
   },
 ];
 

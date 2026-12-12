@@ -1,0 +1,70 @@
+{
+  "text": {
+    "file": "venice.capture",
+    "url": "https://api.venice.ai/api/v1/models?type=text",
+    "verifiedAtUtc": "2026-12-12T06:37:02.000Z",
+    "bytes": 177645,
+    "sha256": "56f06b932df903c6807277bbe0be053a732b666e7c67aa9afac3b32c898b85f7",
+    "rows": 139
+  },
+  "embedding": {
+    "file": "venice-embedding.capture",
+    "url": "https://api.venice.ai/api/v1/models?type=embedding",
+    "verifiedAtUtc": "2026-12-12T06:39:40.000Z",
+    "bytes": 6043,
+    "sha256": "1e8e2e1bc2281fab68ab035c1f3a564439d4ef215714b95fafef800b2067dacc",
+    "rows": 9
+  },
+  "nebius": {
+    "file": "nebius.capture",
+    "url": "https://tokenfactory.nebius.com/api/public/models_info",
+    "verifiedAtUtc": "2026-12-12T06:37:03.000Z",
+    "bytes": 34171,
+    "sha256": "7043854f282011e815275493850d4ddc3681e4d5ea5508f6f5e1a67d529bc51b",
+    "rows": 24
+  },
+  "openrouter": {
+    "file": "openrouter.capture",
+    "url": "https://openrouter.ai/api/v1/models",
+    "verifiedAtUtc": "2026-12-12T06:37:02.000Z",
+    "bytes": 927265,
+    "sha256": "9462b3427398d6ce4eafb4aeb602f2029af16f27dfff1768e23f3980cee16fec",
+    "rows": 466
+  },
+  "kilo-gateway": {
+    "file": "kilo.capture",
+    "url": "https://api.kilo.ai/api/gateway/models",
+    "verifiedAtUtc": "2026-12-12T06:37:02.000Z",
+    "bytes": 635191,
+    "sha256": "c5d97d4e7c45721df02a27fd1b840e0487c6f0aa90343bacb4d15577a5347f29",
+    "rows": 465
+  },
+  "vercel-ai-gateway": {
+    "file": "vercel.capture",
+    "url": "https://ai-gateway.vercel.sh/v1/models",
+    "verifiedAtUtc": "2026-12-12T06:34:54.000Z",
+    "bytes": 609232,
+    "sha256": "1db78729205a3651ae9099badb241f728638cb9cb0950b678f7809e223b5e061",
+    "rows": 530
+  },
+  "documentation": {
+    "venice": {
+      "url": "https://docs.venice.ai/pricing.md",
+      "verifiedAtUtc": "2026-12-12T06:37:36.000Z",
+      "bytes": 58175,
+      "sha256": "986decbd59e079722d424e682c64537f56abf96d114d8139cdd6f57b3aae50be"
+    },
+    "perplexity-agent": {
+      "url": "https://docs.perplexity.ai/docs/agent-api/models.md",
+      "verifiedAtUtc": "2026-12-12T06:37:35.000Z",
+      "bytes": 27664,
+      "sha256": "9c5876a90ac770d49e7d3727d25f6c729bce8a038e3fdfa7d465b468c9ebf09c"
+    },
+    "gemini": {
+      "url": "https://ai.google.dev/gemini-api/docs/pricing.md",
+      "verifiedAtUtc": "2026-12-12T06:45:25.000Z",
+      "bytes": 116882,
+      "sha256": "67972ed3c51956a349d29d6b90467f875a23e776657930753cd12a8b93bf6602"
+    }
+  }
+}

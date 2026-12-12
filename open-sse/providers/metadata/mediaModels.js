@@ -2122,6 +2122,35 @@ function mediaFact(provider, id, kind, sources, billing, limits = {}, pricing = 
   };
 }
 
+const veniceImageSources = ["https://docs.venice.ai/pricing.md#images"];
+for (const [model, unit, rates] of [
+  ["venice-sd35", "image", { usdPerImage: 0.01 }],
+  ["flux-2-pro", "image", { usdPerImage: 0.03 }],
+  ["gpt-image-2", "image_by_quality_and_resolution", {
+    low: { "1K": 0.02, "2K": 0.03, "4K": 0.05 },
+    medium: { "1K": 0.07, "2K": 0.13, "4K": 0.21 },
+    high: { "1K": 0.26, "2K": 0.50, "4K": 0.83 },
+  }],
+]) {
+  mediaFact("venice", model, "image", veniceImageSources, {
+    currency: "USD", unit, kind: "api", rates, asOf: "2026-12-12", rateObservedAt: "2026-12-12T06:37:36.000Z",
+    note: "Venice's generation price. GPT Image 2 defaults to high quality. Edit and generation tariffs differ. The token ledger does not meter images, quality or resolution.",
+  });
+}
+
+mediaFact("gemini", "gemini-nano-banana-3", "image", [
+  "https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-3",
+  "https://ai.google.dev/gemini-api/docs/pricing#gemini-nano-banana-3",
+], {
+  currency: "USD", unit: "million_tokens_by_modality", kind: "api", asOf: "2026-12-12", rateObservedAt: "2026-12-12T06:45:25.000Z",
+  rates: {
+    standard: { text_image_video_input: 1.5, text_thinking_output: 7.5, image_output: 30 },
+    batch: { text_image_video_input: 0.75, text_thinking_output: 3.75, image_output: 15 },
+  },
+  imageOutputTokens: { "1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340 },
+  note: "Native Gemini Developer API rates. Image resolution changes output tokens. Batch, grounding and native editing features are outside the gateway's prompt-only image request and token meter.",
+});
+
 const voyageSources = ["https://docs.voyageai.com/docs/pricing.md", "https://docs.voyageai.com/docs/embeddings.md"];
 for (const [id, input, maxInput, flexible] of [
   ["voyage-4-large", 0.12, 32000, true], ["voyage-4", 0.06, 32000, true], ["voyage-4-lite", 0.02, 32000, true],
