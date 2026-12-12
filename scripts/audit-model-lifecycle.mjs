@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Offline lifecycle inventory, not an inference/entitlement check.
-// Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--baseline SHA] [--as-of ISO_DATE]
+// Usage: bun scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--baseline SHA] [--as-of ISO_DATE]
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -426,7 +426,7 @@ async function main(args) {
   let modelsDevPath = null, baselineRef = BASELINE_SHA, asOf;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--help") {
-      console.log("Usage: node scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--models-dev PATH] [--baseline SHA] [--as-of ISO_DATE]\nNetwork-free JSON report to stdout. Missing upstream matches stay unknown. --as-of accepts a UTC calendar date or an ISO timestamp with an explicit offset. Default baseline: " + BASELINE_SHA);
+      console.log("Usage: bun scripts/audit-model-lifecycle.mjs [modelsdev-api.json] [--models-dev PATH] [--baseline SHA] [--as-of ISO_DATE]\nNetwork-free JSON report to stdout. Missing upstream matches stay unknown. --as-of accepts a UTC calendar date or an ISO timestamp with an explicit offset. Default baseline: " + BASELINE_SHA);
       return;
     }
     if (["--baseline", "--models-dev", "--as-of"].includes(args[i])) {

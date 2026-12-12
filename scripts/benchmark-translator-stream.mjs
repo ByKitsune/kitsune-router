@@ -1,9 +1,8 @@
-import { registerHooks } from "node:module";
 import { performance } from "node:perf_hooks";
 import { execFileSync } from "node:child_process";
 import { writeFileSync, readFileSync } from "node:fs";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolve, relative } from "node:path";
+import { resolve, relative, dirname } from "node:path";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Session } from "node:inspector";
@@ -26,25 +25,45 @@ const gitRaw = (...args) => execFileSync("git", args, { cwd: root, encoding: "ut
 const git = (...args) => gitRaw(...args).trim();
 const baseline = flags["baseline-ref"] ? git("rev-parse", "--verify", "--end-of-options", `${flags["baseline-ref"]}^{commit}`) : null;
 const enginePrefix = pathToFileURL(resolve(root, "open-sse")).href + "/";
+const engineFsPrefix = resolve(root, "open-sse") + "/";
 const loadedSources = new Map();
 // Keep every open-sse dependency coherent when comparing a historical engine.
 // Only persistence is stubbed. All workloads call local translation/stream APIs;
 // no providers, credentials, proxy settings or global network APIs are used.
-registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === "@/lib/usageDb.js") return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent("export function trackPendingRequest(){};export async function appendRequestLog(){};export async function saveRequestUsage(){};export async function enqueueRequestUsage(){return {accepted:true}};") };
-    if (specifier.startsWith("@/")) return next(pathToFileURL(resolve(root, "src", specifier.slice(2))).href, context);
-    if (specifier.startsWith("open-sse/")) return next(pathToFileURL(resolve(root, specifier)).href, context);
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url.startsWith(enginePrefix) && /\.m?js$/.test(url)) {
-      const path = relative(root, fileURLToPath(url));
-      const source = baseline ? gitRaw("show", `${baseline}:${path}`) : readFileSync(fileURLToPath(url), "utf8");
+// Bun plugin loader hooks (formerly node:module.registerHooks): stub the
+// persistence boundary, resolve @/ and open-sse/ specifiers into the source
+// tree, and serve coherent baseline snapshots for the whole engine.
+Bun.plugin({
+  name: "benchmark-loader",
+  setup(build) {
+    build.onResolve({ filter: /^@\/lib\/usageDb\.js$/ }, () => ({ path: "usageDb-stub", namespace: "bench-stub" }));
+    build.onResolve({ filter: /^(?:\.\.?\/|@\/|open-sse\/|file:\/\/|\/)/ }, (args) => {
+      let candidate;
+      if (args.path.startsWith("@/")) candidate = resolve(root, "src", args.path.slice(2));
+      else if (args.path.startsWith("open-sse/")) candidate = resolve(root, args.path);
+      else if (args.path.startsWith("file://")) candidate = fileURLToPath(args.path);
+      else if (args.path.startsWith("/")) candidate = args.path;
+      else {
+        const importer = args.importer?.startsWith("engine:") ? args.importer.slice("engine:".length) : args.importer;
+        candidate = resolve(dirname(importer || root), args.path);
+      }
+      if (candidate.startsWith(engineFsPrefix) && /\.m?js$/.test(candidate)) {
+        return { path: candidate, namespace: "engine" };
+      }
+      // Imports leaving the engine tree (e.g. branding/identity.mjs) resolve
+      // against the real filesystem path, not the virtual engine importer.
+      return { path: candidate };
+    });
+    build.onLoad({ filter: /.*/, namespace: "bench-stub" }, () => ({
+      contents: "export function trackPendingRequest(){};export async function appendRequestLog(){};export async function saveRequestUsage(){};export async function enqueueRequestUsage(){return {accepted:true}};",
+      loader: "js",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "engine" }, (args) => {
+      const path = relative(root, args.path);
+      const source = baseline ? gitRaw("show", `${baseline}:${path}`) : readFileSync(args.path, "utf8");
       loadedSources.set(path, source);
-      return { shortCircuit: true, format: "module", source };
-    }
-    return next(url, context);
+      return { contents: source, loader: "js" };
+    });
   },
 });
 const { createSSEParser } = await import(pathToFileURL(`${root}/open-sse/utils/sse.js`));

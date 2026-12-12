@@ -1,10 +1,9 @@
-import { registerHooks } from "node:module";
 import { performance } from "node:perf_hooks";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { resolve, dirname } from "node:path";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const options = { iterations: 60, parallelTools: 400, output: null, baselineRef: null, baselineScope: "history" };
@@ -12,7 +11,7 @@ const flags = { "--iterations": "iterations", "--parallel-tools": "parallelTools
 const args = process.argv.slice(2);
 for (let index = 0; index < args.length; index++) {
   const option = flags[args[index]];
-  if (!option || !args[index + 1]) throw new Error("Usage: node scripts/benchmark-translator.mjs [--iterations N] [--parallel-tools N] [--baseline-ref REF] [--baseline-scope history|engine] [--output FILE]");
+  if (!option || !args[index + 1]) throw new Error("Usage: bun scripts/benchmark-translator.mjs [--iterations N] [--parallel-tools N] [--baseline-ref REF] [--baseline-scope history|engine] [--output FILE]");
   options[option] = args[++index];
 }
 const iterations = Number(options.iterations);
@@ -32,13 +31,37 @@ globalThis.fetch = async () => { throw new Error("Translator benchmark forbids n
 
 // Synthetic, local CPU work only. Keep the real translator and SSE pipeline;
 // replace only persistence effects, never fetch provider endpoints.
-registerHooks({ resolve(specifier, context, nextResolve) {
-  if (specifier === "@/lib/usageDb.js") return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent("export function trackPendingRequest(){};export async function appendRequestLog(){};export async function saveRequestUsage(){}") };
-  return nextResolve(specifier, context);
-}, load(url, context, nextLoad) {
-  if (snapshots.has(url)) return { format: url.endsWith(".json") ? "json" : "module", shortCircuit: true, source: snapshots.get(url) };
-  return nextLoad(url, context);
-} });
+// Bun plugin loader hooks (formerly node:module.registerHooks): stub the
+// persistence boundary and serve baseline snapshots instead of working-tree
+// files when --baseline-ref is given.
+Bun.plugin({
+  name: "benchmark-loader",
+  setup(build) {
+    build.onResolve({ filter: /^@\/lib\/usageDb\.js$/ }, () => ({ path: "usageDb-stub", namespace: "bench-stub" }));
+    build.onLoad({ filter: /.*/, namespace: "bench-stub" }, () => ({
+      contents: "export function trackPendingRequest(){};export async function appendRequestLog(){};export async function saveRequestUsage(){}",
+      loader: "js",
+    }));
+    build.onResolve({ filter: /^(?:\.\.?\/|@\/|file:\/\/|\/)/ }, (args) => {
+      const candidate = args.path.startsWith("@/")
+        ? resolve(root, "src", args.path.slice(2))
+        : args.path.startsWith("file://")
+          ? fileURLToPath(args.path)
+          : args.path.startsWith("/")
+            ? args.path
+            : resolve(dirname(args.importer?.includes("file://") ? fileURLToPath(args.importer.slice(args.importer.indexOf("file://"))) : args.importer || root), args.path);
+      const url = pathToFileURL(candidate).href;
+      if (snapshots.has(url)) return { path: url, namespace: "bench-snapshot" };
+      // Non-snapshot relatives of a snapshot module must load from the real
+      // filesystem path (the virtual importer cannot resolve them).
+      return { path: candidate };
+    });
+    build.onLoad({ filter: /.*/, namespace: "bench-snapshot" }, (args) => ({
+      contents: snapshots.get(args.path),
+      loader: args.path.endsWith(".json") ? "json" : "js",
+    }));
+  },
+});
 const { translateRequest } = await import(pathToFileURL(root + "open-sse/translator/index.js"));
 const { createSSEStream } = await import(pathToFileURL(root + "open-sse/utils/stream.js"));
 const { FORMATS: F } = await import(pathToFileURL(root + "open-sse/translator/formats.js"));
