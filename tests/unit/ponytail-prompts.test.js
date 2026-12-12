@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { PONYTAIL_LEVELS, PONYTAIL_PROMPTS } from "../../open-sse/rtk/ponytailPrompt.js";
-
-import { PONYTAIL_PROMPT_VERSION } from "../../open-sse/rtk/ponytailPrompt.js";
+import { PONYTAIL_LEVELS, PONYTAIL_PROMPTS, PONYTAIL_PROMPT_VERSION } from "../../open-sse/rtk/ponytailPrompt.js";
+import { TOKEN_SAVER_VERSIONS } from "../../src/app/(dashboard)/dashboard/endpoint/endpointConstants.js";
 
 describe("Ponytail stable version", () => {
-  it("tracks official v5.3.3", () => {
-    expect(PONYTAIL_PROMPT_VERSION).toBe("5.3.3");
+  it("reports the reviewed 5.4.0 prompt source in both version records", () => {
+    expect(PONYTAIL_PROMPT_VERSION).toBe("5.4.0");
+    expect(TOKEN_SAVER_VERSIONS.ponytail).toBe(PONYTAIL_PROMPT_VERSION);
   });
 });
 
-describe("Ponytail prompts v5.3.3 synchronization", () => {
+describe("Ponytail prompt projection", () => {
   it("defines all levels", () => {
     expect(PONYTAIL_LEVELS.LITE).toBe("lite");
     expect(PONYTAIL_LEVELS.FULL).toBe("full");

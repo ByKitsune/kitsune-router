@@ -12,7 +12,7 @@ The full [Apache License, Version 2.0](LICENSE-APACHE-2.0) accompanies these ada
 
 ## MIT license notices
 
-The Ponytail-inspired prompt projection is a modified adaptation. [Original Ponytail MIT license](https://github.com/DietrichGebert/ponytail/blob/7801d061243d7b753bad0e0b3c057cd250b11755/LICENSE)
+The Ponytail-inspired prompt projection is a modified adaptation. [Original Ponytail MIT license](https://github.com/DietrichGebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/LICENSE)
 
 ```text
 MIT License

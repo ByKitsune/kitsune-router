@@ -1,8 +1,8 @@
 // Ponytail intensity-level prompts injected into the final system instruction.
-// Kitsune prompt projection reviewed against Ponytail v5.3.3:
-// https://github.com/DietrichGebert/ponytail/blob/7801d061243d7b753bad0e0b3c057cd250b11755/skills/ponytail/SKILL.md
+// The Ponytail v5.4.0 skill matches the v5.3.3 prompt source byte for byte.
+// https://github.com/DietrichGebert/ponytail/blob/4b36f09c2754e7663f93afe1ee8b79b684e59356/skills/ponytail/SKILL.md
 
-export const PONYTAIL_PROMPT_VERSION = "5.3.3";
+export const PONYTAIL_PROMPT_VERSION = "5.4.0";
 
 export const PONYTAIL_LEVELS = {
   LITE: "lite",
