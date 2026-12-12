@@ -4,7 +4,7 @@ import { PROVIDERS } from "../../open-sse/config/providers.js";
 import { resolveTransport } from "../../open-sse/services/provider.js";
 
 // Models configured on the Chat Completions lane; other lanes are not inferred.
-const CHAT_ONLY = ["glm-5.3", "glm-5.2", "glm-5.1", "kimi-k2.7-code", "kimi-k2.6", "kimi-k3.1-pro", "mimo-v2.5", "mimo-v2.5-pro"];
+const CHAT_ONLY = ["glm-5.3", "glm-5.2", "glm-5.1", "kimi-k2.7-code", "kimi-k2.6", "kimi-k3.1-pro", "mimo-v2.5", "mimo-v2.5-pro", "deepseek-v4.1-flash-fast"];
 // Models that also expose the Anthropic /messages endpoint
 const CLAUDE_CAPABLE = ["minimax-m4", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus"];
 // Models that also expose the OpenAI /responses endpoint
@@ -37,12 +37,22 @@ describe("OpenCode Go model catalog", () => {
       // First-party Go catalog rows not already covered by a legacy declaration.
       "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
       "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4", "subq-savant-1.4-free",
+      "muse-ember-1.1-free", "deepseek-v4.1-flash-fast",
       "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
 });
 
 describe("OpenCode Go per-model supportedFormats", () => {
+  it.each([
+    ["muse-ember-1.1-free", "openai-responses", "responses"],
+    ["deepseek-v4.1-flash-fast", "openai", "chat/completions"],
+  ])("binds %s to its published Go transport", (model, format, path) => {
+    expect(getModelSupportedFormats("opencode-go", model)).toEqual([format]);
+    expect(resolveTransport("opencode-go", format, model)?.baseUrl)
+      .toBe(`https://opencode.ai/inference/go/openai/v1/${path}`);
+  });
+
   it("selects the Go Responses endpoint for SubQ Savant's literal Go model ID", () => {
     const model = "subq-savant-1.4-free";
     expect(getModelSupportedFormats("opencode-go", model)).toEqual(["openai-responses"]);
