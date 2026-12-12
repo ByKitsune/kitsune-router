@@ -172,6 +172,36 @@ describe("versioned models.dev pricing observations", () => {
     expect(getModelsDevPricingEstimate("openrouter", model, { timestamp: "2026-10-29T09:00:00Z" })).toBeNull();
   });
 
+  it("uses an eligible newer exact quote before a legacy catalog-derived provider default", () => {
+    const id = "deepseek-ai/DeepSeek-V3.2";
+    const from = "2026-12-12T07:00:00Z";
+    const observation = createModelsDevPricingObservation({
+      siliconflow: { models: { [id]: textModel(id, { input: 0.2, output: 0.32 }) } },
+    }, source("a", from));
+    setModelsDevPricingObservationSource(() => [observation]);
+    expect(getPricingForModel("siliconflow", id, { timestamp: "2026-12-12T06:30:00Z" })).toMatchObject({
+      input: 0.27, output: 0.42, provenance: { sha256: current.source.sha256 },
+    });
+    expect(getPricingForModel("siliconflow", id, { timestamp: from })).toMatchObject({
+      input: 0.2, output: 0.32, cached: null, reasoning: null,
+      provenance: { product: "siliconflow", model: id, verifiedAtUtc: from },
+    });
+    expect(getPricingForModel("siliconflow", id, { timestamp: "2026-12-13T07:00:00Z" })).toMatchObject({
+      input: 0.27, output: 0.42,
+    });
+  });
+
+  it("keeps first-party quotes above an otherwise eligible refreshed catalog amount", () => {
+    const id = "moonshotai/Kimi-K2.5";
+    const at = { timestamp: "2026-12-12T07:00:00Z" };
+    const observation = createModelsDevPricingObservation({
+      siliconflow: { models: { [id]: textModel(id, { input: 0.2, output: 0.32 }) } },
+    }, source("a", at.timestamp));
+    setModelsDevPricingObservationSource(() => [observation]);
+    expect(getModelsDevPricingEstimate("siliconflow", id, at)).toMatchObject({ input: 0.2, output: 0.32 });
+    expect(getPricingForModel("siliconflow", id, at)).toMatchObject({ input: 0.5, output: 2.5, cached: 0.15 });
+  });
+
   it("fails closed when a persisted reader is unavailable or capture times conflict", () => {
     setModelsDevPricingObservationSource(() => { throw new Error("Corrupt observation"); });
     expect(getModelsDevPricingStatus("openrouter", model, after).status).toBe("source-unavailable");

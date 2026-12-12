@@ -763,6 +763,20 @@ function exactPrice(table, model, allowCaseFold = false) {
   return matches.length === 1 ? table[matches[0]] : null;
 }
 
+function getNewerExactCatalogEstimate(provider, model, reviewed, options) {
+  const limits = reviewed?.limits;
+  // A catalog-only review carries no provider tariff authority. A tracked
+  // fetch can refresh that quote, while reviewed first-party rates and
+  // explicit billing blockers keep their ordinary precedence.
+  if (reviewed?.billing?.kind !== "catalog-metadata-only" || limits?.scope !== "exact-route-modelsdev-catalog"
+    || !reviewed.sources?.length || !reviewed.sources.every(source => source === "https://models.dev/api.json")) return null;
+  const estimate = getModelsDevPricingEstimate(provider, model, options);
+  const source = estimate?.provenance;
+  if (!source || source.product !== limits.catalogProvider || source.model !== limits.catalogModelId
+    || !(Date.parse(source.verifiedAtUtc) > Date.parse(limits.catalogAsOf))) return null;
+  return estimate;
+}
+
 /** Resolve provider-specific prices without changing the upstream request ID. */
 export function getPricingForModel(provider, model, options = {}) {
   if (!model) return null;
@@ -801,6 +815,8 @@ export function getPricingForModel(provider, model, options = {}) {
     }
     const native = owner === "openai" ? openAIProcessingQuotes.getOpenAIPublishedTokenPricing(id, options) : null;
     if (native) return native;
+    const newerEstimate = getNewerExactCatalogEstimate(provider, id, reviewed, options);
+    if (newerEstimate) return newerEstimate;
     // Explicit provider tariffs are complete, even when they contain nulls.
     for (const { table } of providerTables) {
       const price = exactPrice(table, id);
