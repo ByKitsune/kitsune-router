@@ -4,13 +4,15 @@ import REGISTRY from "../providers/registry/index.js";
 import { canonicalizeProviderId } from "../providers/identity.js";
 // PROVIDER_MODELS now built from providers/registry (transport + models co-located)
 import { PROVIDER_MODELS } from "../providers/index.js";
-import { modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats, normalizeModelId } from "../providers/models/schema.js";
+import { modelKind, modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats, normalizeModelId } from "../providers/models/schema.js";
 import { CODEX_REVIEW_SUFFIX } from "../providers/models/helpers.js";
+import { isModelDiscoverable } from "../providers/modelLifecycle.js";
 export { PROVIDER_MODELS };
 
 const deprecatedModels = new Map();
 for (const provider of REGISTRY) {
-  const rows = new Map((provider.models || []).filter(row => row.deprecated).map(row => [row.id, row]));
+  const rows = new Map((provider.models || []).filter(row => row.deprecated)
+    .map(row => [JSON.stringify([row.id, modelKind(row, provider)]), row]));
   deprecatedModels.set(provider.id, rows);
 }
 
@@ -27,18 +29,18 @@ export function getDefaultModel(aliasOrId) {
 
 // Keep historical declarations available to explicit routes and alias resolution,
 // while publisher-deprecated models stay out of suggestions and automatic defaults.
-// Operator declarations can still deliberately expose an existing route.
-export function isAdvertisedModel(aliasOrId, model) {
-  if (!model || model.deprecated === true) return false;
+// A deliberate operator override can advertise a deprecated route up to its shutdown.
+export function isAdvertisedModel(aliasOrId, model, now = Date.now(), kind = modelKind(model)) {
+  if (!isModelDiscoverable(aliasOrId, model, now, kind)) return false;
   if (model.isCustom === true) return true;
-  const deprecated = deprecatedModels.get(canonicalizeProviderId(aliasOrId))?.get(model.id);
+  const deprecated = deprecatedModels.get(canonicalizeProviderId(aliasOrId))?.get(JSON.stringify([model.id, kind]));
   // Qoder reuses opaque keys. A fresh account name can supersede the stored name.
   return (!deprecated || (deprecated.deprecationScope === "model-name" && model.deprecated === false))
     && getReviewedModelMetadata(aliasOrId, model.id)?.limits?.routeAvailable !== false;
 }
 
-export function filterAdvertisedModels(aliasOrId, models) {
-  return (models || []).filter((model) => isAdvertisedModel(aliasOrId, model));
+export function filterAdvertisedModels(aliasOrId, models, now = Date.now()) {
+  return (models || []).filter((model) => isAdvertisedModel(aliasOrId, model, now));
 }
 
 // Providers whose registry uses dots in version numbers (e.g. "claude-sonnet-4.5").

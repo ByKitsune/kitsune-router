@@ -9,7 +9,9 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/models", () => ({ getProviderConnectionById: async () => state.connection }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-vi.mock("@/lib/modelsResponseCache.js", () => ({ getCachedModelsResponse: work => work() }));
+vi.mock("@/lib/modelsResponseCache.js", async importOriginal => ({
+  ...await importOriginal(), getCachedModelsResponse: work => work(),
+}));
 vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true, isAuthenticated: async () => false }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: async () => state.proxy }));
 vi.mock("@/sse/services/tokenRefresh", () => ({

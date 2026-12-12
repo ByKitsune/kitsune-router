@@ -12,6 +12,7 @@ import * as log from "../utils/logger.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { MAX_AUDIO_UPLOAD_BYTES } from "open-sse/config/mediaConfig.js";
 import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
 import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
@@ -68,6 +69,8 @@ export async function handleStt(request) {
     if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
     const { provider, model } = modelInfo;
+    const retirement = getRetiredModelResponse(provider, model, "stt");
+    if (retirement) return retirement;
     log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
 
     // noAuth providers

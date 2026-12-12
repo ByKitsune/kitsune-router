@@ -55,9 +55,9 @@ describe("Antigravity retirement discovery", () => {
     expect(ids).toContain("my-ag/gemini-3-flash");
   });
 
-  it("preserves an operator's explicit custom declaration of a compatibility alias", async () => {
+  it("keeps a verified retirement hidden even when a custom declaration remains saved", async () => {
     db.getCustomModels.mockResolvedValue([{ providerAlias: "ag", id: "gemini-3-flash-agent", type: "llm" }]);
-    expect((await buildModelsList(["llm"])).some(row => row.id === "ag/gemini-3-flash-agent")).toBe(true);
+    expect((await buildModelsList(["llm"])).some(row => row.id === "ag/gemini-3-flash-agent")).toBe(false);
   });
 
   it("keeps retired alias resolution intact for stored requests and combos", async () => {

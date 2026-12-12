@@ -353,7 +353,7 @@ const PROVIDER_MODELS_CONFIG = {
         const result = await resolveQoderModels(credentials, { forceRefresh: true, proxyOptions, signal });
         if (result?.models?.length) {
           return {
-            models: result.models.map((m) => ({
+            models: filterAdvertisedModels("qoder", result.models).map((m) => ({
               // Use the canonical "qoder/<key>" id so the dashboard
               // surfaces the same identifier the chat router expects.
               id: `qoder/${m.id}`,

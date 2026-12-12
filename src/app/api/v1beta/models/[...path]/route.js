@@ -16,6 +16,7 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "open-sse/utils/error.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "@/sse/utils/inferenceJson.js";
+import { getRetiredModelResponse } from "@/sse/utils/modelLifecycle.js";
 import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { canonicalizeUsage, extractUsage } from "open-sse/utils/usageTracking.js";
@@ -453,6 +454,11 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
   if (!GEMINI_NATIVE_MODEL_PATTERN.test(modelId)) {
     return Response.json({ error: { message: "Invalid model" } }, { status: 400 });
   }
+  if (request.signal?.aborted) {
+    return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
+  }
+  const retirement = getRetiredModelResponse("gemini", modelId, "tts");
+  if (retirement) return retirement;
   const excludeConnectionIds = new Set();
   const bodyText = JSON.stringify(body);
   let lastError = null;

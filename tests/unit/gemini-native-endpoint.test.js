@@ -59,6 +59,9 @@ function audioBody() {
 
 describe("Gemini native v1beta endpoint", () => {
   beforeEach(() => {
+    // Several compatibility fixtures deliberately exercise preview models
+    // before the publisher's December 18 shutdown date.
+    vi.setSystemTime(new Date("2026-12-12T00:00:00Z"));
     // This suite supplies the terminal fetch, including synthetic network
     // errors. An inherited proxy would intentionally wrap those errors as
     // required-proxy failures instead of exercising the native timeout path.
@@ -86,6 +89,7 @@ describe("Gemini native v1beta endpoint", () => {
     );
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   });
@@ -95,9 +99,10 @@ describe("Gemini native v1beta endpoint", () => {
     const body = await response.json();
     const names = body.models.map((model) => model.name);
 
-    expect(names).toContain("models/gemini-3.1-flash-tts-preview");
-    expect(names).toContain("models/gemini-2.5-flash-preview-tts");
-    expect(names).toContain("models/gemini-2.5-pro-preview-tts");
+    expect(names).not.toContain("models/gemini-3.1-flash-tts-preview");
+    expect(names).toContain("models/gemini-3.8-flash-tts");
+    expect(names).not.toContain("models/gemini-2.5-flash-preview-tts");
+    expect(names).not.toContain("models/gemini-2.5-pro-preview-tts");
   });
 
   it("shares verified model metadata between list and detail and does not invent unknown limits", async () => {

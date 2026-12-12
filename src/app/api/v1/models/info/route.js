@@ -7,6 +7,7 @@ import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/prov
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { canonicalizeProviderId, PROVIDER_IDENTITIES } from "open-sse/providers/identity.js";
+import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 const KIND_ENDPOINT = {
@@ -85,9 +86,10 @@ async function lookup(fullId, requestedKind) {
   const providerInfo = AI_PROVIDERS[providerId];
 
   const list = PROVIDER_MODELS[alias] || getModelsByProviderId(providerId);
+  const now = Date.now();
   const m = requestedKind
     ? list.find((x) => x.id === modelId && getModelKind(x, "llm") === requestedKind)
-    : list.find((x) => x.id === modelId);
+    : list.find((x) => x.id === modelId && !isModelRetired(providerId, modelId, now, getModelKind(x, "llm")));
   let custom;
   try {
     custom = (await getCustomModels()).find(row => row.id === modelId
@@ -98,6 +100,7 @@ async function lookup(fullId, requestedKind) {
   }
   if (m || custom) {
     const kind = requestedKind || getModelKind(m || custom, "llm");
+    if (isModelRetired(providerId, modelId, now, kind)) return null;
     const customForKind = custom && getModelKind(custom, "llm") === kind ? custom : null;
     if ((m?.deprecated || getReviewedModelMetadata(providerId, modelId)?.limits?.routeAvailable === false) && !customForKind) return null;
     return buildInfo({ alias, providerId, model: { ...m, ...customForKind, id: modelId }, kind, providerInfo, declaredCapabilities: customForKind?.caps });

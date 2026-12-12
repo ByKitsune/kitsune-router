@@ -18,6 +18,7 @@ import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
 
 // Providers that don't require credentials (noAuth)
@@ -111,9 +112,12 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   const cancelled = () => errorResponse(499, "Client closed request");
   if (clientSignal?.aborted) return cancelled();
   const modelInfo = await getModelInfo(modelStr);
+  if (clientSignal?.aborted) return cancelled();
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  const retirement = getRetiredModelResponse(provider, model, "image");
+  if (retirement) return retirement;
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {

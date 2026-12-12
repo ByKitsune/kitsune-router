@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // below are constructed fixtures, not authenticated Google wire captures.
 const mocks = vi.hoisted(() => ({
   aliases: {}, combos: {}, settings: {}, nativeSse: false,
+  loadAliases: vi.fn(),
   credentials: vi.fn(), markUnavailable: vi.fn(), clearError: vi.fn(),
   refresh: vi.fn(), updateCredentials: vi.fn(), getProject: vi.fn(),
   quotaError: vi.fn(), clearStrikes: vi.fn(), execute: vi.fn(),
@@ -27,7 +28,8 @@ vi.mock("open-sse/services/projectId.js", () => ({ getProjectIdForConnection: mo
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => mocks.settings,
   isApiKeyRequired: settings => settings.requireApiKey === true,
-  getModelAliases: async () => mocks.aliases,
+  getModelAliases: mocks.loadAliases,
+  getCombos: async () => Object.entries(mocks.combos).map(([name, combo]) => ({ ...combo, name })),
   getComboByName: async name => mocks.combos[name] || null,
   getProviderNodes: async () => [],
 }));
@@ -43,6 +45,7 @@ vi.mock("@/lib/pxpipe/loader.js", () => ({ getTransform: async () => null }));
 vi.mock("@/lib/pxpipe/events.js", () => ({ appendPxpipeEvent: vi.fn() }));
 vi.mock("@/sse/utils/logger.js", () => ({
   debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), errorLine: vi.fn(),
+  request: vi.fn(),
   nextTag: () => "", tagForSession: () => "", line: vi.fn(), fmtThink: () => "auto", maskKey: () => "synthetic-key",
 }));
 vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: mocks.unexpectedIO }));
@@ -55,6 +58,12 @@ vi.mock("open-sse/utils/requestLogger.js", () => ({ createRequestLogger: async (
 }) }));
 
 import { handleChat } from "@/sse/handlers/chat.js";
+import { POST as postCompact } from "@/app/api/v1/responses/compact/route.js";
+import { POST as postSearch } from "@/app/api/v1/search/route.js";
+import { POST as postImage } from "@/app/api/v1/images/generations/route.js";
+import { POST as postSpeech } from "@/app/api/v1/audio/speech/route.js";
+import { POST as postTranscription } from "@/app/api/v1/audio/transcriptions/route.js";
+import { POST as postGemini } from "@/app/api/v1beta/models/[...path]/route.js";
 
 const NOTICE = "Gemini 3.5 Flash is no longer available. Please switch to Gemini 3.7 Flash in the latest version of Antigravity.";
 const RETIRED = ["gemini-3.5-flash-high", "gemini-3-flash-agent", "gemini-3.5-flash-low", "gemini-3.5-flash-extra-low"];
@@ -93,6 +102,7 @@ beforeEach(() => {
   mocks.combos = {};
   mocks.settings = { requireApiKey: false, comboStrategy: "fallback" };
   mocks.nativeSse = false;
+  mocks.loadAliases.mockImplementation(async () => mocks.aliases);
   mocks.credentials.mockResolvedValue({ connectionId: "fixture-ag", accessToken: "synthetic-token", projectId: "fixture-project" });
   mocks.refresh.mockImplementation(async (_provider, credentials) => credentials);
   mocks.execute.mockImplementation(async () => {
@@ -107,7 +117,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", mocks.unexpectedIO);
 });
 afterEach(() => {
-  try { expect(mocks.unexpectedIO).not.toHaveBeenCalled(); } finally { vi.unstubAllGlobals(); }
+  try { expect(mocks.unexpectedIO).not.toHaveBeenCalled(); } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 describe("Antigravity proven retirements are rejected before account selection", () => {
@@ -181,5 +194,148 @@ describe("Antigravity proven retirements are rejected before account selection",
     expect(response.status).toBe(401);
     expect(await response.text()).not.toContain("model_retired");
     noAccountSideEffects();
+  });
+});
+
+describe("Published model lifecycle at public inference routes", () => {
+  function jsonRequest(endpoint, body, options = {}) {
+    return new Request(`http://localhost:20128${endpoint}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...options.headers },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function warmupRequest(model, additionalMessages = []) {
+    return jsonRequest("/v1/messages", {
+      model, messages: [{ role: "user", content: "Warmup" }, ...additionalMessages],
+    }, { headers: { "user-agent": "claude-cli" } });
+  }
+
+  it("gates the provider-specific identity of a saved model alias and compact requests", async () => {
+    mocks.aliases = { "saved-legacy-turbo": "openai/gpt-4-turbo" };
+    await expectRetired(await postCompact(request("saved-legacy-turbo", "/v1/responses/compact")));
+  });
+
+  it("checks the dispatched ID when Anthropic's registered model accepts a dotted version", async () => {
+    const opus = () => request("anthropic/claude-opus-4.5");
+    vi.setSystemTime(new Date("2027-01-21T00:00:00Z"));
+    mocks.credentials.mockResolvedValueOnce(null);
+    expect((await handleChat(opus())).status).toBe(503);
+    expect(mocks.credentials).toHaveBeenCalledOnce();
+    mocks.credentials.mockClear();
+    vi.setSystemTime(new Date("2027-01-24T00:00:00Z"));
+    await expectRetired(await handleChat(opus()));
+  });
+
+  it("gates a retired target even when a CLI request qualifies for local warmup", async () => {
+    await expectRetired(await handleChat(warmupRequest("openai/gpt-4-turbo")));
+  });
+
+  it("gates a shortcut for a fully retired nested combo, including repeated members", async () => {
+    mocks.aliases = { "retired-alias": "openai/gpt-4-turbo" };
+    mocks.combos["all-retired-inner"] = { models: ["retired-alias", "ag/gemini-3-flash-agent"] };
+    mocks.combos["all-retired-outer"] = { models: ["all-retired-inner", "retired-alias"] };
+    await expectRetired(await handleChat(warmupRequest("all-retired-outer")));
+  });
+
+  it.each(["ag/gemini-3-flash", "unknown/provider-model", "mixed-combo"])(
+    "keeps local warmup when a combo includes an active or unresolved member %s",
+    async member => {
+      mocks.combos["mixed-combo"] = { models: ["openai/gpt-4-turbo", member] };
+      expect((await handleChat(warmupRequest("mixed-combo"))).status).toBe(200);
+      noAccountSideEffects();
+    },
+  );
+
+  it("keeps local warmup when a retired model can use an active capacity adapter", async () => {
+    mocks.settings.capacityAdapter = { vision: { enabled: true, models: ["ag/gemini-3-flash"] } };
+    const visionTurn = { role: "user", content: [{ type: "image", source: {
+      type: "base64", media_type: "image/png", data: "iVBORw0KGgo=",
+    } }] };
+    expect((await handleChat(warmupRequest("openai/o3-mini", [visionTurn]))).status).toBe(200);
+    noAccountSideEffects();
+  });
+
+  it("returns caller cancellation while a shortcut is resolving a saved alias", async () => {
+    const entered = Promise.withResolvers();
+    const lookup = Promise.withResolvers();
+    mocks.loadAliases.mockImplementationOnce(() => { entered.resolve(); return lookup.promise; });
+    const caller = new AbortController();
+    const pending = handleChat(new Request(warmupRequest("saved-retired-target"), { signal: caller.signal }));
+    await entered.promise;
+    try {
+      caller.abort(new Error("fixture caller disconnected"));
+      expect((await pending).status).toBe(499);
+      noAccountSideEffects();
+    } finally {
+      lookup.resolve({ "saved-retired-target": "openai/gpt-4-turbo" });
+    }
+  });
+
+  it("checks the native Gemini chat path after its own request admission", async () => {
+    const endpoint = "/v1beta/models/vertex/gemini-2.5-flash:streamGenerateContent";
+    const native = jsonRequest(endpoint, { contents: [{ role: "user", parts: [{ text: "Fixture" }] }] });
+    await expectRetired(await postGemini(native, { params: { path: ["vertex", "gemini-2.5-flash:streamGenerateContent"] } }));
+  });
+
+  it("gates retired native audio before Gemini account selection", async () => {
+    vi.setSystemTime(new Date("2026-12-20T00:00:00Z"));
+    const path = "gemini-3.1-flash-tts-preview:generateContent";
+    const native = jsonRequest(`/v1beta/models/${path}`, {
+      contents: [{ parts: [{ text: "Fixture" }] }],
+      generationConfig: { responseModalities: ["AUDIO"] },
+    });
+    await expectRetired(await postGemini(native, { params: { path: [path] } }));
+  });
+
+  it("gates grounded search and image generation before account selection", async () => {
+    await expectRetired(await postSearch(jsonRequest("/v1/search", { model: "openai/gpt-4-turbo", query: "fixture" })));
+    await expectRetired(await postImage(jsonRequest("/v1/images/generations", { model: "openai/gpt-image-1", prompt: "fixture" })));
+  });
+
+  it("gates multipart transcription after decoding the actual model field", async () => {
+    const form = new FormData();
+    form.set("model", "groq/distil-whisper-large-v3-en");
+    form.set("file", new Blob(["fixture"], { type: "audio/wav" }), "fixture.wav");
+    const transcription = new Request("http://localhost:20128/v1/audio/transcriptions", { method: "POST", body: form });
+    await expectRetired(await postTranscription(transcription));
+  });
+
+  it.each(["openai/tts-1", "openai/tts-1/alloy"])("admits scheduled speech until retirement and gates %s after it", async model => {
+    const speech = () => jsonRequest("/v1/audio/speech", { model, voice: "alloy", input: "Fixture" });
+    vi.setSystemTime(new Date("2027-01-05T00:00:00Z"));
+    mocks.credentials.mockResolvedValueOnce(null);
+    expect((await postSpeech(speech())).status).toBe(400);
+    expect(mocks.credentials).toHaveBeenCalledOnce();
+    mocks.credentials.mockClear();
+    vi.setSystemTime(new Date("2027-01-08T00:00:00Z"));
+    await expectRetired(await postSpeech(speech()));
+  });
+
+  it("does not apply an API retirement to a different provider or service kind", async () => {
+    mocks.credentials.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    expect((await handleChat(request("codex/gpt-4-turbo"))).status).toBe(503);
+    expect((await postImage(jsonRequest("/v1/images/generations", { model: "openai/gpt-4-turbo", prompt: "fixture" }))).status).toBe(400);
+    expect(mocks.credentials.mock.calls.map(([provider]) => provider)).toEqual(["codex", "openai"]);
+    expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it("uses an active panel model when the default fusion judge has retired", async () => {
+    mocks.settings.comboStrategy = "fusion";
+    mocks.combos.fusion = { models: ["openai/gpt-4-turbo", "ag/gemini-3-flash", "ag/gemini-3.7-flash-high"] };
+    const response = await handleChat(request("fusion"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(NOTICE);
+    expect(mocks.credentials.mock.calls.map(([provider, _excluded, model]) => `${provider}/${model}`)).toEqual([
+      "antigravity/gemini-3-flash", "antigravity/gemini-3.7-flash-high", "antigravity/gemini-3-flash",
+    ]);
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("preserves the 410 outcome when every fusion panel member has retired", async () => {
+    mocks.settings.comboStrategy = "fusion";
+    mocks.combos["retired-fusion"] = { models: ["openai/gpt-4-turbo", "ag/gemini-3-flash-agent"] };
+    await expectRetired(await handleChat(request("retired-fusion")));
   });
 });

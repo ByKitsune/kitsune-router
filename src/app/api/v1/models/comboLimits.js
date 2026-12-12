@@ -2,6 +2,31 @@ function memberId(value) {
   return typeof value === "string" ? value.trim() : String(value?.model || value?.id || "").trim();
 }
 
+function isRetiredMember(value, context, visiting, kind) {
+  const id = memberId(value);
+  if (!id) return false;
+  if (id.includes("/")) return context.isRetired(id, kind);
+  const nested = context.combosByName.get(id);
+  if (nested) return isComboFullyRetired(nested, context, visiting);
+  const alias = context.modelAliases[id];
+  if (alias?.provider && alias?.model) return context.isRetired(`${alias.provider}/${alias.model}`, kind);
+  const key = `alias:${id}`;
+  if (typeof alias !== "string" || visiting.has(key)) return false;
+  visiting.add(key);
+  try { return isRetiredMember(alias, context, visiting, kind); }
+  finally { visiting.delete(key); }
+}
+
+// A saved combo remains available to management. Remove its discovery entry
+// only when every member resolves to an explicitly retired route.
+export function isComboFullyRetired(combo, context, visiting = new Set()) {
+  const key = `combo:${combo.name}`;
+  if (!combo.models?.length || visiting.has(key)) return false;
+  visiting.add(key);
+  try { return combo.models.every(member => isRetiredMember(member, context, visiting, combo.kind || "llm")); }
+  finally { visiting.delete(key); }
+}
+
 function declaredLimit(value) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : undefined;

@@ -17,6 +17,7 @@ import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 const MAX_RESOURCE_FALLBACK_ATTEMPTS = 3;
 
 function localFailureResponse(status, message) {
@@ -31,7 +32,7 @@ function cancelledResponse() {
 
 /**
  * Handle web search request for the SSE/Next.js server.
- * Provider IS the model (no model field). Mirrors handleEmbeddings auth + fallback flow.
+ * The provider selector can include a model for grounded search.
  *
  * @param {Request} request
  */
@@ -147,6 +148,12 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
   if (!supportsSearch) {
     log.warn("SEARCH", "Provider does not support web search", { provider: providerId });
     return errorResponse(HTTP_STATUS.BAD_REQUEST, `Provider ${providerId} does not support web search`);
+  }
+
+  if (request.signal.aborted) return cancelledResponse();
+  if (!providerConfig && resolvedProvider.searchViaChat) {
+    const retirement = getRetiredModelResponse(providerId, requestedModel || resolvedProvider.searchViaChat.defaultModel, "llm");
+    if (retirement) return retirement;
   }
 
   if (providerInput !== providerId) {

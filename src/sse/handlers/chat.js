@@ -18,7 +18,7 @@ import { handleChatCore, createChatRoutingFailure } from "open-sse/handlers/chat
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
-import { createClaudeAccessError, createErrorResult, errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { createClaudeAccessError, createErrorResult, errorResponse, modelRetiredResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
 import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
@@ -30,7 +30,8 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { correlateResponse } from "../utils/requestCorrelation.js";
 import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { detectFormat } from "open-sse/services/provider.js";
-import { ANTIGRAVITY_RETIRED_FLASH_IDS, ANTIGRAVITY_RETIRED_MODEL_ERROR } from "open-sse/config/antigravity.js";
+import { getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
+import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { resolveSessionId } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
@@ -66,6 +67,16 @@ function withRateLimitHeaders(response, limitInfo) {
     // Never let advisory headers break a response.
     return response;
   }
+}
+
+function isRetiredChatModel(provider, model) {
+  const now = Date.now();
+  // Chat can also dispatch registered image generators to GenerateContent.
+  if (isModelRetired(provider, model, now, "image")) {
+    const modelType = getModelType(PROVIDER_ID_TO_ALIAS[provider] || provider, model);
+    if (modelType === "image" || modelType === "imageGen") return true;
+  }
+  return isModelRetired(provider, model, now, "llm");
 }
 
 // A shortcut runs before model selection. Resolve only shortcut-shaped Claude
@@ -124,19 +135,65 @@ async function shortcutMaySelectGoKimi(modelStr, body, settings, signal) {
   return false;
 }
 
-// Stop waiting for model lookup as soon as the caller leaves. A late lookup is
-// still observed by Promise.race and the helper stops before its next lookup.
-async function waitForShortcutRoute(modelStr, body, settings, signal) {
-  if (!signal) return shortcutMaySelectGoKimi(modelStr, body, settings, null);
-  if (signal.aborted) return false;
+const MAX_SHORTCUT_MODELS = 256;
+
+async function shortcutModelsAreRetired(modelStr, body, settings, signal) {
+  const required = detectRequiredCapabilities(body);
+  const adapterModels = getCapacityAdapterModels(settings, required);
+  const visiting = new Set();
+  const retired = new Set();
+  let visitedCount = 0;
+
+  async function visit(candidate, root = false) {
+    if (signal?.aborted || typeof candidate !== "string" || visiting.has(candidate) || visitedCount >= MAX_SHORTCUT_MODELS) return false;
+    visitedCount++;
+    if (retired.has(candidate)) return true;
+    visiting.add(candidate);
+    try {
+      const combo = await getComboModels(candidate);
+      if (signal?.aborted) return false;
+      if (!combo) {
+        const { provider, model } = await getModelInfo(candidate);
+        if (signal?.aborted || !isRetiredChatModel(provider, model)) return false;
+      }
+
+      const strategy = settings.comboStrategies?.[candidate]?.fallbackStrategy || settings.comboStrategy;
+      let candidates = combo || [candidate];
+      if (!Array.isArray(candidates) || candidates.length > MAX_SHORTCUT_MODELS ||
+          candidates.some(member => typeof member !== "string" || !member.trim())) return false;
+      if (adapterModels.length && (root || combo) && !(combo && strategy === "fusion")) {
+        if (candidates.length + adapterModels.length > MAX_SHORTCUT_MODELS) return false;
+        const capabilities = await resolveModelCapabilities([...candidates, ...adapterModels]);
+        if (signal?.aborted) return false;
+        candidates = augmentModelsWithCapacityAdapter(candidates, required, settings, capabilities);
+      }
+      for (const member of candidates) {
+        if (!combo && member === candidate) continue;
+        if (!await visit(member)) return false;
+      }
+      retired.add(candidate);
+      return true;
+    } finally {
+      visiting.delete(candidate);
+    }
+  }
+
+  return visit(modelStr, true);
+}
+
+// Stop waiting on shortcut validation as soon as the caller leaves. Observe
+// a late lookup through the race so it cannot become an unhandled rejection.
+async function waitForShortcutLookup(lookup, signal) {
+  if (!signal) return lookup();
+  if (signal.aborted) return null;
   let onAbort;
   const aborted = new Promise(resolve => {
-    onAbort = () => resolve(false);
+    onAbort = () => resolve(null);
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    if (signal.aborted) return false;
-    return await Promise.race([shortcutMaySelectGoKimi(modelStr, body, settings, signal), aborted]);
+    if (signal.aborted) return null;
+    return await Promise.race([lookup(), aborted]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -293,10 +350,16 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) {
+    const signal = request?.signal || null;
     const mayNeedAdmission = (sourceFormat || correlationContext?.sourceFormat) === FORMATS.CLAUDE && findClaudeToolAddition(body);
-    const deferBypass = mayNeedAdmission && await waitForShortcutRoute(modelStr, body, settings, request?.signal || null);
-    if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
-    if (!deferBypass) return bypassResponse.response || bypassResponse;
+    const deferBypass = mayNeedAdmission && await waitForShortcutLookup(() => shortcutMaySelectGoKimi(modelStr, body, settings, signal), signal);
+    if (signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+    if (!deferBypass) {
+      const retired = await waitForShortcutLookup(() => shortcutModelsAreRetired(modelStr, body, settings, signal), signal);
+      if (signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+      if (retired) return withRateLimitHeaders(modelRetiredResponse(), rateLimit);
+      return bypassResponse.response || bypassResponse;
+    }
   }
 
   const requiredCapabilities = detectRequiredCapabilities(body);
@@ -401,6 +464,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let modelInfo;
   try { modelInfo = await getModelInfo(modelStr); }
   finally { modelResolutionDone(); }
+  if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
 
   // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {
@@ -487,11 +551,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   // credentials/refresh/project lookup. A model-scoped 410 lets an explicitly
   // configured combo advance without account rotation, health writes or usage.
   // Never infer retirement by scanning generated prose or from deprecated flags.
-  if (provider === FORMATS.ANTIGRAVITY && ANTIGRAVITY_RETIRED_FLASH_IDS.has(stripThinkingSuffix(model))) {
-    if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
-    const { status, error } = ANTIGRAVITY_RETIRED_MODEL_ERROR;
+  if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+  if (isRetiredChatModel(provider, model)) {
     log.warn("CHAT", `Retired model requested: ${provider}/${model}`);
-    return withRateLimitHeaders(errorResponse(status, error.message, error), rateLimit);
+    return withRateLimitHeaders(modelRetiredResponse(), rateLimit);
   }
 
   // Routing shown in the unified "▶" line (client model → provider/model)

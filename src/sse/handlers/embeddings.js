@@ -18,6 +18,7 @@ import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 
 function exactEmbeddingUsage(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.estimated === true) return null;
@@ -81,12 +82,15 @@ async function handleAdmittedEmbeddings(request, body, apiKey) {
   }
 
   const modelInfo = await getModelInfo(modelStr);
+  if (request.signal?.aborted) return cancelled();
   if (!modelInfo.provider) {
     log.warn("EMBEDDINGS", "Invalid model format", { model: modelStr });
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
 
   const { provider, model } = modelInfo;
+  const retirement = getRetiredModelResponse(provider, model, "embedding");
+  if (retirement) return retirement;
 
   if (modelStr !== `${provider}/${model}`) {
     log.info("ROUTING", `${modelStr} → ${provider}/${model}`);

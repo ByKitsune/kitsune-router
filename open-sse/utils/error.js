@@ -1,4 +1,5 @@
 import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
 import { reportedUsageCost } from "../translator/concerns/usage.js";
@@ -155,6 +156,10 @@ export function errorResponse(statusCode, message, diagnostics = {}, retryAfterS
     headers["Retry-After"] = String(Math.ceil(retryAfterSec));
   }
   return new Response(JSON.stringify(body), { status: statusCode, headers });
+}
+
+export function modelRetiredResponse() {
+  return errorResponse(HTTP_STATUS.GONE, "The requested model is no longer available. Select another available model.", { code: "model_retired" });
 }
 
 /**

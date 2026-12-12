@@ -14,6 +14,7 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import * as log from "../utils/logger.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
 import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
@@ -144,6 +145,8 @@ async function handleVideoCreateAuthorized(request, action) {
   if (request.signal.aborted) return cancelledResponse();
   if (resolved.error) return resolved.error;
   const { provider, model } = resolved;
+  const retirement = getRetiredModelResponse(provider, model, "video");
+  if (retirement) return retirement;
 
   // Strip the provider prefix (e.g. "xai/grok-imagine-video") before forwarding;
   // otherwise forward the original bytes untouched.

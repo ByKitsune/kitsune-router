@@ -27,9 +27,10 @@ import { canonicalizeProviderId as resolveProviderAlias, PROVIDER_IDENTITIES } f
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
+import { getModelLifecycleRevision, isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
-import { getComboTokenLimits } from "./comboLimits.js";
-import { getCachedModelsResponse } from "@/lib/modelsResponseCache.js";
+import { getComboTokenLimits, isComboFullyRetired } from "./comboLimits.js";
+import { getCachedModelsResponse, getModelsCacheControl } from "@/lib/modelsResponseCache.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 // Per-provider live model resolvers. Each receives a connection record and
@@ -214,7 +215,7 @@ function indexModelRows(rows, staticRows = new Map()) {
  * Build OpenAI-format models list filtered by service kinds.
  * @param {string[]} kindFilter - List of service kinds to include (e.g. ["llm"], ["webSearch","webFetch"]).
  */
-export async function buildModelsList(kindFilter) {
+export async function buildModelsList(kindFilter, now = Date.now()) {
   let connections = [];
   let hasConfiguredConnections = false;
   try {
@@ -254,7 +255,7 @@ export async function buildModelsList(kindFilter) {
   }
 
   return listModelsFromState(kindFilter, {
-    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias,
+    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now,
   });
 }
 
@@ -266,7 +267,7 @@ export function buildStaticModelsList(kindFilter) {
   });
 }
 
-async function listModelsFromState(kindFilter, { connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias }) {
+async function listModelsFromState(kindFilter, { connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now = Date.now() }) {
   const activeConnectionByProvider = new Map();
   for (const conn of connections) {
     const providerId = resolveProviderAlias(conn.provider);
@@ -291,6 +292,14 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
   }
   const resolveComboProvider = (prefix) => Object.hasOwn(PROVIDER_IDENTITIES, prefix)
     ? resolveProviderAlias(prefix) : providerByPrefix.get(prefix) || resolveProviderAlias(prefix);
+  const combosByName = new Map(combos.map((combo) => [combo.name, combo]));
+  const retirementContext = {
+    combosByName, modelAliases,
+    isRetired(member, kind) {
+      const slash = member.indexOf("/");
+      return isModelRetired(resolveComboProvider(member.slice(0, slash)), member.slice(slash + 1), now, kind);
+    },
+  };
 
   const models = [];
   const catalogModels = new Map();
@@ -298,7 +307,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
 
   // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
   for (const combo of combos) {
-    if (!comboMatchesKinds(combo, kindFilter)) continue;
+    if (!comboMatchesKinds(combo, kindFilter) || isComboFullyRetired(combo, retirementContext)) continue;
     const entry = {
       id: combo.name,
       object: "model",
@@ -471,22 +480,22 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
         ...(customRows.get(modelId)?.keys() || []),
       ]);
       if (!kinds.size) kinds.add(isCustomEmbeddingProvider(providerId) ? "embedding" : inferKindFromUnknownModelId(modelId));
-      const kind = [...kinds].find((k) => kindFilter.includes(k)
+      const kind = [...kinds].find((k) => !isModelRetired(providerId, modelId, now, k) && (kindFilter.includes(k)
         || (k === "imageToText" && kindFilter.includes(LLM_KIND))
-        || (k === LLM_KIND && kindFilter.includes("imageToText")));
+        || (k === LLM_KIND && kindFilter.includes("imageToText"))));
       if (!kind) continue;
       const allowAsLlm = kind === "imageToText" && kindFilter.includes(LLM_KIND);
       if (isDisabled(modelId)) continue;
 
       // Do not advertise a model its own registry entry marks deprecated.
       // Without this the flag was UI-only and the id still reached clients (e.g.
-      // deepseek/deepseek-v4-flash, a retired compatibility alias). An operator's
-      // explicit custom declaration is honoured regardless.
+      // deepseek/deepseek-v4-flash, a compatibility alias). A custom declaration
+      // may expose a deprecated model up to its verified shutdown.
       const customRow = customRows.get(modelId)?.get(kind)
         || (kind === LLM_KIND ? customRows.get(modelId)?.get("imageToText") : null);
       const isCustomDeclared = Boolean(customRow);
       const listing = liveRows.get(modelId)?.get(kind) || staticRows.get(modelId)?.get(kind) || { id: modelId };
-      if (!isCustomDeclared && !isAdvertisedModel(providerId, listing)) continue;
+      if (!isCustomDeclared && !isAdvertisedModel(providerId, listing, now, kind)) continue;
       const reviewed = getReviewedModelMetadata(providerId, modelId);
 
       const model = {
@@ -584,13 +593,14 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
     if (kind === LLM_KIND || !declaredModels.has(key)) declaredModels.set(key, row);
   }
   const comboContext = {
-    combosByName: new Map(combos.map((combo) => [combo.name, combo])),
+    combosByName,
     modelAliases,
     resolveModel(memberId) {
       const slash = memberId.indexOf("/");
       const providerId = resolveComboProvider(memberId.slice(0, slash));
       const modelId = memberId.slice(slash + 1);
-      if (!modelId || (hasConfiguredConnections && !activeConnectionByProvider.has(providerId) && !AI_PROVIDERS[providerId]?.noAuth)) return null;
+      if (!modelId || isModelRetired(providerId, modelId, now, LLM_KIND)
+        || (hasConfiguredConnections && !activeConnectionByProvider.has(providerId) && !AI_PROVIDERS[providerId]?.noAuth)) return null;
       const key = `${providerId}/${modelId}`;
       const listed = catalogModels.get(key);
       if (listed) return {
@@ -642,11 +652,16 @@ export async function OPTIONS() {
  */
 export async function GET() {
   try {
-    const data = await getCachedModelsResponse(() => buildModelsList([LLM_KIND]));
+    const now = Date.now();
+    let data = await getCachedModelsResponse(() => buildModelsList([LLM_KIND], now), { now });
+    const completedAt = Date.now();
+    if (getModelLifecycleRevision(completedAt) !== getModelLifecycleRevision(now)) {
+      data = await getCachedModelsResponse(() => buildModelsList([LLM_KIND], completedAt), { now: completedAt });
+    }
     return Response.json({ object: "list", data }, {
       headers: {
         "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+        "Cache-Control": getModelsCacheControl(Date.now()),
       },
     });
   } catch (error) {

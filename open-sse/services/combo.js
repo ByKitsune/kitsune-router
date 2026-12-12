@@ -4,7 +4,8 @@
 
 import { checkFallbackError, classifyAvailabilityError, extractResetsAtMs, formatRetryAfter } from "./accountFallback.js";
 import { FALLBACK_SCOPE, NON_RETRYABLE_ROUTER_CODES } from "../config/errorConfig.js";
-import { createErrorResult, errorResponse } from "../utils/error.js";
+import { createErrorResult, errorResponse, modelRetiredResponse } from "../utils/error.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
 import { isOpenAIResponsesTerminalEvent } from "../utils/responsesStreamHelpers.js";
@@ -1189,8 +1190,8 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   const cfg = { ...FUSION_DEFAULTS, ...(tuning || {}) };
   const minPanel = Math.min(Math.max(2, cfg.minPanel), panel.length);
-  const judge = judgeModel && judgeModel.trim() ? judgeModel.trim() : panel[0];
-  log.info("FUSION", `Combo "${comboName}" | panel=${panel.length} [${panel.join(", ")}] | judge=${judge} | quorum=${minPanel}`);
+  const configuredJudge = judgeModel?.trim();
+  log.info("FUSION", `Combo "${comboName}" | panel=${panel.length} [${panel.join(", ")}] | judge=${configuredJudge || panel[0]} | quorum=${minPanel}`);
 
   // 1. Fan out to the panel in parallel: non-streaming, tools stripped (we want prose).
   const { tools, tool_choice, stream_options, ...rest } = body;
@@ -1229,8 +1230,17 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
       return { ok: false, status: response?.status };
     }
     if (!response?.ok) {
+      if (response?.headers?.get("x-should-retry") === "false") {
+        completed.add(index);
+        return { ok: false, status: response.status, terminalResponse: response };
+      }
+      if (response?.status === HTTP_STATUS.GONE) {
+        let code;
+        try { code = (await response.json())?.error?.code; } catch {}
+        completed.add(index);
+        return { ok: false, status: response.status, modelRetired: code === "model_retired" };
+      }
       completed.add(index);
-      if (response?.headers?.get("x-should-retry") === "false") return { ok: false, status: response.status, terminalResponse: response };
       void response?.body?.cancel().catch(() => {});
       return { ok: false, status: response?.status };
     }
@@ -1305,6 +1315,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // 3. Degrade gracefully when the panel is too thin to fuse.
   if (answers.length === 0) {
+    if (settled.filter(result => result?.modelRetired).length === panel.length) return modelRetiredResponse();
     log.warn("FUSION", "All panel models failed");
     return errorResponse(503, "All fusion panel models failed");
   }
@@ -1317,6 +1328,7 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   // Strip multimodal content from judgeBody so text-only judge models (like deepseek, qwen-coder)
   // do not crash with HTTP 400 'this model does not support image input' (Issue #3375).
   const judgeBody = stripMultimodalContent(appendUserTurn(body, buildJudgePrompt(answers)));
+  const judge = configuredJudge || (settled[0]?.modelRetired ? answers[0].model : panel[0]);
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
   if (signal?.aborted) return cancelled();
   return handleSingleModel(judgeBody, judge, undefined, signal);

@@ -16,6 +16,7 @@ import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
+import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 
 // Derived from providers.js: any TTS provider not noAuth requires stored credentials
 const CREDENTIALED_PROVIDERS = new Set(
@@ -97,6 +98,9 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   if (usesBodyVoice && voice !== undefined && (typeof voice !== "string" || !voice.trim())) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
   }
+  const modelVoice = provider === "openai" && typeof model === "string" ? model.split("/") : null;
+  const retirement = getRetiredModelResponse(provider, modelVoice?.length === 2 ? modelVoice[0] : model, "tts");
+  if (retirement) return retirement;
   const format = provider === "openai" || provider === "ollama-local"
     ? responseFormat ?? body.response_format ?? (provider === "openai" ? "mp3" : "wav")
     : responseFormat || "mp3";

@@ -35,10 +35,16 @@ describe("publisher model lifecycle reaches advertisements without removing stor
     expect(getModelUpstreamId("ag", "gemini-3.5-flash-high")).toBe("gemini-3-flash-agent");
   });
 
-  it("keeps an explicit operator model even when its built-in suggestion is deprecated", async () => {
-    fixture.customModels = [{ providerAlias: "openai", id: "gpt-4-turbo", type: "llm", name: "Stored operator route" }];
-    expect((await buildModelsList(["llm"])).find((model) => model.id === "openai/gpt-4-turbo")).toBeDefined();
-    expect(filterAdvertisedModels("openai", [{ id: "gpt-4-turbo" }, { id: "gpt-4-turbo", isCustom: true }])).toEqual([{ id: "gpt-4-turbo", isCustom: true }]);
+  it("advertises the explicit operator model only until its confirmed shutdown", async () => {
+    const id = "gpt-4o";
+    const cutoff = Date.parse("2027-01-15T12:00:00Z");
+    const customListing = { id, isCustom: true };
+    fixture.customModels = [{ providerAlias: "openai", id, type: "llm", name: "Stored operator route" }];
+    expect((await buildModelsList(["llm"], cutoff - 1)).some(model => model.id === `openai/${id}`)).toBe(true);
+    expect((await buildModelsList(["llm"], cutoff)).some(model => model.id === `openai/${id}`)).toBe(false);
+    expect(filterAdvertisedModels("openai", [{ id }, customListing], cutoff - 1)).toEqual([customListing]);
+    expect(filterAdvertisedModels("openai", [{ id }, customListing], cutoff)).toEqual([]);
+    expect(fixture.customModels).toHaveLength(1);
   });
 
   it("keeps Google models with earliest shutdown dates visible in the active catalog", async () => {
