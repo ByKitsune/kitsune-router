@@ -913,8 +913,6 @@
   "Proxy test failed": "آزمایش پروکسی ناموفق بود",
   "Proxy test passed": "آزمایش پروکسی گذرانده شد",
   "Purpose:": "هدف:",
-  "Python >= 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "برای حالت مدیریت محلی به Python >= 3.10 نیاز است. ابتدا Python را نصب کنید یا از آدرس پروکسی خارجی استفاده کنید.",
-  "Python ≥ 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "برای حالت مدیریت محلی به Python ≥ 3.10 نیاز است. ابتدا Python را نصب کنید یا از آدرس پروکسی خارجی استفاده کنید.",
   "Quota Tracker": "پیگیری سهمیه",
   "Qwen": "Qwen",
   "Qwen Code supports multiple provider types (openai, anthropic, gemini) via modelProviders in settings.json. Kitsune Router works as an OpenAI-compatible endpoint.": "Qwen Code از انواع مختلف ارائه‌دهندگان (openai، anthropic، gemini) از طریق modelProviders در settings.json پشتیبانی می‌کند. Kitsune Router به عنوان یک نقطه پایانی سازگار با OpenAI کار می‌کند.",

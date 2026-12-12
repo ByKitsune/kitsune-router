@@ -1042,8 +1042,6 @@
   "Proxy test passed": "Pengujian proxy berhasil",
   "Proxy URL": "URL Proxy",
   "Purpose:": "Tujuan:",
-  "Python >= 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "Python >= 3.10 diperlukan untuk mode lokal terkelola. Instal Python terlebih dahulu, atau gunakan URL proxy eksternal.",
-  "Python ≥ 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "Python ≥ 3.10 diperlukan untuk mode lokal terkelola. Instal Python terlebih dahulu, atau gunakan URL proxy eksternal.",
   "queries all models in parallel, then a judge synthesizes one answer. Best quality, but costs the most: every request bills all panel models + the judge (N+1 calls)": "menanyakan semua model secara paralel, lalu juri mensintesis satu jawaban. Kualitas terbaik, tetapi biaya paling mahal: setiap permintaan menagih semua model panel + juri (N+1 panggilan)",
   "Quota Tracker": "Pelacak Kuota",
   "Qwen": "Qwen",

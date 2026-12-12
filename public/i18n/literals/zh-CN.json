@@ -914,8 +914,6 @@
   "Proxy test failed": "代理测试失败",
   "Proxy test passed": "代理测试通过",
   "Purpose:": "用途：",
-  "Python >= 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "本地管理模式需要 Python >= 3.10。请先安装 Python，或使用外部代理 URL。",
-  "Python ≥ 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "本地管理模式需要 Python ≥ 3.10。请先安装 Python，或使用外部代理 URL。",
   "Quota Tracker": "配额跟踪器",
   "Qwen": "Qwen",
   "Qwen Code supports multiple provider types (openai, anthropic, gemini) via modelProviders in settings.json. Kitsune Router works as an OpenAI-compatible endpoint.": "Qwen Code 通过 settings.json 中的 modelProviders 支持多种提供商类型（openai、anthropic、gemini）。Kitsune Router 作为 OpenAI 兼容端点工作。",

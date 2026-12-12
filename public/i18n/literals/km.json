@@ -915,8 +915,6 @@
   "Proxy test failed": "ការសាកល្បង Proxy បានបរាជ័យ",
   "Proxy test passed": "ការសាកល្បង Proxy បានជោគជ័យ",
   "Purpose:": "គោលបំណង៖",
-  "Python >= 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "របៀបគ្រប់គ្រងលើម៉ាស៊ីនត្រូវការ Python >= 3.10។ សូមដំឡើង Python ជាមុន ឬប្រើ Proxy URL ខាងក្រៅ។",
-  "Python ≥ 3.10 required for local managed mode. Install Python first, or use an external proxy URL.": "របៀបគ្រប់គ្រងលើម៉ាស៊ីនត្រូវការ Python ≥ 3.10។ សូមដំឡើង Python ជាមុន ឬប្រើ Proxy URL ខាងក្រៅ។",
   "Quota Tracker": "កម្មវិធីតាមដាន Quota",
   "Qwen": "Qwen",
   "Qwen Code supports multiple provider types (openai, anthropic, gemini) via modelProviders in settings.json. Kitsune Router works as an OpenAI-compatible endpoint.": "Qwen Code គាំទ្រប្រភេទអ្នកផ្តល់សេវាច្រើន (openai, anthropic, gemini) តាម modelProviders ក្នុង settings.json។ Kitsune Router ដំណើរការជា Endpoint ដែលត្រូវគ្នាជាមួយ OpenAI។",
