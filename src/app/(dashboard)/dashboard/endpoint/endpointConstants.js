@@ -4,7 +4,7 @@ export const TOKEN_SAVER_VERSIONS = {
   rtk: "1.2.1",
   caveman: "5.1.0",
   ponytail: "5.4.0",
-  headroom: "0.45.0",
+  headroom: "0.46.0",
 };
 
 export const TUNNEL_BENEFITS = [

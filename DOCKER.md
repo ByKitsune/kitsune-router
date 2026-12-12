@@ -97,7 +97,7 @@ Project-specific variables use `KITSUNE_ROUTER_*`; `DATA_DIR`, `JWT_SECRET`, `AP
 
 ## Optional Headroom sidecar
 
-The Compose gateway starts on its own with `docker compose up -d`. To add Headroom, run `docker compose --profile headroom up -d` and enable it in the dashboard's Token Saver controls. The profile uses the verified `ghcr.io/headroomlabs-ai/headroom:0.45.0` image by digest. The sidecar shares the gateway's network namespace and listens on the internal loopback at `http://127.0.0.1:8787`. Set `HEADROOM_URL` to use a separately managed instance. Compression savings depend on the workload.
+The Compose gateway starts on its own with `docker compose up -d`. To add Headroom, run `docker compose --profile headroom up -d` and enable it in the dashboard's Token Saver controls. The profile uses the verified `ghcr.io/headroomlabs-ai/headroom:0.46.0` image by digest. The sidecar shares the gateway's network namespace and listens on the internal loopback at `http://127.0.0.1:8787`. Set `HEADROOM_URL` to use a separately managed instance. Compression savings depend on the workload.
 
 ## Build from this checkout
 

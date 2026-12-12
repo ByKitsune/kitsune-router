@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DATA_DIR } from "@/lib/dataDir.mjs";
 
-export const HEADROOM_VERSION = "0.45.0";
+export const HEADROOM_VERSION = "0.46.0";
 export const HEADROOM_COMPRESSION_EXTRAS = ["code", "ml"];
 export const HEADROOM_DIR = path.join(DATA_DIR, "headroom");
 

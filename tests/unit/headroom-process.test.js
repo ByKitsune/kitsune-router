@@ -117,12 +117,12 @@ describe("Headroom child stdio ownership", () => {
   it("installs a checked, pinned profile without changing the host interpreter", async () => {
     mockProfileSetup();
     await expect(helper.installHeadroomExtras(["ml"])).resolves.toMatchObject({
-      success: true, version: "0.45.0", managedProfile: true, extras: { code: false, ml: true },
+      success: true, version: "0.46.0", managedProfile: true, extras: { code: false, ml: true },
     });
     const profile = profiles.readHeadroomProfile();
     expect(spawn.mock.calls.map(([command, args]) => [command, args])).toEqual([
       [fixture.command, ["-I", "-m", "venv", dirname(dirname(profile.python))]],
-      [profile.python, ["-I", "-m", "pip", "--require-virtualenv", "install", "headroom-ai[proxy,ml]==0.45.0"]],
+      [profile.python, ["-I", "-m", "pip", "--require-virtualenv", "install", "headroom-ai[proxy,ml]==0.46.0"]],
       [profile.python, ["-I", "-m", "pip", "--require-virtualenv", "check"]],
     ]);
     expect(helper.getInstallLogTail()).toBe("create isolated environment\nsynthetic install\ndependencies verified");
@@ -146,6 +146,23 @@ describe("Headroom child stdio ownership", () => {
     expect(profiles.readHeadroomProfile()).toEqual(codeProfile);
     expect(fs.existsSync(combinedProfile.binary)).toBe(true);
     expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("upgrades a managed profile without changing its extras or old environment", async () => {
+    const directory = "profile-abc123";
+    const { binary, python } = profiles.profileExecutables(join(fixture.directory, "headroom", directory));
+    fs.mkdirSync(dirname(binary), { recursive: true });
+    fs.writeFileSync(binary, "");
+    fs.writeFileSync(python, "");
+    profiles.writeHeadroomProfile({ directory, version: "0.45.0", extras: ["code"] });
+
+    mockProfileSetup();
+    await expect(helper.installHeadroomExtras([])).resolves.toMatchObject({
+      version: "0.46.0", extras: { code: true, ml: false },
+    });
+    expect(profiles.readHeadroomProfile().directory).not.toBe(directory);
+    expect(fs.existsSync(binary)).toBe(true);
+    expect(spawn.mock.calls[1][1]).toContain("headroom-ai[proxy,code]==0.46.0");
   });
 
   it("keeps the active profile when installation fails", async () => {

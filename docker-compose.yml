@@ -23,7 +23,7 @@ services:
 
   headroom:
     profiles: [headroom]
-    image: ghcr.io/headroomlabs-ai/headroom:0.45.0@sha256:50a43dfeb9d3d2c310a6ced0ff633617d9f5d9909aacfa373ea9c0de31753472
+    image: ghcr.io/headroomlabs-ai/headroom:0.46.0@sha256:2e38696ef90c5e644f0536c1beb432f9e803080bbb22be38784223a46b9b55cc
     container_name: headroom
     restart: unless-stopped
     network_mode: service:kitsune-router

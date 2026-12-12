@@ -10,6 +10,7 @@ import {
   WENYAN_LOCALES,
   CAVEMAN_LEVELS,
   PONYTAIL_LEVELS,
+  TOKEN_SAVER_VERSIONS,
 } from "../endpoint/endpointConstants";
 
 export default function TokenSaverClient() {
@@ -461,6 +462,9 @@ export default function TokenSaverClient() {
   const headroomCanStart = !!headroomStatus.canStart;
   const headroomManaged =
     headroomLocalUrl && !!headroomStatus.managedPid;
+  const headroomUpdateAvailable = headroomStatus.managedProfile
+    && typeof headroomStatus.version === "string"
+    && TOKEN_SAVER_VERSIONS.headroom.localeCompare(headroomStatus.version, "en", { numeric: true }) > 0;
 
   const pxpipeHealthy = pxpipeHealth?.healthy === true;
   const pxpipeStatusLabel = pxpipeStatus.loading
@@ -873,9 +877,9 @@ export default function TokenSaverClient() {
               Local setup requires Python 3.11 or newer with venv support.
             </p>
           ) : null}
-          {headroomLocalUrl && headroomStatus.python && !headroomStatus.managedProfile && (
+          {headroomLocalUrl && headroomStatus.python && (!headroomStatus.managedProfile || headroomUpdateAvailable) && (
             <Button onClick={() => installExtrasConfirmed([])} disabled={extrasActionLoading} fullWidth>
-              {extrasActionLoading ? "Installing…" : "Install managed Headroom"}
+              {extrasActionLoading ? "Installing…" : headroomUpdateAvailable ? "Update Headroom" : "Install managed Headroom"}
             </Button>
           )}
           {extrasActionLoading && installLog && (

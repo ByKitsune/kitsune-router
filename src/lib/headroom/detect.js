@@ -60,7 +60,7 @@ export function findHeadroomBinary() {
   return readHeadroomProfile()?.binary ?? findExternalHeadroomBinary();
 }
 
-// Find a Python interpreter >= 3.11 (Headroom 0.45.0 requires it).
+// Find a Python interpreter >= 3.11 as required by the managed Headroom package.
 // `python3`, `python3.13`, `python` can point at different envs on any OS. Prefer
 // the interpreter that can also see the installed `headroom-ai` package so the
 // dashboard probes and install action operate on the same interpreter as the CLI.
