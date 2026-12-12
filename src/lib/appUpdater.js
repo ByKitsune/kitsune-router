@@ -140,12 +140,12 @@ export async function killAppProcesses() {
   }
 }
 
-// Resolve the npx binary + package to relaunch after update (cross-platform)
+// Resolve the bunx binary + package to relaunch after update (cross-platform)
 function resolveRelaunchCommand() {
   const isWin = process.platform === "win32";
-  // Prefer `npx @bykitsune/router` — works regardless of global bin path changes after npm i -g
-  const npx = isWin ? "npx.cmd" : "npx";
-  return { cmd: npx, args: [UPDATER_CONFIG.npmPackageName] };
+  // Prefer `bunx @bykitsune/router` — works regardless of global bin path changes after bun add -g
+  const bunx = isWin ? "bunx.exe" : "bunx";
+  return { cmd: bunx, args: [UPDATER_CONFIG.npmPackageName] };
 }
 
 // Spawn detached headless updater (Node process) then exit current server

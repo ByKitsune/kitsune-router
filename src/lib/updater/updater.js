@@ -1,5 +1,5 @@
 // Standalone detached updater process.
-// Spawns `npm i -g <pkg>@latest`, exposes progress via tiny HTTP server.
+// Spawns `bun add -g <pkg>@latest`, exposes progress via tiny HTTP server.
 // Survives after parent Next server exits (detached + unref by spawner).
 
 const { spawn } = require("child_process");
@@ -103,7 +103,7 @@ function isAppPortBusy() {
   });
 }
 
-// Wait for app process to fully exit before running npm (avoids Windows file-lock)
+// Wait for app process to fully exit before running the installer (avoids Windows file-lock)
 async function waitForAppExit() {
   setPhase("waitingForExit");
   pushLog(`[updater] waiting for app to exit (min ${Math.round(waitMinMs / 1000)}s)...`);
@@ -131,11 +131,11 @@ function sleep(ms) {
 function runInstall() {
   state.attempt += 1;
   setPhase("installing");
-  pushLog(`[updater] attempt ${state.attempt}/${maxRetries} — npm i -g ${packageName} --prefer-online`);
+  pushLog(`[updater] attempt ${state.attempt}/${maxRetries} — bun add -g ${packageName}@latest`);
 
   const isWin = process.platform === "win32";
-  const cmd = isWin ? "npm.cmd" : "npm";
-  const args = ["i", "-g", packageName, "--prefer-online"];
+  const cmd = isWin ? "bun.exe" : "bun";
+  const args = ["add", "-g", `${packageName}@latest`];
 
   const child = spawn(cmd, args, {
     stdio: ["ignore", "pipe", "pipe"],
@@ -158,7 +158,7 @@ function runInstall() {
   });
 
   child.on("close", (code) => {
-    pushLog(`[updater] npm exited with code ${code}`);
+    pushLog(`[updater] installer exited with code ${code}`);
     if (code === 0) {
       finalize(true, code, null);
       return;

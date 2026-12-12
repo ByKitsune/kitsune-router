@@ -64,7 +64,7 @@ ${action}
 describe("Bun launcher file ownership and reinstall safety", () => {
   it("reinstalls marked global wrappers when the package manager rejects ordinary bin files", () => {
     const f = fixture();
-    const result = run(f, 'install_via_npm; install_via_npm; "$BUN_CLI_CMD" --version');
+    const result = run(f, 'install_via_bun_global; install_via_bun_global; "$BUN_CLI_CMD" --version');
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(result.stdout).toBe("fixture-version\n");
     expect(result.stderr).toBe("");
@@ -79,11 +79,11 @@ describe("Bun launcher file ownership and reinstall safety", () => {
 
   it("restores the previous launcher when Bun fails before recreating its bin", () => {
     const f = fixture();
-    expect(run(f, "install_via_npm").status).toBe(0);
+    expect(run(f, "install_via_bun_global").status).toBe(0);
     const entry = path.join(f.bin, "kitsune-router");
     const previous = fs.readFileSync(entry, "utf8");
     fs.writeFileSync(path.join(f.area, "fail-add"), "synthetic failure");
-    const result = run(f, "install_via_npm");
+    const result = run(f, "install_via_bun_global");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("bun add -g failed");
     expect(fs.readFileSync(entry, "utf8")).toBe(previous);
@@ -94,7 +94,7 @@ describe("Bun launcher file ownership and reinstall safety", () => {
     const f = fixture();
     const entry = path.join(f.bin, "kitsune-router");
     fs.writeFileSync(entry, "unrelated user command\n");
-    const result = run(f, "install_via_npm");
+    const result = run(f, "install_via_bun_global");
     expect(result.status).toBe(1);
     expect(fs.readFileSync(entry, "utf8")).toBe("unrelated user command\n");
     expect(fs.readdirSync(f.bin)).toEqual(["kitsune-router"]);

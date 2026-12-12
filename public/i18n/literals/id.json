@@ -878,8 +878,6 @@
   "Notice": "Pemberitahuan",
   "Nous Research self-improving AI agent": "Agen AI peningkatan diri Nous Research",
   "NPM": "NPM",
-  "npm install -g @bykitsune/router": "npm install -g @bykitsune/router",
-  "npx @bykitsune/router": "npx @bykitsune/router",
   "Number of items to accumulate before writing to database (higher = better performance)": "Jumlah item yang diakumulasikan sebelum menulis ke database (lebih tinggi = performa lebih baik)",
   "OAuth": "OAuth",
   "OAuth & API Keys": "OAuth & Kunci API",
@@ -2560,5 +2558,7 @@
   "Usage at current rates": "Penggunaan dengan tarif saat ini",
   "Stored requests": "Permintaan tersimpan",
   "{count} recorded requests": "{count} permintaan tercatat",
-  "{count} stored requests": "{count} permintaan tersimpan"
+  "{count} stored requests": "{count} permintaan tersimpan",
+  "bunx @bykitsune/router": "bunx @bykitsune/router",
+  "bun add -g @bykitsune/router": "bun add -g @bykitsune/router"
 }

@@ -1342,8 +1342,6 @@
   "name|apiKey": "name|apiKey",
   "no_proxy:": "ไม่มี proxy:",
   "not detected locally": "ไม่พบบนเครื่อง",
-  "npm install -g @bykitsune/router": "npm install -g @bykitsune/router",
-  "npx @bykitsune/router": "npx @bykitsune/router",
   "open http://localhost:9099": "open http://localhost:9099",
   "openid profile email": "openid profile email",
   "optional context to improve accuracy": "optional context เพื่อเพิ่มความแม่นยำ",
@@ -1444,5 +1442,7 @@
   "{count} unpriced": "{count} · ไม่ได้ระบุ",
   "{provider} {model} {field} (USD per million tokens)": "{provider} {model} {field} (USD / 1M)",
   "{tier} · USD per million tokens": "{tier} · USD / 1M",
-  "{used} used · Unlimited": "{used} ใช้แล้ว · ไม่จำกัด"
+  "{used} used · Unlimited": "{used} ใช้แล้ว · ไม่จำกัด",
+  "bunx @bykitsune/router": "bunx @bykitsune/router",
+  "bun add -g @bykitsune/router": "bun add -g @bykitsune/router"
 }

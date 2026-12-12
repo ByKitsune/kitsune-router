@@ -17,8 +17,8 @@ export const APP_CONFIG = {
 // Updater configuration
 export const UPDATER_CONFIG = {
   npmPackageName: NPM_PACKAGE_NAME,
-  installCmd: `npm i -g ${NPM_PACKAGE_NAME}`,
-  installCmdLatest: `npm i -g ${NPM_PACKAGE_NAME}@latest --prefer-online`,
+  installCmd: `bun add -g ${NPM_PACKAGE_NAME}`,
+  installCmdLatest: `bun add -g ${NPM_PACKAGE_NAME}@latest`,
   shutdownCountdownSec: 3,
   exitDelayMs: 500,
   statusPort: 20129,

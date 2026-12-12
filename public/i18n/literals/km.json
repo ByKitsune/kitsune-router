@@ -1347,8 +1347,6 @@
   "name|apiKey": "name|apiKey",
   "no_proxy:": "no_proxy៖",
   "not detected locally": "រកមិនឃើញនៅលើម៉ាស៊ីន",
-  "npm install -g @bykitsune/router": "npm install -g @bykitsune/router",
-  "npx @bykitsune/router": "npx @bykitsune/router",
   "open http://localhost:9099": "open http://localhost:9099",
   "openid profile email": "openid profile email",
   "optional context to improve accuracy": "Context ជាជម្រើសដើម្បីបង្កើនភាពត្រឹមត្រូវ",
@@ -1449,5 +1447,7 @@
   "{count} unpriced": "{count} · មិនបានបញ្ជាក់",
   "{provider} {model} {field} (USD per million tokens)": "{provider} {model} {field} (USD / 1M)",
   "{tier} · USD per million tokens": "{tier} · USD / 1M",
-  "{used} used · Unlimited": "{used} បានប្រើ · គ្មានដែនកំណត់"
+  "{used} used · Unlimited": "{used} បានប្រើ · គ្មានដែនកំណត់",
+  "bunx @bykitsune/router": "bunx @bykitsune/router",
+  "bun add -g @bykitsune/router": "bun add -g @bykitsune/router"
 }

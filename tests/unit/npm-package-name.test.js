@@ -24,7 +24,7 @@ const read = (rel) => readFileSync(join(ROOT, rel), "utf8");
 
 // Check both current bare spellings and the historical bare name. A package
 // version suffix is still an incorrect bare install, not an exemption.
-const BARE_INSTALL = /(?:npx|npm\s+(?:i|install)\s+-g)\s+(?:kitsune-router|kitsunerouter|zenrouter)(?=@|[^a-zA-Z0-9_/-]|$)/;
+const BARE_INSTALL = /(?:npx|bunx|npm\s+(?:i|install)\s+-g|bun\s+add\s+-g)\s+(?:kitsune-router|kitsunerouter|zenrouter)(?=@|[^a-zA-Z0-9_/-]|$)/;
 
 describe("the npm package identity is the scoped name", () => {
   it("exports the scoped package name", () => {
@@ -58,7 +58,7 @@ describe("the npm package identity is the scoped name", () => {
 
   it("builds the updater commands from that name", () => {
     expect(UPDATER_CONFIG.npmPackageName).toBe(NPM_PACKAGE_NAME);
-    expect(UPDATER_CONFIG.installCmd).toBe(`npm i -g ${NPM_PACKAGE_NAME}`);
+    expect(UPDATER_CONFIG.installCmd).toBe(`bun add -g ${NPM_PACKAGE_NAME}`);
     expect(UPDATER_CONFIG.installCmdLatest).toContain(`@latest`);
     expect(UPDATER_CONFIG.installCmdLatest).toContain(NPM_PACKAGE_NAME);
     // The bare name must not survive in any command the updater would execute.
@@ -121,8 +121,8 @@ describe("no advertised command names the unclaimed package", () => {
     // the rendered string must both be the scoped form or the lookup silently
     // falls through to English.
     const dict = JSON.parse(read("public/i18n/literals/id.json"));
-    expect(dict).toHaveProperty("npx @bykitsune/router");
-    expect(dict).toHaveProperty("npm install -g @bykitsune/router");
+    expect(dict).toHaveProperty("bunx @bykitsune/router");
+    expect(dict).toHaveProperty("bun add -g @bykitsune/router");
     expect(dict).not.toHaveProperty("npx kitsunerouter");
     expect(dict).not.toHaveProperty("npx kitsune-router");
     expect(dict).not.toHaveProperty("npx zenrouter");
@@ -130,7 +130,7 @@ describe("no advertised command names the unclaimed package", () => {
 });
 
 describe("source never reintroduces the bare name", () => {
-  it("the updater builds npx args from the constant", () => {
+  it("the updater builds bunx args from the constant", () => {
     const source = read("src/lib/appUpdater.js");
     expect(source).toMatch(/UPDATER_CONFIG\.npmPackageName/);
     expect(source).not.toMatch(BARE_INSTALL);

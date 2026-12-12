@@ -15,15 +15,14 @@ set -e
 #   --help          Show help
 #   --no-build      Skip build step when using source fallback
 #   --skip-deps     Skip system dependency auto-install
-#   --runtime NAME  Runtime preference (bun by default, node for compatibility)
+#   --runtime NAME  Accepted for compatibility; only 'bun' is supported (Node.js/npm support removed)
 #
 # Features (inspired by hermes-agent zero-config):
 #   - Auto-detects OS/arch, handles Linux/macOS/WSL/Termux
-#   - Auto-installs missing deps: git, curl, Bun (>=1.4.4) or Node.js (>=22.19.0)
-#   - Managed Node fallback (downloads official tarball to ~/.kitsune-router/node if system Node is too old)
+#   - Auto-installs missing deps: git, curl, Bun (>=1.4.4)
+#   - Bun is the only supported runtime (Node.js/npm support removed)
 #   - Non-interactive safe (curl | bash), handles sudo gracefully
 #   - Re-runs fast-forward clean source checkouts; never discard local work
-#   - Managed Node upgrades retain recognized prior installs for manual recovery
 # ==============================================================================
 
 # Guard against env leakage (like hermes)
@@ -49,16 +48,9 @@ INSTALL_DIR_EXPLICIT=false
 BRANCH="master"
 SKIP_BUILD=false
 SKIP_DEPS=false
-NODE_VERSION="22"
-MIN_NODE_MAJOR=22
-MIN_NODE_MINOR=19
-MIN_NODE_PATCH=0
 MIN_BUN_VERSION=1.4.4
 INSTALL_BUN_VERSION=1.4.5
-PREFERRED_RUNTIME="${KITSUNE_ROUTER_RUNTIME:-bun}"
 RUNTIME=""
-NODE_CMD=""
-NPM_CMD=""
 BUN_CMD=""
 BUN_CLI_CMD=""
 SOURCE_CLI_CMD=""
@@ -86,8 +78,9 @@ while [[ $# -gt 0 ]]; do
     --skip-deps) SKIP_DEPS=true; shift ;;
     --runtime)
       case "${2:-}" in
-        bun|node) PREFERRED_RUNTIME="$2"; shift 2 ;;
-        *) printf '%s\n' '--runtime requires bun or node' >&2; exit 1 ;;
+        bun) shift 2 ;;
+        node) printf '%s\n' 'Node.js runtime support has been removed; Kitsune Router now requires Bun (>=1.4.4). Re-run without --runtime or with --runtime bun.' >&2; exit 1 ;;
+        *) printf '%s\n' '--runtime requires bun (the only supported runtime)' >&2; exit 1 ;;
       esac
       ;;
     -h|--help)
@@ -98,7 +91,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --branch NAME  Git branch (default: master)"
       echo "  --no-build     Skip build step"
       echo "  --skip-deps    Skip system dependency auto-install"
-      echo "  --runtime NAME Install using Bun (default) or Node.js"
+      echo "  --runtime NAME Only 'bun' is supported (Node.js support removed)"
       echo "  -h, --help     Show help"
       exit 0
       ;;
@@ -189,7 +182,7 @@ check_network() {
   if ! command -v curl >/dev/null 2>&1; then return 0; fi
   log_info "Checking connectivity..."
   local ok=true
-  for url in "https://registry.npmjs.org/" "https://github.com/" "https://nodejs.org/dist/"; do
+  for url in "https://registry.npmjs.org/" "https://github.com/" "https://bun.sh/"; do
     if ! curl -fsSI --max-time 8 "$url" >/dev/null 2>&1; then
       log_warn "Cannot reach $url"; ok=false
     fi
@@ -257,7 +250,7 @@ check_git() {
   return 1
 }
 
-# Node helpers
+# Bun runtime selection
 version_at_least() {
   local ver="${1#v}"
   [[ "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
@@ -268,22 +261,6 @@ version_at_least() {
   [ "$minor" -eq "$3" ] && [ "$patch" -ge "$4" ]
 }
 
-node_satisfies() {
-  version_at_least "$1" "$MIN_NODE_MAJOR" "$MIN_NODE_MINOR" "$MIN_NODE_PATCH"
-}
-
-select_node_runtime() {
-  local node_cmd="$1" npm_cmd="$2" ver
-  [ -n "$node_cmd" ] && [ -n "$npm_cmd" ] || return 1
-  ver=$("$node_cmd" --version 2>/dev/null) || return 1
-  node_satisfies "$ver" || return 1
-  PATH="${node_cmd%/*}:$PATH" "$npm_cmd" --version >/dev/null 2>&1 || return 1
-  RUNTIME="node"
-  NODE_CMD="$node_cmd"
-  NPM_CMD="$npm_cmd"
-  export PATH="${NODE_CMD%/*}:$PATH"
-}
-
 select_bun_runtime() {
   local bun_cmd version major minor patch
   bun_cmd=$(command -v bun) || return 1
@@ -292,352 +269,26 @@ select_bun_runtime() {
   version_at_least "$version" "$major" "$minor" "$patch" || return 1
   RUNTIME="bun"
   BUN_CMD="$bun_cmd"
-  NODE_CMD=""
-  NPM_CMD=""
   export PATH="${BUN_CMD%/*}:$PATH"
 }
 
-managed_node_is_owned() {
-  local directory="$1" marker_owner marker_home actual_home
-  [ -d "$directory" ] && [ ! -L "$directory" ] && [ -O "$directory" ] || return 1
-  local marker="$directory/.kitsune-router-managed-node"
-  [ -f "$marker" ] && [ ! -L "$marker" ] && [ -O "$marker" ] || return 1
-  { IFS= read -r marker_owner && IFS= read -r marker_home; } < "$marker" || return 1
-  actual_home=$(cd -- "$directory/.." && pwd -P) || return 1
-  [ "$marker_owner" = "kitsune-router-managed-node-v1" ] && [ "$marker_home" = "$actual_home" ] || return 1
-  [ -f "$directory/bin/node" ] && [ ! -L "$directory/bin/node" ] && [ -x "$directory/bin/node" ] && [ -f "$directory/lib/node_modules/npm/package.json" ]
-}
-
-configure_managed_npm_prefix() {
-  # An override may point at a user-maintained Node tree. Do not claim it or
-  # rewrite its npm configuration just because bin/npm happens to exist.
-  managed_node_is_owned "$KITSUNE_ROUTER_HOME/node" || return 0
-  local directory="$KITSUNE_ROUTER_HOME/node/etc" config="$KITSUNE_ROUTER_HOME/node/etc/npmrc"
-  if [ -L "$config" ] || { [ -e "$config" ] && [ ! -f "$config" ]; }; then
-    log_error "Refusing unsafe managed npm configuration: $config"
-    return 1
-  fi
-  if [ -f "$config" ]; then return 0; fi
-  if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
-    log_error "Refusing unsafe managed npm configuration directory: $directory"
-    return 1
-  fi
-  local link_dir; link_dir="$(get_link_dir)"
-  mkdir -p -- "$directory" || return 1
-  (umask 077; set -C; printf 'prefix=%s\n' "$(dirname "$link_dir")" > "$config") || return 1
-}
-
-cleanup_managed_node_stage() {
-  local stage="$1"
-  # Only the private mktemp directory from this invocation can be removed.
-  case "$stage" in "$KITSUNE_ROUTER_HOME"/.node-stage.*) ;; *) return 1 ;; esac
-  [ "${stage%/*}" = "$KITSUNE_ROUTER_HOME" ] || return 1
-  [[ "${stage##*/}" =~ ^\.node-stage\.[A-Za-z0-9]{8}$ ]] || return 1
-  [ -d "$stage" ] && [ ! -L "$stage" ] && [ -O "$stage" ] || return 1
-  rm -rf -- "$stage"
-}
-
-activate_managed_node() {
-  local candidate="$1"
-  # The checksum-verified new Node performs exact rename operations, not mv's
-  # directory-nesting behavior. Existing installs are retained, never deleted.
-  "$candidate/bin/node" - "$KITSUNE_ROUTER_HOME" "$candidate" <<'KITSUNE_MANAGED_NODE'
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const [home, candidate] = process.argv.slice(2);
-    const target = path.join(home, "node");
-    const marker = ".kitsune-router-managed-node";
-    const expectedMarker = `kitsune-router-managed-node-v1\n${home}\n`;
-    const exists = (file) => {
-      try { return fs.lstatSync(file); } catch (error) {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      }
-    };
-    const privateDirectory = (directory) => {
-      const stat = fs.lstatSync(directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022)) {
-        throw new Error(`Refusing unowned or writable managed directory: ${directory}`);
-      }
-    };
-    const regularFile = (file) => {
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid()) {
-        throw new Error(`Refusing unsafe managed file: ${file}`);
-      }
-    };
-    const nodeLayout = (directory) => {
-      privateDirectory(directory);
-      for (const relative of ["bin", "lib", "lib/node_modules", "lib/node_modules/npm"]) {
-        privateDirectory(path.join(directory, relative));
-      }
-      regularFile(path.join(directory, "bin/node"));
-      regularFile(path.join(directory, "lib/node_modules/npm/package.json"));
-      const npm = fs.realpathSync(path.join(directory, "bin/npm"));
-      if (!npm.startsWith(path.join(directory, "lib/node_modules/npm") + path.sep)) {
-        throw new Error("Managed npm executable points outside its installation");
-      }
-    };
-    const stage = path.dirname(path.dirname(candidate));
-    let backup;
-    let movedPrevious = false;
-    try {
-      privateDirectory(home);
-      if (fs.realpathSync(home) !== home || path.dirname(stage) !== home || !/^\.node-stage\.[A-Za-z0-9]{8}$/.test(path.basename(stage)) || path.basename(path.dirname(candidate)) !== "unpack") {
-        throw new Error("Invalid managed Node staging location");
-      }
-      nodeLayout(candidate);
-      const stageStat = fs.lstatSync(stage);
-      privateDirectory(stage);
-      privateDirectory(path.dirname(candidate));
-      if (stageStat.mode & 0o077) throw new Error("Node staging directory is not private");
-      const previous = exists(target);
-      if (previous) {
-        nodeLayout(target);
-        regularFile(path.join(target, marker));
-        const markerStat = fs.statSync(path.join(target, marker));
-        if ((markerStat.mode & 0o022) || fs.readFileSync(path.join(target, marker), "utf8") !== expectedMarker) {
-          throw new Error("Existing Node installation is not owned by this installer");
-        }
-        const npmConfig = path.join(target, "etc/npmrc");
-        if (exists(npmConfig)) {
-          privateDirectory(path.join(target, "etc"));
-          regularFile(npmConfig);
-          fs.mkdirSync(path.join(candidate, "etc"), { recursive: true, mode: 0o700 });
-          fs.copyFileSync(npmConfig, path.join(candidate, "etc/npmrc"), fs.constants.COPYFILE_EXCL);
-          fs.chmodSync(path.join(candidate, "etc/npmrc"), 0o600);
-        }
-      }
-      fs.writeFileSync(path.join(candidate, marker), expectedMarker, { flag: "wx", mode: 0o600 });
-      const current = exists(target);
-      if (Boolean(current) !== Boolean(previous) || (current && (current.dev !== previous.dev || current.ino !== previous.ino))) {
-        throw new Error("Managed Node destination changed during validation; no replacement attempted");
-      }
-      if (previous) {
-        backup = path.join(fs.mkdtempSync(path.join(home, ".node-previous-")), "node");
-        fs.renameSync(target, backup);
-        movedPrevious = true;
-        console.log(`Previous managed Node retained at ${backup}`);
-      }
-      if (exists(target)) throw new Error("Managed Node destination appeared concurrently; retained prior installation is untouched");
-      fs.renameSync(candidate, target);
-    } catch (error) {
-      if (movedPrevious && !exists(target)) {
-        try { fs.renameSync(backup, target); } catch (rollback) {
-          console.error(`Restore the retained Node at ${backup}: ${rollback.message}`);
-        }
-      }
-      console.error(`Managed Node activation stopped: ${error.message}`);
-      process.exitCode = 1;
-    }
-KITSUNE_MANAGED_NODE
-}
-
-stage_managed_node() {
-  local node_os="$1" node_arch="$2"
-  (
-    umask 077
-    local lock="$KITSUNE_ROUTER_HOME/.node-install.lock" stage=""
-    if ! mkdir -- "$lock"; then
-      log_error "Managed Node setup is locked; review $lock before retrying"
-      exit 1
-    fi
-    trap 'if [ -n "$stage" ]; then cleanup_managed_node_stage "$stage" || true; fi; rmdir -- "$lock" 2>/dev/null || true' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    stage=$(mktemp -d "$KITSUNE_ROUTER_HOME/.node-stage.XXXXXXXX") || { log_error "Cannot create private Node staging directory"; exit 1; }
-    local index_url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/"
-    if ! curl -fsSL "${index_url}SHASUMS256.txt" -o "$stage/SHASUMS256.txt"; then
-      log_error "Cannot download official Node checksums"
-      exit 1
-    fi
-    local tarball="" checksum="" digest archive extra
-    local pattern="^node-v${NODE_VERSION}\\.[0-9]+\\.[0-9]+-${node_os}-${node_arch}\\.tar\\.(xz|gz)$"
-    while read -r digest archive extra; do
-      if [[ "$digest" =~ ^[a-f0-9]{64}$ ]] && [[ "$archive" =~ $pattern ]] && [ -z "$extra" ]; then
-        tarball="$archive"; checksum="$digest"
-        if [[ "$archive" == *.tar.xz ]]; then break; fi
-      fi
-    done < "$stage/SHASUMS256.txt"
-    [ -n "$tarball" ] || { log_error "No matching Node archive in official checksums"; exit 1; }
-    log_info "Downloading and verifying $tarball..."
-    curl -fsSL "${index_url}${tarball}" -o "$stage/$tarball" || { log_error "Node download failed"; exit 1; }
-    local actual
-    if command -v sha256sum >/dev/null 2>&1; then
-      actual=$(sha256sum "$stage/$tarball") || exit 1
-    elif command -v shasum >/dev/null 2>&1; then
-      actual=$(shasum -a 256 "$stage/$tarball") || exit 1
-    else
-      log_error "sha256sum or shasum is required to verify managed Node"
-      exit 1
-    fi
-    [ "${actual%% *}" = "$checksum" ] || { log_error "Node archive checksum mismatch; current installation retained"; exit 1; }
-    local archive_root="${tarball%.tar.*}" member
-    tar -tf "$stage/$tarball" > "$stage/members" || { log_error "Cannot inspect Node archive"; exit 1; }
-    while IFS= read -r member; do
-      case "$member" in "$archive_root"|"$archive_root/"*) ;; *) log_error "Unsafe Node archive path"; exit 1 ;; esac
-      case "/$member/" in */../*) log_error "Unsafe Node archive traversal"; exit 1 ;; esac
-    done < "$stage/members"
-    mkdir -- "$stage/unpack" || exit 1
-    tar -xf "$stage/$tarball" -C "$stage/unpack" --no-same-owner || { log_error "Node archive extraction failed"; exit 1; }
-    local candidate="$stage/unpack/$archive_root" version expected_version
-    [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -f "$candidate/bin/node" ] && [ ! -L "$candidate/bin/node" ] || { log_error "Invalid Node archive layout"; exit 1; }
-    version=$("$candidate/bin/node" --version) || exit 1
-    expected_version="${archive_root#node-}"
-    expected_version="${expected_version%-${node_os}-${node_arch}}"
-    [ "$version" = "$expected_version" ] || { log_error "Node archive version mismatch"; exit 1; }
-    node_satisfies "$version" || { log_error "Downloaded Node does not meet the runtime minimum"; exit 1; }
-    PATH="$candidate/bin:$PATH" "$candidate/bin/npm" --version >/dev/null || { log_error "Downloaded npm cannot run"; exit 1; }
-    activate_managed_node "$candidate" || exit 1
-  )
-}
-
-link_managed_node_commands() {
-  local link_dir="$1" name destination
-  mkdir -p -- "$link_dir" || return 1
-  for name in node npm npx; do
-    destination="$link_dir/$name"
-    if [ -e "$destination" ] || [ -L "$destination" ]; then
-      log_info "Keeping existing command at $destination; managed Node will use its own PATH"
-      continue
-    fi
-    ln -s -- "$KITSUNE_ROUTER_HOME/node/bin/$name" "$destination" || return 1
-  done
-}
-
-install_managed_node() {
-  if [ "$DISTRO" = "termux" ]; then
-    log_info "Installing Node.js via pkg (Termux)..."
-    pkg install -y nodejs >/dev/null 2>&1 && log_success "Node $(node --version 2>/dev/null) via pkg" && return 0
-    log_warn "pkg install nodejs failed"; return 1
-  fi
-  local node_os node_arch
-  case "$OS" in linux) node_os="linux";; macos) node_os="darwin";; *) log_warn "Unsupported OS for managed Node"; return 1;; esac
-  case "$ARCH" in x86_64) node_arch="x64";; arm64|aarch64) node_arch="arm64";; armv7l) node_arch="armv7l";; *) log_warn "Unsupported arch $ARCH for Node"; return 1;; esac
-
-  case "$KITSUNE_ROUTER_HOME" in /*) ;; *) log_error "Managed Node home must be absolute"; return 1 ;; esac
-  if [ -L "$KITSUNE_ROUTER_HOME" ] || { [ -e "$KITSUNE_ROUTER_HOME" ] && [ ! -d "$KITSUNE_ROUTER_HOME" ]; }; then
-    log_error "Refusing symbolic-link or non-directory managed Node home: $KITSUNE_ROUTER_HOME"
-    return 1
-  fi
-  mkdir -p -- "$KITSUNE_ROUTER_HOME" || return 1
-  KITSUNE_ROUTER_HOME=$(cd -- "$KITSUNE_ROUTER_HOME" && pwd -P) || return 1
-  case "$KITSUNE_ROUTER_HOME" in /|"$HOME"|*$'\n'*|*$'\r'*) log_error "Unsafe managed Node home"; return 1 ;; esac
-  [ -O "$KITSUNE_ROUTER_HOME" ] || { log_error "Managed Node home is not owned by the current user"; return 1; }
-  local writable_home
-  writable_home=$(find "$KITSUNE_ROUTER_HOME" -prune \( -perm -020 -o -perm -002 \) -print) || { log_error "Cannot inspect managed Node home permissions"; return 1; }
-  [ -z "$writable_home" ] || { log_error "Managed Node home is group/world writable; no replacement attempted"; return 1; }
-  if [ -e "$KITSUNE_ROUTER_HOME/node" ] || [ -L "$KITSUNE_ROUTER_HOME/node" ]; then
-    if ! managed_node_is_owned "$KITSUNE_ROUTER_HOME/node"; then
-      log_error "Existing $KITSUNE_ROUTER_HOME/node is unrecognized or user-managed; no files removed. Choose another KITSUNE_ROUTER_HOME or move it manually."
-      return 1
-    fi
-  fi
-  stage_managed_node "$node_os" "$node_arch" || return 1
-  configure_managed_npm_prefix || return 1
-  local link_dir; link_dir="$(get_link_dir)"
-  link_managed_node_commands "$link_dir" || return 1
-  export PATH="$KITSUNE_ROUTER_HOME/node/bin:$link_dir:$PATH"
-  log_success "Managed Node $("$KITSUNE_ROUTER_HOME/node/bin/node" --version) installed to $KITSUNE_ROUTER_HOME/node"
-  return 0
-}
-
 check_runtime() {
-  log_step "Checking Bun (>=${MIN_BUN_VERSION}) and Node.js (>=${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.${MIN_NODE_PATCH})"
-  case "$PREFERRED_RUNTIME" in
-    bun)
+  log_step "Checking Bun (>=${MIN_BUN_VERSION})"
+  if select_bun_runtime; then
+    log_success "Bun $("$BUN_CMD" --version) found ($BUN_CMD)"
+    return 0
+  fi
+  if [ "$SKIP_DEPS" = false ] && ! is_termux; then
+    log_info "Installing Bun v${INSTALL_BUN_VERSION}..."
+    if (set -o pipefail; curl -fsSL https://bun.com/install | bash -s -- "bun-v${INSTALL_BUN_VERSION}") >/dev/null 2>&1; then
+      export PATH="${BUN_INSTALL:-$HOME/.bun}/bin:$PATH"
       if select_bun_runtime; then
-        log_success "Bun $("$BUN_CMD" --version) found ($BUN_CMD)"
+        log_success "Bun $("$BUN_CMD" --version) installed"
         return 0
       fi
-      if [ "$SKIP_DEPS" = false ] && ! is_termux; then
-        log_info "Installing Bun v${INSTALL_BUN_VERSION}..."
-        if (set -o pipefail; curl -fsSL https://bun.com/install | bash -s -- "bun-v${INSTALL_BUN_VERSION}") >/dev/null 2>&1; then
-          export PATH="${BUN_INSTALL:-$HOME/.bun}/bin:$PATH"
-          if select_bun_runtime; then
-            log_success "Bun $("$BUN_CMD" --version) installed"
-            return 0
-          fi
-        fi
-      fi
-      ;;
-    node) ;;
-    *) log_error "KITSUNE_ROUTER_RUNTIME must be bun or node"; return 1 ;;
-  esac
-  configure_managed_npm_prefix || return 1
-
-  # Prefer existing system node if good
-  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    local ver; ver=$(node --version 2>/dev/null || echo "v0")
-    if select_node_runtime "$(command -v node)" "$(command -v npm)"; then
-      log_success "Node $ver found ($NODE_CMD) — npm $("$NPM_CMD" --version 2>/dev/null)"
-      return 0
-    fi
-    log_warn "Node $ver too old (need >=${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.${MIN_NODE_PATCH})"
-  elif command -v node >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1; then
-    log_warn "node found but npm missing — broken install"
-  fi
-
-  # Check managed node
-  if [ -x "$KITSUNE_ROUTER_HOME/node/bin/node" ] && [ -x "$KITSUNE_ROUTER_HOME/node/bin/npm" ]; then
-    local mver; mver=$("$KITSUNE_ROUTER_HOME/node/bin/node" --version 2>/dev/null || echo "v0")
-    if select_node_runtime "$KITSUNE_ROUTER_HOME/node/bin/node" "$KITSUNE_ROUTER_HOME/node/bin/npm"; then
-      log_success "Managed Node $mver found ($KITSUNE_ROUTER_HOME/node) "
-      return 0
     fi
   fi
-
-  if [ "$SKIP_DEPS" = true ]; then
-    log_warn "No supported runtime found with --skip-deps"
-    return 1
-  fi
-
-  log_info "Installing Node.js v${NODE_VERSION}..."
-
-  # Try package managers first (faster, integrates with OS)
-  local sudo_cmd=""; [ "$(id -u 2>/dev/null || echo 1000)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo_cmd="sudo"
-
-  if command -v brew >/dev/null 2>&1; then
-    log_info "Trying brew install node@${NODE_VERSION}..."
-    if brew install node@${NODE_VERSION} >/dev/null 2>&1 || brew install node >/dev/null 2>&1; then
-      if select_node_runtime "$(command -v node || true)" "$(command -v npm || true)"; then log_success "Node $("$NODE_CMD" --version) via brew"; return 0; fi
-    fi
-  fi
-
-  case "$DISTRO" in
-    ubuntu|debian)
-      if command -v apt-get >/dev/null 2>&1; then
-        log_info "Trying apt NodeSource..."
-        if [ -n "$sudo_cmd" ] || [ "$(id -u)" -eq 0 ]; then
-          if [ -n "$sudo_cmd" ]; then
-            curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | sudo -E bash - >/dev/null 2>&1 || true
-          else
-            curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - >/dev/null 2>&1 || true
-          fi
-          $sudo_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs >/dev/null 2>&1 || true
-          if select_node_runtime "$(command -v node || true)" "$(command -v npm || true)"; then log_success "Node $("$NODE_CMD" --version) via apt"; return 0; fi
-        fi
-      fi
-      ;;
-    fedora)
-      if command -v dnf >/dev/null 2>&1; then
-        $sudo_cmd dnf install -y nodejs npm >/dev/null 2>&1 || true
-        if select_node_runtime "$(command -v node || true)" "$(command -v npm || true)"; then log_success "Node $("$NODE_CMD" --version) via dnf"; return 0; fi
-      fi
-      ;;
-    arch)
-      if command -v pacman >/dev/null 2>&1; then
-        $sudo_cmd pacman -S --noconfirm nodejs npm >/dev/null 2>&1 || true
-        if select_node_runtime "$(command -v node || true)" "$(command -v npm || true)"; then log_success "Node $("$NODE_CMD" --version) via pacman"; return 0; fi
-      fi
-      ;;
-  esac
-
-  # Fallback: managed tarball
-  if install_managed_node && select_node_runtime "$(command -v node || true)" "$(command -v npm || true)"; then return 0; fi
-
-  log_error "No supported runtime installed. Install Bun >=${MIN_BUN_VERSION} or Node.js >=${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.${MIN_NODE_PATCH} manually."
+  log_error "Kitsune Router requires the Bun runtime (>=${MIN_BUN_VERSION}): install Bun (https://bun.sh/install). Node.js/npm are no longer supported."
   return 1
 }
 
@@ -660,96 +311,51 @@ create_bun_launcher() {
   fi
 }
 
-# Install kitsune-router via npm
-install_via_npm() {
-  log_step "Installing Kitsune Router CLI via $RUNTIME"
-  local npm_cmd="$NPM_CMD"
-  if [ "$RUNTIME" = "node" ]; then
-    export PATH="${NODE_CMD%/*}:$PATH"
-  elif [ "$RUNTIME" = "bun" ]; then
-    log_info "Using selected Bun runtime..."
-    local global_bin global_listing global_dir cli_src link_dir previous_launcher="" global_cli
-    global_bin=$("$BUN_CMD" pm -g bin) || return 1
-    case "$global_bin" in /*) ;; *) log_error "Bun global bin directory must be absolute"; return 1 ;; esac
-    global_cli="$global_bin/kitsune-router"
-    # Bun refuses to replace regular files (EEXIST). Retire only our own
-    # wrapper before asking Bun to recreate its managed package symlink.
-    if [ -f "$global_cli" ] && [ ! -L "$global_cli" ] &&
-       grep -Fqx '# Kitsune Router Bun launcher (managed by install.sh)' "$global_cli"; then
-      previous_launcher=$(mktemp "${global_cli}.previous.XXXXXX") || return 1
-      if ! mv -f -- "$global_cli" "$previous_launcher"; then
-        rm -f -- "$previous_launcher"
-        return 1
-      fi
-    fi
-    if ! "$BUN_CMD" add -g @bykitsune/router >/dev/null 2>&1; then
-      if [ -n "$previous_launcher" ]; then
-        if [ ! -e "$global_cli" ] && [ ! -L "$global_cli" ]; then
-          mv -f -- "$previous_launcher" "$global_cli" || { log_error "Previous launcher retained at $previous_launcher"; return 1; }
-        else
-          log_warn "Previous launcher retained at $previous_launcher; Bun changed the destination before failing"
-        fi
-      fi
-      log_warn "bun add -g failed"
+# Install kitsune-router globally via Bun (published @bykitsune/router package)
+install_via_bun_global() {
+  log_step "Installing Kitsune Router CLI via Bun"
+  log_info "Using selected Bun runtime..."
+  local global_bin global_listing global_dir cli_src link_dir previous_launcher="" global_cli
+  global_bin=$("$BUN_CMD" pm -g bin) || return 1
+  case "$global_bin" in /*) ;; *) log_error "Bun global bin directory must be absolute"; return 1 ;; esac
+  global_cli="$global_bin/kitsune-router"
+  # Bun refuses to replace regular files (EEXIST). Retire only our own
+  # wrapper before asking Bun to recreate its managed package symlink.
+  if [ -f "$global_cli" ] && [ ! -L "$global_cli" ] &&
+     grep -Fqx '# Kitsune Router Bun launcher (managed by install.sh)' "$global_cli"; then
+    previous_launcher=$(mktemp "${global_cli}.previous.XXXXXX") || return 1
+    if ! mv -f -- "$global_cli" "$previous_launcher"; then
+      rm -f -- "$previous_launcher"
       return 1
     fi
-    # Resolve the installed package, not the bin: it may already be our launcher.
-    global_listing=$("$BUN_CMD" pm -g ls) || return 1
-    global_dir=${global_listing%%$'\n'*}
-    case "$global_dir" in
-      /*' node_modules'*) global_dir=${global_dir% node_modules*} ;;
-      *) log_warn "Could not locate Bun global packages"; return 1 ;;
-    esac
-    cli_src="$global_dir/node_modules/@bykitsune/router/cli.js"
-    create_bun_launcher "$cli_src" "$global_bin/kitsune-router" || return 1
-    link_dir=$(get_link_dir)
-    create_bun_launcher "$cli_src" "$link_dir/kitsune-router" || return 1
-    if [ -n "$previous_launcher" ]; then rm -f -- "$previous_launcher" || return 1; fi
-    BUN_CLI_CMD="$link_dir/kitsune-router"
-    export PATH="$link_dir:$PATH"
-    log_success "Installed via bun"
-    return 0
-  else
-    log_warn "npm/bun not available"; return 1
   fi
-
-  log_info "Running: $npm_cmd install -g @bykitsune/router"
-  if "$npm_cmd" install -g @bykitsune/router --silent >/dev/null 2>&1; then
-    log_success "Installed kitsune-router via npm"
-    return 0
-  fi
-  log_warn "npm install without sudo failed (likely EACCES), retrying with sudo..."
-
-  if command -v sudo >/dev/null 2>&1; then
-    # Check if sudo is available and we can prompt
-    if [ "$IS_INTERACTIVE" = true ] || [ -r /dev/tty ]; then
-      if sudo env "PATH=${NODE_CMD%/*}:$PATH" "$npm_cmd" install -g @bykitsune/router; then log_success "Installed via sudo"; return 0; fi
-    else
-      # Non-interactive: try passwordless sudo
-      if sudo -n true 2>/dev/null && sudo -n env "PATH=${NODE_CMD%/*}:$PATH" "$npm_cmd" install -g @bykitsune/router >/dev/null 2>&1; then log_success "Installed via sudo -n"; return 0; fi
-      log_warn "No terminal for sudo prompt and passwordless sudo not available"
+  if ! "$BUN_CMD" add -g @bykitsune/router >/dev/null 2>&1; then
+    if [ -n "$previous_launcher" ]; then
+      if [ ! -e "$global_cli" ] && [ ! -L "$global_cli" ]; then
+        mv -f -- "$previous_launcher" "$global_cli" || { log_error "Previous launcher retained at $previous_launcher"; return 1; }
+      else
+        log_warn "Previous launcher retained at $previous_launcher; Bun changed the destination before failing"
+      fi
     fi
-  else
-    log_warn "sudo not available to fix EACCES"
+    log_warn "bun add -g failed"
+    return 1
   fi
-
-  # Try configuring npm prefix to user dir as last resort before source fallback
-  log_info "Trying user-local npm prefix fallback..."
-  mkdir -p "$HOME/.npm-global"
-  if "$npm_cmd" config set prefix "$HOME/.npm-global" >/dev/null 2>&1; then
-    local link_dir; link_dir="$(get_link_dir)"; mkdir -p "$link_dir"
-    # Ensure PATH includes npm-global/bin
-    export PATH="${NODE_CMD%/*}:$HOME/.npm-global/bin:$PATH"
-    if "$npm_cmd" install -g @bykitsune/router >/dev/null 2>&1; then
-      # Ensure link exists in expected bin dir
-      if [ -f "$HOME/.npm-global/bin/kitsune-router" ] && [ ! -f "$link_dir/kitsune-router" ]; then ln -sf "$HOME/.npm-global/bin/kitsune-router" "$link_dir/kitsune-router" || true; fi
-      log_success "Installed via user-local prefix $HOME/.npm-global"
-      log_warn "Add to PATH: export PATH=\"\$HOME/.npm-global/bin:\$PATH\" (add to ~/.bashrc / ~/.zshrc)"
-      return 0
-    fi
-  fi
-
-  return 1
+  # Resolve the installed package, not the bin: it may already be our launcher.
+  global_listing=$("$BUN_CMD" pm -g ls) || return 1
+  global_dir=${global_listing%%$'\n'*}
+  case "$global_dir" in
+    /*' node_modules'*) global_dir=${global_dir% node_modules*} ;;
+    *) log_warn "Could not locate Bun global packages"; return 1 ;;
+  esac
+  cli_src="$global_dir/node_modules/@bykitsune/router/cli.js"
+  create_bun_launcher "$cli_src" "$global_bin/kitsune-router" || return 1
+  link_dir=$(get_link_dir)
+  create_bun_launcher "$cli_src" "$link_dir/kitsune-router" || return 1
+  if [ -n "$previous_launcher" ]; then rm -f -- "$previous_launcher" || return 1; fi
+  BUN_CLI_CMD="$link_dir/kitsune-router"
+  export PATH="$link_dir:$PATH"
+  log_success "Installed via bun"
+  return 0
 }
 
 directory_is_empty() {
@@ -849,34 +455,14 @@ install_via_source() {
   mkdir -p -- "$link_dir" || return 1
   cd -- "$INSTALL_DIR" || return 1
 
-  # Choose package manager
-  local pm="$NPM_CMD"
-  if [ "$RUNTIME" = "node" ]; then export PATH="${NODE_CMD%/*}:$PATH"
-  elif [ "$RUNTIME" = "bun" ]; then pm="$BUN_CMD"
-  else log_error "No npm/bun found for build"; return 1; fi
+  local pm="$BUN_CMD"
 
   log_info "Installing dependencies ($pm install)..."
-  if [ "$RUNTIME" = "bun" ]; then
-    if ! "$pm" install --frozen-lockfile; then log_error "bun install failed; locked dependencies were not replaced"; return 1; fi
-  fi
-  if [ "$RUNTIME" = "node" ]; then
-    # Use npm ci if lock exists, otherwise install
-    if [ -f "package-lock.json" ]; then
-      if ! "$pm" ci --silent; then
-        log_error "npm ci failed; locked dependencies were not replaced. Review the npm error and retry."
-        return 1
-      fi
-    else
-      "$pm" install --silent || { log_error "npm install failed"; return 1; }
-    fi
-  fi
+  if ! "$pm" install --frozen-lockfile; then log_error "bun install failed; locked dependencies were not replaced"; return 1; fi
 
   if [ "$SKIP_BUILD" = false ]; then
     log_info "Building Kitsune Router ($pm run build)..."
-    local build_args=(run build --silent)
-    if [ "$RUNTIME" = "bun" ]; then build_args=(--bun "${build_args[@]}")
-    elif [ -f package.json ] && grep -q '"build:node"[[:space:]]*:' package.json; then build_args=(run build:node --silent)
-    fi
+    local build_args=(--bun run build --silent)
     if ! "$pm" "${build_args[@]}"; then
       log_error "Production build failed; source installation is incomplete. Review the build before retrying."
       return 1
@@ -894,12 +480,7 @@ install_via_source() {
   SOURCE_CLI_CMD="$cli_link"
   if [ ! -f "$cli_src" ]; then cli_src="$INSTALL_DIR/cli.js"; fi
   [ -f "$cli_src" ] || { log_error "Source CLI missing"; return 1; }
-  if [ "$RUNTIME" = bun ]; then
-    create_bun_launcher "$cli_src" "$cli_link" || return 1
-  else
-    ln -sf "$cli_src" "$cli_link" || return 1
-    chmod +x "$cli_src" 2>/dev/null || true
-  fi
+  create_bun_launcher "$cli_src" "$cli_link" || return 1
   log_success "Linked $cli_link → $cli_src"
 
   # Ensure link dir in PATH for current session
@@ -931,16 +512,14 @@ verify_install() {
   local link_dir; link_dir="$(get_link_dir)"
   # Refresh PATH
   export PATH="$link_dir:$PATH"
-  export PATH="$HOME/.npm-global/bin:$PATH"
   export PATH="$HOME/.bun/bin:$PATH"
-  if [ "$RUNTIME" = "node" ]; then export PATH="${NODE_CMD%/*}:$PATH"; fi
 
   local cli_cmd="$SOURCE_CLI_CMD"
   if [ -z "$cli_cmd" ]; then cli_cmd="${BUN_CLI_CMD:-}"; fi
   if [ -z "$cli_cmd" ]; then cli_cmd=$(command -v kitsune-router || true); fi
   if [ -n "$cli_cmd" ]; then
     local ver
-    if ! ver=$(kitsune_router_version); then log_error "kitsune-router could not run with the selected $RUNTIME runtime"; return 1; fi
+    if ! ver=$(kitsune_router_version); then log_error "kitsune-router could not run with the selected Bun runtime"; return 1; fi
     # --version exits before loading the gateway. A source checkout with a
     # missing/failed build must never be reported as a working installation.
     if [ -n "$SOURCE_CLI_CMD" ]; then
@@ -957,11 +536,7 @@ verify_install() {
   fi
   if [ -x "$INSTALL_DIR/cli/cli.js" ]; then
     log_warn "CLI found at $INSTALL_DIR/cli/cli.js but not linked"
-    if [ "$RUNTIME" = bun ]; then
-      create_bun_launcher "$INSTALL_DIR/cli/cli.js" "$link_dir/kitsune-router" || return 1
-    else
-      ln -sf "$INSTALL_DIR/cli/cli.js" "$link_dir/kitsune-router" || return 1
-    fi
+    create_bun_launcher "$INSTALL_DIR/cli/cli.js" "$link_dir/kitsune-router" || return 1
     SOURCE_CLI_CMD="$link_dir/kitsune-router"
     verify_install
     return $?
@@ -981,7 +556,7 @@ main() {
   check_network
   check_git || true
   if ! check_runtime; then
-    log_error "A working Bun >=${MIN_BUN_VERSION} or Node.js >=${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.${MIN_NODE_PATCH} with npm is required. No package installation attempted."
+    log_error "A working Bun >=${MIN_BUN_VERSION} is required. No package installation attempted."
     return 1
   fi
 
@@ -989,7 +564,7 @@ main() {
   local installed=false
 
   # Prefer the published package over building a checkout from source.
-  if install_via_npm; then
+  if install_via_bun_global; then
     installed=true
   else
     log_warn "Global package install failed — falling back to source"

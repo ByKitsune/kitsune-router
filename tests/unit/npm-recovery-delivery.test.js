@@ -76,15 +76,6 @@ function fixture({ draft = true } = {}) {
       });
       return "";
     }
-    if (cmd === "npm" && args[0] === "view") {
-      return JSON.stringify({ latest: state.npmLatest });
-    }
-    if (cmd === "npm" && args[0] === "dist-tag") {
-      expect(args).toEqual(["dist-tag", "add", "@bykitsune/router@" + version, "latest"]);
-      state.actions.push({ kind: "npm-latest" });
-      state.npmLatest = version;
-      return "";
-    }
     throw Error("Unexpected command " + JSON.stringify([cmd, ...args]));
   };
   const metadata = {
@@ -94,10 +85,21 @@ function fixture({ draft = true } = {}) {
     const metadataReplies = [...(responses.metadata || [metadata])];
     const tgzReplies = [...(responses.tgz || [bytes])];
     return async (url, options) => {
-      expect(options).toMatchObject({ redirect: "error", credentials: "omit" });
-      expect(new Headers(options.headers).has("authorization")).toBe(false);
       const address = String(url);
       const endpoint = new URL(address);
+      const pathname = decodeURIComponent(endpoint.pathname);
+      if (options.method === "PUT") {
+        expect(pathname).toBe("/-/package/@bykitsune/router/dist-tags/latest");
+        expect(JSON.parse(options.body)).toBe(version);
+        state.actions.push({ kind: "npm-latest" });
+        state.npmLatest = version;
+        return new Response("{}", { headers: { "content-type": "application/json" } });
+      }
+      if (pathname === "/@bykitsune/router") {
+        return new Response(JSON.stringify({ name: "@bykitsune/router", "dist-tags": { latest: state.npmLatest } }), { headers: { "content-type": "application/json" } });
+      }
+      expect(options).toMatchObject({ redirect: "error", credentials: "omit" });
+      expect(new Headers(options.headers).has("authorization")).toBe(false);
       expect(endpoint.origin).toBe("https://registry.npmjs.org");
       const isTgz = address === tgzUrl;
       if (!isTgz) expect(decodeURIComponent(endpoint.pathname)).toBe("/@bykitsune/router/" + version);
@@ -168,7 +170,7 @@ describe("npm release recovery", () => {
     });
     await finishRelease(f.bundle, {
       run: f.run, attempts: 5, wait,
-      fetchImpl: f.registry({ metadata: [404, f.metadata], tgz: [404, bytes] }),
+      fetchImpl: f.registry({ metadata: [404, f.metadata], tgz: [404, bytes] }), token: "fixture-token",
     });
     expect(wait).toHaveBeenCalledTimes(2);
     expect(f.state.actions.filter(action => action.kind === "npm-latest")).toHaveLength(1);
@@ -176,7 +178,7 @@ describe("npm release recovery", () => {
     expect(f.state.githubLatest).toBe(version);
     expect(f.state.release.body.trim()).toBe(notes.trim());
     f.state.actions = [];
-    await finishRelease(f.bundle, { run: f.run, attempts: 1, wait, fetchImpl: f.registry() });
+    await finishRelease(f.bundle, { run: f.run, attempts: 1, wait, fetchImpl: f.registry(), token: "fixture-token" });
     expect(f.state.actions).toEqual([]);
   });
 
@@ -196,7 +198,7 @@ describe("npm release recovery", () => {
       expect(f.state.actions).toEqual([]);
     });
     await finishRelease(f.bundle, {
-      run: f.run, attempts: 2, wait, fetchImpl: f.registry({ tgz: [interrupted, bytes] }),
+      run: f.run, attempts: 2, wait, fetchImpl: f.registry({ tgz: [interrupted, bytes] }), token: "fixture-token",
     });
     expect(reads).toBe(2);
     expect(wait).toHaveBeenCalledTimes(1);

@@ -138,7 +138,7 @@ catch (error) {
 }
 
 // Auto-setup: generate + persist the runtime secrets (JWT_SECRET, API_KEY_SECRET,
-// MACHINE_ID_SALT) in the user data dir on first run, so `npm i -g` is usable
+// MACHINE_ID_SALT) in the user data dir on first run, so `bun add -g` is usable
 // immediately with no manual .env editing. See hooks/runtimeSecrets.js for why
 // the secret cannot live inside the package.
 let secretsEnv = {};

@@ -120,7 +120,7 @@ async function publicPackageMatches(bundle, fetchImpl) {
   return true;
 }
 
-export async function finishRelease(bundle, { run = command, wait = sleep, attempts = 121, fetchImpl = fetch } = {}) {
+export async function finishRelease(bundle, { run = command, wait = sleep, attempts = 121, fetchImpl = fetch, token } = {}) {
   assert(Number.isSafeInteger(attempts) && attempts >= 1 && attempts <= 121, "Invalid registry observation limit");
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
@@ -139,7 +139,7 @@ export async function finishRelease(bundle, { run = command, wait = sleep, attem
   const release = findRelease(bundle, run);
   assert(release && release.draft === false, "Verified public GitHub release missing");
   checkedAssets(release.id, bundle.files, run, true);
-  const npmLatest = await promoteNpm(bundle.version, { wait });
+  const npmLatest = await promoteNpm(bundle.version, { wait, fetchImpl, token });
   const current = githubCurrentVersion(repo, run);
   const advance = npmLatest && canPromote(bundle.version, current) && current !== bundle.version;
   if (advance || !sameNotes(release.body, bundle.notes)) {
