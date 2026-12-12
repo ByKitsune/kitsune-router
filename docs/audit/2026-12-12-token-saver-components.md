@@ -9,3 +9,9 @@
 | PXPIPE | `v0.18.4` at `7de7a6b89f1a957038dc20370bc495f0137978b0`. npm `latest` and `gitHead` match. [GitHub release](https://github.com/teamchong/pxpipe/releases/tag/v0.18.4) · [npm package](https://registry.npmjs.org/pxpipe-proxy/0.18.4) | The optional install or repair pins `pxpipe-proxy@0.18.4` and disables npm lifecycle scripts. Its transform remains opt-in and fails open. [Installer](../../src/lib/pxpipe/install.js) · [Adapter](../../open-sse/rtk/pxpipe.js) |
 
 The release comparison covers source and package metadata. The local tests cover prompt rules, tool-output filters, and fail-open compression. Paid-provider savings require workload measurements.
+
+## Optional Headroom dependencies
+
+The managed Python environment and the pinned Linux amd64 image both resolved `orjson` 3.13.0. Headroom 0.45.0 and 0.46.0 declare the same CPython proxy range, `orjson>=3.9.14`. The publisher's latest release was 3.13.0 at review time and the four OSV records listed no fixed release. Headroom is optional. Its local setup and Compose profile keep the proxy on loopback or a private network. [PyPI package](https://pypi.org/project/orjson/3.13.0/) · [PYSEC-2026-4403](https://osv.dev/vulnerability/PYSEC-2026-4403) · [PYSEC-2026-4404](https://osv.dev/vulnerability/PYSEC-2026-4404) · [PYSEC-2026-4405](https://osv.dev/vulnerability/PYSEC-2026-4405) · [PYSEC-2026-4406](https://osv.dev/vulnerability/PYSEC-2026-4406)
+
+The local Python 3.12.14 `ensurepip` seeded `pip` 25.0.1 and the Python package audit flagged it separately. The immutable image includes `pip` 26.2.2, which is above the fixed thresholds for those observed bootstrap advisories. Managed profiles inherit the bootstrap from the operator's Python installation. npm audit covers the JavaScript package trees. [pip releases](https://pypi.org/project/pip/#history)
