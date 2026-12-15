@@ -115,7 +115,7 @@ function stripStoredItemReferences(body) {
 }
 
 // Flatten Chat-Completions tool shape into Responses flat format + filter unsupported tools
-function normalizeCodexTools(body) {
+function normalizeCodexTools(body, modelId) {
   if (!Array.isArray(body.tools)) return;
   const validNames = new Set();
   // Codex's schema validator has no Unicode property escapes; a `pattern`
@@ -137,6 +137,11 @@ function normalizeCodexTools(body) {
       return true;
     }
     if (type !== "function") {
+      // Hosted video-understanding tool: preserve explicit declarations only
+      // for gpt-6.3-astra, the model that declares apiVideoUnderstandingTool;
+      // other Codex models would reject the unknown hosted type
+      // (cheaper-inference/OmniRoute#22723).
+      if (type === "video_read") return isGpt63AstraModel(modelId);
       if (CODEX_PASSTHROUGH_TOOL_TYPES.has(type)) return true;
       if (!type || tool.function || typeof tool.name === "string") return false;
       return CODEX_HOSTED_TOOL_TYPES.has(type);
@@ -692,7 +697,7 @@ export class CodexExecutor extends BaseExecutor {
     // Strip server-generated item IDs (rs_/fc_/resp_/msg_) — Codex /responses can't resolve when store=false
     stripStoredItemReferences(body);
     // Flatten function tools + drop unsupported types
-    normalizeCodexTools(body);
+    normalizeCodexTools(body, getModelUpstreamId("cx", body.model || model));
 
     // Ensure streaming is enabled (Codex API requires it)
     body.stream = true;

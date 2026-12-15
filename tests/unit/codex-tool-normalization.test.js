@@ -118,6 +118,32 @@ describe("CodexExecutor tool normalization", () => {
     ]);
   });
 
+  it("preserves explicit video_read hosted tools only for gpt-6.3-astra (OmniRoute#22723)", () => {
+    const executor = new CodexExecutor();
+    const toolsFor = (model) => {
+      const body = {
+        model,
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "describe this video" }] }],
+        tools: [
+          { type: "video_read", execution: "client" },
+          { type: "function", name: "lookup", parameters: { type: "object", properties: {} } },
+        ],
+        stream: true,
+      };
+      executor.transformRequest(model, body, true, { connectionId: "test-video-read", providerSpecificData: {} });
+      return body.tools;
+    };
+
+    const astra = toolsFor("gpt-6.3-astra");
+    expect(astra).toEqual([
+      { type: "video_read", execution: "client" },
+      expect.objectContaining({ type: "function", name: "lookup" }),
+    ]);
+
+    const other = toolsFor("gpt-5.5");
+    expect(other.map((tool) => tool.type)).toEqual(["function"]);
+  });
+
   it("strips only Unicode-property patterns rejected by Codex (#3922)", () => {
     const unicodePattern = "^(?!__.*__$)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]{1,200}$";
     const validPattern = "^[a-z][a-z0-9_-]{0,31}$";
