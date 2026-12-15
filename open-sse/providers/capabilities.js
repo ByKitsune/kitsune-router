@@ -254,6 +254,13 @@ export const PROVIDER_CAPABILITIES = {
   // apiMaxInput 922,000 / apiMaxOutput 128,000 for the GPT-6 and GPT-5.6
   // families, cross-checked against models.dev, Griphub and 9router), and
   // PATTERN_CAPABILITIES covers ids that have no exact metadata record.
+  // Command Code serves the same multimodal DeepSeek V4 Pro upstream other
+  // routes declare vision for; without this entry the generic text-only
+  // *deepseek-v4* pattern wins and image requests are misrouted away
+  // (cheaper-inference/OmniRoute#22620).
+  "commandcode": {
+    "deepseek-v4-pro": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 1000000, maxOutput: 384000 },
+  },
   "kiro": {
     "gpt-5.6-sol": KIRO_GPT_5_6_CAPABILITIES,
     "gpt-5.6-terra": KIRO_GPT_5_6_CAPABILITIES,

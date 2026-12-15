@@ -158,6 +158,16 @@ describe("getCapabilitiesForModel", () => {
     expect(flashCaps.reasoning).toBe(true);
   });
 
+  it("reports Command Code DeepSeek vision models as vision-capable (OmniRoute#22620)", () => {
+    for (const model of [
+      "deepseek/deepseek-v4-pro",
+      "deepseek/deepseek-v4-flash-vision-exp",
+      "deepseek/deepseek-v4.1-flash",
+    ]) {
+      expect(getCapabilitiesForModel("commandcode", model).vision, model).toBe(true);
+    }
+  });
+
   it("reports DeepSeek V4.1 Flash with 1M context and vision", () => {
     const caps = getCapabilitiesForModel("deepseek", "deepseek-v4.1-flash");
     expect(caps.contextWindow).toBe(1000000);

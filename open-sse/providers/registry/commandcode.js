@@ -32,7 +32,7 @@ export default {
     },
   },
   models: [
-    { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro" },
+    { id: "deepseek/deepseek-v4-pro", name: "DeepSeek V4 Pro", capabilities: { vision: true } },
     // Publisher /provider/v1/models?view=client, 2026-10-21. Only standard-v1
     // additions: prefix-bound/private-reasoning/no-deferred-tools profiles are
     // not implied compatible with this existing /alpha/generate adapter.
@@ -43,7 +43,7 @@ export default {
     { id: "MiniMaxAI/MiniMax-M3", name: "MiniMax M3", contextLength: 1000000, capabilities: { vision: true } },
     { id: "xiaomi/mimo-v2.6-pro", name: "MiMo V2.6 Pro", contextLength: 1048576, capabilities: { vision: true } },
     { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash" },
-    { id: "deepseek/deepseek-v4-flash-vision-exp", name: "DeepSeek V4 Flash Vision (exp)" },
+    { id: "deepseek/deepseek-v4-flash-vision-exp", name: "DeepSeek V4 Flash Vision (exp)", capabilities: { vision: true } },
     { id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash" },
     { id: "moonshotai/Kimi-K2.6", name: "Kimi K2.6" },
     { id: "moonshotai/Kimi-K2.5", name: "Kimi K2.5" },
