@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const saved = vi.hoisted(() => ({ rows: [], invalidate: vi.fn() }));
@@ -36,6 +37,18 @@ describe("custom model explicit token limits", () => {
   it("keeps explicit caps values ahead of equivalent top-level metadata", async () => {
     expect((await post({ contextWindow: 500000, caps: { contextWindow: 300000, maxOutput: 8000 } })).status).toBe(200);
     expect(saved.rows[0].caps).toEqual({ contextWindow: 300000, maxOutput: 8000 });
+  });
+
+  it("dashboard modal exposes numeric limit inputs wired to caps (decolua/9router#6044)", () => {
+    const modal = readFileSync(new URL("../../src/app/(dashboard)/dashboard/providers/[id]/AddCustomModelModal.js", import.meta.url), "utf8");
+    for (const key of ["contextWindow", "maxInput", "maxOutput"]) {
+      expect(modal, key).toContain(`key: "${key}"`);
+    }
+    expect(modal).toContain('value={caps[key] ?? ""}');
+    // Save path coerces typed strings and drops blanks/invalid values rather
+    // than deriving limits from one another.
+    expect(modal).toContain("Number.isSafeInteger(value) && value > 0");
+    expect(modal).toContain("delete saveCaps[key]");
   });
 
   it("ignores invalid, zero, fractional and unknown capability values", async () => {

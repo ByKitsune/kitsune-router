@@ -7,6 +7,14 @@ import { CAPACITY_META } from "@/shared/constants/models";
 
 const defaultCaps = () => Object.fromEntries(Object.keys(CAPACITY_META).map((key) => [key, false]));
 
+// Numeric token limits are independent ceilings: never derive one from
+// another, and blank means "keep the provider default" (decolua/9router#6044).
+const LIMIT_FIELDS = [
+  { key: "contextWindow", label: "Context window" },
+  { key: "maxInput", label: "Max input" },
+  { key: "maxOutput", label: "Max output" },
+];
+
 export default function AddCustomModelModal({ isOpen, providerAlias, providerDisplayAlias, initialModelId = "", initialCaps = null, onSave, onClose }) {
   const [modelId, setModelId] = useState("");
   const [caps, setCaps] = useState(defaultCaps);
@@ -60,7 +68,14 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
     if (!cleanId || saving) return;
     setSaving(true);
     try {
-      await onSave(cleanId, caps);
+      const saveCaps = { ...caps };
+      for (const { key } of LIMIT_FIELDS) {
+        const raw = saveCaps[key];
+        const value = typeof raw === "string" ? Number(raw) : raw;
+        if (Number.isSafeInteger(value) && value > 0) saveCaps[key] = value;
+        else delete saveCaps[key];
+      }
+      await onSave(cleanId, saveCaps);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("customModelChanged"));
       }
@@ -118,6 +133,29 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
               />
             ))}
           </div>
+        </div>
+
+        <div>
+          <label className="text-sm font-medium mb-1.5 block">Token limits</label>
+          <div className="grid grid-cols-3 gap-3">
+            {LIMIT_FIELDS.map(({ key, label }) => (
+              <div key={key}>
+                <span className="text-xs text-text-muted block mb-1">{label}</span>
+                <input
+                  type="number"
+                  min="1"
+                  inputMode="numeric"
+                  value={caps[key] ?? ""}
+                  onChange={(e) => setCaps((prev) => ({ ...prev, [key]: e.target.value }))}
+                  placeholder="Auto"
+                  className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
+                />
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-text-muted mt-1">
+            Tokens. Leave blank for the provider default; each limit is independent.
+          </p>
         </div>
 
         {/* Test result */}
