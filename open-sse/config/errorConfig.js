@@ -65,6 +65,13 @@ export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
 // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
+// Google AI Ultra monthly allowance exhaustion is account-wide with no reset
+// timestamp in the 429 body. Kitsune has no getUsagePerUserQuota derivation
+// yet, so the credential-wide lock uses this bounded daily re-probe cadence
+// instead of per-model exponential backoff capped at 5 minutes
+// (router-for-me/CLIProxyAPI#9104).
+export const GOOGLE_MONTHLY_ALLOWANCE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
 // New Google structured reset hints remain untrusted/bounded. This does not
 // change separately authenticated quota windows or provider-specific resets.
 export const GOOGLE_QUOTA_RESET_HINTS = {
@@ -141,6 +148,11 @@ export const ERROR_RULES = [
   { text: "rate limit",               backoff: true },
   { text: "too many requests",        backoff: true },
   { text: "quota exceeded",           backoff: true },
+  // SenseNova Token Plan exhaustion rides HTTP 429 but is plan quota, not a
+  // per-minute rate limit: terminal extended cooldown instead of backoff
+  // (cheaper-inference/OmniRoute#22816). Reset cadence is plan-defined;
+  // the extended window mirrors other terminal quota rules.
+  { text: "token plan entitlement exhausted", cooldownMs: COOLDOWN.extended, terminal: true },
   // Credit exhaustion can ride on HTTP 400 (upstream reports it as a bad
   // request instead of 402). The account is out of credits for this model but
   // the combo should advance to the next member rather than fail the request
@@ -193,6 +205,17 @@ export const ERROR_RULES = [
   // Request-scoped reasoning exhaustion: a different combo model may fit the
   // budget, but the upstream account is healthy and must never be locked.
   { text: "output budget exhausted before any text or tool calls", cooldownMs: 0 },
+  // Client-identity refusals (cheaper-inference/OmniRoute#22950/#22785):
+  // OpenRouter runtime guardrail blocks ("Request blocked: ..." 403,
+  // documented prefix) and relay official-client-only refusals target the
+  // request/client, never the credential. Retrying sibling accounts
+  // replays the same refusal; cooling down additionally breaks later
+  // benign requests. Return the refusal untouched: no fallback, no lock.
+  { text: "request blocked:",           cooldownMs: 0, accountFault: false },
+  { text: "client_not_allowed",         cooldownMs: 0, accountFault: false },
+  { text: "仅支持最新版官方编程客户端",     cooldownMs: 0, accountFault: false },
+  { text: "仅支持最新交互式官方编程客户端",   cooldownMs: 0, accountFault: false },
+  { text: "official clients only",      cooldownMs: 0, accountFault: false },
   // ChatGPT account model restriction on Codex (9router #4369). Cooldown 0
   // keeps the credential healthy; auth.js separately remembers the
   // account+model denial for CODEX_ENTITLEMENT_DENIAL_MS.
@@ -214,6 +237,14 @@ export const ERROR_RULES = [
   { text: "oauth_org_not_allowed",      cooldownMs: COOLDOWN.extended, terminal: true },
   { text: "oauth authentication is currently not allowed", cooldownMs: COOLDOWN.extended, terminal: true },
   { text: "organization has disabled",  cooldownMs: COOLDOWN.extended, terminal: true },
+  // Account-state denials (ModelScope/Alibaba real-name verification, account
+  // binding): every model on the connection fails identically, so auth.js
+  // records a credential-wide lock (isAccountStateDenial), never a per-model
+  // one. Genuine model-access 403s keep the per-model path
+  // (cheaper-inference/OmniRoute#22817).
+  { text: "real-name verified",         cooldownMs: COOLDOWN.extended, terminal: true },
+  { text: "real-name verification",     cooldownMs: COOLDOWN.extended, terminal: true },
+  { text: "bind your alibaba cloud account", cooldownMs: COOLDOWN.extended, terminal: true },
 
   // Permanently revoked / invalidated OAuth credentials. A revoked token cannot
   // be healed by refreshing it, so the generic 401 rule (2 min) turned a dead

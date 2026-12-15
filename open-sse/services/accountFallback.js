@@ -25,6 +25,31 @@ function errorEvidence(value, diagnostics = {}) {
   };
 }
 
+// Substrings (lowercase) identifying account-state denials that fail every
+// model on a connection identically. Mirrors the terminal ERROR_RULES
+// entries; auth.js uses this to widen the lock to the whole credential.
+export const ACCOUNT_STATE_DENIAL_TEXTS = [
+  "real-name verified",
+  "real-name verification",
+  "bind your alibaba cloud account",
+];
+
+export function isAccountStateDenial(status, errorText) {
+  if (Number(status) !== 403) return false;
+  const text = unquotedDiagnostic(errorEvidence(errorText).message).toLowerCase();
+  return ACCOUNT_STATE_DENIAL_TEXTS.some((needle) => text.includes(needle));
+}
+
+// Google AI Ultra monthly allowance exhaustion (router-for-me/CLIProxyAPI#9104):
+// a single account-wide pool whose 429 body names no reset time. Provider
+// gating lives in auth.js; this only recognizes the message shapes.
+export function isGoogleMonthlyAllowanceDenial(status, errorText) {
+  if (Number(status) !== 429) return false;
+  const text = unquotedDiagnostic(errorEvidence(errorText).message).toLowerCase();
+  return text.includes("monthly google ai ultra allowance") ||
+    (text.includes("google ai ultra") && text.includes("wait for it to reset"));
+}
+
 export function isRequestValidationError(status, errorText, diagnostics = {}) {
   if (Number(status) === 413) return errorEvidence(errorText, diagnostics).code === GROQ_REQUEST_TOKEN_BUDGET_CODE;
   if (Number(status) !== 400 && Number(status) !== 422) return false;
@@ -234,6 +259,11 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, response
   if (Number(status) === 499 || /client_aborted|aborterror|^(?:error:\s*)?aborted\s*$|\b(?:client|request|operation)(?: was)? aborted\b/.test(lowerError)) {
     return { shouldFallback: false, cooldownMs: 0 };
   }
+
+  // Relay providers refuse non-official clients by code before any credential
+  // judgement (cheaper-inference/OmniRoute#22785): swapping accounts cannot
+  // change the verdict, so never fall back or cool down.
+  if (evidence.code === "client_not_allowed") return { shouldFallback: false, cooldownMs: 0 };
 
   if (isRequestValidationError(status, errorText)) return { shouldFallback: scope === FALLBACK_SCOPE.COMBO && DESTINATION_VALIDATION_CODES.has(evidence.code), cooldownMs: 0 };
   const availability = classifyAvailabilityError(status, errorText);

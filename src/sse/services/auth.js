@@ -4,8 +4,8 @@ import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { getAdapter } from "@/lib/db/driver.js";
 import { readScopeRevision } from "@/lib/db/helpers/scopedCache.js";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, createModelLockReader, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, CODEX_ENTITLEMENT_DENIAL_MS, CODEX_ENTITLEMENT_DENIAL_TEXT, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
+import { formatRetryAfter, checkFallbackError, classifyAvailabilityError, isRequestValidationError, createModelLockReader, getModelLockIdentity, buildModelLockUpdate, needsOperatorReauth, isAccountStateDenial, isGoogleMonthlyAllowanceDenial } from "open-sse/services/accountFallback.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, GOOGLE_MONTHLY_ALLOWANCE_COOLDOWN_MS, CODEX_ENTITLEMENT_DENIAL_MS, CODEX_ENTITLEMENT_DENIAL_TEXT, CODEX_SUBSCRIPTION_SHARING_QUOTA_CODE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
@@ -744,11 +744,29 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // GitHub premium-request exhaustion is account-wide until the next UTC month.
   const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
 
+  // Account-state denials fail every model on the credential identically;
+  // lock the whole connection, not one model at a time.
+  const accountStateDenial = isAccountStateDenial(status, errorText);
+
+  // Google AI Ultra monthly allowance: one account-wide pool, no reset time
+  // in the 429 body. Credential-wide lock on a bounded daily re-probe
+  // cadence (or the caller's parsed reset when one exists) instead of
+  // per-model 5-minute backoff (router-for-me/CLIProxyAPI#9104).
+  const googleMonthlyAllowance = isGoogleMonthlyAllowanceDenial(status, errorText) &&
+    ["antigravity", "gemini-cli", "gemini"].includes(resolveProviderId(provider));
+  const googleMonthlyResetAtMs = googleMonthlyAllowance
+    ? (resetsAtMs && resetsAtMs > Date.now() ? resetsAtMs : Date.now() + GOOGLE_MONTHLY_ALLOWANCE_COOLDOWN_MS)
+    : null;
+
   // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
   let shouldFallback, cooldownMs, newBackoffLevel;
   if (githubResetAtMs) {
     shouldFallback = true;
     cooldownMs = githubResetAtMs - Date.now();
+    newBackoffLevel = 0;
+  } else if (googleMonthlyResetAtMs) {
+    shouldFallback = true;
+    cooldownMs = googleMonthlyResetAtMs - Date.now();
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
@@ -777,7 +795,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   if (!cooldownMs) return { shouldFallback: !openCodeThrottle, cooldownMs: 0 };
 
   const reason = describeProviderError(errorText);
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs || workspaceQuota || codexSharingQuota ? null : model, cooldownMs);
+  const lockUpdate = buildModelLockUpdate(githubResetAtMs || googleMonthlyResetAtMs || accountStateDenial || workspaceQuota || codexSharingQuota ? null : model, cooldownMs);
 
   // A revoked/invalidated OAuth credential cannot be healed by a refresh, so
   // the operator must re-auth. Surface that distinctly instead of the generic
