@@ -1,4 +1,5 @@
-import { ProxyAgent, fetch as undiciFetch } from "undici/index.js";
+import { Agent, ProxyAgent, fetch as undiciFetch } from "undici/index.js";
+import { createSocksConnect, isSocksProxyUrl } from "open-sse/utils/socksProxy.js";
 import {
   assertNotCloudMetadata,
   isBlockedAlternativeIpv4,
@@ -76,7 +77,9 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, signal } = {}
 
   try {
     try {
-      dispatcher = new ProxyAgent({ uri: normalizedProxyUrl, proxyTunnel: true });
+      dispatcher = isSocksProxyUrl(normalizedProxyUrl)
+        ? new Agent({ connect: createSocksConnect(normalizedProxyUrl, normalizedTimeoutMs) })
+        : new ProxyAgent({ uri: normalizedProxyUrl, proxyTunnel: true });
     } catch (err) {
       return {
         ok: false,

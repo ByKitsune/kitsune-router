@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
+import { createSocksConnect, isSocksProxyUrl } from "./socksProxy.js";
 
 const STATE_KEY = Symbol.for("kitsunerouter.upstream-transport.v1");
 
@@ -164,12 +165,16 @@ export function createUpstreamTransportPool(config = {}) {
       },
     };
     entry.raw = route.kind === "proxy"
-      ? new undici.ProxyAgent({
-        ...options, uri: route.url, proxyTunnel: true,
-        clientFactory(proxyOrigin, proxyOptions) {
-          return new undici.Pool(proxyOrigin, { ...options, ...proxyOptions, factory: undefined });
-        },
-      })
+      ? (isSocksProxyUrl(route.url)
+        // Undici ProxyAgent speaks HTTP CONNECT only; SOCKS routes tunnel
+        // through a custom connect inside a plain Agent instead (#6117).
+        ? new undici.Agent({ ...options, connect: createSocksConnect(route.url, settings.connectTimeoutMs) })
+        : new undici.ProxyAgent({
+          ...options, uri: route.url, proxyTunnel: true,
+          clientFactory(proxyOrigin, proxyOptions) {
+            return new undici.Pool(proxyOrigin, { ...options, ...proxyOptions, factory: undefined });
+          },
+        }))
       : new undici.Agent(options);
     entries.add(entry);
     route.origins.set(key, entry);
