@@ -21,6 +21,52 @@ describe("OpenAI → Gemini", () => {
     expect(serialized, "later system lost").toContain("RULE_TWO");
     expect(out.systemInstruction.parts).toHaveLength(2);
   });
+
+  // decolua/9router#6060: web-search intent must survive as Gemini grounding.
+  it("translates an OpenAI web_search tool to googleSearch without forcing functionCallingConfig", () => {
+    const out = O2G({
+      tools: [{ type: "web_search" }],
+      tool_choice: "auto",
+      messages: [{ role: "user", content: "what happened today?" }],
+    });
+    expect(out.tools).toEqual([{ googleSearch: {} }]);
+    expect(out.toolConfig).toBeUndefined();
+  });
+
+  it("preserves function declarations alongside googleSearch", () => {
+    const out = O2G({
+      tools: [
+        { type: "function", function: { name: "lookup", description: "look up", parameters: { type: "object", properties: {} } } },
+        { type: "web_search_preview" },
+      ],
+      messages: [{ role: "user", content: "search then look up" }],
+    });
+    expect(out.tools).toHaveLength(2);
+    expect(out.tools[0].functionDeclarations).toHaveLength(1);
+    expect(out.tools[0].functionDeclarations[0].name).toBe("lookup");
+    expect(out.tools[1]).toEqual({ googleSearch: {} });
+  });
+
+  it("translates Anthropic web_search built-ins and keeps function-typed web_search tools as declarations", () => {
+    const anthropic = O2G({
+      messages: [{ role: "user", content: "today?" }],
+      tools: [{ type: "web_search_20250305", name: "web_search" }],
+    });
+    expect(anthropic.tools).toEqual([{ googleSearch: {} }]);
+
+    const functional = O2G({
+      messages: [{ role: "user", content: "call my tool" }],
+      tools: [{ type: "function", function: { name: "web_search", parameters: { type: "object", properties: {} } } }],
+    });
+    expect(functional.tools).toEqual([{ functionDeclarations: [{ name: "web_search", description: "", parametersJsonSchema: { type: "object", properties: {} } }] }]);
+  });
+
+  it("does not enable grounding when the client never asked for search", () => {
+    const out = O2G({
+      messages: [{ role: "user", content: "plain question" }],
+    });
+    expect(out.tools).toBeUndefined();
+  });
 });
 
 

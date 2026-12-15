@@ -170,6 +170,18 @@ function normalizeAntigravityClaudeHistory(body) {
   return { body: { ...body, messages: normalized }, toolResponses, toolSignatures };
 }
 
+// Web-search intent in client tool shapes that must become Gemini native
+// grounding instead of being dropped (decolua/9router#6060). Function-typed
+// tools keep their declaration semantics even when named web_search.
+function isWebSearchTool(t) {
+  if (!t || typeof t !== "object") return false;
+  const type = typeof t.type === "string" ? t.type : "";
+  if (/^web_search/.test(type)) return true;
+  if (type === OPENAI_BLOCK.FUNCTION) return false;
+  const name = t.function?.name || t.name || "";
+  return /^(web_search|webSearch|googleSearch|google_search)$/.test(name);
+}
+
 function geminiToolChoice(choice, rename) {
   if (choice === "none" || choice?.type === "none") return { mode: "NONE" };
   if (choice === "auto" || choice?.type === "auto") return { mode: "AUTO" };
@@ -326,9 +338,12 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
   }
 
   // Convert tools
+  let declaredFunctionCount = 0;
   if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
     const functionDeclarations = [];
+    let googleSearch = false;
     for (const t of body.tools) {
+      if (isWebSearchTool(t)) { googleSearch = true; continue; }
       // Check if already in Anthropic/Claude format (no type field, direct name/description/input_schema)
       if (t.name && t.input_schema) {
         const schema = t.input_schema || { type: "object", properties: {} };
@@ -350,12 +365,18 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
       }
     }
 
-    if (functionDeclarations.length > 0) {
-      result.tools = [{ functionDeclarations }];
+    declaredFunctionCount = functionDeclarations.length;
+    if (functionDeclarations.length > 0 || googleSearch) {
+      result.tools = [
+        ...(functionDeclarations.length > 0 ? [{ functionDeclarations }] : []),
+        ...(googleSearch ? [{ googleSearch: {} }] : []),
+      ];
     }
   }
+  // functionCallingConfig requires function declarations; a search-only
+  // request must not be forced into an invalid function-calling mode.
   const choice = geminiToolChoice(body.tool_choice, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
-  if (choice) result.toolConfig = { functionCallingConfig: choice };
+  if (choice && declaredFunctionCount > 0) result.toolConfig = { functionCallingConfig: choice };
 
   validateGoogleThoughtSignatures(result.contents, model);
   result.contents = normalizeGeminiContents(result.contents, model);
@@ -411,7 +432,7 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
 
   if (geminiCLI.toolConfig) {
     envelope.request.toolConfig = geminiCLI.toolConfig;
-  } else if (geminiCLI.tools?.length > 0) {
+  } else if (geminiCLI.tools?.some(tool => tool?.functionDeclarations?.length > 0)) {
     envelope.request.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
   }
 
@@ -533,10 +554,14 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
     }
   }
 
-  // Convert Claude tools to Gemini functionDeclarations
+  // Convert Claude tools to Gemini functionDeclarations (+ native grounding
+  // for Anthropic web_search built-ins, decolua/9router#6060)
+  let hasFunctionDeclarations = false;
   if (claudeRequest.tools && Array.isArray(claudeRequest.tools)) {
     const functionDeclarations = [];
+    let googleSearch = false;
     for (const tool of claudeRequest.tools) {
+      if (isWebSearchTool(tool)) { googleSearch = true; continue; }
       if (tool.name && tool.input_schema) {
         const cleanedSchema = cleanJSONSchemaForAntigravity(structuredClone(tool.input_schema));
         functionDeclarations.push({
@@ -546,15 +571,21 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
         });
       }
     }
-    if (functionDeclarations.length > 0) {
-      envelope.request.tools = [{ functionDeclarations }];
+    hasFunctionDeclarations = functionDeclarations.length > 0;
+    if (hasFunctionDeclarations || googleSearch) {
+      envelope.request.tools = [
+        ...(hasFunctionDeclarations ? [{ functionDeclarations }] : []),
+        ...(googleSearch ? [{ googleSearch: {} }] : []),
+      ];
+    }
+    if (hasFunctionDeclarations) {
       envelope.request.toolConfig = {
         functionCallingConfig: { mode: "VALIDATED" }
       };
     }
   }
   const choice = geminiToolChoice(claudeRequest.tool_choice, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
-  if (choice) envelope.request.toolConfig = { functionCallingConfig: choice };
+  if (choice && hasFunctionDeclarations) envelope.request.toolConfig = { functionCallingConfig: choice };
 
   const systemParts = [];
   // Merge user system prompt from claudeRequest
