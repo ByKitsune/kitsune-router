@@ -40,6 +40,33 @@ describe("Client Abort and Compound Duration Resets", () => {
     expect(m4).toBeLessThanOrEqual(now + 43 * 1000);
   });
 
+  it("parses a UTC time-of-day reset to its next occurrence (decolua/9router#6085)", () => {
+    const now = Date.now();
+    const ms = extractResetsAtMs(null, "Daily per-user fair-use limit reached. Resets at 00:00 UTC.");
+    const expected = (() => {
+      const d = new Date(now);
+      let candidate = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0);
+      if (candidate <= now) candidate += 24 * 60 * 60 * 1000;
+      return candidate;
+    })();
+    expect(ms).toBe(expected);
+    expect(ms).toBeGreaterThan(now);
+
+    const afternoon = extractResetsAtMs(null, "Quota exhausted. Resets at 23:30:15 UTC.");
+    const d = new Date(now);
+    let expectedAfternoon = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 30, 15);
+    if (expectedAfternoon <= now) expectedAfternoon += 24 * 60 * 60 * 1000;
+    expect(afternoon).toBe(expectedAfternoon);
+
+    // The parsed daily reset must drive the cooldown (subject to the 6h
+    // cap), not the generic 5-minute backoff cap.
+    const res = checkFallbackError(429, "Daily per-user fair-use limit reached. Resets at 00:00 UTC.");
+    expect(res.shouldFallback).toBe(true);
+    const expectedCooldown = Math.min(expected - Date.now(), 6 * 60 * 60 * 1000);
+    expect(res.cooldownMs).toBeGreaterThanOrEqual(expectedCooldown - 2000);
+    expect(res.cooldownMs).toBeLessThanOrEqual(expectedCooldown + 2000);
+  });
+
   it("applies compound reset duration cooldown to checkFallbackError across 403, 429, and 503", () => {
     const res = checkFallbackError(503, '{"error":{"message":"[antigravity/gemini-3.8-flash-high] [403]: HTTP 403 (reset after 1m 51s)"}}');
     expect(res.shouldFallback).toBe(true);

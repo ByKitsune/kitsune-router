@@ -98,6 +98,19 @@ export function extractResetsAtMs(response, message) {
     const ms = Date.parse(`${resetAt[1]}T${resetAt[2]}Z`);
     if (Number.isFinite(ms) && ms > Date.now()) return ms;
   }
+  // Daily limits often only name a UTC time-of-day ("Resets at 00:00 UTC").
+  // Without a date this fell through to the 5-minute backoff cap and was
+  // re-probed all day (decolua/9router#6085). Use the next UTC occurrence.
+  const timeOfDay = text.match(/resets?(?: at)?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*UTC\b/i);
+  if (timeOfDay) {
+    const [hours, minutes, seconds] = [Number(timeOfDay[1]), Number(timeOfDay[2]), Number(timeOfDay[3] || 0)];
+    if (hours <= 23 && minutes <= 59 && seconds <= 59) {
+      const now = new Date();
+      let ms = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours, minutes, seconds);
+      if (ms <= Date.now()) ms += 24 * 60 * 60 * 1000;
+      return ms;
+    }
+  }
   const duration = text.match(/(?:retry|try again|resets?)\s+(?:after|in)\s+(\d+(?:\.\d+)?\s*(?:hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s*\d+(?:\.\d+)?\s*(?:hours?|h|minutes?|mins?|m|seconds?|secs?|s))*)/i);
   if (!duration) return null;
   let seconds = 0;
