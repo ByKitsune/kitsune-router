@@ -1241,7 +1241,11 @@ export async function getChartData(period = "7d") {
       cost: 0,
     }));
 
-    return fillHourlyChart(db, buckets, startTime, now);
+    // Future hours have not happened: returning their zero buckets made the
+    // chart spline invent a decay curve from the partial current hour into
+    // the future (decolua/9router#6093). Truncate to the current hour.
+    const elapsedBuckets = Math.min(buckets.length, Math.floor((now - startTime) / HOUR_MS) + 1);
+    return fillHourlyChart(db, buckets.slice(0, elapsedBuckets), startTime, now);
   }
 
   if (period === "24h") {

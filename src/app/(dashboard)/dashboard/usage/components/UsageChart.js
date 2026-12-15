@@ -59,7 +59,8 @@ function UsageChart({ period, periodLabel, snapshot, snapshotPeriodLabel, error,
               <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--color-text-subtle)" }} tickMargin={12} tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={36} />
               <YAxis tick={{ fontSize: 10, fill: "var(--color-text-subtle)" }} tickMargin={8} tickLine={false} axisLine={false} tickFormatter={viewMode === "tokens" ? fmtTokens : fmtCost} width={62} />
               <Tooltip filterNull={false} cursor={{ stroke: "var(--color-text-subtle)", strokeDasharray: "4 4" }} contentStyle={{ backgroundColor: "var(--color-surface)", border: "1px solid var(--color-border-subtle)", borderRadius: "10px", boxShadow: "var(--shadow-elevated)", padding: "12px 16px", fontSize: "12px" }} labelStyle={{ color: "var(--color-text-muted)", marginBottom: 6 }} formatter={(value) => viewMode === "tokens" ? [fmtTokens(value), "Tokens"] : [fmtCost(value), "Estimated cost"]} />
-              <Area type="monotone" dataKey={viewMode} connectNulls={false} stroke={color} strokeWidth={2.5} fill={`url(#${gradientId})`} dot={false} activeDot={{ r: 5, stroke: "var(--color-surface)", strokeWidth: 3 }} isAnimationActive={!reduceMotion} animationDuration={450} animationEasing="ease-out" />
+              {/* Discrete buckets: a monotone spline interpolates invented values between the partial current bucket and its neighbours (decolua/9router#6093). */}
+              <Area type="stepAfter" dataKey={viewMode} connectNulls={false} stroke={color} strokeWidth={2.5} fill={`url(#${gradientId})`} dot={false} activeDot={{ r: 5, stroke: "var(--color-surface)", strokeWidth: 3 }} isAnimationActive={!reduceMotion} animationDuration={450} animationEasing="ease-out" />
             </AreaChart>
           </ResponsiveContainer>
         )}

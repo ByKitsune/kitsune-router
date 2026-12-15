@@ -271,6 +271,17 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     }
   });
 
+  it("truncates today's chart at the current hour instead of inventing future buckets (#6093)", async () => {
+    const HOUR_MS = 60 * 60 * 1000;
+    const now = Date.now();
+    const startOfDay = new Date(now);
+    startOfDay.setHours(0, 0, 0, 0);
+    const expected = Math.floor((now - startOfDay.getTime()) / HOUR_MS) + 1;
+    const buckets = await usage.getChartData("today");
+    expect(buckets).toHaveLength(expected);
+    expect(buckets.length).toBeLessThanOrEqual(24);
+  });
+
   it.each([
     ["known", "unknown"],
     ["unknown", "known"],
