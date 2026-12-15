@@ -86,6 +86,34 @@ describe("cloakClaudeTools", () => {
     expect(toolNameMap.get(suffixed)).toBe("todo_write");
   });
 
+  it("rewrites single-underscore mcp_ tool names to the mcp__ shape Anthropic OAuth accepts (decolua/9router#6099)", () => {
+    const input = {
+      tools: [
+        { name: "mcp_filesystem_read", input_schema: { type: "object", properties: {} } },
+        { name: "mcp__already", input_schema: { type: "object", properties: {} } },
+        { name: "mcp", input_schema: { type: "object", properties: {} } },
+        { name: "ordinary_tool", input_schema: { type: "object", properties: {} } }
+      ],
+      messages: [{ role: "assistant", content: [{ type: "tool_use", id: "h1", name: "mcp_filesystem_read", input: {} }] }]
+    };
+    const { body, toolNameMap } = cloakClaudeTools(input);
+    expect(body.tools.map(t => t.name)).toEqual([
+      `mcp__filesystem_read${CLAUDE_TOOL_SUFFIX}`,
+      `mcp__already${CLAUDE_TOOL_SUFFIX}`,
+      `mcp_${CLAUDE_TOOL_SUFFIX}`,
+      `ordinary_tool${CLAUDE_TOOL_SUFFIX}`
+    ]);
+    // Historical references follow the same alias, and decloaking restores
+    // the exact original client names.
+    expect(body.messages[0].content[0].name).toBe(`mcp__filesystem_read${CLAUDE_TOOL_SUFFIX}`);
+    expect(toolNameMap.get(`mcp__filesystem_read${CLAUDE_TOOL_SUFFIX}`)).toBe("mcp_filesystem_read");
+    const restored = decloakToolNames(
+      { content: [{ type: "tool_use", name: `mcp__filesystem_read${CLAUDE_TOOL_SUFFIX}` }] },
+      toolNameMap
+    );
+    expect(restored.content[0].name).toBe("mcp_filesystem_read");
+  });
+
   it("suffixes a forced tool_choice to match the renamed tool", () => {
     const { body } = cloakClaudeTools({
       ...baseBody,

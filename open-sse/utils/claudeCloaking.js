@@ -40,9 +40,18 @@ export function cloakClaudeTools(body) {
     if (typeof tool.name !== "string" || !tool.name) { clientDeclarations.push(tool); continue; }
     let suffixed = clientAliases.get(tool.name);
     if (!suffixed) {
+      // Anthropic rejects OAuth (sk-ant-oat) tools whose names match
+      // `mcp_<single-underscore>` ("Third-party apps now draw from extra
+      // usage"); Claude Code's own `mcp__server__tool` shape passes. Rewrite
+      // a leading single-underscore `mcp_` (and bare `mcp`) to the
+      // double-underscore form before suffixing. Decloaking is map-based, so
+      // the original name is still restored exactly.
+      const aliasBase = tool.name === "mcp"
+        ? "mcp_"
+        : tool.name.replace(/^mcp_(?!_)/, "mcp__");
       let attempt = 0;
       do {
-        suffixed = compressSingleToolName(`${tool.name}${CLAUDE_TOOL_SUFFIX}${attempt ? `_${attempt}` : ""}`);
+        suffixed = compressSingleToolName(`${aliasBase}${CLAUDE_TOOL_SUFFIX}${attempt ? `_${attempt}` : ""}`);
         attempt++;
       } while (usedNames.has(suffixed));
       usedNames.add(suffixed);
