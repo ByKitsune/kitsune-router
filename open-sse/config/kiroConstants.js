@@ -98,10 +98,15 @@ export function applyKiroThinkingOverride(body, override) {
     ...(body.output_config || {}),
     effort: override.mode === "level" ? override.level : override.mode,
   };
-  next.thinking = {
-    type: override.mode === "none" ? "disabled" : "adaptive",
-    ...(display ? { display } : {}),
-  };
+  if (override.mode === "none") {
+    next.thinking = { type: "disabled", ...(display ? { display } : {}) };
+  } else {
+    // Level overrides must not synthesize an adaptive thinking block: the
+    // fields builder would read it as an explicit adaptive request and
+    // re-add the block that suppresses streamed reasoning upstream
+    // (decolua/9router#6077). The effort rides output_config alone.
+    delete next.thinking;
+  }
   return next;
 }
 
@@ -245,6 +250,16 @@ export function buildKiroAdditionalModelRequestFields(body, effortPath = "output
     type = caps.thinkingOffType || (caps.thinkingCanDisable !== false ? "disabled" : undefined);
     if (type === "between_tools" && (effort === "xhigh" || effort === "max")) effort = "high";
   } else if (effort || intent?.mode === "auto" || (intent?.mode && intent.display) || type === "adaptive") {
+    // Level-derived effort (reasoning_effort / output_config.effort / model
+    // suffix): upstream suppresses streamed reasoning when the adaptive
+    // thinking block accompanies the effort, while the explicit-budget
+    // shape streams it (decolua/9router#6077). Keep the effort itself
+    // (already clamped per model above) but drop the adaptive block.
+    // Explicit adaptive requests (raw thinking.type/display on the body;
+    // captureThinking synthesizes a default display, so it cannot be used
+    // as the explicitness signal) keep the adaptive block below.
+    const explicitAdaptive = type === "adaptive" || intent?.mode === "auto" || typeof body?.thinking?.display === "string";
+    if (effort && !explicitAdaptive) return { output_config: { effort } };
     type = "adaptive";
   } else {
     return undefined;

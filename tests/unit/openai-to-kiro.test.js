@@ -297,10 +297,9 @@ describe("openaiToKiroRequest", () => {
       const result = openaiToKiroRequest("claude-sonnet-4.6", body, true, {});
 
       expect(systemPromptOf(result)).toContain("<max_thinking_length>1024</max_thinking_length>");
-      expect(result.additionalModelRequestFields).toEqual({
-        thinking: { type: "adaptive", display: "summarized" },
-        output_config: { effort: "low" },
-      });
+      // Level-derived effort keeps output_config but drops the adaptive
+      // adaptive block suppresses streamed reasoning upstream (#6077).
+      expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: "low" } });
     });
 
     it("maps reasoning_effort high to max_thinking_length 24576", () => {
@@ -312,6 +311,18 @@ describe("openaiToKiroRequest", () => {
       const result = openaiToKiroRequest("claude-sonnet-4.6", body, true, {});
 
       expect(systemPromptOf(result)).toContain("<max_thinking_length>24576</max_thinking_length>");
+      expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
+    });
+
+    it("keeps adaptive fields for explicit adaptive requests (#6077 boundary)", () => {
+      const body = {
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+        messages: [{ role: "user", content: "Think deeply" }]
+      };
+
+      const result = openaiToKiroRequest("claude-sonnet-4.6", body, true, {});
+
       expect(result.additionalModelRequestFields).toEqual({
         thinking: { type: "adaptive", display: "summarized" },
         output_config: { effort: "high" },
@@ -445,10 +456,7 @@ describe("openaiToKiroRequest", () => {
       }, true, {});
 
       expect(result.conversationState.currentMessage.userInputMessage.modelId).toBe("claude-sonnet-5");
-      expect(result.additionalModelRequestFields).toEqual({
-        thinking: { type: "adaptive", display: "summarized" },
-        output_config: { effort: "high" },
-      });
+      expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
     });
 
     it("does not send additionalModelRequestFields for date-suffixed Claude 4 model ids", () => {
@@ -519,10 +527,7 @@ describe("openaiToKiroRequest", () => {
 
       const result = openaiToKiroRequest("claude-sonnet-4.60", body, true, {});
 
-      expect(result.additionalModelRequestFields).toEqual({
-        thinking: { type: "adaptive", display: "summarized" },
-        output_config: { effort: "high" },
-      });
+      expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: "high" } });
     });
 
     it("clamps reasoning_effort max to Kiro max_thinking_length 32000", () => {
