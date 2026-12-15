@@ -1,12 +1,12 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef } from "react";
 import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import PropTypes from "prop-types";
 import { Badge, Toggle, Tooltip } from "@/shared/components";
 import CooldownTimer from "./CooldownTimer";
 
-export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPing = null }) {
+function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPingOn = null, autoPingProvider = null, onAutoPingToggle = null }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const proxyDropdownRef = useRef(null);
@@ -23,7 +23,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
       : hasLegacyProxy
         ? `Legacy: ${connection.providerSpecificData?.connectionProxyUrl}`
         : "";
-  const autoPingTooltip = autoPing?.provider === "codex"
+  const autoPingTooltip = autoPingProvider === "codex"
     ? "Auto-starts the next 5h Codex window after reset by sending a small request. Consumes a small amount of quota."
     : "When your 5h quota runs out, auto-sends a request the moment it resets so a new window starts right away.";
 
@@ -62,7 +62,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
   const handleSelectProxy = async (poolId) => {
     setUpdatingProxy(true);
     try {
-      await onUpdateProxy(poolId === "__none__" ? null : poolId);
+      await onUpdateProxy(connection.id, poolId === "__none__" ? null : poolId);
     } finally {
       setUpdatingProxy(false);
       setShowProxyDropdown(false);
@@ -141,14 +141,14 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
         {/* Priority arrows */}
         <div className="flex shrink-0 flex-col">
           <button
-            onClick={onMoveUp}
+            onClick={() => onMoveUp(index)}
             disabled={isFirst}
             aria-label="Move up" className={`flex h-7 w-8 items-center justify-center rounded ${isFirst ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}
           >
             <span className="material-symbols-outlined text-sm">keyboard_arrow_up</span>
           </button>
           <button
-            onClick={onMoveDown}
+            onClick={() => onMoveDown(index)}
             disabled={isLast}
             aria-label="Move down" className={`flex h-7 w-8 items-center justify-center rounded ${isLast ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}
           >
@@ -246,22 +246,22 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
               )}
             </div>
           )}
-          {autoPing && (
+          {autoPingOn !== null && (
             <Tooltip text={autoPingTooltip}>
               <button
-                onClick={() => autoPing.onToggle(!autoPing.on)}
-                className={`flex w-full flex-col items-center rounded px-2 py-1 transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${autoPing.on ? "text-primary" : "text-text-muted hover:text-primary"}`}
+                onClick={() => onAutoPingToggle?.(connection.id, !autoPingOn)}
+                className={`flex w-full flex-col items-center rounded px-2 py-1 transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${autoPingOn ? "text-primary" : "text-text-muted hover:text-primary"}`}
               >
                 <span className="material-symbols-outlined text-[18px]">bolt</span>
                 <span className="text-[10px] leading-tight">Auto-ping</span>
               </button>
             </Tooltip>
           )}
-          <button onClick={onEdit} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5">
+          <button onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5">
             <span className="material-symbols-outlined text-[18px]">edit</span>
             <span className="text-[10px] leading-tight">Edit</span>
           </button>
-          <button onClick={onDelete} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-red-500 hover:bg-red-500/10">
+          <button onClick={() => onDelete(connection.id)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 text-red-500 hover:bg-red-500/10">
             <span className="material-symbols-outlined text-[18px]">delete</span>
             <span className="text-[10px] leading-tight">Delete</span>
           </button>
@@ -269,7 +269,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
         <Toggle
           size="sm"
           checked={connection.isActive ?? true}
-          onChange={onToggleActive}
+          onChange={(v) => onToggleActive(connection.id, v)}
           title={(connection.isActive ?? true) ? "Disable connection" : "Enable connection"}
         />
       </div>
@@ -310,9 +310,13 @@ ConnectionRow.propTypes = {
     state: PropTypes.string,
     error: PropTypes.string,
   }),
-  autoPing: PropTypes.shape({
-    on: PropTypes.bool,
-    onToggle: PropTypes.func,
-    provider: PropTypes.string,
-  }),
+  index: PropTypes.number,
+  autoPingOn: PropTypes.bool,
+  autoPingProvider: PropTypes.string,
+  onAutoPingToggle: PropTypes.func,
 };
+
+// Memoized so large connection pools do not re-render every row when the
+// parent updates: parents pass stable callbacks and rows re-render only
+// when their own props change (decolua/9router#6100 first slice).
+export default memo(ConnectionRow);

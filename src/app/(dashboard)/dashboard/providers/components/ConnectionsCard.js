@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { memo, useState, useEffect, useCallback, useRef } from "react";
 import { getStatusLabel, getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import PropTypes from "prop-types";
@@ -31,7 +31,7 @@ function CooldownTimer({ until }) {
 CooldownTimer.propTypes = { until: PropTypes.string.isRequired };
 
 // ── ConnectionRow ──────────────────────────────────────────────
-function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete }) {
+function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const [isCooldown, setIsCooldown] = useState(false);
@@ -97,7 +97,7 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMov
 
   const handleSelectProxy = async (poolId) => {
     setUpdatingProxy(true);
-    try { await onUpdateProxy(poolId === "__none__" ? null : poolId); }
+    try { await onUpdateProxy(connection.id, poolId === "__none__" ? null : poolId); }
     finally { setUpdatingProxy(false); setShowProxyDropdown(false); }
   };
 
@@ -105,10 +105,10 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMov
     <div className={`group flex flex-col gap-3 rounded-lg border border-transparent px-3 py-3 sm:flex-row sm:items-center sm:justify-between hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${connection.isActive === false ? "opacity-60" : ""}`}>
       <div className="flex w-full min-w-0 flex-1 items-start gap-3 sm:items-center">
         <div className="flex flex-col">
-          <button onClick={onMoveUp} disabled={isFirst} aria-label="Move up" className={`flex h-7 w-8 items-center justify-center rounded ${isFirst ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
+          <button onClick={() => onMoveUp(index)} disabled={isFirst} aria-label="Move up" className={`flex h-7 w-8 items-center justify-center rounded ${isFirst ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
             <span className="material-symbols-outlined text-sm">keyboard_arrow_up</span>
           </button>
-          <button onClick={onMoveDown} disabled={isLast} aria-label="Move down" className={`flex h-7 w-8 items-center justify-center rounded ${isLast ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
+          <button onClick={() => onMoveDown(index)} disabled={isLast} aria-label="Move down" className={`flex h-7 w-8 items-center justify-center rounded ${isLast ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
             <span className="material-symbols-outlined text-sm">keyboard_arrow_down</span>
           </button>
         </div>
@@ -157,16 +157,16 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMov
               )}
             </div>
           )}
-          <button onClick={onEdit} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary">
+          <button onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary">
             <span className="material-symbols-outlined text-[18px]">edit</span>
             <span className="text-[10px] leading-tight">Edit</span>
           </button>
-          <button onClick={onDelete} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-red-500/10 text-red-500">
+          <button onClick={() => onDelete(connection.id)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-red-500/10 text-red-500">
             <span className="material-symbols-outlined text-[18px]">delete</span>
             <span className="text-[10px] leading-tight">Delete</span>
           </button>
         </div>
-        <Toggle size="sm" checked={connection.isActive ?? true} onChange={onToggleActive} title={(connection.isActive ?? true) ? "Disable" : "Enable"} />
+        <Toggle size="sm" checked={connection.isActive ?? true} onChange={(v) => onToggleActive(connection.id, v)} title={(connection.isActive ?? true) ? "Disable" : "Enable"} />
       </div>
     </div>
   );
@@ -193,7 +193,10 @@ ConnectionRow.propTypes = {
   onUpdateProxy: PropTypes.func,
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
+  index: PropTypes.number,
 };
+
+const MemoConnectionRow = memo(ConnectionRow);
 
 // ── AddApiKeyModal ─────────────────────────────────────────────
 function AddApiKeyModal({ isOpen, provider, providerName, proxyPools, onSave, onClose }) {
@@ -360,7 +363,7 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
     } catch (e) { console.log("saveStrategy error:", e); }
   };
 
-  const handleSwapPriority = async (i1, i2) => {
+  const handleSwapPriority = useCallback(async (i1, i2) => {
     const next = [...connections];
     [next[i1], next[i2]] = [next[i2], next[i1]];
     setConnections(next);
@@ -370,9 +373,9 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
         fetch(`/api/providers/${next[i2].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ priority: i2 }) }),
       ]);
     } catch { await fetch_(); }
-  };
+  }, [connections, fetch_]);
 
-  const handleDelete = async (id) => {
+  const handleDelete = useCallback(async (id) => {
     setConfirmState({
       title: "Delete Connection",
       message: "Delete this connection?",
@@ -384,21 +387,25 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
         } catch (e) { console.log("delete error:", e); }
       }
     });
-  };
+  }, []);
 
-  const handleToggleActive = async (id, isActive) => {
+  const handleToggleActive = useCallback(async (id, isActive) => {
     try {
       const res = await fetch(`/api/providers/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }) });
       if (res.ok) setConnections((prev) => prev.map((c) => c.id === id ? { ...c, isActive } : c));
     } catch (e) { console.log("toggle error:", e); }
-  };
+  }, []);
 
-  const handleUpdateProxy = async (connId, proxyPoolId) => {
+  const handleUpdateProxy = useCallback(async (connId, proxyPoolId) => {
     try {
       const res = await fetch(`/api/providers/${connId}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proxyPoolId: proxyPoolId || null }) });
       if (res.ok) setConnections((prev) => prev.map((c) => c.id === connId ? { ...c, providerSpecificData: { ...c.providerSpecificData, proxyPoolId: proxyPoolId || null } } : c));
     } catch (e) { console.log("proxy error:", e); }
-  };
+  }, []);
+
+  const handleMoveUp = useCallback((index) => handleSwapPriority(index, index - 1), [handleSwapPriority]);
+  const handleMoveDown = useCallback((index) => handleSwapPriority(index, index + 1), [handleSwapPriority]);
+  const handleEditConnection = useCallback((conn) => { setSelectedConnection(conn); setShowEditModal(true); }, []);
 
   const handleSaveApiKey = async (formData) => {
     try {
@@ -456,19 +463,20 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           <>
             <div className="flex min-w-0 flex-col divide-y divide-border-subtle">
               {connections.map((conn, idx) => (
-                <ConnectionRow
+                <MemoConnectionRow
                   key={conn.id}
                   connection={conn}
                   proxyPools={proxyPools}
                   isOAuth={isOAuth}
                   isFirst={idx === 0}
                   isLast={idx === connections.length - 1}
-                  onMoveUp={() => handleSwapPriority(idx, idx - 1)}
-                  onMoveDown={() => handleSwapPriority(idx, idx + 1)}
-                  onToggleActive={(isActive) => handleToggleActive(conn.id, isActive)}
-                  onUpdateProxy={(poolId) => handleUpdateProxy(conn.id, poolId)}
-                  onEdit={() => { setSelectedConnection(conn); setShowEditModal(true); }}
-                  onDelete={() => handleDelete(conn.id)}
+                  index={idx}
+                  onMoveUp={handleMoveUp}
+                  onMoveDown={handleMoveDown}
+                  onToggleActive={handleToggleActive}
+                  onUpdateProxy={handleUpdateProxy}
+                  onEdit={handleEditConnection}
+                  onDelete={handleDelete}
                 />
               ))}
             </div>
