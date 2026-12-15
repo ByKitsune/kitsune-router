@@ -68,13 +68,24 @@ describe("Claude Code gateway settings", () => {
     const res = await GET();
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual({
-      installed: true, settingsPath: file, hasKitsuneRouter: true, hasAuthToken: true, exaMcpEnabled: true,
+      // A foreign gateway URL is visible in settings but is NOT this Kitsune
+      // Router connection (cheaper-inference/OmniRoute#22815).
+      installed: true, settingsPath: file, hasKitsuneRouter: false, hasAuthToken: true, exaMcpEnabled: true,
       settings: { env: { ANTHROPIC_BASE_URL: remote + "/v1", ANTHROPIC_DEFAULT_FABLE_MODEL: "cc/fixture", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "198000" } },
     });
     expect((await request({ ANTHROPIC_BASE_URL: remote, ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/opus" })).status).toBe(200);
     expect(await read()).toMatchObject({ ...old, env: { ...old.env, ANTHROPIC_BASE_URL: remote, ANTHROPIC_DEFAULT_OPUS_MODEL: "cc/opus" } });
     expect(JSON.parse(await readFile(path.join(home, ".claude.json"), "utf8")).mcpServers.exa.headers.Authorization).toBe("mcp-secret");
     expect(getApiKeys).not.toHaveBeenCalled();
+  });
+
+  it("reports hasKitsuneRouter only for the trusted local gateway endpoint (OmniRoute#22815)", async () => {
+    const local = { env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:20128/v1", ANTHROPIC_AUTH_TOKEN: "fixture-local" } };
+    await mkdir(path.dirname(file));
+    await writeFile(file, JSON.stringify(local));
+    await writeFile(path.join(home, ".claude.json"), JSON.stringify({}));
+    const res = await GET();
+    expect((await res.json()).hasKitsuneRouter).toBe(true);
   });
 
   it("selects a database key only for its approved endpoint and requires explicit selection for other gateways", async () => {

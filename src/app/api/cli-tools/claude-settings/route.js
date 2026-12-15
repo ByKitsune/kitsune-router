@@ -121,7 +121,11 @@ export async function GET() {
     return NextResponse.json({
       installed: true,
       settings: settings ? { env: publicEnv } : null,
-      hasKitsuneRouter: Boolean(safeBaseUrl),
+      // Any ANTHROPIC_BASE_URL is not necessarily this gateway: trusting mere
+      // presence made disconnect/reconnect act on a foreign provider's keys
+      // (cheaper-inference/OmniRoute#22815). Match the trusted-endpoint rule
+      // the POST handler already uses.
+      hasKitsuneRouter: isTrustedGatewayEndpoint(safeBaseUrl),
       hasAuthToken: Boolean(env.ANTHROPIC_AUTH_TOKEN),
       exaMcpEnabled: !!claudeJson?.mcpServers?.exa,
       settingsPath,
