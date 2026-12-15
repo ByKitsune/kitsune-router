@@ -11,6 +11,8 @@ import { safeAccountLabel, redactAccountName } from "@/shared/utils/accountRedac
 import { setBounded, CACHE_LIMITS } from "open-sse/utils/boundedCache.js";
 import { getAntigravityModelQuota, getAntigravityQuotaCache } from "./antigravityQuota.js";
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
+import { getGlmUsage } from "open-sse/services/usage/glm.js";
+import { getOllamaUsage } from "open-sse/services/usage/ollama.js";
 import { CLAUDE_ACCESS, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { recordClaudeAccessFailure } from "./claudeConnectionState.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
@@ -173,17 +175,31 @@ export function getProviderSelectionCacheMetrics() {
   return { activeProviders: providerMutexes.size, quotaScopes: quotaSnapshotCaches.size };
 }
 
+// Quota is advisory and must not consume the inference request's whole budget.
+const QUOTA_SELECTION_BUDGET_MS = 1500;
+// GLM/Ollama fetchers take no caller signal; bound them by the same probe
+// budget so a hung usage endpoint cannot stall selection.
+const withQuotaProbeTimeout = (promise, signal) => Promise.race([
+  promise,
+  new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error("Quota probe timed out")), QUOTA_SELECTION_BUDGET_MS);
+    signal?.addEventListener?.("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  }),
+]);
 const USAGE_FETCHERS = {
   claude: getClaudeUsage,
   codex: getCodexUsage,
+  // API-key providers: the shared probe passes accessToken positionally, so
+  // adapters prefer the connection's apiKey (decolua/9router#6105).
+  glm: (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getGlmUsage(connection?.apiKey || token, "glm", proxyOptions), opts?.signal),
+  "glm-cn": (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getGlmUsage(connection?.apiKey || token, "glm-cn", proxyOptions), opts?.signal),
+  ollama: (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getOllamaUsage(connection?.apiKey || token, connection?.providerSpecificData || null, proxyOptions), opts?.signal),
 };
-// Quota is advisory and must not consume the inference request's whole budget.
-const QUOTA_SELECTION_BUDGET_MS = 1500;
 const QUOTA_PROBE_CONCURRENCY = 4;
 
 function getQuotaTtl(settings, provider) {
   if (!Object.hasOwn(USAGE_FETCHERS, provider) || settings.quotaAwareSelection === false) return null;
-  const providers = Array.isArray(settings.quotaAwareProviders) ? settings.quotaAwareProviders : ["claude", "codex"];
+  const providers = Array.isArray(settings.quotaAwareProviders) ? settings.quotaAwareProviders : ["claude", "codex", "glm", "glm-cn", "ollama"];
   if (!providers.includes(provider)) return null;
   const configured = Number(settings.quotaCacheTtlMs);
   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_QUOTA_CACHE_TTL_MS;
@@ -214,7 +230,7 @@ async function primeQuotaSnapshots(provider, targets, callerSignal) {
         // Each shared probe owns its timeout. A caller can stop waiting without
         // cancelling an observation that another request is already using.
         const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
-        const usage = await USAGE_FETCHERS[provider](connection.accessToken, proxyOptions, { force: false, signal });
+        const usage = await USAGE_FETCHERS[provider](connection.accessToken, proxyOptions, { force: false, signal }, connection);
         signal.throwIfAborted();
         const reason = provider === "claude" && usage?.claudeAccessFailure;
         if (reason && reason !== CLAUDE_ACCESS.refused) {
@@ -395,7 +411,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       selectionSettings = await getSettings();
       const ttlMs = getQuotaTtl(selectionSettings, providerId);
       const candidates = ttlMs === null ? [] : connections.filter(conn =>
-        conn.accessToken && !excludeSet.has(conn.id) && !readModelLock(conn));
+        (conn.accessToken || conn.apiKey) && !excludeSet.has(conn.id) && !readModelLock(conn));
       quotaScopes = new Map();
       const targets = [];
       for (const connection of candidates) {
@@ -512,7 +528,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         // Re-resolve the scope from current rows after taking the lock. An
         // import, credential or proxy change must not reuse an old probe.
         let scope = quotaScopes.get(conn.id);
-        if (!scope && conn.accessToken) {
+        if (!scope && (conn.accessToken || conn.apiKey)) {
           scope = await getConnectionQuotaCache(ttlMs, providerId, conn);
           quotaScopes.set(conn.id, scope);
         }

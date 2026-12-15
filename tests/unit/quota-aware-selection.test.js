@@ -98,6 +98,26 @@ describe("normalizeQuotasToSnapshot", () => {
     expect(normalizeQuotasToSnapshot("codex", usage, "gpt-5.3-codex-spark").blockingResetAt).toBe("2026-12-14T00:00:00Z");
     expect(normalizeQuotasToSnapshot("codex", usage, "gpt-5.3-codex-spark", Date.parse("2026-12-14T00:00:00Z")).blockingExhausted).toBe(false);
   });
+
+  it("blocks on exhausted GLM/Ollama session windows until reset (decolua/9router#6105)", () => {
+    const glmUsage = { quotas: {
+      "Session (5h)": { remainingPercentage: 0, resetAt: "2026-12-13T05:00:00.000Z" },
+      "Weekly (7d)": { remainingPercentage: 40, resetAt: "2026-12-18T00:00:00.000Z" },
+    } };
+    expect(normalizeQuotasToSnapshot("glm", glmUsage, null, Date.parse("2026-12-13T00:00:00Z"))).toMatchObject({
+      blockingExhausted: true, blockingResetAt: "2026-12-13T05:00:00.000Z",
+    });
+    // At/after the reset instant the connection is selectable again.
+    expect(normalizeQuotasToSnapshot("glm", glmUsage, null, Date.parse("2026-12-13T05:00:00.000Z")).blockingExhausted).toBe(false);
+
+    const ollamaUsage = { quotas: {
+      "Session (5h)": { remainingPercentage: 0, resetAt: "2026-12-13T02:00:00.000Z" },
+      "Weekly (7d)": { remainingPercentage: 10 },
+    } };
+    expect(normalizeQuotasToSnapshot("ollama", ollamaUsage, null, Date.parse("2026-12-13T00:00:00Z"))).toMatchObject({
+      blockingExhausted: true, blockingResetAt: "2026-12-13T02:00:00.000Z",
+    });
+  });
 });
 
 describe("sortConnectionsByRemaining", () => {

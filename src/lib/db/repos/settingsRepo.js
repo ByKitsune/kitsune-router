@@ -106,7 +106,7 @@ const DEFAULT_SETTINGS = {
   providerStrategies: {},
   quotaAwareSelection: true,
   quotaCacheTtlMs: 45000,
-  quotaAwareProviders: ["claude", "codex"],
+  quotaAwareProviders: ["claude", "codex", "glm", "glm-cn", "ollama"],
   quotaVisibility: {},
   comboStrategy: "fallback",
   comboStickyRoundRobinLimit: 1,

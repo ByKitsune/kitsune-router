@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   resolveConnectionProxyConfig: vi.fn(),
   getClaudeUsage: vi.fn(),
   getCodexUsage: vi.fn(),
+  getGlmUsage: vi.fn(),
+  getOllamaUsage: vi.fn(),
 }));
 
 vi.mock("@/lib/localDb", () => ({
@@ -31,6 +33,12 @@ vi.mock("open-sse/services/usage/claude.js", () => ({
 }));
 vi.mock("open-sse/services/usage/codex.js", () => ({
   getCodexUsage: mocks.getCodexUsage,
+}));
+vi.mock("open-sse/services/usage/glm.js", () => ({
+  getGlmUsage: mocks.getGlmUsage,
+}));
+vi.mock("open-sse/services/usage/ollama.js", () => ({
+  getOllamaUsage: mocks.getOllamaUsage,
 }));
 vi.mock("@/sse/utils/logger.js", () => ({
   debug: vi.fn(),
@@ -217,6 +225,44 @@ describe("Claude remaining-first routing", () => {
       response.resolve({ quotas: {} });
       timeout.mockRestore();
     }
+  });
+
+  it("skips a GLM connection whose session window is exhausted until reset (decolua/9router#6105)", async () => {
+    const resetAt = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+    mocks.getSettings.mockResolvedValue({
+      quotaAwareSelection: true,
+      quotaCacheTtlMs: 45000,
+      quotaAwareProviders: ["claude", "codex", "glm", "glm-cn", "ollama"],
+      fallbackStrategy: "fill-first",
+    });
+    mocks.getProviderConnections.mockResolvedValue([
+      { id: "glm-dead", provider: "glm", isActive: true, apiKey: "glm-key-dead" },
+      { id: "glm-ok", provider: "glm", isActive: true, apiKey: "glm-key-ok" },
+    ]);
+    mocks.getGlmUsage.mockImplementation(async (apiKey) => apiKey === "glm-key-dead"
+      ? { quotas: { "Session (5h)": { remainingPercentage: 0, resetAt } } }
+      : { quotas: { "Session (5h)": { remainingPercentage: 80, resetAt } } });
+
+    await expect(getProviderCredentials("glm")).resolves.toMatchObject({ connectionId: "glm-ok" });
+    expect(mocks.getGlmUsage).toHaveBeenCalledWith("glm-key-dead", "glm", expect.anything());
+  });
+
+  it("surfaces retry metadata when every GLM connection is session-exhausted (#6105)", async () => {
+    const resetAt = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+    mocks.getSettings.mockResolvedValue({
+      quotaAwareSelection: true,
+      quotaCacheTtlMs: 45000,
+      quotaAwareProviders: ["glm"],
+      fallbackStrategy: "fill-first",
+    });
+    mocks.getProviderConnections.mockResolvedValue([
+      { id: "glm-only", provider: "glm", isActive: true, apiKey: "glm-key-only" },
+    ]);
+    mocks.getGlmUsage.mockResolvedValue({ quotas: { "Session (5h)": { remainingPercentage: 0, resetAt } } });
+
+    await expect(getProviderCredentials("glm")).resolves.toMatchObject({
+      allRateLimited: true, retryAfter: resetAt, lastErrorCode: 429,
+    });
   });
 
   it("pins an immediate retry without incrementing round-robin rotation", async () => {

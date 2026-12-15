@@ -22,6 +22,8 @@ export function toFiniteNumber(value, fallback = null) {
 
 export function isQuotaExhausted(quota) {
   if (!quota || quota.unlimited === true) return false;
+  const remainingPercentage = toFiniteNumber(quota.remainingPercentage);
+  if (remainingPercentage !== null) return remainingPercentage <= 0;
   const remaining = toFiniteNumber(quota.remaining);
   if (remaining !== null) return remaining <= 0;
 
@@ -29,6 +31,11 @@ export function isQuotaExhausted(quota) {
   const total = toFiniteNumber(quota.total);
   return total !== null && total > 0 && used !== null && used >= total;
 }
+
+// For these API-key providers the session window is the operative limit:
+// an exhausted session quota (with a future reset) blocks selection just
+// like a weekly one, instead of only deprioritizing (decolua/9router#6105).
+const SESSION_WINDOW_BLOCKING_PROVIDERS = new Set(["glm", "glm-cn", "ollama"]);
 
 export function isBlockingQuotaName(name, sessionKey) {
   if (name === sessionKey) return false;
@@ -104,7 +111,8 @@ export function normalizeQuotasToSnapshot(providerId, usage, model = null, now =
   let blockingExhausted = false;
   let blockingResetAt = null;
   for (const [name, quota] of entries) {
-    if (!isBlockingQuotaName(name, sessionKey) || !isQuotaExhausted(quota)) continue;
+    const blocking = SESSION_WINDOW_BLOCKING_PROVIDERS.has(providerId) || isBlockingQuotaName(name, sessionKey);
+    if (!blocking || !isQuotaExhausted(quota)) continue;
     const resetAt = quota?.resetAt || null;
     const resetMs = Date.parse(resetAt);
     if (now !== null && Number.isFinite(resetMs) && resetMs <= now) continue;
