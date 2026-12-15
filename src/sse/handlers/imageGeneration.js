@@ -20,6 +20,7 @@ import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
+import { withMediaKeepalive } from "./mediaKeepalive.js";
 
 // Providers that don't require credentials (noAuth)
 const NO_AUTH_PROVIDERS = new Set(["sdwebui", "comfyui"]);
@@ -58,6 +59,16 @@ function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoi
  * @param {Request} request
  */
 export async function handleImageGeneration(request) {
+  const binaryOutput = new URL(request.url).searchParams.get("response_format") === "binary";
+  const wantsStream = (request.headers.get("accept") || "").includes("text/event-stream");
+  // Binary and SSE-streamed responses carry their own early bytes; only the
+  // synchronous JSON path needs keepalive padding against proxy timeouts
+  // (decolua/9router#6032).
+  if (binaryOutput || wantsStream) return handleImageGenerationInner(request);
+  return withMediaKeepalive(handleImageGenerationInner(request));
+}
+
+async function handleImageGenerationInner(request) {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (request.signal?.aborted) return cancelled();
   const apiKey = extractApiKey(request);

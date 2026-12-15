@@ -18,6 +18,7 @@ import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { REQUEST_BODY_LIMITS } from "@/shared/constants/requestBodyConfig.js";
 import { MediaBodyError, readMediaBody } from "open-sse/utils/mediaBody.js";
+import { withMediaKeepalive } from "./mediaKeepalive.js";
 
 // Video generation is xAI-only today; requests without a provider prefix
 // (bare model id, or multipart bodies we deliberately don't parse) land here.
@@ -118,6 +119,12 @@ function withConnectionHeader(response, connectionId) {
  * POST /v1/videos/{generations|edits|extensions} — async job creation proxy.
  */
 export async function handleVideoCreate(request, action) {
+  // Job creation is normally fast, but slow upstreams must not hit proxy
+  // idle timeouts with zero bytes sent (decolua/9router#6032).
+  return withMediaKeepalive(handleVideoCreateInner(request, action));
+}
+
+async function handleVideoCreateInner(request, action) {
   if (request.signal.aborted) return cancelledResponse();
   const authError = await requireValidApiKey(request);
   if (request.signal.aborted) return cancelledResponse();
