@@ -260,7 +260,7 @@ export class DefaultExecutor extends BaseExecutor {
       for (const name of Object.keys(headers)) {
         const key = name.toLowerCase();
         if (key === "user-agent" || key === "x-goog-api-client" || key === "x-openai-client-user-agent"
-          || key.startsWith("x-stainless-") || key.startsWith("x-claude-code-")) delete headers[name];
+          || key.startsWith("x-stainless-") || key.startsWith("x-claude-code-") || key === "x-claude-1p-request-class") delete headers[name];
       }
       headers["User-Agent"] = KITSUNE_API_USER_AGENT;
     }
@@ -309,6 +309,13 @@ export class DefaultExecutor extends BaseExecutor {
         if (sessionId) {
           headers["x-claude-code-session-id"] = sessionId;
         }
+        // Claude Code 2.1.345+ stamps first-party OAuth traffic with its
+        // request class (router-for-me/CLIProxyAPI#9100). Forward a valid
+        // client-supplied value; otherwise default to `main`.
+        const requestClass = this.readClientHeader(credentials, "x-claude-1p-request-class");
+        headers["x-claude-1p-request-class"] = typeof requestClass === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/i.test(requestClass.trim())
+          ? requestClass.trim()
+          : "main";
       }
     }
 
@@ -328,6 +335,8 @@ export class DefaultExecutor extends BaseExecutor {
         delete headers["X-App"];
         delete headers["x-claude-code-session-id"];
         delete headers["X-Claude-Code-Session-Id"];
+        delete headers["x-claude-1p-request-class"];
+        delete headers["X-Claude-1p-Request-Class"];
         // Strip claude-code-20250219 from Anthropic-Beta / anthropic-beta
         for (const betaKey of ["anthropic-beta", "Anthropic-Beta"]) {
           if (headers[betaKey]) {

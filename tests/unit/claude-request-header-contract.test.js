@@ -69,9 +69,22 @@ describe("Claude outbound request header contract", () => {
     expect(auth).not.toHaveProperty("sessionId");
   });
 
+  it("stamps x-claude-1p-request-class on OAuth traffic, forwarding valid client values (router-for-me/CLIProxyAPI#9100)", async () => {
+    const executor = new DefaultExecutor("claude");
+    const plain = await outbound(executor, requestBody(), credentials());
+    expect(plain.headers.get("x-claude-1p-request-class")).toBe("main");
+
+    const forwarded = await outbound(executor, requestBody(), credentials({ rawHeaders: new Headers({ "x-claude-1p-request-class": "subagent" }) }));
+    expect(forwarded.headers.get("x-claude-1p-request-class")).toBe("subagent");
+
+    const invalid = await outbound(executor, requestBody(), credentials({ rawHeaders: { "x-claude-1p-request-class": "bad value\r\ninjected" } }));
+    expect(invalid.headers.get("x-claude-1p-request-class")).toBe("main");
+  });
+
   it("does not send OAuth session identity for API-key requests", async () => {
     const sent = await outbound(new DefaultExecutor("claude"), requestBody(null, "private-session"), credentials({ apiKey: "api-secret" }));
     expect(sent.headers.has("x-claude-code-session-id")).toBe(false);
+    expect(sent.headers.has("x-claude-1p-request-class")).toBe(false);
     expect(sent.headers.get("x-api-key")).toBe("api-secret");
   });
 
