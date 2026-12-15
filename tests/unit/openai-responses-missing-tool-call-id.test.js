@@ -70,6 +70,15 @@ describe("Responses tool output without call_id (#4091)", () => {
     expect(serializedToolIds(body)).toEqual(["call_abc"]);
   });
 
+  it("does not fabricate reasoning_content for a function call with no reasoning item (CLIProxyAPI#9099 lock-in)", () => {
+    const body = convertResponsesApiFormat({
+      input: [user("run"), call("call_abc"), { type: "function_call_output", output: "ok" }], tools: TOOLS,
+    });
+    const assistant = body.messages.find((m) => m.role === "assistant" && m.tool_calls);
+    expect(assistant).toBeDefined();
+    expect(assistant).not.toHaveProperty("reasoning_content");
+  });
+
   it("ensureToolCallIds repairs chat tool messages missing their id", () => {
     const body = ensureToolCallIds({ messages: [
       { role: "assistant", content: null, tool_calls: [

@@ -9,9 +9,10 @@
  * actually runs the injector.
  */
 
-import { describe, it, expect } from "vitest";
+import { afterAll, describe, it, expect } from "vitest";
 import { injectReasoningContent } from "../../open-sse/utils/reasoningContentInjector.js";
 import { OpenCodeExecutor } from "../../open-sse/executors/opencode.js";
+import { PROVIDERS } from "../../open-sse/config/providers.js";
 
 const assistantWithToolCall = {
   role: "assistant",
@@ -157,6 +158,32 @@ describe("OpenCodeExecutor — issue #1543 regression", () => {
     const assistant = out.messages.find((m) => m.role === "assistant");
     expect(assistant.reasoning_content).toBeDefined();
   });
+});
+
+describe("per-provider opt-out (router-for-me/CLIProxyAPI#9099)", () => {
+  const OPT_OUT_PROVIDER = "custom-node-opt-out-test";
+  PROVIDERS[OPT_OUT_PROVIDER] = { quirks: { noSyntheticReasoning: true } };
+  afterAll(() => { delete PROVIDERS[OPT_OUT_PROVIDER]; });
+
+    it("skips model-rule injection for opted-out providers hosting deepseek models", () => {
+      const out = injectReasoningContent({
+        provider: OPT_OUT_PROVIDER,
+        model: "deepseek-v4-flash",
+        body: bodyWith([{ role: "user", content: "hi" }, assistantWithToolCall]),
+      });
+      const assistant = out.messages.find((m) => m.role === "assistant");
+      expect(assistant).not.toHaveProperty("reasoning_content");
+    });
+
+    it("still injects for the same model on a non-opted-out provider", () => {
+      const out = injectReasoningContent({
+        provider: "opencode",
+        model: "deepseek-v4-flash-free",
+        body: bodyWith([{ role: "user", content: "hi" }, assistantWithToolCall]),
+      });
+      const assistant = out.messages.find((m) => m.role === "assistant");
+      expect(assistant.reasoning_content).toBe(" ");
+    });
 });
 
 describe("malformed messages guard (#3784)", () => {

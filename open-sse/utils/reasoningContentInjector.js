@@ -71,9 +71,15 @@ function applyDeepSeekV4ProAlias({ provider, model, body }) {
 }
 
 export function injectReasoningContent({ provider, model, body }) {
+  const nextBody = applyDeepSeekV4ProAlias({ provider, model, body });
+  // Per-provider opt-out (transport.quirks.noSyntheticReasoning) wins over
+  // both registry rules and model-name rules: a custom node hosting a
+  // DeepSeek/Kimi-shaped model may reject the synthetic placeholder
+  // outright (router-for-me/CLIProxyAPI#9099). The alias rewrite above is
+  // unrelated to placeholders and still applies.
+  if (PROVIDERS[provider]?.quirks?.noSyntheticReasoning) return nextBody;
   const providerRule = providerRuleFor(provider);
   const modelRule = MODEL_RULES.find(r => r.match(model));
   const rule = providerRule || modelRule;
-  const nextBody = applyDeepSeekV4ProAlias({ provider, model, body });
   return applyRule(nextBody, rule);
 }
