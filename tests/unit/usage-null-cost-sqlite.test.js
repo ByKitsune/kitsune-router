@@ -282,6 +282,18 @@ describe("SQLite usage consumers preserve unknown cost", () => {
     expect(buckets.length).toBeLessThanOrEqual(24);
   });
 
+  it("pages usage history by cursor instead of materializing everything (OmniRoute#22825 analog)", async () => {
+    for (let i = 0; i < 3; i++) await saveWithTariff(fullTariff);
+    const firstPage = await usage.getUsageHistory({ limit: 2 });
+    expect(firstPage).toHaveLength(2);
+    expect(firstPage[0].id).toBeLessThan(firstPage[1].id);
+    const rest = await usage.getUsageHistory({ afterId: firstPage[1].id });
+    expect(rest).toHaveLength(1);
+    expect(rest[0].id).toBeGreaterThan(firstPage[1].id);
+    // Legacy unbounded read still returns everything.
+    expect(await usage.getUsageHistory()).toHaveLength(3);
+  });
+
   it.each([
     ["known", "unknown"],
     ["unknown", "known"],

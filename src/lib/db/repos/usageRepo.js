@@ -778,11 +778,18 @@ export async function getUsageHistory(filter = {}) {
   if (filter.startDate) { conds.push("timestamp >= ?"); params.push(new Date(filter.startDate).toISOString()); }
   if (filter.endDate) { conds.push("timestamp <= ?"); params.push(new Date(filter.endDate).toISOString()); }
   if (filter.startDate || filter.endDate) conds.push(CANONICAL_USAGE_TIMESTAMP_SQL);
+  if (Number.isSafeInteger(filter.afterId) && filter.afterId > 0) { conds.push("id > ?"); params.push(filter.afterId); }
 
+  // Optional cursor paging (afterId + limit, capped) keeps full-history
+  // scans bounded for large deployments (cheaper-inference/OmniRoute#22825
+  // analog). Omitting both preserves the legacy unbounded read.
+  const limit = Number.isSafeInteger(filter.limit) && filter.limit > 0 ? Math.min(filter.limit, 10000) : null;
   const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ${where} ORDER BY id ASC`, params);
+  const sql = `SELECT id, timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ${where} ORDER BY id ASC${limit ? " LIMIT ?" : ""}`;
+  const rows = db.all(sql, limit ? [...params, limit] : params);
 
   return rows.map((r) => ({
+    id: r.id,
     timestamp: r.timestamp, provider: r.provider, model: r.model,
     connectionId: r.connectionId, apiKeyMasked: maskApiKey(r.apiKey), endpoint: r.endpoint,
     cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}),
