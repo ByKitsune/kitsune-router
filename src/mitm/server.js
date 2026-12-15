@@ -7,7 +7,7 @@ const dns = require("dns");
 const { promisify } = require("util");
 const { execSync } = require("child_process");
 const { log, err, dumpRequest, createResponseDumper, clearDumpDir } = require("./logger");
-const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, getToolForHost, isChatRequest, extractModel } = require("./config");
+const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, getToolForHost, isChatRequest, extractModel, decodeBodyForInspection } = require("./config");
 const { DATA_DIR, MITM_DIR } = require("./paths");
 const { generateCert, getCertForDomain } = require("./cert/generate");
 const { getMitmAlias } = require("./dbReader");
@@ -309,13 +309,18 @@ async function handleRequest(req, res) {
     // Kiro IDE posts chat to `/` with x-amz-target (not path /generateAssistantResponse)
     if (!isChatRequest(tool, req)) return passthrough(req, res, bodyBuffer);
 
+    // Decompress a copy for inspection when the client gzipped the body
+    // (Antigravity CLI Mendel experiment). Passthrough below always forwards
+    // the original raw bytes untouched.
+    const inspectBuffer = await decodeBodyForInspection(req.headers["content-encoding"], bodyBuffer);
+
     // Cursor uses binary proto — model extraction not possible at this layer.
     // Delegate directly to handler which decodes proto internally.
     if (tool === "cursor") {
-      return handlers[tool].intercept(req, res, bodyBuffer, null, passthrough);
+      return handlers[tool].intercept(req, res, inspectBuffer, null, passthrough);
     }
 
-    const model = extractModel(req.url, bodyBuffer);
+    const model = extractModel(req.url, inspectBuffer);
 
     // Intentional passthrough: some models must never be re-routed (e.g. Antigravity
     // tab-autocomplete) so latency-critical inline completion stays native. Silent — this
@@ -329,7 +334,7 @@ async function handleRequest(req, res) {
       return passthrough(req, res, bodyBuffer);
     }
 
-    return handlers[tool].intercept(req, res, bodyBuffer, mappedModel, passthrough);
+    return handlers[tool].intercept(req, res, inspectBuffer, mappedModel, passthrough);
   } catch (e) {
     err(`Unhandled error: ${e.message}`);
     if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });

@@ -1,6 +1,8 @@
 // All intercepted domains + URL patterns per tool
 
 const fs = require("fs");
+const zlib = require("node:zlib");
+const { promisify } = require("node:util");
 
 const IS_DEV = process.env.NODE_ENV === "development";
 
@@ -197,4 +199,27 @@ function extractModel(url, body) {
   }
 }
 
-module.exports = { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, LOG_BLACKLIST_URL_PARTS, getToolForHost, isChatRequest, extractModel };
+// Some clients (notably Google's Mendel experiment for the Antigravity CLI)
+// gzip request bodies >= ~1KB. Model extraction and handler JSON parsing run
+// on an inspection copy only; passthrough always forwards the raw bytes.
+const MAX_INSPECT_BODY_BYTES = 32 * 1024 * 1024;
+const gunzipAsync = promisify(zlib.gunzip);
+const inflateAsync = promisify(zlib.inflate);
+const brotliAsync = promisify(zlib.brotliDecompress);
+
+async function decodeBodyForInspection(contentEncoding, body) {
+  const enc = String(contentEncoding || "identity").toLowerCase().trim();
+  if (!enc || enc === "identity") return body;
+  const decode = enc === "gzip" || enc === "x-gzip" ? gunzipAsync
+    : enc === "deflate" ? inflateAsync
+    : enc === "br" ? brotliAsync
+    : null;
+  if (!decode) return body;
+  try {
+    return await decode(body, { maxOutputLength: MAX_INSPECT_BODY_BYTES });
+  } catch {
+    return body;
+  }
+}
+
+module.exports = { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, LOG_BLACKLIST_URL_PARTS, getToolForHost, isChatRequest, extractModel, decodeBodyForInspection };
