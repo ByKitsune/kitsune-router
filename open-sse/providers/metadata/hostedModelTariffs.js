@@ -158,6 +158,29 @@ const captures = [
     },
   },
   {
+    provider: "kilocode",
+    source: {
+      url: "https://api.kilo.ai/api/openrouter/models", verifiedAtUtc: "2026-12-15T18:25:01.000Z",
+      sha256: "042ab95cf0c68f6c0213cdb7896119f1233856f9dfc093bf98fa4213b4b4e94d",
+    },
+    documentation: "https://kilo.ai/docs/gateway/usage-and-billing",
+    note: "Live unauthenticated Kilo catalog capture: rows with isFree=true and prompt/completion priced at exactly 0. Exact-id zero tariffs only; :free-suffixed rows with non-zero pricing (e.g. ~z-ai/glm-latest:free) are not free and stay excluded (cheaper-inference/OmniRoute#22966).",
+    models: {
+      "kilo-auto/free": { input: 0, output: 0 },
+      "upstage/solar-mini-4-5-free": { input: 0, output: 0 },
+      "meta/muse-ember-1.1:free": { input: 0, output: 0 },
+      "recursive/flint-v1.1:free": { input: 0, output: 0 },
+      "scaledown/toolcall:free": { input: 0, output: 0 },
+      "nvidia/nemotron-3.5-super-vl:free": { input: 0, output: 0 },
+      "z-ai/glm-5.3:free": { input: 0, output: 0 },
+      "nvidia/nemotron-3.5-lightning:free": { input: 0, output: 0 },
+      "nvidia/nemotron-3-ultra-550b-a55b:free": { input: 0, output: 0 },
+      "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": { input: 0, output: 0 },
+      "openrouter/free": { input: 0, output: 0 },
+      "stealth/glyph-cluster": { input: 0, output: 0 },
+    },
+  },
+  {
     provider: "morph", retainPrevious: true,
     source: {
       url: "https://www.morphllm.com/api/models/json", verifiedAtUtc: "2026-12-03T15:45:39.483Z",

@@ -114,4 +114,19 @@ describe("declared pricing identity resolution", () => {
     }
     await expectSavedOverrides("audit", [["AUDITCASE", { input: 3, output: 0 }]], { AuditCase: { input: 1 }, auditcase: { input: 2 } });
   });
+
+  it("resolves verified-live Kilocode free models to zero and excludes non-free lookalikes (OmniRoute#22966)", () => {
+    for (const model of [
+      "kilo-auto/free",
+      "meta/muse-ember-1.1:free",
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "openrouter/free",
+      "stealth/glyph-cluster",
+    ]) {
+      expect(price("kilocode", model), model).toMatchObject({ input: 0, output: 0 });
+    }
+    // Suffix lookalikes with non-zero payload pricing are not free evidence.
+    expect(price("kilocode", "~z-ai/glm-latest:free")).toBeNull();
+    expect(price("kilocode", "recursive/flint-v1.1")).toBeNull();
+  });
 });

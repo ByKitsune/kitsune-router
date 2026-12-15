@@ -597,6 +597,22 @@ export const PROVIDER_PRICING = {
     "nvidia/nemotron-3-super-120b-a12b:free": ZERO_PRICING,
     "nvidia/nemotron-3-ultra-550b-a55b:free": ZERO_PRICING,
   },
+  // Kilocode OAuth/API-key route over the same Kilo catalog: exact zero rows
+  // verified live 2026-12-15 (hostedModelTariffs capture). Not a :free rule.
+  "kilocode": {
+    "kilo-auto/free": ZERO_PRICING,
+    "upstage/solar-mini-4-5-free": ZERO_PRICING,
+    "meta/muse-ember-1.1:free": ZERO_PRICING,
+    "recursive/flint-v1.1:free": ZERO_PRICING,
+    "scaledown/toolcall:free": ZERO_PRICING,
+    "nvidia/nemotron-3.5-super-vl:free": ZERO_PRICING,
+    "z-ai/glm-5.3:free": ZERO_PRICING,
+    "nvidia/nemotron-3.5-lightning:free": ZERO_PRICING,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": ZERO_PRICING,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": ZERO_PRICING,
+    "openrouter/free": ZERO_PRICING,
+    "stealth/glyph-cluster": ZERO_PRICING,
+  },
   // Literal models.dev sambanova USD token references; authenticated entitlements unverified.
   "sambanova": {
     "MiniMax-M3": {input: 0.6, output: 2.4, cached: 0.06, reasoning: 2.4},
