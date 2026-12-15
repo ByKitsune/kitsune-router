@@ -117,3 +117,7 @@ You are producing plain text that will later be styled by the CLI. Follow these 
   * Do not use URIs like file://, vscode://, or https://.
   * Do not provide range of lines
   * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\\repo\\project\\main.rs:12:5`;
+
+// Short constant left in `instructions` when a caller system prompt is moved
+// into the cacheable input prefix (see CodexExecutor.transformRequest).
+export const CODEX_SHORT_INSTRUCTIONS = "You are Codex, a coding agent. Follow the developer instructions provided at the start of this conversation.";

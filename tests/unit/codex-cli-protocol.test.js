@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
 import codex from "../../open-sse/providers/registry/codex.js";
 import { CODEX_CLI_VERSION } from "../../open-sse/config/clientVersions.js";
+import { CODEX_DEFAULT_INSTRUCTIONS, CODEX_SHORT_INSTRUCTIONS } from "../../open-sse/config/codexInstructions.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { getPricingForModel } from "../../open-sse/providers/pricing.js";
@@ -114,5 +115,46 @@ describe("Codex CLI protocol and registry alignment", () => {
     for (const effort of ["none", "minimal", "ultra"]) {
       expect(() => executor.transformRequest(model, { model, input: "Reply.", reasoning: { effort } }, true, {})).toThrow();
     }
+  });
+
+  it("moves caller system instructions into a leading developer item for prefix caching (decolua/9router#6124)", () => {
+    const executor = new CodexExecutor();
+    const model = "gpt-6.1-sol";
+    const systemPrompt = "You are a meticulous agent. ".repeat(50);
+    const wire = executor.transformRequest(model, {
+      model,
+      instructions: systemPrompt,
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] }],
+    }, true, {});
+    expect(wire.input[0]).toEqual({
+      type: "message", role: "developer",
+      content: [{ type: "input_text", text: systemPrompt }],
+    });
+    expect(wire.input[1].role).toBe("user");
+    expect(wire.instructions).toBe(CODEX_SHORT_INSTRUCTIONS);
+  });
+
+  it("keeps default-instructions and compact shapes unchanged", () => {
+    const executor = new CodexExecutor();
+    const model = "gpt-6.1-sol";
+    const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] };
+
+    const noCaller = executor.transformRequest(model, { model, input: [structuredClone(userItem)] }, true, {});
+    expect(noCaller.instructions).toBe(CODEX_DEFAULT_INSTRUCTIONS);
+    expect(noCaller.input).toHaveLength(1);
+
+    const alreadyDefault = executor.transformRequest(model, {
+      model, instructions: CODEX_DEFAULT_INSTRUCTIONS, input: [structuredClone(userItem)],
+    }, true, {});
+    expect(alreadyDefault.instructions).toBe(CODEX_DEFAULT_INSTRUCTIONS);
+    expect(alreadyDefault.input).toHaveLength(1);
+
+    const compact = executor.transformRequest(model, {
+      model, _compact: true, instructions: "Caller system prompt",
+      input: [structuredClone(userItem)],
+    }, true, {});
+    expect(compact.instructions).toBe("Caller system prompt");
+    expect(compact.input).toHaveLength(1);
+    expect(compact).not.toHaveProperty("_compact");
   });
 });

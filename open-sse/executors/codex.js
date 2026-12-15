@@ -1,5 +1,5 @@
 import { BaseExecutor, DEFER_RETRY_TO_ROUTER } from "./base.js";
-import { CODEX_DEFAULT_INSTRUCTIONS } from "../config/codexInstructions.js";
+import { CODEX_DEFAULT_INSTRUCTIONS, CODEX_SHORT_INSTRUCTIONS } from "../config/codexInstructions.js";
 import { PROVIDERS } from "../config/providers.js";
 import { CODEX_CLI_VERSION, CODEX_PROMPT_CACHE_TTLS } from "../config/clientVersions.js";
 import { isGpt62Model, isGpt63AstraModel } from "../config/models.js";
@@ -674,6 +674,7 @@ export class CodexExecutor extends BaseExecutor {
       }
     }
     validateThinkingParams(this.provider, getModelUpstreamId("cx", body.model || model), body, FORMATS.OPENAI_RESPONSES, body.model || model);
+    const isCompact = body._compact === true;
     delete body._compact;
     // Resolve conversation-stable session_id (priority: body → assistant-text → workspace → machine)
     const sessionId = resolveCacheSessionId(body, credentials);
@@ -696,8 +697,21 @@ export class CodexExecutor extends BaseExecutor {
     // Ensure streaming is enabled (Codex API requires it)
     body.stream = true;
 
-    // If no instructions provided, inject default Codex instructions
-    if (!body.instructions || body.instructions.trim() === "") {
+    // Caller system prompts arrive via `instructions`, which upstream does
+    // not prefix-cache (non-Lite Codex models). Move a caller-supplied
+    // instructions string into a leading developer input item — the
+    // cacheable prefix position the translator already uses for positioned
+    // instructions — and leave one short constant line behind. Compact
+    // requests keep the legacy shape; no caller instructions still get the
+    // Codex defaults (decolua/9router#6124).
+    if (!isCompact && typeof body.instructions === "string" && body.instructions.trim() !== ""
+      && body.instructions !== CODEX_DEFAULT_INSTRUCTIONS && Array.isArray(body.input)) {
+      body.input.unshift({
+        type: "message", role: "developer",
+        content: [{ type: "input_text", text: body.instructions }],
+      });
+      body.instructions = CODEX_SHORT_INSTRUCTIONS;
+    } else if (!body.instructions || body.instructions.trim() === "") {
       body.instructions = CODEX_DEFAULT_INSTRUCTIONS;
     }
 
