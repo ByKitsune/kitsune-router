@@ -136,9 +136,14 @@ export function geminiToOpenAIResponse(chunk, state) {
     
     const finalChunk = buildChunk(chunkMeta(state), {}, finishReason);
     
-    // Include usage in final chunk for downstream translators
-    if (geminiUsage) {
-      finalChunk.usage = geminiUsage;
+    // Include usage in final chunk for downstream translators. When the
+    // terminal chunk itself omits usageMetadata (early usage already
+    // captured into state.usage), attach the cached snapshot instead of
+    // letting downstream emit a zero-usage terminal
+    // (router-for-me/CLIProxyAPI#9094).
+    const finalUsage = geminiUsage || state.usage;
+    if (finalUsage) {
+      finalChunk.usage = finalUsage;
     }
     
     results.push(finalChunk);

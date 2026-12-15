@@ -195,6 +195,23 @@ describe.each([F.GEMINI, F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES])("Google termin
     const output = new Response(pipeWithDisconnect({ body: input }, createSSEStream({ targetFormat: F.GEMINI, sourceFormat, onStreamComplete: complete }), createStreamController(), null, 10000, 10000, 0, sourceFormat)).text();
     await vi.advanceTimersByTimeAsync(SSE_COMPLETION_GRACE_MS); expect(await output).toContain(terminalMarker); expect(complete).toHaveBeenCalledTimes(1); expect(cancel).toHaveBeenCalledTimes(1);
   });
+  it("carries early usageMetadata onto a bare terminal chunk (router-for-me/CLIProxyAPI#9094)", async () => {
+    const earlyUsage = { promptTokenCount: 36, candidatesTokenCount: 58, totalTokenCount: 94 };
+    const early = { responseId: "gemini_early_usage", candidates: [{ content: { role: "model", parts: [{ text: "answer" }] } }], usageMetadata: earlyUsage };
+    const bareTerminal = { responseId: "gemini_early_usage", candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] };
+    const wire = await new Response(source(frame(early) + frame(bareTerminal)).pipeThrough(createSSEStream({ targetFormat: F.GEMINI, sourceFormat }))).text();
+    const payloads = wire.split("\n\n").flatMap(value => { const data = value.split("\n").find(line => line.startsWith("data:"))?.slice(5).trim(); return data && data !== "[DONE]" ? [JSON.parse(data)] : []; });
+    if (sourceFormat === F.GEMINI) {
+      const terminal = payloads.find(p => p.candidates?.[0]?.finishReason === "STOP");
+      expect(terminal.usageMetadata).toMatchObject(earlyUsage);
+    } else if (sourceFormat === F.CLAUDE) {
+      expect(payloads.find(value => value.type === "message_delta").usage).toMatchObject({ input_tokens: 36, output_tokens: 58 });
+    } else if (sourceFormat === F.OPENAI) {
+      expect(payloads.find(value => value.usage).usage).toMatchObject({ prompt_tokens: 36, completion_tokens: 58, total_tokens: 94 });
+    } else {
+      expect(payloads.find(value => value.type === "response.completed").response.usage).toMatchObject({ input_tokens: 36, output_tokens: 58, total_tokens: 94 });
+    }
+  });
 });
 describe("Responses JSON converter terminal validation", () => {
   it.each([1e12, -1, 0.5, SSE_LIMITS.outputItems])("rejects invalid/sparse upstream indexes %s", async output_index => {

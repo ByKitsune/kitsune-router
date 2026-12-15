@@ -140,6 +140,7 @@ export function createSSEStream(options = {}) {
   const toolCallStore = new Map();
   const terminalListeners = new Set();
   let usage = null;
+  let lastGeminiUsageMetadata = null;
   let actualServiceTier = null;
   let totalContentLength = 0;
   let ttftAt = null;
@@ -176,6 +177,8 @@ export function createSSEStream(options = {}) {
   const discardPendingTools = () => { toolNameDeltas.names.clear(); toolNameDeltas.frames = []; };
   const clearCompletionTimer = () => { clearTimeout(completionTimer); completionTimer = null; };
   const captureUsage = chunk => {
+    const geminiMeta = geminiUsageMetadata(chunk.response) || geminiUsageMetadata(chunk);
+    if (geminiMeta) lastGeminiUsageMetadata = geminiMeta;
     actualServiceTier = getResponseServiceTier(chunk, undefined, provider) ?? actualServiceTier;
     const extracted = extractUsage(chunk);
     if (!extracted) return false;
@@ -435,9 +438,18 @@ export function createSSEStream(options = {}) {
         const { parsed, eventName, trailer } = deferredNative;
         deferredNative = null;
         let terminalChunk = !passthrough && !parsed.type && eventName ? { ...parsed, type: eventName } : parsed;
-        if (!passthrough && trailer && isGoogleFormat(targetFormat)) {
-          const usageMetadata = geminiUsageMetadata(trailer.parsed.response) || geminiUsageMetadata(trailer.parsed);
-          terminalChunk = parsed.response ? { ...terminalChunk, response: { ...terminalChunk.response, usageMetadata } } : { ...terminalChunk, usageMetadata };
+        if (isGoogleFormat(targetFormat)) {
+          // Merge trailer usage, or — when no trailer ever arrived — the last
+          // usageMetadata seen on an earlier chunk, so a bare terminal chunk
+          // does not drop usage for Gemini clients either
+          // (router-for-me/CLIProxyAPI#9094). Passthrough with a trailer is
+          // excluded: the trailer is emitted separately below.
+          const usageMetadata = trailer && !passthrough
+            ? (geminiUsageMetadata(trailer.parsed.response) || geminiUsageMetadata(trailer.parsed))
+            : !trailer ? lastGeminiUsageMetadata : null;
+          if (usageMetadata) {
+            terminalChunk = parsed.response ? { ...terminalChunk, response: { ...terminalChunk.response, usageMetadata } } : { ...terminalChunk, usageMetadata };
+          }
         }
         await controller.ready();
         if (disposed || finished) return;
