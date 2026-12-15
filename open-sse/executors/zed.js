@@ -300,6 +300,10 @@ class ZedExecutor extends BaseExecutor {
     return { status: response.status, message: rawMessage || `Zed upstream error: ${response.status}` };
   }
 
+  canRefreshCredentials() {
+    return false;
+  }
+
   async refreshCredentials() {
     // Zed uses a long-lived RSA-decrypted access_token — no OAuth refresh.
     return null;

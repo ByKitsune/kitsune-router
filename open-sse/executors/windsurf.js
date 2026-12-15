@@ -571,6 +571,10 @@ export class WindsurfExecutor extends BaseExecutor {
   }
 
   // apiKey is long-lived (Firebase-derived or Devin ide_token); refresh handled out-of-band.
+  canRefreshCredentials() {
+    return false;
+  }
+
   async refreshCredentials() {
     return null;
   }

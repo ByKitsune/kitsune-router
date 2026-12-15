@@ -215,6 +215,10 @@ export class VertexExecutor extends BaseExecutor {
     return headers;
   }
 
+  canRefreshCredentials(credentials) {
+    return Boolean(parseVertexSaJson(credentials?.apiKey));
+  }
+
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
     const saJson = parseVertexSaJson(credentials?.apiKey);

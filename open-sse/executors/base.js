@@ -90,6 +90,14 @@ export class BaseExecutor {
     return status === HTTP_STATUS.RATE_LIMITED && urlIndex + 1 < this.getFallbackCount();
   }
 
+  // Whether a 401/403 refresh attempt can possibly succeed for these
+  // credentials. Handlers gate on this so API-key connections (no refresh
+  // material) skip the pointless multi-attempt refresh sleep entirely and
+  // fall back immediately (decolua/9router#6120).
+  canRefreshCredentials(credentials) {
+    return Boolean(credentials?.refreshToken);
+  }
+
   // Override in subclass for provider-specific refresh
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();

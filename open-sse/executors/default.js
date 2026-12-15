@@ -97,6 +97,10 @@ const HEADER_HOOKS = {
 };
 
 // Config-driven OAuth refresh grants — derived from registry oauth.refresh.
+// Providers with a bespoke refresher in refreshCredentials() below (the
+// rest go through REFRESH_GRANTS). Mirrors the refreshers map keys.
+const DEFAULT_REFRESHABLE_PROVIDERS = new Set(["iflow", "kiro", "cline", "clinepass", "kimi", "kimi-coding", "kilocode"]);
+
 const REFRESH_GRANTS = Object.fromEntries(
   Object.entries(PROVIDER_OAUTH)
     .filter(([, o]) => o.refresh)
@@ -404,6 +408,11 @@ export class DefaultExecutor extends BaseExecutor {
     return grant.encoding === "json"
       ? this.refreshWithJSON(grant.url(), params, proxyOptions, signal)
       : this.refreshWithForm(grant.url(), params, proxyOptions, signal);
+  }
+
+  canRefreshCredentials(credentials) {
+    if (!credentials?.refreshToken) return false;
+    return Boolean(REFRESH_GRANTS[this.provider]) || DEFAULT_REFRESHABLE_PROVIDERS.has(this.provider);
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {

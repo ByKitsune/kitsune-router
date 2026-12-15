@@ -195,7 +195,10 @@ export async function handleEmbeddingsCore({
     if (attemptSignal.aborted) return timedOut();
     const prompt = measured?.prompt_tokens ?? measured?.input_tokens;
     const incurred = Number.isSafeInteger(prompt) && prompt > 0 && measured?.total_tokens === prompt;
-    if (!incurred) {
+    const refreshable = typeof executor.canRefreshCredentials === "function"
+      ? executor.canRefreshCredentials(credentials)
+      : Boolean(credentials?.refreshToken);
+    if (!incurred && refreshable) {
       let newCredentials;
       try {
         newCredentials = await refreshWithRetry(

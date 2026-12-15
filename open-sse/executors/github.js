@@ -434,6 +434,10 @@ export class GithubExecutor extends BaseExecutor {
     }
   }
 
+  canRefreshCredentials(credentials) {
+    return Boolean(credentials?.accessToken || credentials?.refreshToken);
+  }
+
   async refreshCredentials(credentials, log, proxyOptions = null, signal = null) {
     signal?.throwIfAborted();
     let copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions, signal);

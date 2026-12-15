@@ -666,8 +666,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const knownQuota = providerErrorDiagnostics.googleQuota === true ||
       (provider === "codex" && !!codexQuotaCode(providerErrorDiagnostics));
     const claudeForbidden = provider === "claude" && providerResponse.status === HTTP_STATUS.FORBIDDEN;
-    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota || claudeForbidden) {
-      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : permanentDenial || claudeForbidden ? "UPSTREAM ACCESS DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
+    // API-key connections have no refresh material: refreshWithRetry would
+    // sleep 1s+2s across deterministic null results before fallback
+    // (decolua/9router#6120). Skip straight to fallback when the executor
+    // reports it cannot refresh these credentials.
+    const noRefreshMaterial = typeof executor.canRefreshCredentials === "function"
+      ? !executor.canRefreshCredentials(credentials)
+      : !credentials?.refreshToken;
+    if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota || claudeForbidden || noRefreshMaterial) {
+      if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : noRefreshMaterial ? "NO REFRESH MATERIAL" : permanentDenial || claudeForbidden ? "UPSTREAM ACCESS DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token

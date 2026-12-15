@@ -1170,6 +1170,10 @@ export class CursorExecutor extends BaseExecutor {
     });
   }
 
+  canRefreshCredentials() {
+    return false;
+  }
+
   async refreshCredentials() {
     return null;
   }
