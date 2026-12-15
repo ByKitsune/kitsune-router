@@ -23,6 +23,28 @@ describe("combo empty stream fallback (#3463)", () => {
     expect(result.ok).toBe(true);
   });
 
+  it("advances past a vision-capability 400 to the next combo model (#22558)", async () => {
+    const calls = [];
+    const result = await handleComboChat({
+      body: { model: "combo", stream: true },
+      models: ["textonly/model", "vision/model"],
+      comboStrategy: "fallback",
+      log: { info() {}, warn() {} },
+      handleSingleModel: async (_body, model) => {
+        calls.push(model);
+        if (model.startsWith("textonly")) {
+          return new Response(JSON.stringify({ error: { message: "This model does not support image input." } }), {
+            status: 400, headers: { "Content-Type": "application/json" },
+          });
+        }
+        return sse('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+      },
+    });
+
+    expect(calls).toEqual(["textonly/model", "vision/model"]);
+    expect(result.ok).toBe(true);
+  });
+
   it("inspects each JSON frame once and recognizes an empty explicit stop", async () => {
     const frames = [
       JSON.stringify({ type: "response.created", response: { id: "fixture" } }),

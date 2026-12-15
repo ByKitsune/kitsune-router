@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkFallbackError, isAccountStateDenial, isGoogleMonthlyAllowanceDenial } from "../../open-sse/services/accountFallback.js";
+import { FALLBACK_SCOPE } from "../../open-sse/config/errorConfig.js";
 
 describe("checkFallbackError — request-scoped vs account-scoped failures (#20a43f5a2)", () => {
   it("does not cool the account down for a 400 caused by the request payload", () => {
@@ -92,6 +93,13 @@ describe("checkFallbackError — request-scoped vs account-scoped failures (#20a
     expect(isGoogleMonthlyAllowanceDenial(429, body)).toBe(true);
     expect(isGoogleMonthlyAllowanceDenial(429, "429 rate limit exceeded")).toBe(false);
     expect(isGoogleMonthlyAllowanceDenial(403, body)).toBe(false);
+  });
+
+  it("advances combos past capability rejections without cooling the account (OmniRoute#22558)", () => {
+    const msg = "This model does not support image input. Please use a vision-capable model.";
+    expect(checkFallbackError(400, msg, 0, null, FALLBACK_SCOPE.COMBO)).toEqual({ shouldFallback: true, cooldownMs: 0 });
+    expect(checkFallbackError(400, msg, 0, null, FALLBACK_SCOPE.ACCOUNT)).toEqual({ shouldFallback: false, cooldownMs: 0 });
+    expect(checkFallbackError(400, "image input is not supported by this model", 0, null, FALLBACK_SCOPE.COMBO)).toEqual({ shouldFallback: true, cooldownMs: 0 });
   });
 
   it("keeps the transient cooldown for unmatched server errors (5xx)", () => {

@@ -201,6 +201,16 @@ export const ERROR_RULES = [
   { text: "context length exceeded",    cooldownMs: 0, accountFault: false, comboFallback: true },
   { text: "input token count exceeds", cooldownMs: 0, accountFault: false, comboFallback: true },
   { text: "unsupported_parameter",     cooldownMs: 0, accountFault: false, comboFallback: true },
+  // Capability rejections (cheaper-inference/OmniRoute#22558): the selected
+  // model cannot accept this request's media, but the credential is healthy
+  // and a vision-capable combo member may serve it. Advance the combo
+  // without any account cooldown; single-account requests keep the 400.
+  { text: "does not support image input",  cooldownMs: 0, accountFault: false, comboFallback: true },
+  { text: "does not support image output", cooldownMs: 0, accountFault: false, comboFallback: true },
+  { text: "image input is not supported",  cooldownMs: 0, accountFault: false, comboFallback: true },
+  { text: "image output is not supported", cooldownMs: 0, accountFault: false, comboFallback: true },
+  { text: "does not support vision",       cooldownMs: 0, accountFault: false, comboFallback: true },
+  { text: "does not support images",       cooldownMs: 0, accountFault: false, comboFallback: true },
   { text: "empty nonterminal completion", cooldownMs: 0, accountFault: false },
   // Request-scoped reasoning exhaustion: a different combo model may fit the
   // budget, but the upstream account is healthy and must never be locked.
