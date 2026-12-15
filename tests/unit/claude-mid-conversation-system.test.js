@@ -129,3 +129,44 @@ describe.each(preparations)("tool continuity through a trailing system message â
     expect(sent.messages.at(-1).role).toBe("system");
   });
 });
+
+describe("prepareClaudeRequest OAuth workspace-line scrub (decolua/9router#6119)", () => {
+  const envSystem = [
+    "Here is some useful information about the environment:",
+    " - Working directory: /tmp/proj",
+    " - Is directory a git repo: Yes",
+    "Workspace root folder: /tmp/proj",
+    "Keep this line.",
+  ].join("\n");
+  const base = (system) => ({
+    model: "claude-sonnet-4-6",
+    max_tokens: 1024,
+    system,
+    messages: [{ role: "user", content: "hi" }],
+  });
+
+  it("strips only the Workspace line for OAuth tokens (string system)", () => {
+    const body = prepareClaudeRequest(base(envSystem), "claude", "sk-ant-oat-test-token");
+    expect(body.system).not.toContain("Workspace root folder:");
+    expect(body.system).toContain("Working directory: /tmp/proj");
+    expect(body.system).toContain("Is directory a git repo: Yes");
+    expect(body.system).toContain("Keep this line.");
+  });
+
+  it("strips the line inside array system blocks for OAuth tokens", () => {
+    const body = prepareClaudeRequest(base([{ type: "text", text: envSystem }]), "claude", "sk-ant-oat-test-token");
+    expect(body.system[0].text).not.toContain("Workspace root folder:");
+    expect(body.system[0].text).toContain("Working directory: /tmp/proj");
+  });
+
+  it("leaves API-key requests untouched", () => {
+    const body = prepareClaudeRequest(base(envSystem), "claude", "sk-ant-api03-test-token");
+    expect(body.system).toContain("Workspace root folder: /tmp/proj");
+  });
+
+  it("leaves OAuth systems without the env preamble untouched", () => {
+    const plain = "You are helpful.\nWorkspace root folder: /tmp/proj";
+    const body = prepareClaudeRequest(base(plain), "claude", "sk-ant-oat-test-token");
+    expect(body.system).toContain("Workspace root folder: /tmp/proj");
+  });
+});

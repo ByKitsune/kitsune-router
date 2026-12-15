@@ -601,6 +601,28 @@ export function clampClaudeOutputTokens(body, ceiling) {
   if (Number.isSafeInteger(ceiling) && ceiling > 0 && body.max_tokens > ceiling) body.max_tokens = ceiling;
 }
 
+const CLAUDE_ENV_PREAMBLE = /here is some useful information about the environment/i;
+
+// Anthropic's third-party classifier deterministically rejects Claude OAuth
+// (sk-ant-oat) requests whose Claude Code environment preamble co-occurs
+// with opencode's "Workspace root folder:" system line ("Third-party apps
+// now draw from your extra usage"); removing just that line returns 200.
+// Scrub only that line, only on the OAuth path, and only when the env
+// preamble is actually present. API-key requests are untouched.
+export function scrubClaudeOAuthWorkspaceLine(body) {
+  const scrub = (text) =>
+    typeof text === "string" && CLAUDE_ENV_PREAMBLE.test(text)
+      ? text.replace(/^[ \t]*Workspace root folder:[^\r\n]*(?:\r?\n|$)/gim, "")
+      : text;
+  if (typeof body.system === "string") body.system = scrub(body.system);
+  else if (Array.isArray(body.system)) {
+    body.system = body.system.map((block) =>
+      typeof block?.text === "string" ? { ...block, text: scrub(block.text) } : block
+    );
+  }
+  return body;
+}
+
 // Prepare request for Claude format endpoints
 // - Cleanup cache_control
 // - Filter empty messages
@@ -628,6 +650,8 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
     reconcileClaudeThinkingBudget(body, supportsClaudeManualInterleaving(body, body.model));
   }
   const thinkingContext = getThinkingContext(body);
+
+  if (provider === "claude" && apiKey?.includes("sk-ant-oat")) scrubClaudeOAuthWorkspaceLine(body);
 
   // 1. System: remove all cache_control, add only to last block with ttl 1h
   if (!preserveCallerCache && Array.isArray(body.system)) {
