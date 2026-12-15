@@ -182,7 +182,7 @@ export function isValidStreamIndex(index) {
   return Number.isSafeInteger(index) && index >= 0 && index < SSE_LIMITS.outputItems;
 }
 
-export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline } = {}) {
+export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline, idleTimeoutMs } = {}) {
   const parser = createSSEParser({ mode });
   const reader = stream.getReader();
   let eof = false;
@@ -199,16 +199,28 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
   try {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
     for (;;) {
-      let timer;
+      const timers = [];
       const until = deadline?.();
       let result;
       try {
-        result = await (until == null ? reader.read() : Promise.race([
-          reader.read(),
-          new Promise(resolve => { timer = setTimeout(() => resolve({ expired: true }), Math.max(0, until - Date.now())); }),
-        ]));
-      } finally { clearTimeout(timer); }
+        const waits = [reader.read()];
+        if (until != null) {
+          waits.push(new Promise(resolve => { timers.push(setTimeout(() => resolve({ expired: true }), Math.max(0, until - Date.now()))); }));
+        }
+        if (idleTimeoutMs > 0) {
+          // Idle stall bound for the SSE-to-JSON path: a silently hung
+          // upstream must fail the conversion (and fall back) instead of
+          // holding the request open forever (decolua/9router#6039).
+          waits.push(new Promise(resolve => { timers.push(setTimeout(() => resolve({ stalled: true }), idleTimeoutMs)); }));
+        }
+        result = waits.length === 1 ? await waits[0] : await Promise.race(waits);
+      } finally { for (const timer of timers) clearTimeout(timer); }
       if (signal?.aborted) throw signal.reason || new Error("aborted");
+      if (result.stalled) {
+        const stallError = new Error(`Upstream stream stalled (no data for ${idleTimeoutMs}ms)`);
+        stallError.code = "stream_stall_timeout";
+        throw stallError;
+      }
       if (result.expired) break;
       if (result.done) {
         eof = true;

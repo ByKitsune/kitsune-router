@@ -213,6 +213,36 @@ describe.each([F.GEMINI, F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES])("Google termin
     }
   });
 });
+describe("Responses JSON converter stream stall bound (decolua/9router#6039)", () => {
+  it("fails a silently hung upstream stream instead of waiting forever", async () => {
+    vi.useRealTimers();
+    const silent = new ReadableStream({ start() { /* never enqueues, never closes */ } });
+    const started = Date.now();
+    const result = await convertResponsesStreamToJson(silent, { stallTimeoutMs: 40 });
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatchObject({ code: "stream_stall_timeout" });
+  });
+
+  it("does not stall-fail a stream whose chunks arrive within the idle bound", async () => {
+    vi.useRealTimers();
+    let controller;
+    const trickle = new ReadableStream({ start(value) { controller = value; } });
+    const conversion = convertResponsesStreamToJson(trickle, { stallTimeoutMs: 250 });
+    const frames = [
+      frame({ type: "response.created", response: { id: "resp_trickle", status: "in_progress" } }),
+      frame({ type: "response.completed", response: { id: "resp_trickle", status: "completed", usage: nativeUsage } }),
+    ];
+    for (const value of frames) {
+      controller.enqueue(encoder.encode(value));
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    try { controller.close(); } catch { /* consumer already finished and cancelled */ }
+    const result = await conversion;
+    expect(result).toMatchObject({ id: "resp_trickle", status: "completed", usage: nativeUsage });
+  });
+});
+
 describe("Responses JSON converter terminal validation", () => {
   it.each([1e12, -1, 0.5, SSE_LIMITS.outputItems])("rejects invalid/sparse upstream indexes %s", async output_index => {
     const result = await convertResponsesStreamToJson(source(frame({ type: "response.output_item.done", output_index, item: { type: "message" } }))); expect(result.status).toBe("failed"); expect(result.output).toEqual([]);

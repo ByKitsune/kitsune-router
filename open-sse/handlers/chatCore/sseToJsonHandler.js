@@ -1,7 +1,7 @@
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
-import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS } from "../../config/runtimeConfig.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, formatDoneLine } from "./requestDetail.js";
@@ -293,7 +293,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel, targetFormat = F
 export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort, provider } = {}) {
   const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState, provider);
   try {
-    await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline });
+    await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline, idleTimeoutMs: PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS });
     const result = aggregate.result();
     // Preserve native error fields in the result and record the measured
     // accounting snapshot from all frames before and including the failure.
@@ -304,7 +304,7 @@ export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFo
       await onAbort?.(aggregate.snapshot());
       throw signal.reason || error;
     }
-    return { error: { type: "stream_error", code: "invalid_stream", message: "Invalid upstream stream event" }, ...aggregate.snapshot() };
+    return { error: { type: "stream_error", code: error?.code === "stream_stall_timeout" ? "stream_stall_timeout" : "invalid_stream", message: error?.code === "stream_stall_timeout" ? error.message : "Invalid upstream stream event" }, ...aggregate.snapshot() };
   }
 }
 
