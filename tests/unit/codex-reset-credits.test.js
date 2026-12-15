@@ -47,6 +47,7 @@ describe("Codex reset credits", () => {
         available_count: 2,
         credits: [
           {
+            id: "credit-early",
             status: "available",
             granted_at: "2026-06-18T00:25:18Z",
             expires_at: "2026-07-18T00:25:18Z",
@@ -78,11 +79,13 @@ describe("Codex reset credits", () => {
       availableCount: 2,
       credits: [
         {
+          id: "credit-early",
           status: "available",
           grantedAt: "2026-06-18T00:25:18.000Z",
           expiresAt: "2026-07-18T00:25:18.000Z",
         },
         {
+          id: null,
           status: "redeemed",
           grantedAt: null,
           expiresAt: null,
@@ -179,5 +182,41 @@ describe("Codex reset credits", () => {
       windows_reset: 0,
       message: "No Codex reset credits available.",
     });
+  });
+
+  it("POST consumes the earliest-expiring available credit by id (decolua/9router#6088)", async () => {
+    mocks.getProviderConnectionById.mockResolvedValue({
+      id: "conn_1",
+      provider: "codex",
+      authType: "access_token",
+      accessToken: "token",
+      providerSpecificData: {},
+    });
+    mocks.getCodexRateLimitResetCredits.mockResolvedValue({
+      availableCount: 3,
+      credits: [
+        { id: "credit-late", status: "available", grantedAt: null, expiresAt: "2026-08-18T00:25:18.000Z" },
+        { id: "credit-noexpiry", status: "available", grantedAt: null, expiresAt: null },
+        { id: "credit-early", status: "available", grantedAt: null, expiresAt: "2026-07-18T00:25:18.000Z" },
+        { id: "credit-redeemed", status: "redeemed", grantedAt: null, expiresAt: "2026-06-01T00:25:18.000Z" },
+      ],
+    });
+    mocks.consumeCodexRateLimitResetCredit.mockResolvedValue({
+      ok: true,
+      status: 200,
+      code: "reset",
+      windowsReset: 1,
+    });
+
+    const { POST } = await import("../../src/app/api/usage/[connectionId]/codex-reset-credits/route.js");
+    const response = await POST(new Request("http://localhost/api/usage/conn_1/codex-reset-credits", { method: "POST" }), {
+      params: Promise.resolve({ connectionId: "conn_1" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(mocks.consumeCodexRateLimitResetCredit).toHaveBeenCalledTimes(1);
+    const [, redeemRequestId, , creditId] = mocks.consumeCodexRateLimitResetCredit.mock.calls[0];
+    expect(typeof redeemRequestId).toBe("string");
+    expect(creditId).toBe("credit-early");
   });
 });

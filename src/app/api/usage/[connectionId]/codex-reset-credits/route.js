@@ -133,15 +133,34 @@ export async function POST(request, { params }) {
       connection = refreshed.connection;
     }
 
+    // Spend the earliest-expiring available credit explicitly instead of
+    // delegating the choice to the upstream default, which can waste a
+    // soon-to-expire credit (decolua/9router#6088). Listing failure falls
+    // back to the upstream default rather than blocking the consume.
+    let creditId = null;
+    try {
+      const creditsResult = await getCodexRateLimitResetCredits(connection.accessToken, proxyOptions, connection.providerSpecificData);
+      const candidates = (creditsResult?.credits || [])
+        .filter((credit) => credit?.status === "available" && credit?.id)
+        .sort((a, b) => {
+          const at = a.expiresAt ? Date.parse(a.expiresAt) : Number.POSITIVE_INFINITY;
+          const bt = b.expiresAt ? Date.parse(b.expiresAt) : Number.POSITIVE_INFINITY;
+          return at - bt;
+        });
+      creditId = candidates[0]?.id || null;
+    } catch (listError) {
+      console.warn(`[Codex Reset Credits] credit listing failed, consuming with upstream default: ${listError.message}`);
+    }
+
     // Server-generated redeem id prevents client-controlled replay
     const redeemRequestId = crypto.randomUUID();
-    let consumeResult = await consumeCodexRateLimitResetCredit(connection.accessToken, redeemRequestId, proxyOptions);
+    let consumeResult = await consumeCodexRateLimitResetCredit(connection.accessToken, redeemRequestId, proxyOptions, creditId);
 
     if (isOAuth && isAuthExpiredResult(consumeResult) && connection.refreshToken) {
       try {
         const retryResult = await refreshAndUpdateCredentials(connection, true, proxyOptions);
         connection = retryResult.connection;
-        consumeResult = await consumeCodexRateLimitResetCredit(connection.accessToken, redeemRequestId, proxyOptions);
+        consumeResult = await consumeCodexRateLimitResetCredit(connection.accessToken, redeemRequestId, proxyOptions, creditId);
       } catch (retryError) {
         console.warn(`[Codex Reset Credits] force refresh failed: ${retryError.message}`);
       }

@@ -205,6 +205,7 @@ export async function getCodexRateLimitResetCredits(accessToken, proxyOptions = 
   return {
     availableCount: Math.max(0, toFiniteNumber(data?.available_count ?? data?.availableCount, 0)),
     credits: credits.map((credit) => ({
+      id: credit?.id ?? credit?.credit_id ?? null,
       status: String(credit?.status || "unknown"),
       grantedAt: toIsoDate(credit?.granted_at ?? credit?.grantedAt),
       expiresAt: toIsoDate(credit?.expires_at ?? credit?.expiresAt),
@@ -213,7 +214,7 @@ export async function getCodexRateLimitResetCredits(accessToken, proxyOptions = 
 }
 
 // Consume one Codex rate-limit reset credit (irreversible, spends 1 credit)
-export async function consumeCodexRateLimitResetCredit(accessToken, redeemRequestId, proxyOptions = null) {
+export async function consumeCodexRateLimitResetCredit(accessToken, redeemRequestId, proxyOptions = null, creditId = null) {
   if (!accessToken) {
     throw new Error("No Codex access token available. Please re-authorize the connection.");
   }
@@ -231,7 +232,9 @@ export async function consumeCodexRateLimitResetCredit(accessToken, redeemReques
         "Accept": "application/json",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ redeem_request_id: redeemRequestId }),
+      body: JSON.stringify(creditId
+        ? { redeem_request_id: redeemRequestId, credit_id: creditId }
+        : { redeem_request_id: redeemRequestId }),
     }, proxyOptions);
 
     const text = await response.text();
