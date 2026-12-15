@@ -70,7 +70,7 @@ describe("Hermes Vision Image Detection", () => {
     expect(caps.has("vision")).toBe(true);
   });
 
-  it("auto-switches non-vision model (deepseek-v4-pro) to Vision Adapter model (Kimi-K3)", () => {
+  it("auto-switches non-vision model (zai-org/GLM-5.1) to Vision Adapter model (Kimi-K3)", () => {
     const body = {
       messages: [
         {
@@ -90,8 +90,8 @@ describe("Hermes Vision Image Detection", () => {
       },
     };
 
-    const augmented = augmentModelsWithCapacityAdapter(["cmc/deepseek/deepseek-v4-pro"], reqCaps, settings);
-    expect(augmented).toEqual(["cmc/moonshotai/Kimi-K3", "cmc/deepseek/deepseek-v4-pro"]);
+    const augmented = augmentModelsWithCapacityAdapter(["cmc/zai-org/GLM-5.1"], reqCaps, settings);
+    expect(augmented).toEqual(["cmc/moonshotai/Kimi-K3", "cmc/zai-org/GLM-5.1"]);
   });
 
   it("strips msg.images and attachments when model does not support vision", () => {

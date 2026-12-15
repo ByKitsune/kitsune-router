@@ -2017,5 +2017,15 @@
   "Usage at current rates": "Usage at current rates",
   "Stored requests": "Stored requests",
   "{count} recorded requests": "{count} recorded requests",
-  "{count} stored requests": "{count} stored requests"
+  "{count} stored requests": "{count} stored requests",
+  "Auto": "Auto",
+  "Context window": "Context window",
+  "Hide from model list": "Hide from model list",
+  "Max input": "Max input",
+  "Max output": "Max output",
+  "Omit from /v1/models but keep routable by exact name": "Omit from /v1/models but keep routable by exact name",
+  "Only non-zero usage": "Only non-zero usage",
+  "Token limits": "Token limits",
+  "Tokens. Leave blank for the provider default; each limit is independent.": "Tokens. Leave blank for the provider default; each limit is independent.",
+  "Visibility": "Visibility"
 }

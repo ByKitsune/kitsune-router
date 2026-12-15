@@ -116,8 +116,9 @@ describe("Claude → Kiro (direct route)", () => {
       messages: [{ role: "user", content: "think with adaptive effort" }],
     }, null, "claude-sonnet-5");
 
+    // Effort rides output_config alone; the adaptive block suppressed
+    // streamed reasoning upstream (decolua/9router#6077).
     expect(out.additionalModelRequestFields).toEqual({
-      thinking: { type: "adaptive", display: "summarized" },
       output_config: { effort: "high" },
     });
     expect(out.thinking).toBeUndefined();

@@ -383,10 +383,10 @@ describe("Provider processing speed UI", () => {
     let tree = await page.mount();
     expect(text(row(tree))).toMatch(/not supported/i);
     const nextAccount = nodes(tree).find((node) => node.type === "ConnectionRow" && node.props.connection.id === "next-account");
-    await nextAccount.props.onToggleActive(true);
+    await nextAccount.props.onToggleActive("next-account", true);
     tree = await page.flush();
     const firstAccount = nodes(tree).find((node) => node.type === "ConnectionRow" && node.props.connection.id === "fixture-account");
-    await firstAccount.props.onToggleActive(false);
+    await firstAccount.props.onToggleActive("fixture-account", false);
     tree = await page.flush();
     expect(text(row(tree))).not.toMatch(/not supported/i);
     expect(text(tree)).toMatch(/entitlement.*unverified/i);

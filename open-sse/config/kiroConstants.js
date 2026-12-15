@@ -104,8 +104,12 @@ export function applyKiroThinkingOverride(body, override) {
     // Level overrides must not synthesize an adaptive thinking block: the
     // fields builder would read it as an explicit adaptive request and
     // re-add the block that suppresses streamed reasoning upstream
-    // (decolua/9router#6077). The effort rides output_config alone.
-    delete next.thinking;
+    // (decolua/9router#6077). The effort rides output_config alone. An
+    // explicitly client-sent display (e.g. "omitted") is preserved so the
+    // builder's explicit-adaptive branch can still honor it; the
+    // synthesized capture default is not client intent and is dropped.
+    if (typeof body.thinking?.display === "string") next.thinking = { display: body.thinking.display };
+    else delete next.thinking;
   }
   return next;
 }

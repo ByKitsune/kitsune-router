@@ -199,7 +199,7 @@ export async function handleImageGenerationCore({
       clientSignal?.throwIfAborted();
       const refreshable = typeof executor.canRefreshCredentials === "function"
         ? executor.canRefreshCredentials(credentials)
-        : Boolean(credentials?.refreshToken);
+        : true;
       if (!refreshable) return rejection(diagnostics.statusCode, formatProviderError(new Error(diagnostics.message), provider, model, diagnostics.statusCode), diagnostics.bodyComplete, diagnostics);
       const newCredentials = await refreshWithRetry(
         () => executor.refreshCredentials(credentials, log, transport.proxyOptions, clientSignal), 3, log, clientSignal,

@@ -670,9 +670,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     // sleep 1s+2s across deterministic null results before fallback
     // (decolua/9router#6120). Skip straight to fallback when the executor
     // reports it cannot refresh these credentials.
+    // Executors without the capability method keep the legacy attempt; only
+    // an explicit false skips the (deterministically futile) retry sleeps.
     const noRefreshMaterial = typeof executor.canRefreshCredentials === "function"
       ? !executor.canRefreshCredentials(credentials)
-      : !credentials?.refreshToken;
+      : false;
     if (permanentDenial || alreadyIncurred || accountingUncertain || knownQuota || claudeForbidden || noRefreshMaterial) {
       if (log?.line) log.line(reqTag, "⛔", `${accountingUncertain ? "ACCOUNTING UNCERTAIN" : noRefreshMaterial ? "NO REFRESH MATERIAL" : permanentDenial || claudeForbidden ? "UPSTREAM ACCESS DENIAL" : knownQuota ? "UPSTREAM QUOTA DEADLINE" : "INCURRED USAGE"} · ${provider}/${model} · skipping token refresh`);
     } else {

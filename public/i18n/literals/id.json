@@ -2560,5 +2560,13 @@
   "{count} recorded requests": "{count} permintaan tercatat",
   "{count} stored requests": "{count} permintaan tersimpan",
   "bunx @bykitsune/router": "bunx @bykitsune/router",
-  "bun add -g @bykitsune/router": "bun add -g @bykitsune/router"
+  "bun add -g @bykitsune/router": "bun add -g @bykitsune/router",
+  "Hide from model list": "Sembunyikan dari daftar model",
+  "Max input": "Input maksimum",
+  "Max output": "Output maksimum",
+  "Omit from /v1/models but keep routable by exact name": "Hilangkan dari /v1/models tetapi tetap dapat dirutekan berdasarkan nama persis",
+  "Only non-zero usage": "Hanya penggunaan non-nol",
+  "Token limits": "Batas token",
+  "Tokens. Leave blank for the provider default; each limit is independent.": "Token. Kosongkan untuk default penyedia; setiap batas bersifat independen.",
+  "Visibility": "Visibilitas"
 }

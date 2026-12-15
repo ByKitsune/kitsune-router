@@ -87,7 +87,13 @@ describe("Codex request-local transport identity", () => {
       expect(headers.get("session_id")).toBe(`session-${id}`);
       expect(headers.get("user-agent")).toBe(CODEX_USER_AGENT);
       expect(headers.get("version")).toBe(CODEX_CLI_VERSION);
-      expect(sent.input[0]).toEqual({ type: "reasoning", encrypted_content: `opaque-${id}` });
+      // Caller instructions move to a leading developer item for prefix
+      // caching (decolua/9router#6124); opaque history follows intact.
+      expect(sent.input[0]).toEqual({
+        type: "message", role: "developer",
+        content: [{ type: "input_text", text: "Preserve this instruction" }],
+      });
+      expect(sent.input[1]).toEqual({ type: "reasoning", encrypted_content: `opaque-${id}` });
       expect(sent.include).toEqual(["reasoning.encrypted_content"]);
     }
     expect(requests).toEqual(original);

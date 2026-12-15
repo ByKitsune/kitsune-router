@@ -197,7 +197,7 @@ export async function handleEmbeddingsCore({
     const incurred = Number.isSafeInteger(prompt) && prompt > 0 && measured?.total_tokens === prompt;
     const refreshable = typeof executor.canRefreshCredentials === "function"
       ? executor.canRefreshCredentials(credentials)
-      : Boolean(credentials?.refreshToken);
+      : true;
     if (!incurred && refreshable) {
       let newCredentials;
       try {

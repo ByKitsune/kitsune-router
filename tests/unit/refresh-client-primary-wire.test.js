@@ -15,6 +15,7 @@ import { GeminiCLIExecutor } from "../../open-sse/executors/gemini-cli.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
 import codexImages from "../../open-sse/handlers/imageProviders/codex.js";
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
+import { CODEX_SHORT_INSTRUCTIONS } from "../../open-sse/config/codexInstructions.js";
 import { getProviderConnectionById } from "@/models";
 import { GET as getModels } from "../../src/app/api/providers/[id]/models/route.js";
 
@@ -95,8 +96,13 @@ describe("refreshed primary client wire identities", () => {
     expect(request.headers.get("session_id")).toBe("caller-session");
     expect(JSON.parse(request.body)).toEqual({
       model: "gpt-6.1-sol",
-      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "fixture" }] }],
-      instructions: "Follow the fixture.",
+      // Caller instructions ride the cacheable developer prefix; the wire
+      // instructions field carries one short constant (decolua/9router#6124).
+      input: [
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "Follow the fixture." }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "fixture" }] },
+      ],
+      instructions: CODEX_SHORT_INSTRUCTIONS,
       reasoning: { effort: "high", summary: "auto" },
       include: ["reasoning.encrypted_content"],
       prompt_cache_key: "caller-cache", stream: true, store: false,
