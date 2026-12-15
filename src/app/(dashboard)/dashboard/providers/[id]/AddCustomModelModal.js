@@ -136,6 +136,17 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
         </div>
 
         <div>
+          <label className="text-sm font-medium mb-1.5 block">Visibility</label>
+          <Toggle
+            checked={!!caps.unlisted}
+            onChange={(v) => setCaps((prev) => ({ ...prev, unlisted: v }))}
+            label="Hide from model list"
+            description="Omit from /v1/models but keep routable by exact name"
+            size="sm"
+          />
+        </div>
+
+        <div>
           <label className="text-sm font-medium mb-1.5 block">Token limits</label>
           <div className="grid grid-cols-3 gap-3">
             {LIMIT_FIELDS.map(({ key, label }) => (

@@ -51,6 +51,13 @@ describe("custom model explicit token limits", () => {
     expect(modal).toContain("delete saveCaps[key]");
   });
 
+  it("preserves an explicit unlisted opt-in and drops unlisted:false (CLIProxyAPI#8945)", async () => {
+    expect((await post({ caps: { unlisted: true, vision: true } })).status).toBe(200);
+    expect(saved.rows[0].caps).toEqual({ vision: true, unlisted: true });
+    expect((await post({ caps: { unlisted: false, vision: true } })).status).toBe(200);
+    expect(saved.rows[1].caps).toEqual({ vision: true });
+  });
+
   it("ignores invalid, zero, fractional and unknown capability values", async () => {
     expect((await post({ caps: { contextWindow: "1000000", maxInput: -1, maxOutput: 2.5, vision: false, reasoning: "yes", arbitrary: 20000 } })).status).toBe(200);
     expect(saved.rows[0].caps).toEqual({ vision: false });

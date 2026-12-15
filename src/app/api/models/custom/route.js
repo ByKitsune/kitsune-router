@@ -13,6 +13,9 @@ function sanitizeCaps(caps, metadata) {
   for (const key of Object.keys(CAPACITY_META)) {
     if (typeof source[key] === "boolean") clean[key] = source[key];
   }
+  // Listing-only visibility is not a capability boolean: preserve an
+  // explicit opt-in so the row can hide from /v1/models while routable.
+  if (source.unlisted === true) clean.unlisted = true;
   const limitNames = {
     contextWindow: ["context_length", "context_window", "contextLength"],
     maxInput: ["max_input_tokens", "maxInputTokens"],

@@ -560,7 +560,12 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
         if (Number.isFinite(maxOutput)) model.max_completion_tokens = maxOutput;
       }
       if (kind === LLM_KIND || allowAsLlm) catalogModels.set(`${providerId}/${modelId}`, model);
-      models.push(model);
+      // Operator-declared listing-only visibility (router-for-me/CLIProxyAPI#8945):
+      // hidden from /v1/models and single-model lookup, but still registered
+      // above for combo resolution and routable by exact name. Unlike the
+      // disabled list, unlisted never blocks routing.
+      const isUnlisted = customRow?.caps?.unlisted === true || customRow?.unlisted === true;
+      if (!isUnlisted) models.push(model);
     }
 
     // Web search/fetch — provider IS the model, expose as {alias}/search and/or {alias}/fetch with explicit kind
