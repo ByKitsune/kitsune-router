@@ -246,6 +246,7 @@ export function normalizeRequestDetailFilter(filter = {}) {
   const pageSize = integer(filter.pageSize, REQUEST_DETAIL_QUERY_LIMITS.defaultPageSize, "PageSize", REQUEST_DETAIL_QUERY_LIMITS.maxPageSize);
   if (!Number.isSafeInteger((page - 1) * pageSize)) throw invalidDetailFilter("Page offset exceeds the supported range");
   const normalized = { ...filter, page, pageSize };
+  normalized.nonZero = filter.nonZero === true || filter.nonZero === "1" || filter.nonZero === "true";
   for (const name of ["startDate", "endDate"]) {
     if (!filter[name]) continue;
     const date = new Date(filter[name]);
@@ -270,6 +271,16 @@ export async function getRequestDetails(filter = {}) {
   if (filter.status) { conds.push("status = ?"); params.push(filter.status); }
   if (filter.startDate) { conds.push("timestamp >= ?"); params.push(filter.startDate); }
   if (filter.endDate) { conds.push("timestamp <= ?"); params.push(filter.endDate); }
+  if (filter.nonZero) {
+    // Server-side "only non-zero" filter over the same token fields the
+    // details tab displays (requestDetailUsage TOKEN_FIELDS aliases).
+    // CAST guards numeric strings stored by older writers. Pagination is
+    // server-side, so this must live in SQL, not as a client filter.
+    const fields = ["prompt_tokens", "input_tokens", "promptTokenCount", "cached_tokens",
+      "cache_read_input_tokens", "cachedContentTokenCount", "cache_creation_input_tokens",
+      "completion_tokens", "output_tokens", "candidatesTokenCount"];
+    conds.push(`(${fields.map((field) => `CAST(json_extract(data, '$.tokens.${field}') AS INTEGER) > 0`).join(" OR ")})`);
+  }
 
   const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
   const cntRow = db.get(`SELECT COUNT(*) as c FROM requestDetails ${where}`, params);

@@ -175,6 +175,24 @@ describe("request details — tab crash-risk cases", () => {
     // Drawer reads tokens?.prompt_tokens — optional chaining tolerates undefined
     expect(got.tokens?.prompt_tokens || 0).toBe(0);
   });
+
+  it("nonZero filter keeps only rows with any non-zero token count (decolua/9router#6068)", async () => {
+    const insert = (id, tokens) => adapter.run(
+      `INSERT INTO requestDetails(id, timestamp, provider, model, connectionId, status, data) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+      [id, new Date().toISOString(), "nonzero-probe", "m", null, "error", JSON.stringify({ id, provider: "nonzero-probe", tokens })]
+    );
+    insert("nz-zero", { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 });
+    insert("nz-missing", {});
+    insert("nz-cached", { prompt_tokens: 0, cache_read_input_tokens: 12 });
+    insert("nz-output", { candidatesTokenCount: 3 });
+
+    const filtered = await db.getRequestDetails({ provider: "nonzero-probe", nonZero: true });
+    expect(filtered.details.map((d) => d.id).sort()).toEqual(["nz-cached", "nz-output"]);
+    expect(filtered.pagination.totalItems).toBe(2);
+
+    const unfiltered = await db.getRequestDetails({ provider: "nonzero-probe" });
+    expect(unfiltered.pagination.totalItems).toBe(4);
+  });
 });
 
 describe("pre-schema database backup", () => {

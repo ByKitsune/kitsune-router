@@ -133,7 +133,8 @@ export default function RequestDetailsTab() {
   const [filters, setFilters] = useState({
     provider: "",
     startDate: "",
-    endDate: ""
+    endDate: "",
+    nonZero: false
   });
 
   const fetchProviders = useCallback(async () => {
@@ -174,6 +175,7 @@ export default function RequestDetailsTab() {
         pageSize: pagination.pageSize.toString()
       });
       if (filters.provider) params.append("provider", filters.provider);
+      if (filters.nonZero) params.append("nonZero", "1");
       if (filters.startDate) params.append("startDate", filters.startDate);
       if (filters.endDate) params.append("endDate", filters.endDate);
 
@@ -221,7 +223,7 @@ export default function RequestDetailsTab() {
   };
 
   const handleClearFilters = () => {
-    setFilters({ provider: "", startDate: "", endDate: "" });
+    setFilters({ provider: "", startDate: "", endDate: "", nonZero: false });
   };
 
   return (
@@ -251,6 +253,15 @@ export default function RequestDetailsTab() {
                 </option>
               ))}
             </select>
+            <label className="flex items-center gap-2 text-sm text-text-main cursor-pointer">
+              <input
+                type="checkbox"
+                checked={filters.nonZero}
+                onChange={(e) => setFilters({ ...filters, nonZero: e.target.checked })}
+                className="h-4 w-4 accent-primary"
+              />
+              Only non-zero usage
+            </label>
           </div>
           
           <div className="flex min-w-0 flex-col gap-2">
@@ -286,7 +297,7 @@ export default function RequestDetailsTab() {
             <Button 
               variant="ghost" 
               onClick={handleClearFilters}
-              disabled={!filters.provider && !filters.startDate && !filters.endDate}
+              disabled={!filters.provider && !filters.startDate && !filters.endDate && !filters.nonZero}
               className="w-full"
             >
               Clear Filters
@@ -298,7 +309,7 @@ export default function RequestDetailsTab() {
       <Card padding="none" className="usage-history-panel min-w-0 overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-4 py-4 sm:px-5">
           <h2 className="text-sm font-semibold">Request history</h2>
-          <span className="rounded-full bg-surface-2 px-3 py-1.5 text-xs text-text-muted">{pagination.totalItems.toLocaleString()} recorded</span>
+          <span className="rounded-full bg-surface-2 px-3 py-1.5 text-xs text-text-muted">{filters.nonZero ? `Showing ${pagination.totalItems.toLocaleString()} non-zero` : `${pagination.totalItems.toLocaleString()} recorded`}</span>
         </div>
         <div className="overflow-x-auto overscroll-x-contain" role="region" aria-label="Request history table" tabIndex={0}>
           <table className="usage-data-table w-full min-w-[880px] text-xs">

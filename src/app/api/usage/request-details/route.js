@@ -4,7 +4,7 @@ import { normalizeRequestDetailFilter } from "@/lib/db/repos/requestDetailsRepo.
 
 /**
  * GET /api/usage/request-details
- * Query parameters: page, pageSize (1-100), provider, model, connectionId, status, startDate, endDate
+ * Query parameters: page, pageSize (1-100), provider, model, connectionId, status, startDate, endDate, nonZero (1 = only rows with any non-zero token count)
  */
 export async function GET(request) {
   try {
@@ -30,6 +30,7 @@ export async function GET(request) {
     if (status) filter.status = status;
     if (startDate) filter.startDate = startDate;
     if (endDate) filter.endDate = endDate;
+    if (searchParams.get("nonZero") === "1") filter.nonZero = true;
     
     const result = await getRequestDetails(normalizeRequestDetailFilter(filter));
 
