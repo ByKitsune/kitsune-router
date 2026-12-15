@@ -421,6 +421,7 @@ export class CodexExecutor extends BaseExecutor {
     let quotaCode = null;
     let resetsAtMs = null;
     let accepted = false;
+    let sawOutput = false;
     const reasoningState = {};
 
     const inspectFrame = () => {
@@ -435,13 +436,13 @@ export class CodexExecutor extends BaseExecutor {
       if ((type === "response.created" || type === "response.in_progress") &&
           typeof data?.response?.id === "string" && data.response.id) accepted = true;
       if (CODEX_SSE_USER_OUTPUT_EVENTS.has(type)
-        && typeof data?.delta === "string" && data.delta.length > 0) return true;
+        && typeof data?.delta === "string" && data.delta.length > 0) { sawOutput = true; return true; }
       if ((type === "response.output_text.done" && typeof data?.text === "string" && data.text.length > 0)
-        || (type === "response.refusal.done" && typeof data?.refusal === "string" && data.refusal.length > 0)) return true;
-      if (captureResponsesReasoning({ event: type, data }, reasoningState)) return true;
+        || (type === "response.refusal.done" && typeof data?.refusal === "string" && data.refusal.length > 0)) { sawOutput = true; return true; }
+      if (captureResponsesReasoning({ event: type, data }, reasoningState)) { sawOutput = true; return true; }
       const items = data?.item ? [data.item] : data?.response?.output;
       if (Array.isArray(items) && items.some(item => item?.type === RESPONSES_ITEM.REASONING &&
-        typeof item.encrypted_content === "string" && item.encrypted_content.length > 0)) return true;
+        typeof item.encrypted_content === "string" && item.encrypted_content.length > 0)) { sawOutput = true; return true; }
 
       const error = data?.error || data?.response?.error;
       // Commit as soon as the provider supplies usage or generates a tool call.
@@ -452,11 +453,11 @@ export class CodexExecutor extends BaseExecutor {
           && data.item.content.some(part => (typeof part?.text === "string" && part.text.length > 0)
             || (typeof part?.refusal === "string" && part.refusal.length > 0)))
         || /^response\.\w+_call\.(?:in_progress|searching|interpreting|generating|completed|done)$/.test(type)
-        || ["response.completed", "response.incomplete", "response.done"].includes(type)) return true;
+        || ["response.completed", "response.incomplete", "response.done"].includes(type)) { sawOutput = true; return true; }
       if (!error && type !== "error" && type !== "response.failed") {
         return nativeResponsesStream && accepted && !isOpenAIResponsesTerminalEvent(name, data);
       }
-      if (accepted || (type === "response.failed" && typeof data?.response?.id === "string" && data.response.id)) return true;
+      if (accepted || sawOutput) return true;
       const diagnostic = error || data;
       quotaCode = codexQuotaCode(diagnostic);
       if (quotaCode) {
@@ -563,6 +564,17 @@ export class CodexExecutor extends BaseExecutor {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+    }
+
+    // A completely empty 200 body is an empty success today: IN 0 / OUT 0
+    // counted, no failover (decolua/9router#6031). Rotate accounts instead.
+    // Boundary: handshake-only streams (response.created seen) keep the
+    // exact-replay contract — downstream terminal validation owns them —
+    // and deadline/byte-bound exits are not EOF at all.
+    if (!matched && ended && !readError && !sawOutput && !accepted && inspectedBytes === 0) {
+      matched = "empty_stream";
+      accountFallback = true;
+      message = "Codex stream ended without output";
     }
 
     if (matched) {

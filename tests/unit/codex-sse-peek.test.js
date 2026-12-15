@@ -464,4 +464,17 @@ describe("Codex preheader SSE inspection", () => {
     expect(await response.text()).toBe(wire);
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    ["translated streaming", {}],
+    ["native Responses streaming", nativeStreaming],
+  ])("falls back to the next account for a completely empty 200 stream (%s; decolua/9router#6031)", async (_name, options) => {
+    const source = upstream("");
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const { response } = await execute(new CodexExecutor(), undefined, options);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { message: "Codex stream ended without output" } });
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
 });
