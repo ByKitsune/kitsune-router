@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { CODEX_CATALOG_HIDDEN_VISIBILITIES, CODEX_CATALOG_KINDS, CODEX_CATALOG_LIMIT_FIELDS, CODEX_CATALOG_VISIBILITIES, CODEX_MODELS_URL } from "../config/codexModels.js";
+import { CODEX_NO_ULTRAFAST_MODELS, OPENAI_ULTRAFAST_MODELS } from "../config/serviceTierConfig.js";
 import { CODEX_USER_AGENT } from "../config/clientVersions.js";
 import {
   MODEL_CATALOG_CACHE_TTL_MS,
@@ -86,8 +87,23 @@ export function parseCodexModels(data) {
     normalized.push(model);
   }
   return normalized.flatMap(model => {
-    if (model.kind !== MODEL_DEFAULTS.kind || model.id.endsWith("-review") || seen.has(`${model.id}-review`)) return [model];
-    return [model, { ...model, id: `${model.id}-review`, name: `${model.name} Review`, upstreamModelId: model.id, quotaFamily: "review" }];
+    const variants = [model];
+    if (model.kind !== MODEL_DEFAULTS.kind || model.id.endsWith("-review")) return variants;
+    if (!seen.has(`${model.id}-review`)) {
+      variants.push({ ...model, id: `${model.id}-review`, name: `${model.name} Review`, upstreamModelId: model.id, quotaFamily: "review" });
+    }
+    // Speed variants are selectable IDs (OpenCode-style): the native catalog
+    // advertises Fast via additional_speed_tiers; Ultrafast eligibility is the
+    // reviewed model list minus the Codex no-ultrafast route restrictions.
+    const speedTiers = Array.isArray(model.additional_speed_tiers) ? model.additional_speed_tiers : [];
+    if (speedTiers.includes("fast") && !seen.has(`${model.id}-fast`)) {
+      variants.push({ ...model, id: `${model.id}-fast`, name: `${model.name} Fast`, upstreamModelId: model.id });
+    }
+    if (OPENAI_ULTRAFAST_MODELS.includes(model.id) && !CODEX_NO_ULTRAFAST_MODELS.includes(model.id)
+      && !seen.has(`${model.id}-ultrafast`)) {
+      variants.push({ ...model, id: `${model.id}-ultrafast`, name: `${model.name} Ultrafast`, upstreamModelId: model.id });
+    }
+    return variants;
   });
 }
 

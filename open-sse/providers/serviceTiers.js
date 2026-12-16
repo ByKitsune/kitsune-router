@@ -21,13 +21,29 @@ const knownModels = new Set(openai.models.map(model => model.id));
 export const isServiceTierMode = value => SERVICE_TIER_MODES.includes(value);
 export const supportsServiceTiers = provider => provider === "openai" || provider === "codex" || provider === "cx";
 
-function modelId(provider, model) {
+function cleanModelId(provider, model) {
   const id = typeof model === "object" ? model?.slug || model?.id || model?.model : model;
   if (typeof id !== "string") return null;
   let clean = id.replace(/\([^()]*\)$/, "").replace(/\[(?:1m|\d+k)\]$/i, "");
-  if (clean.startsWith(`${provider}/`)) clean = clean.slice(provider.length + 1);
+  if (provider && clean.startsWith(`${provider}/`)) clean = clean.slice(provider.length + 1);
   if (provider === "codex" || provider === "cx") clean = clean.replace(/^(?:codex|cx)\//, "").replace(/-review$/, "");
   return clean;
+}
+
+function modelId(provider, model) {
+  // Speed-variant IDs (`<base>-fast`, `<base>-ultrafast`, as synthesized by
+  // OpenCode-style catalogs) share the base model's eligibility and metadata.
+  return cleanModelId(provider, model)?.replace(/-(?:ultrafast|fast)$/, "") ?? null;
+}
+
+/** Processing speed implied by a `-fast` / `-ultrafast` model ID suffix. */
+export function getModelImpliedServiceTier(provider, model) {
+  if (!supportsServiceTiers(provider)) return null;
+  const clean = cleanModelId(provider, model);
+  if (!clean) return null;
+  if (clean.endsWith("-ultrafast")) return "ultrafast";
+  if (clean.endsWith("-fast")) return "fast";
+  return null;
 }
 
 function modelMetadata(provider, model, credentials) {
@@ -146,7 +162,10 @@ export function prepareServiceTierRequest(provider, model, body, providerService
   if (Object.hasOwn(body, "serviceTier")) {
     throw tierError("serviceTier is an OpenCode configuration option. Send the native request field service_tier instead.", "invalid_service_tier", "serviceTier");
   }
-  const selection = Object.hasOwn(body, "service_tier") ? body.service_tier : providerServiceTier ?? undefined;
+  // Precedence: explicit request field > speed implied by the selected
+  // model ID (`-fast`/`-ultrafast`) > saved provider default.
+  const impliedTier = getModelImpliedServiceTier(provider, model);
+  const selection = Object.hasOwn(body, "service_tier") ? body.service_tier : impliedTier ?? providerServiceTier ?? undefined;
   // Explicit Auto leaves project routing in effect and asks OpenAI to report
   // the delivered tier, even when GPT-6.2 callers omit the selection.
   const useProjectTier = provider === "openai" && selection == null && isGpt62Model(modelId(provider, model));

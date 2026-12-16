@@ -664,6 +664,9 @@ export class CodexExecutor extends BaseExecutor {
    * Image fetching is handled separately in prefetchImages() so this stays sync.
    */
   transformRequest(model, body, stream, credentials) {
+    // Capture the requested ID before upstream mapping strips speed/review
+    // variants, so `-fast`/`-ultrafast` IDs can imply their service tier.
+    const requestedModel = body.model || model;
     validateCodexHttpContinuation(body);
     // Preserve the caller's native cache policy rather than silently lowering
     // it to the upstream default. Other API surfaces have different lifetime
@@ -788,7 +791,7 @@ export class CodexExecutor extends BaseExecutor {
     delete body.stream_options; // Cursor sends this but Codex doesn't support it
     delete body.safety_identifier; // Droid CLI sends this but Codex doesn't support it
 
-    const serviceTier = prepareServiceTierRequest(this.provider, body.model, body, null, credentials);
+    const serviceTier = prepareServiceTierRequest(this.provider, requestedModel, body, null, credentials);
 
     // Final allowlist filter — strip any unknown field that could trigger upstream "routing_unsupported"
     for (const k of Object.keys(body)) {

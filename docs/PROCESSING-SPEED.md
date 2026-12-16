@@ -25,8 +25,23 @@ the thinking control. It stores a provider default. An explicit request's
 
 Omitting `service_tier` first allows the saved Kitsune Router provider default to apply.
 Auto is not a guarantee of Standard billing. Choose **Standard** to opt out of a
-paid default. Speed does not create a new model ID, lower reasoning effort or
+paid default. Speed does not create a new upstream model, lower reasoning effort or
 grant permission to exceed model limits.
+
+### Speed-variant model IDs
+
+Following the OpenCode/models.dev mode synthesis, the Codex catalog also registers
+selectable `<model>-fast` and `<model>-ultrafast` IDs (for example
+`codex/gpt-6.2-sol-fast` and `cx/gpt-6.2-sol-ultrafast`). The wire model ID stays
+the base model; the suffix implies its service tier (`priority` for Fast,
+`ultrafast` for Ultrafast). Precedence is: an explicit request `service_tier`
+wins, then the tier implied by the selected model ID, then the saved provider
+default. Fast variants exist for every Codex model advertising a Fast tier;
+Ultrafast variants exist only for `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-astra`
+and `gpt-6.1-sol`, so selecting e.g. `gpt-6.3-astra-ultrafast` is rejected as
+unsupported instead of silently downgrading. The live Codex account catalog
+synthesizes the same variants from the native `additional_speed_tiers` field
+plus the reviewed Ultrafast eligibility lists.
 
 With several active Codex accounts, one account's missing tier is not proof
 that every account lacks it. Provider-wide model rows keep account eligibility
