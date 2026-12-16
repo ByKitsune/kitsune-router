@@ -1,7 +1,7 @@
 // First-party evidence captured 2026-10-21. Speed is not a reasoning level or a
 // different model. Keep exact capabilities separate from account entitlement.
 // https://developers.openai.com/api/docs/pricing (Fast table)
-export const OPENAI_HEALTHCARE_MODELS = ["gpt-6.2-astra-healthcare", "gpt-6.2-sol-healthcare", "gpt-6-astra-healthcare", "gpt-6.1-sol-healthcare"];
+export const OPENAI_HEALTHCARE_MODELS = ["gpt-6.3-astra-healthcare", "gpt-6.2-astra-healthcare", "gpt-6.2-sol-healthcare", "gpt-6-astra-healthcare", "gpt-6.1-sol-healthcare", "gpt-6.1-terra-healthcare", "gpt-6-luna-healthcare"];
 export const OPENAI_FAST_MODELS = [
   "gpt-6.3-astra",
   // GPT-6.2: OpenAI public pricing capture 2026-11-17 UTC.

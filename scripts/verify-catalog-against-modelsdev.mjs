@@ -11,6 +11,7 @@ import { getModelsDevProviderId } from "../open-sse/providers/catalogProviders.j
 import { getReviewedModelMetadata } from "../open-sse/providers/metadata/reviewed.js";
 import { hasPrimaryCapabilityAuthority } from "../open-sse/providers/metadata/modelsDevCapabilityResolution.js";
 import { modelKind } from "../open-sse/providers/models/schema.js";
+import { isDocumentUnsupportedRoute } from "../open-sse/config/documentConfig.js";
 
 const args = process.argv.slice(2);
 if (!args[0] || args[0].startsWith("--")) {
@@ -66,6 +67,11 @@ for (const provider of REGISTRY) {
       if (actual == null) {
         status = "unknown-not-advertised";
         summary.unknownFields++;
+      } else if (field === "pdf" && actual === false && isDocumentUnsupportedRoute(provider.id, model.id)) {
+        // Transport-level document restriction (e.g. Codex wire has no document
+        // content type); the vendor API card may still accept PDF.
+        status = "explicit-route-restriction";
+        summary.routeOverrides++;
       } else if (hasPrimaryCapabilityAuthority(reviewed, field) && reviewed.capabilities[field] === actual) {
         const fieldSource = reviewed.limits?.fieldSources?.[field];
         status = fieldSource ? "primary-source-override" : "primary-reference-conflict";

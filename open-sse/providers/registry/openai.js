@@ -55,10 +55,13 @@ export default {
     { id: "gpt-6.2-astra", name: "GPT-6.2 Astra", targetFormat: "openai-responses", supportedFormats: ["openai-responses"] },
     // The publisher exposes these literal configurations via the Responses API.
     ...[
+      ["gpt-6.3-astra-healthcare", "GPT-6.3 Astra Healthcare"],
       ["gpt-6.2-astra-healthcare", "GPT-6.2 Astra Healthcare"],
       ["gpt-6.2-sol-healthcare", "GPT-6.2 Sol Healthcare"],
       ["gpt-6-astra-healthcare", "GPT-6 Astra Healthcare"],
       ["gpt-6.1-sol-healthcare", "GPT-6.1 Sol Healthcare"],
+      ["gpt-6.1-terra-healthcare", "GPT-6.1 Terra Healthcare"],
+      ["gpt-6-luna-healthcare", "GPT-6 Luna Healthcare"],
     ].map(([id, name]) => ({ id, name, targetFormat: "openai-responses", supportedFormats: ["openai-responses"] })),
     // Chat Completions is supported upstream, but tool calling requires Responses.
     // Route all client formats through Responses until routing can depend on the request body.
@@ -89,6 +92,8 @@ export default {
     { id: "gpt-5-nano", deprecated: true, name: "GPT-5 Nano", deprecationDate: "2026-12-11", deprecationNotice: "Scheduled API shutdown December 11, 2026. Migrate to GPT-6 Luna." },
     { id: "gpt-5-pro", deprecated: true, name: "GPT-5 Pro", targetFormat: "openai-responses", supportedFormats: ["openai-responses"], deprecationDate: "2026-12-11", deprecationNotice: "Scheduled API shutdown December 11, 2026. Migrate to GPT-6.2 Sol with reasoning.mode: pro on Responses." },
     { id: "gpt-4o", deprecated: true, name: "GPT-4o", deprecationDate: "2027-01-14", deprecationNotice: "Scheduled API shutdown January 14, 2027. Migrate to GPT-6 Luna." },
+    { id: "gpt-4o-2024-08-06", deprecated: true, name: "GPT-4o (2024-08-06)", deprecationDate: "2027-01-14", deprecationNotice: "Scheduled API shutdown January 14, 2027. Migrate to GPT-6 Luna." },
+    { id: "gpt-4o-2024-11-20", deprecated: true, name: "GPT-4o (2024-11-20)", deprecationDate: "2027-01-14", deprecationNotice: "Scheduled API shutdown January 14, 2027. Migrate to GPT-6 Luna." },
     { id: "gpt-4o-mini", deprecated: true, name: "GPT-4o Mini", deprecationDate: "2027-01-14", deprecationNotice: "Scheduled API shutdown January 14, 2027. Migrate to GPT-6 Luna." },
     { id: "gpt-4-turbo", deprecated: true, name: "GPT-4 Turbo", deprecationDate: "2026-10-23", deprecationNotice: "Scheduled API shutdown October 23, 2026; migrate to GPT-5.6 Sol." },
     { id: "gpt-4.1", deprecated: true, name: "GPT-4.1", deprecationDate: "2027-01-14", deprecationNotice: "Scheduled API shutdown January 14, 2027. Migrate to GPT-6 Luna." },

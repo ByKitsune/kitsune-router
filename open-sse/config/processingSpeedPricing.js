@@ -92,10 +92,13 @@ export const OPENAI_HEALTHCARE_PROMOTION = {
 // per-character/minute prices, tools, and fine-tuned rates are separate units.
 // Restricted IDs here are factual quotes, not registry recommendations.
 export const OPENAI_STANDARD_TOKEN_PRICING = tokenQuotes({
+  "gpt-6.3-astra-healthcare": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
   "gpt-6.2-astra-healthcare": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
   "gpt-6.2-sol-healthcare": { input: 2, output: 10, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10 } },
   "gpt-6-astra-healthcare": { input: 10, output: 50, cached: 1, tier: { threshold: 272000, inclusive: false, input: 20, output: 75, cached: 2 } },
   "gpt-6.1-sol-healthcare": { input: 2, output: 10, cached: 0.1, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2 } },
+  "gpt-6.1-terra-healthcare": { input: 1, output: 5, cached: 0.05, cache_write_30m: 1.25, cache_write_12h: 2.5, tier: { threshold: 272000, inclusive: false, input: 2, output: 7.5, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5 } },
+  "gpt-6-luna-healthcare": { input: 0.1, output: 0.5, cached: 0.01, cache_write_30m: 0.125, cache_write_12h: 0.25, tier: { threshold: 272000, inclusive: false, input: 0.2, output: 0.75, cached: 0.02, cache_write_30m: 0.25, cache_write_12h: 0.5 } },
   "gpt-6.3-astra": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
   "gpt-6.2-astra": { input: 8, output: 40, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20, tier: { threshold: 272000, inclusive: false, input: 16, output: 60, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40 } },
   "gpt-6.2-sol": { input: 2, output: 10, cached: 0.1, cache_write_30m: 2.5, cache_write_12h: 5, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10 } },
@@ -124,6 +127,8 @@ export const OPENAI_STANDARD_TOKEN_PRICING = tokenQuotes({
   "gpt-4.1-mini": { input: 0.4, output: 1.6, cached: 0.1 },
   "gpt-4.1-nano": { input: 0.1, output: 0.4, cached: 0.025 },
   "gpt-4o": { input: 2.5, output: 10, cached: 1.25 },
+  "gpt-4o-2024-08-06": { input: 2.5, output: 10, cached: 1.25 },
+  "gpt-4o-2024-11-20": { input: 2.5, output: 10, cached: 1.25 },
   "gpt-4o-2024-05-13": { input: 5, output: 15 },
   "gpt-4o-mini": { input: 0.15, output: 0.6, cached: 0.075 },
   "o1": { input: 15, output: 60, cached: 7.5 },
@@ -158,6 +163,9 @@ export const OPENAI_PROCESSING_SPEED_PRICING = Object.fromEntries(Object.entries
   "gpt-6.2-sol-healthcare": { fast: { input: 4, output: 20, cached: 0.2, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4 } } },
   "gpt-6-astra-healthcare": { fast: { input: 20, output: 100, cached: 2, tier: { threshold: 272000, inclusive: false, input: 40, output: 150, cached: 4 } } },
   "gpt-6.1-sol-healthcare": { fast: { input: 4, output: 20, cached: 0.2, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4 } } },
+  "gpt-6.3-astra-healthcare": { fast: { input: 16, output: 80, cached: 0.8, tier: { threshold: 272000, inclusive: false, input: 32, output: 120, cached: 1.6 } } },
+  "gpt-6.1-terra-healthcare": { fast: { input: 2, output: 10, cached: 0.1, tier: { threshold: 272000, inclusive: false, input: 4, output: 15, cached: 0.2 } } },
+  "gpt-6-luna-healthcare": { fast: { input: 0.2, output: 1, cached: 0.02, tier: { threshold: 272000, inclusive: false, input: 0.4, output: 1.5, cached: 0.04 } } },
   "gpt-6.3-astra": {
     batch: { input: 4, output: 20, cached: 0.2, cache_write_30m: 5, cache_write_12h: 10, tier: { threshold: 272000, inclusive: false, input: 8, output: 30, cached: 0.4, cache_write_30m: 10, cache_write_12h: 20 } },
     fast: { input: 16, output: 80, cached: 0.8, cache_write_30m: 20, cache_write_12h: 40, tier: { threshold: 272000, inclusive: false, input: 32, output: 120, cached: 1.6, cache_write_30m: 40, cache_write_12h: 80 } },

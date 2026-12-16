@@ -2,6 +2,10 @@ import { canonicalizeProviderId } from "./identity.js";
 
 // Catalog products, not interchangeable vendor families or account entitlements.
 export const MODELS_DEV_PROVIDER_IDS = Object.freeze({
+  // Codex is the ChatGPT-account subscription route over the same public
+  // OpenAI model facts (limits/capabilities reference only; entitlement,
+  // plan credits and USD billing stay separate in reviewed metadata).
+  codex: "openai",
   glm: "zai-coding-plan",
   "glm-cn": "zhipuai-coding-plan",
   claude: null,

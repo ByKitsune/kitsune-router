@@ -3841,6 +3841,10 @@ for (const [id, config] of Object.entries(codexConfig)) {
   // limits.cliDefaultContext / limits.cliMaxContext for client-configuration
   // use — they are a client compaction bound, not a backend cap.
   entry.capabilities.contextWindow = openai[id].capabilities.contextWindow;
+  // The Codex transport rejects PDF document input on this route
+  // (DOCUMENT_UNSUPPORTED_PROVIDERS in config/documentConfig.js), whatever the
+  // public API model card says; record the route fact, not the API fact.
+  entry.capabilities.pdf = false;
   if (Number.isFinite(openai[id].capabilities.maxInput)) entry.capabilities.maxInput = openai[id].capabilities.maxInput;
   if (Number.isFinite(openai[id].capabilities.maxOutput)) entry.capabilities.maxOutput = openai[id].capabilities.maxOutput;
   const routeEfforts = config.cliReasoningEfforts.filter(effort => effort !== "ultra");
@@ -3929,6 +3933,8 @@ codex["gpt-6.1-terra"] = {
 // display while the route limits stay explicitly unverified/null.
 for (const id of ["gpt-5.4", "gpt-5.4-mini"]) {
   const entry = reference(openai[id], "Not present in the pinned current Codex bundle; historical route retained.");
+  // Same route restriction as the codexConfig loop: no PDF documents on Codex.
+  entry.capabilities.pdf = false;
   entry.limits.apiContextWindow = openai[id].capabilities.contextWindow;
   entry.limits.apiMaxOutput = openai[id].capabilities.maxOutput;
   entry.limits.apiMaxInput = openai[id].capabilities.maxInput ?? null;

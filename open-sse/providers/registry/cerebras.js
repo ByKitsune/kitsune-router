@@ -23,5 +23,6 @@ export default {
   models: [
     { id: "gpt-oss-120b", name: "GPT OSS 120B" },
     { id: "qwen-3.8-27b", name: "Qwen3.8 27B" },
+    { id: "inkling-2-small", name: "Inkling 2 Small" },
   ],
 };

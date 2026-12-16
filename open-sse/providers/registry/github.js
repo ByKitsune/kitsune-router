@@ -58,6 +58,17 @@ export default {
     { id: "gpt-5.6-luna", name: "GPT-5.6 Luna" },
     { id: "gpt-5.6-sol", name: "GPT-5.6 Sol" },
     { id: "gpt-5.6-terra", name: "GPT-5.6 Terra" },
+    // GPT-6 family present in the models.dev github-copilot product; the
+    // authenticated Copilot /models listing still wins for entitlement.
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+    { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
+    { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
+    { id: "gpt-6.1-sol", name: "GPT-6.1 Sol" },
+    { id: "gpt-6.1-terra", name: "GPT-6.1 Terra" },
+    { id: "gpt-6-sol", name: "GPT-6 Sol" },
+    { id: "gpt-6-luna", name: "GPT-6 Luna" },
+    { id: "gpt-6-astra", name: "GPT-6 Astra" },
+    { id: "gpt-5.4-nano", name: "GPT-5.4 Nano" },
     { id: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
     // Note: routing to Copilot's Anthropic-native /v1/messages shim (see
     // executors/github.js) is decided by model-NAME pattern at request time, not by

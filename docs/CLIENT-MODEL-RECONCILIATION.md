@@ -1,6 +1,6 @@
 # Client and model catalog reconciliation
 
-For the current source tree, use the [client release comparison](audit/2026-12-12-client-releases.md) and the [models.dev pricing and capability refresh](audit/2026-12-12-modelsdev-refresh.md). The [December 6 gateway registrations](audit/2026-12-06-gateway-models.md) and [hosted provider changes](audit/2026-12-06-hosted-provider-routes.md) document the earlier catalog expansion. The counts and source versions below describe the October 6 review.
+For the current source tree, use the [client release comparison](audit/2026-12-12-client-releases.md), the [models.dev pricing and capability refresh](audit/2026-12-12-modelsdev-refresh.md), and the [December 16, 2026 refresh](audit/2026-12-16-modelsdev-refresh.md) (Codex-to-OpenAI capability mapping, healthcare/dated GPT-4o/Copilot GPT-6/Cerebras registrations, and the all-provider pricing audit). The [December 6 gateway registrations](audit/2026-12-06-gateway-models.md) and [hosted provider changes](audit/2026-12-06-hosted-provider-routes.md) document the earlier catalog expansion. The counts and source versions below describe the October 6 review.
 
 Research date: 2026-10-06 (Asia/Jakarta). Source baseline: `ff469a0768a854ebe7d6d5936702c669c5cd91f5`.
 

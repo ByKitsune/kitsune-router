@@ -49,6 +49,10 @@ OpenAI's public background Responses beta offers 30% below Standard token rates 
 
 The Codex credit rate card for Business, Enterprise and Edu publishes 50 input, 2.5 cached-input and 250 output credits per million tokens on Sol, and 200, 10 and 1,000 on Astra. Subscription usage, purchased credits, and account eligibility can have different terms. The dashboard keeps the route's USD cost unknown when no monetary tariff is established. [ChatGPT credit rate card](https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing)
 
+## December 16, 2026 catalog refresh
+
+The December 16 models.dev refresh re-pinned GPT‑6.2 Sol/Astra (and the whole GPT‑6 family, including GPT‑6.3 Astra) at 1,050,000 context / 922,000 maximum input / 128,000 maximum output on both the OpenAI and Codex routes, with the Codex provider now mapped to the exact `openai` catalog product for capability facts. Codex rows record `pdf: false` because the Codex wire has no document content type, even though the public API models accept PDF input. The same refresh registered the remaining healthcare configurations (`gpt-6.3-astra-healthcare`, `gpt-6.1-terra-healthcare`, `gpt-6-luna-healthcare`) on the OpenAI Responses route with their published short/long-context and Fast rates. Complete per-model facts for every Codex row, the pinned Codex CLI catalog, and all 41 OpenAI models on models.dev are in the [December 16 refresh](audit/2026-12-16-modelsdev-refresh.md).
+
 ## OpenCode catalog refresh
 
 The bundled OpenCode catalogs were captured on November 18, 2026 Jakarta time. They cover 76 paid Zen routes, 12 listed Zen Free routes and 32 Go routes. Go token rates describe plan allowance. Saved routes can resolve their previously configured model IDs. To refresh both bundled catalogs from OpenCode's public APIs, run `bun scripts/refresh-opencode-catalog.mjs`. The generator records the source digest and retains the prior catalog if either response fails validation. [Go model catalog](https://opencode.ai/zen/go/v1/models), [Go plan](https://opencode.ai/v2/docs/console/go/)

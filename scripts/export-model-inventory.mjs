@@ -47,7 +47,9 @@ async function loadStaticListings() {
   try {
     const { buildStaticModelsList } = await import("../src/app/api/v1/models/route.js");
     const byKind = new Map();
-    for (const kind of ["llm", ...Object.keys(serviceCatalogs), "webSearch", "webFetch"]) {
+    const serviceKinds = [...new Set(registry.flatMap(provider => provider.serviceKinds || []))]
+      .filter(kind => kind !== "llm");
+    for (const kind of ["llm", ...serviceKinds, "webSearch", "webFetch"]) {
       const rows = await buildStaticModelsList([kind]);
       byKind.set(kind, new Map(rows.map(row => [row.id, row])));
     }
