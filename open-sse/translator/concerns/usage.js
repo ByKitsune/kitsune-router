@@ -290,6 +290,61 @@ export function toOpenAIUsage(raw, kind) {
   return usage;
 }
 
+// Both Chat and Responses include cache hits in the input total. Messages
+// reports them separately. Leave OpenAI-specific write TTLs in accounting.
+export function toClaudeUsage(raw, kind) {
+  if (!raw || typeof raw !== "object") return { input_tokens: 0, output_tokens: 0 };
+  // Use the same aliases and integrity validation as native accounting. A
+  // compatibility provider's top-level cached_tokens is still measured cache,
+  // and malformed counters must not become an apparently free response.
+  const usage = toOpenAIUsage(raw, kind);
+  const creation = getCacheCreationUsage(usage);
+  const promptTokens = usage.prompt_tokens;
+  const outputTokens = usage.completion_tokens;
+  const cacheReadTokens = usage.prompt_tokens_details?.cached_tokens ?? 0;
+  const cacheCreateTokens = creation?.total ?? 0;
+
+  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
+  // Because OpenAI's prompt_tokens includes all prompt-side tokens
+  const inputTokens = promptTokens - cacheReadTokens - cacheCreateTokens;
+  const inputValid = Number.isSafeInteger(inputTokens) && inputTokens >= 0;
+  const outputValid = Number.isSafeInteger(outputTokens) && outputTokens >= 0;
+
+  const result = {
+    input_tokens: inputValid ? inputTokens : 0,
+    output_tokens: outputValid ? outputTokens : 0,
+    ...(usage.usage_invalid || !inputValid || !outputValid ? { usage_invalid: true } : {}),
+    ...(usage.estimated ? { estimated: true } : {}),
+  };
+
+  // Add cache_read_input_tokens if present
+  if (Number.isSafeInteger(cacheReadTokens) && cacheReadTokens > 0) {
+    result.cache_read_input_tokens = cacheReadTokens;
+  }
+
+  // Add cache_creation_input_tokens if present
+  if (cacheCreateTokens > 0) {
+    result.cache_creation_input_tokens = cacheCreateTokens;
+  }
+  const validFiveMinute = Number.isSafeInteger(creation?.fiveMinute) && creation.fiveMinute >= 0;
+  const validOneHour = Number.isSafeInteger(creation?.oneHour) && creation.oneHour >= 0;
+  if (validFiveMinute || validOneHour) {
+    result.cache_creation = {
+      ...(validFiveMinute ? { ephemeral_5m_input_tokens: creation.fiveMinute } : {}),
+      ...(validOneHour ? { ephemeral_1h_input_tokens: creation.oneHour } : {}),
+    };
+  }
+
+  // Preserve reasoning tokens for usage tracking: Claude clients ignore the
+  // extra field, but saveUsageStats/canonicalizeUsage need it populated or
+  // the pivot drops every reasoning count for translated streams.
+  const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
+  if (Number.isSafeInteger(reasoningTokens) && reasoningTokens > 0) {
+    result.reasoning_tokens = reasoningTokens;
+  }
+  return result;
+}
+
 // Chat/Responses output counts include reasoning; Gemini reports that slice separately.
 export function toGeminiUsage(usage) {
   const prompt = usage.prompt_tokens ?? usage.input_tokens ?? 0;

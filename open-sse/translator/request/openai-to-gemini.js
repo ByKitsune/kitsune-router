@@ -28,10 +28,12 @@ import {
   cleanJSONSchemaForAntigravity
 } from "../formats/gemini.js";
 import { deriveSessionId, toNumericSessionId } from "../../utils/sessionManager.js";
-import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK } from "../schema/index.js";
+import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_TOOL } from "../schema/index.js";
 import { splitToolCallId, validateThoughtSignature, thoughtSignatureError, validateGoogleThoughtSignatures } from "../concerns/thoughtSignature.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { antigravityOutputConfig } from "../concerns/structuredOutput.js";
+import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
+import { assertClaudeAllowlist, narrowClaudeToolAllowlist } from "../concerns/claudeToolAllowlist.js";
 
 // Sanitize function names for Gemini API.
 // Gemini requires: starts with [a-zA-Z_], followed by [a-zA-Z0-9_.:\-], max 64 chars.
@@ -188,7 +190,7 @@ function geminiToolChoice(choice, rename) {
   if (choice === "required" || choice?.type === "any") return { mode: "ANY" };
   const name = choice?.function?.name || ((choice?.type === OPENAI_BLOCK.FUNCTION || choice?.type === "tool") && choice.name);
   if (name) return { mode: "ANY", allowedFunctionNames: [rename(name)] };
-  if (choice?.type === "allowed_tools" && choice.allowed_tools) {
+  if (choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS && choice.allowed_tools) {
     return {
       mode: choice.allowed_tools.mode === "required" ? "ANY" : "VALIDATED",
       allowedFunctionNames: choice.allowed_tools.tools.map(tool => rename(tool.function?.name || tool.name)),
@@ -375,7 +377,9 @@ function openaiToGeminiBase(model, body, stream, useJSONSchema = false) {
   }
   // functionCallingConfig requires function declarations; a search-only
   // request must not be forced into an invalid function-calling mode.
-  const choice = geminiToolChoice(body.tool_choice, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
+  const selector = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+    ? translateOpenAIToolChoice(body.tool_choice, body.tools, FORMATS.OPENAI) : body.tool_choice;
+  const choice = geminiToolChoice(selector, name => sanitizeGeminiFunctionName(name, existingToolNames, toolNameMap));
   if (choice && declaredFunctionCount > 0) result.toolConfig = { functionCallingConfig: choice };
 
   validateGoogleThoughtSignatures(result.contents, model);
@@ -630,7 +634,13 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
     // Validate before the Claude bridge can coerce an invalid cap or replace zero.
     readOutputTokenCap(body);
     const normalized = normalizeAntigravityClaudeHistory(body);
-    const claudeRequest = openaiToClaudeRequestForAntigravity(model, normalized.body, stream);
+    // Claude accepts a tool mode but has no subset field. Restrict the
+    // declarations before this bridge can turn allowed_tools into auto.
+    const bridge = { ...normalized.body };
+    const subset = bridge.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+      ? narrowClaudeToolAllowlist(bridge, FORMATS.OPENAI, FORMATS.ANTIGRAVITY) : null;
+    const claudeRequest = openaiToClaudeRequestForAntigravity(model, bridge, stream);
+    assertClaudeAllowlist(claudeRequest, subset);
     return wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials, normalized.toolResponses, normalized.toolSignatures);
   }
 

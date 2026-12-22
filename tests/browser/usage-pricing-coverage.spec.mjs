@@ -125,3 +125,39 @@ test("Codex credits remain separate from USD and history requires a fresh explic
   await expect(future).toBeChecked();
   expect(operations[3]).toEqual({ subscriptionApiEstimates: true });
 });
+
+test("account headers sort the displayed label and active metric when switching between costs and tokens", async ({ page }) => {
+  const response = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(response.status()).toBe(200);
+  const row = { provider: "openai", requests: 1, completionTokens: 1, cachedTokens: 0, outputCost: 0, cachedCost: 0 };
+  const byAccount = {
+    first: { ...row, accountName: "Alpha", connectionId: "a", rawModel: "z-model", promptTokens: 20, inputCost: 3, totalCost: 3 },
+    second: { ...row, accountName: "Beta", connectionId: "b", rawModel: "a-model", promptTokens: 40, inputCost: 1, totalCost: 1 },
+  };
+  await page.route("**/api/usage/stats?*", route => route.fulfill({ json: {
+    totalRequests: 2, totalPromptTokens: 60, totalCachedTokens: 0, totalCompletionTokens: 2, totalCost: 4, byAccount,
+  } }));
+  await page.route("**/api/usage/chart?*", route => route.fulfill({ json: [] }));
+  await page.goto("/dashboard/usage");
+  await page.getByRole("combobox", { name: "Group usage by" }).selectOption("account");
+  const table = page.locator(".usage-data-table");
+  const first = table.locator("tr.group-summary").first();
+  const header = label => table.getByRole("columnheader", { name: label });
+  await expect(table.getByRole("columnheader").first()).toContainText("Account");
+  await expect(header("Account")).toHaveAttribute("aria-sort", "ascending");
+  await expect(first).toContainText("Alpha");
+  await header("Account").getByRole("button").click();
+  await expect(first).toContainText("Beta");
+  await header("Input Cost").getByRole("button").click();
+  await expect(header("Input Cost")).toHaveAttribute("aria-sort", "ascending");
+  await expect(first).toContainText("Beta");
+  const metrics = page.getByRole("button", { name: "Costs", exact: true }).locator("..");
+  await metrics.getByRole("button", { name: "Tokens", exact: true }).click();
+  await expect(header("Input Tokens")).toHaveAttribute("aria-sort", "ascending");
+  await expect(first).toContainText("Alpha");
+  await header("Input Tokens").getByRole("button").click();
+  await expect(first).toContainText("Beta");
+  await metrics.getByRole("button", { name: "Costs", exact: true }).click();
+  await expect(header("Input Cost")).toHaveAttribute("aria-sort", "descending");
+  await expect(first).toContainText("Alpha");
+});

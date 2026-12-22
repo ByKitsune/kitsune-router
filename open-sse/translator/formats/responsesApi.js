@@ -1,5 +1,7 @@
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { generateToolCallId } from "../concerns/toolCall.js";
+import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
+import { FORMATS } from "../formats.js";
 import { readOutputTokenCap, requiresMaxCompletionTokens } from "./maxTokens.js";
 
 /**
@@ -156,7 +158,8 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
       }
       // Skip items with empty/missing name — Codex/OpenAI reject nameless tool calls (#444)
       if (!item.name || typeof item.name !== "string" || item.name.trim() === "") continue;
-      if (itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) customToolNames.add(item.name);
+      // Keep the original call format here. Only current declarations below
+      // can classify a future call as a freeform tool.
       const toolInput = itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL
         ? { input: typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "") }
         : item.arguments;
@@ -303,9 +306,7 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
   delete result.max_tokens;
   delete result.max_completion_tokens;
   if (cap !== undefined) result[requiresMaxCompletionTokens(model) ? "max_completion_tokens" : "max_tokens"] = cap;
-  if (result.tool_choice?.type === OPENAI_BLOCK.FUNCTION && result.tool_choice.name) {
-    result.tool_choice = { type: OPENAI_BLOCK.FUNCTION, function: { name: result.tool_choice.name } };
-  }
+  if (result.tool_choice !== undefined) result.tool_choice = translateOpenAIToolChoice(result.tool_choice, responseTools, FORMATS.OPENAI);
   for (const key of ["background", "truncation", "max_tool_calls"]) delete result[key];
   // Non-null references are inherited input, not disposable output controls.
   // The target-aware entry guard rejects them for stateless destinations.

@@ -356,6 +356,7 @@ export function pipeWithDisconnect(
         if (stopped) break;
         if (result.done) { upstreamEOF = true; await writer.close(); break; }
         chunkCount++;
+        streamController.onActivity?.();
         await writer.write(result.value);
       }
     } catch (error) {

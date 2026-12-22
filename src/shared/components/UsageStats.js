@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { memo, useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { FREE_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import { addNullableCost, mergeCostCoverage } from "@/shared/utils/cost.js";
@@ -20,6 +20,8 @@ import UsageCurrentPricing from "./UsageCurrentPricing";
 import UsagePricingCoverage from "./UsagePricingCoverage";
 import UsageTable, { fmt, fmtCompact, fmtTime } from "@/app/(dashboard)/dashboard/usage/components/UsageTable";
 import dynamic from "next/dynamic";
+const MemoizedUsageTable = memo(UsageTable);
+
 // Lazy-load: keeps @xyflow/react out of the shared bundle until topology renders
 const ProviderTopology = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/ProviderTopology"), {
   ssr: false,
@@ -195,9 +197,9 @@ const MODEL_COLUMNS = [
 ];
 
 const ACCOUNT_COLUMNS = [
+  { field: "accountName", label: "Account" },
   { field: "rawModel", label: "Model" },
   { field: "provider", label: "Provider" },
-  { field: "accountName", label: "Account" },
   { field: "requests", label: "Requests", align: "right" },
   { field: "lastUsed", label: "Last Used", align: "right" },
 ];
@@ -217,6 +219,21 @@ const ENDPOINT_COLUMNS = [
   { field: "requests", label: "Requests", align: "right" },
   { field: "lastUsed", label: "Last Used", align: "right" },
 ];
+
+const GROUP_COLUMNS = { model: MODEL_COLUMNS, account: ACCOUNT_COLUMNS, apiKey: API_KEY_COLUMNS, endpoint: ENDPOINT_COLUMNS };
+const METRIC_FIELDS = {
+  costs: ["inputCost", "cachedCost", "outputCost", "cost"],
+  tokens: ["promptTokens", "cachedTokens", "completionTokens", "totalTokens"],
+};
+
+// Use the visible column when the display mode changes. An inactive group or
+// an unknown URL field falls back to the first label of the selected table.
+function resolveUsageSort(field, tableView, viewMode) {
+  const columns = GROUP_COLUMNS[tableView];
+  if (columns.some(column => column.field === field)) return field;
+  const index = Math.max(METRIC_FIELDS.costs.indexOf(field), METRIC_FIELDS.tokens.indexOf(field));
+  return index >= 0 ? METRIC_FIELDS[viewMode][index] : columns[0].field;
+}
 
 const TABLE_OPTIONS = [
   { value: "model", label: "Usage by Model" },
@@ -296,9 +313,6 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const sortBy = searchParams.get("sortBy") || "rawModel";
-  const sortOrder = searchParams.get("sortOrder") || "asc";
-
   const [statsSnapshot, setStatsSnapshot] = useState(null);
   const [chartSnapshot, setChartSnapshot] = useState(null);
   const [statsError, setStatsError] = useState(null);
@@ -309,12 +323,17 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const [fetching, setFetching] = useState(true);
   const [tableView, setTableView] = useState("model");
   const [viewMode, setViewMode] = useState("costs");
+  const sortBy = resolveUsageSort(searchParams.get("sortBy"), tableView, viewMode);
+  const sortOrder = searchParams.get("sortOrder") === "desc" ? "desc" : "asc";
   const [providers, setProviders] = useState([]);
   const [periodLocal, setPeriodLocal] = useState("today");
   const refreshRef = useRef(null);
   const period = periodProp ?? periodLocal;
   const setPeriod = setPeriodProp ?? setPeriodLocal;
-  const stats = useMemo(() => statsSnapshot ? { ...statsSnapshot.data, ...live } : null, [statsSnapshot, live]);
+  const stats = statsSnapshot?.data;
+  // Request activity changes far more often than a selected period's totals.
+  // Only model and account breakdowns display pending highlights.
+  const pending = tableView === "model" || tableView === "account" ? live?.pending ?? stats?.pending : null;
 
   // Fetch connected providers once, deduplicate by provider type
   // Always include noAuth free providers (e.g. opencode) regardless of connections
@@ -480,7 +499,11 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         for (const key of ["activeRequests", "recentRequests", "errorProvider", "pending"]) {
           if (Object.hasOwn(data, key)) fields[key] = data[key];
         }
-        setLive((prev) => ({ ...prev, ...fields }));
+        setLive((prev) => {
+          const next = { ...prev, ...fields };
+          if (sameStreamSnapshot(prev?.pending, next.pending)) next.pending = prev?.pending;
+          return next;
+        });
       } catch {
         console.error("[SSE CLIENT] Could not parse usage stream message.");
       }
@@ -500,21 +523,17 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
 
   const toggleSort = useCallback((tableType, field) => {
     const params = new URLSearchParams(searchParams.toString());
-    if (params.get("sortBy") === field) {
-      params.set("sortOrder", params.get("sortOrder") === "asc" ? "desc" : "asc");
-    } else {
-      params.set("sortBy", field);
-      params.set("sortOrder", "asc");
-    }
+    params.set("sortBy", field);
+    params.set("sortOrder", sortBy === field && sortOrder === "asc" ? "desc" : "asc");
     router.replace(`?${params.toString()}`, { scroll: false });
-  }, [searchParams, router]);
+  }, [searchParams, router, sortBy, sortOrder]);
 
   // Compute active table data
   const activeTableConfig = useMemo(() => {
     if (!stats) return null;
     switch (tableView) {
       case "model": {
-        const pendingMap = stats.pending?.byModel || {};
+        const pendingMap = pending?.byModel || {};
         return {
           columns: MODEL_COLUMNS,
           groupedData: groupDataByKey(sortData(stats.byModel, pendingMap, sortBy, sortOrder), "rawModel", sortBy, sortOrder),
@@ -539,9 +558,9 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       }
       case "account": {
         const pendingMap = {};
-        if (stats?.pending?.byAccount) {
+        if (pending?.byAccount) {
           Object.entries(stats.byAccount || {}).forEach(([accountKey, data]) => {
-            const connPending = stats.pending.byAccount[data.connectionId];
+            const connPending = pending.byAccount[data.connectionId];
             if (connPending) {
               const modelKey = data.provider ? `${data.rawModel} (${data.provider})` : data.rawModel;
               pendingMap[accountKey] = connPending[modelKey] || 0;
@@ -624,7 +643,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         };
       }
     }
-  }, [stats, tableView, sortBy, sortOrder]);
+  }, [stats, pending, tableView, sortBy, sortOrder]);
 
   const spinner = (
     <div className="grid grid-cols-2 gap-3 xl:grid-cols-5" role="status" aria-label="Loading...">
@@ -632,7 +651,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
     </div>
   );
   const currentStatsError = statsError?.period === period ? statsError : null;
-  const liveStats = stats || live;
+  const liveStats = live ? { ...stats, ...live } : stats;
 
   return (
     <div className="usage-analysis flex min-w-0 flex-col gap-5 sm:gap-6">
@@ -735,7 +754,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         {viewMode === "costs" && <UsagePricingCoverage stats={stats} />}
         {fetching && <p role="status" className="text-xs text-text-muted">Updating selected period…</p>}
         {activeTableConfig && (
-          <UsageTable
+          <MemoizedUsageTable
             title=""
             columns={activeTableConfig.columns}
             groupedData={activeTableConfig.groupedData}

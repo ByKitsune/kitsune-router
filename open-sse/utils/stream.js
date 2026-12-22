@@ -1,6 +1,6 @@
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS, isGoogleFormat } from "../translator/formats.js";
-import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
+import { appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateUsage, logUsage, COLORS } from "./usageTracking.js";
 import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
@@ -281,7 +281,6 @@ export function createSSEStream(options = {}) {
       ...(streamErrorCode ? { errorCode: streamErrorCode } : {}), ...(streamErrorResetsAtMs ? { resetsAtMs: streamErrorResetsAtMs } : {}),
       ...(claudeAccessFailure ? { claudeAccessFailure } : {}),
     }, firstTokenAt);
-    trackPendingRequest(model, provider, connectionId, false);
     return completionAcceptance;
   };
   const emit = (controller, text) => {

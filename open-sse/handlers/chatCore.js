@@ -414,7 +414,6 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       throw error;
     }
     if (!translatedBody) {
-      trackPendingRequest(model, provider, connectionId, false, true);
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
     }
     toolNameMap = translatedBody._toolNameMap;
@@ -562,7 +561,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const executor = getExecutor(provider);
   let usageEventId = crypto.randomUUID();
   let usageTimestamp = new Date(requestStartTime).toISOString();
-  trackPendingRequest(model, provider, connectionId, true);
+  const pendingAttempt = trackPendingRequest(model, provider, connectionId, { owned: true });
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
 
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
@@ -571,18 +570,18 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let closeAccountStream;
   let removeClientAbort = () => {};
   const finishAttempt = () => {
+    pendingAttempt?.finish();
     removeClientAbort();
     closeAccountStream?.();
   };
   const streamController = createStreamController({
     onDisconnect: (reason) => {
       finishAttempt();
-      trackPendingRequest(model, provider, connectionId, false);
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => { finishAttempt(); trackPendingRequest(model, provider, connectionId, false); },
     log, provider, model, reqTag
   });
+  streamController.onActivity = pendingAttempt?.touch;
   const complete = streamController.handleComplete;
   streamController.handleComplete = () => { finishAttempt(); complete(); };
   const handleError = streamController.handleError;
@@ -629,7 +628,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const cancelled = clientSignal?.aborted || streamController.signal?.aborted || error.name === "AbortError";
     const routingFailure = isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED";
     const status = cancelled ? 499 : invalidRequest ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
-    trackPendingRequest(model, provider, connectionId, false, true);
+    pendingAttempt?.finish(true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${status}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -762,20 +761,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     } catch (e) {
       if (clientSignal?.aborted || streamController.signal?.aborted || e?.name === "AbortError") {
         discardAccountResponse(providerResponse);
-        trackPendingRequest(model, provider, connectionId, false);
         streamController.handleComplete();
         return createErrorResult(499, "Client closed request");
       }
       if (isAccountRoutingFailure(e) || e?.code === "ACCOUNT_REDIRECT_REFUSED") {
         discardAccountResponse(providerResponse);
-        trackPendingRequest(model, provider, connectionId, false);
         streamController.handleComplete();
         log?.warn?.("PROXY", routingFailureMessage(e));
         return createChatRoutingFailure(e);
       }
       if (e?.code === "STALE_CONNECTION_WRITE") {
         discardAccountResponse(providerResponse);
-        trackPendingRequest(model, provider, connectionId, false);
         streamController.handleComplete();
         return { ...createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "Routing configuration changed; retry the request"), credentialsSuperseded: true };
       }
@@ -787,7 +783,6 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // A refresh/refresh-retry catch must not turn caller cancellation back into
   // the original 401/403 and cool down or rotate a healthy account.
   if (providerResponse.ok && (clientSignal?.aborted || streamController.signal?.aborted)) {
-    trackPendingRequest(model, provider, connectionId, false);
     streamController.handleComplete();
     discardAccountResponse(providerResponse);
     return createErrorResult(499, "Client closed request");
@@ -795,7 +790,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Provider returned error
   if (!providerResponse.ok) {
-    trackPendingRequest(model, provider, connectionId, false, true);
+    pendingAttempt?.finish(true);
     const diagnostics = providerErrorDiagnostics || await readProviderError();
     try {
       const status = clientSignal?.aborted || streamController.signal?.aborted ? "aborted" : "error";
@@ -865,9 +860,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return result;
   }
 
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
+  const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-  const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
   const finishAcceptedCodexResult = result => {
     if (provider !== "codex" || result.success !== false) return result;
     // An upstream HTTP success with an invalid/failed body may already have
@@ -889,11 +883,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Provider forced streaming but client wants JSON
   if (!clientWantsStream && providerRequiresStreaming) {
     try {
-      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, toolNameMap, customToolNames, trackDone, appendLog, signal: streamController.signal });
+      const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
       if (result) { streamController.handleComplete(); return finishAcceptedCodexResult(result); }
     } catch (error) {
       streamController.handleComplete();
-      if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
+      if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       throw error;
     }
   }
@@ -902,18 +896,22 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // after the SSE-to-JSON handler determined that their upstream returned JSON.
   if (!stream || (!clientWantsStream && providerRequiresStreaming)) {
     try {
-      const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, signal: streamController.signal });
+      const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
       if (result.response?.headers?.get("x-should-retry") === "false") return result;
-      if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
+      if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       return finishAcceptedCodexResult(result);
     } catch (error) {
-      if (clientSignal?.aborted || streamController.signal?.aborted) { trackDone(); return createErrorResult(499, "Client closed request"); }
+      if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       throw error;
     } finally { streamController.handleComplete(); }
   }
 
   // Streaming response
-  const { onStreamComplete, onStreamAborted, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
+  const { onStreamComplete: recordCompletion, onStreamAborted, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
+  const onStreamComplete = (...args) => {
+    pendingAttempt?.finish();
+    return recordCompletion(...args);
+  };
   const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.

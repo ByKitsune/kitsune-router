@@ -237,7 +237,12 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       if (targetFormat !== FORMATS.OPENAI) {
         const fromOpenAI = requestRegistry.get(`${FORMATS.OPENAI}:${targetFormat}`);
         if (fromOpenAI) {
+          // Claude and Google build new envelopes. Retain the request-local
+          // custom names for the reverse translation after replacing the body.
+          const customNames = sourceFormat === FORMATS.OPENAI_RESPONSES &&
+            (targetFormat === FORMATS.CLAUDE || isGoogleFormat(targetFormat)) && result._customToolNames;
           result = fromOpenAI(model, result, stream, credentials, provider);
+          if (customNames) result._customToolNames = customNames;
         }
       }
     }

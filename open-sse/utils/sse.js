@@ -182,7 +182,7 @@ export function isValidStreamIndex(index) {
   return Number.isSafeInteger(index) && index >= 0 && index < SSE_LIMITS.outputItems;
 }
 
-export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline, idleTimeoutMs } = {}) {
+export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, deadline, idleTimeoutMs, onActivity } = {}) {
   const parser = createSSEParser({ mode });
   const reader = stream.getReader();
   let eof = false;
@@ -227,6 +227,7 @@ export async function consumeSSEStream(stream, onEvent, { mode = "sse", signal, 
         for (const event of parser.end()) if (onEvent(event) === false) break;
         break;
       }
+      onActivity?.();
       let stop = false;
       for (const event of parser.feed(result.value)) {
         if (onEvent(event) === false) { stop = true; break; }

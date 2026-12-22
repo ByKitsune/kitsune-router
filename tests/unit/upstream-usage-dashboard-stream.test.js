@@ -71,6 +71,69 @@ describe("usage dashboard stream", () => {
     stream.abort.abort();
   });
 
+  it("reconciles pending activity that arrived during the initial stats read", async () => {
+    const snapshot = Promise.withResolvers();
+    getUsageStats.mockReturnValueOnce(snapshot.promise);
+    const stream = await openStream();
+    try {
+      await vi.waitFor(() => expect(getUsageStats).toHaveBeenCalledOnce());
+      emitter.emit("pending");
+      snapshot.resolve({ totalRequests: 4, activeRequests: [{ provider: "stale" }] });
+      await vi.waitFor(() => expect(getActiveRequests).toHaveBeenCalledOnce());
+      expect(await stream.read()).toContain('"activeRequests":[]');
+      expect(getUsageStats).toHaveBeenCalledOnce();
+    } finally { stream.abort.abort(); }
+  });
+
+  it("coalesces live activity reads and never replays an older pending snapshot", async () => {
+    const activity = Promise.withResolvers();
+    getActiveRequests.mockReturnValueOnce(activity.promise);
+    const stream = await openStream();
+    try {
+      await stream.read();
+      for (let i = 0; i < 10; i++) emitter.emit("pending");
+      expect(getActiveRequests).toHaveBeenCalledOnce();
+      activity.resolve({ activeRequests: [{ provider: "stale" }] });
+      expect(await stream.read()).toContain('"activeRequests":[]');
+      expect(getActiveRequests).toHaveBeenCalledTimes(2);
+      expect(getUsageStats).toHaveBeenCalledOnce();
+    } finally { stream.abort.abort(); }
+  });
+
+  it("accepts live updates while stats load but does not revive finished requests", async () => {
+    const stream = await openStream();
+    const snapshot = Promise.withResolvers();
+    try {
+      await stream.read();
+      getUsageStats.mockReturnValueOnce(snapshot.promise);
+      emitter.emit("update");
+      expect(await stream.read()).toContain("usage-updated");
+      await stream.read();
+      await vi.waitFor(() => expect(getUsageStats).toHaveBeenCalledTimes(2));
+      emitter.emit("pending");
+      expect(await stream.read()).toContain('"activeRequests":[]');
+      snapshot.resolve({ totalRequests: 5, activeRequests: [{ provider: "stale" }] });
+      const committed = await stream.read();
+      expect(committed).toContain('"totalRequests":5');
+      expect(committed).toContain('"activeRequests":[]');
+    } finally { stream.abort.abort(); }
+  });
+
+  it("releases the watcher on cancellation while the first read is pending", async () => {
+    const snapshot = Promise.withResolvers();
+    getUsageStats.mockReturnValueOnce(snapshot.promise);
+    const stream = await openStream();
+    await vi.waitFor(() => expect(getUsageStats).toHaveBeenCalledOnce());
+    await stream.reader.cancel();
+    expect(emitter.listenerCount("update")).toBe(0);
+    expect(emitter.listenerCount("pending")).toBe(0);
+    expect(releaseWatch).toHaveBeenCalledOnce();
+    snapshot.resolve({ totalRequests: 4 });
+    stream.abort.abort();
+    expect(await stream.read()).toBeNull();
+    expect(releaseWatch).toHaveBeenCalledOnce();
+  });
+
   it("closes a failed stream so EventSource can reconnect, without leaking listeners", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     getUsageStats.mockRejectedValueOnce(new Error("synthetic failure"));

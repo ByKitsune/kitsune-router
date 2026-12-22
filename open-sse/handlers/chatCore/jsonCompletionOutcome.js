@@ -1,10 +1,10 @@
 import { responsesToolIdentity } from "../../translator/concerns/responsesNamespaces.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
-import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM, OPENAI_FINISH } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { fromOpenAIFinish, geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
-import { toGeminiUsage } from "../../translator/concerns/usage.js";
+import { toGeminiUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { NONFINAL_CHAT_FINISH_REASONS } from "../../config/errorConfig.js";
@@ -133,10 +133,7 @@ export function openAICompletionToClaudeMessage(responseBody) {
     content,
     stop_reason: fromOpenAIFinish(choice.finish_reason, FORMATS.CLAUDE),
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
-      output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
-    },
+    usage: toClaudeUsage(usage, usage.prompt_tokens == null && usage.input_tokens != null ? "responses" : "openai"),
   };
 }
 
@@ -165,7 +162,29 @@ export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GE
   return nativeGeminiResponseToClient(response, sourceFormat);
 }
 
+// Some compatible providers send "stop" after a preamble and fully identified
+// tool calls (#6196). Correct each completed choice before converting it to
+// Messages, including when the upstream SSE was aggregated for a JSON client.
+function normalizeToolFinishes(responseBody) {
+  if (!Array.isArray(responseBody?.choices)) return responseBody;
+  let choices;
+  for (const [index, choice] of responseBody.choices.entries()) {
+    const calls = choice?.message?.tool_calls;
+    if (!Array.isArray(calls) || !calls.length) continue;
+    if (![OPENAI_FINISH.STOP, "other", "", null, undefined].includes(choice.finish_reason)) continue;
+    if (["network_error", "error", "server_error", "timeout", OPENAI_FINISH.LENGTH, OPENAI_FINISH.CONTENT_FILTER].includes(choice.native_finish_reason)) continue;
+    if (!calls.every(call => {
+      const name = call?.function?.name ?? call?.custom?.name;
+      return typeof call?.id === "string" && call.id.trim() && typeof name === "string" && name.trim();
+    })) continue;
+    choices ??= responseBody.choices.slice();
+    choices[index] = { ...choice, finish_reason: OPENAI_FINISH.TOOL_CALLS };
+  }
+  return choices ? { ...responseBody, choices } : responseBody;
+}
+
 export function openAICompletionToClient(responseBody, sourceFormat, customToolNames = null, googleChatParts = null) {
+  if (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE) responseBody = normalizeToolFinishes(responseBody);
   if (sourceFormat === FORMATS.CLAUDE) return openAICompletionToClaudeMessage(responseBody);
   if (sourceFormat === FORMATS.OPENAI_RESPONSES) return openAICompletionToResponses(responseBody, customToolNames);
   if (isGoogleFormat(sourceFormat)) {

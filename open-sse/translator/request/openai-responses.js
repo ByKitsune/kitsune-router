@@ -11,6 +11,7 @@ import { convertResponsesApiFormat, normalizeToolParameters } from "../formats/r
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
+import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { splitToolCallId } from "../concerns/thoughtSignature.js";
 import { isGpt62Model, usesOpenAIModernPromptCache } from "../../config/models.js";
@@ -257,8 +258,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     if (body[field] !== undefined) result[field] = body[field];
   }
   if (body.tool_choice !== undefined) {
-    result.tool_choice = body.tool_choice?.type === OPENAI_BLOCK.FUNCTION && body.tool_choice.function?.name
-      ? { type: OPENAI_BLOCK.FUNCTION, name: body.tool_choice.function.name } : body.tool_choice;
+    result.tool_choice = translateOpenAIToolChoice(body.tool_choice, body.tools, FORMATS.OPENAI_RESPONSES);
   }
   if (body.top_p !== undefined) result.top_p = body.top_p;
   if (body.reasoning !== undefined) result.reasoning = body.reasoning;

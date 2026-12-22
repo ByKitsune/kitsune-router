@@ -16,9 +16,6 @@ import "./topology.css";
 import { markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { buildLayout } from "./providerTopologyLayout";
 
-// Force-stop FE animation if a provider stays active longer than this
-const FE_ACTIVE_TIMEOUT_MS = 60000;
-const FE_ACTIVE_TICK_MS = 1000;
 // React Flow 13 uses pixel units for numeric padding. Preserve the old 0.12
 // viewport margin as a percentage (0.12 / (2 * (1 + 0.12)) per side).
 const FIT_VIEW_PADDING = "5.357142857%";
@@ -182,46 +179,11 @@ export default function ProviderTopology({ providers = [], activeRequests = [], 
   const lastKey = lastProvider?.toLowerCase() || "";
   const errorKey = errorProvider?.toLowerCase() || "";
 
-  const rawActiveSet = useMemo(() => new Set(activeKey ? activeKey.split(",") : []), [activeKey]);
+  // The gateway expires idle attempts individually. A provider can remain
+  // active indefinitely as different requests overlap on the same account.
+  const activeSet = useMemo(() => new Set(activeKey ? activeKey.split(",") : []), [activeKey]);
   const lastSet = useMemo(() => new Set(lastKey ? [lastKey] : []), [lastKey]);
   const errorSet = useMemo(() => new Set(errorKey ? [errorKey] : []), [errorKey]);
-
-  // Track firstSeen per active provider; drop provider if running too long (BE stuck)
-  const firstSeenRef = useRef({});
-  // Clock as state (never Date.now() during render) so expiry re-evaluates cleanly.
-  const [now, setNow] = useState(0);
-
-  useEffect(() => {
-    const seen = firstSeenRef.current;
-    const at = Date.now();
-    for (const p of rawActiveSet) {
-      if (!seen[p]) seen[p] = at;
-    }
-    for (const p of Object.keys(seen)) {
-      if (!rawActiveSet.has(p)) delete seen[p];
-    }
-  }, [rawActiveSet]);
-
-  useEffect(() => {
-    if (rawActiveSet.size === 0) return;
-    const id = setInterval(() => setNow(Date.now()), FE_ACTIVE_TICK_MS);
-    return () => clearInterval(id);
-  }, [rawActiveSet]);
-
-  const [activeSet, setActiveSet] = useState(() => new Set(rawActiveSet));
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const seen = firstSeenRef.current;
-      const filtered = new Set();
-      for (const p of rawActiveSet) {
-        const ts = seen[p];
-        if (!ts || now - ts < FE_ACTIVE_TIMEOUT_MS) filtered.add(p);
-      }
-      if (!cancelled) setActiveSet(previous => previous.size === filtered.size && [...filtered].every(p => previous.has(p)) ? previous : filtered);
-    })();
-    return () => { cancelled = true; };
-  }, [rawActiveSet, now]);
 
   const { nodes, edges } = useMemo(
     () => buildLayout(providers, activeSet, lastSet, errorSet, compact),

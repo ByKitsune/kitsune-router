@@ -104,3 +104,11 @@ for (const [osTheme, appTheme] of [["dark", "light"], ["light", "dark"]]) {
     await expect(map.locator(".react-flow")).toHaveCSS("color-scheme", appTheme);
   });
 }
+
+test("routing map keeps a confirmed active provider visible past one minute", async ({ page }) => {
+  await page.clock.install();
+  const map = await openRoutingMap(page);
+  await page.clock.fastForward(65_000);
+  await expect(map.locator(".topology-hub-count")).toHaveText("1");
+  await expect(map.locator('.react-flow__node[data-id="provider-openai"] .topology-provider')).toHaveAttribute("data-state", "active");
+});

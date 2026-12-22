@@ -23,7 +23,7 @@ import { getResponseServiceTier, getServiceTierAccounting } from "../../provider
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
 import { canonicalizeUsage, mergeUsageSnapshot } from "../../utils/usageTracking.js";
-import { toOpenAIUsage } from "../../translator/concerns/usage.js";
+import { toOpenAIUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, consumeSSEStream, isValidStreamIndex, SSE_COMPLETION_GRACE_MS } from "../../utils/sse.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
@@ -86,7 +86,7 @@ export function responsesJsonToClaudeMessage(response) {
       ? "max_tokens" : response.status === "incomplete" && response.incomplete_details?.reason === "content_filter"
         ? "refusal" : content.some((item) => item.type === "tool_use") ? "tool_use" : "end_turn",
     stop_sequence: null,
-    usage: { input_tokens: response.usage?.input_tokens || 0, output_tokens: response.usage?.output_tokens || 0 },
+    usage: toClaudeUsage(response.usage, "responses"),
   };
 }
 
@@ -291,10 +291,10 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel, targetFormat = F
   finally { parser.reset(); }
 }
 
-export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort, provider } = {}) {
+export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFormat = FORMATS.OPENAI, translationState = null, { signal, onAbort, onActivity, provider } = {}) {
   const aggregate = createSSEAggregator(fallbackModel, targetFormat, translationState, provider);
   try {
-    await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, deadline: aggregate.deadline, idleTimeoutMs: PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS });
+    await consumeSSEStream(stream, event => aggregate.event(event), { mode: targetFormat === FORMATS.OLLAMA ? "ndjson" : "sse", signal, onActivity, deadline: aggregate.deadline, idleTimeoutMs: PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS });
     const result = aggregate.result();
     // Preserve native error fields in the result and record the measured
     // accounting snapshot from all frames before and including the failure.
@@ -313,12 +313,11 @@ export async function convertSSEToOpenAIResponse(stream, fallbackModel, targetFo
  * Handle case: provider forced streaming but client wants JSON.
  * Supports both Codex/Responses API SSE and standard Chat Completions SSE.
  */
-export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat = FORMATS.OPENAI, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, toolNameMap, customToolNames, trackDone, appendLog, reqTag, log, serviceTier, signal, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
+export async function handleForcedSSEToJson({ providerResponse, sourceFormat, targetFormat = FORMATS.OPENAI, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, toolNameMap, customToolNames, onActivity, appendLog, reqTag, log, serviceTier, signal, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   const isSSE = contentType.includes("text/event-stream") || (contentType === "" && isResponsesProvider(provider)) || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"));
   if (!isSSE) return null; // not handled here
 
-  trackDone();
   customToolNames = restoredCustomNames(customToolNames, toolNameMap);
 
   const ctx = {
@@ -336,7 +335,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
   if (isCodexResponsesApi) {
     try {
-      const jsonResponse = decloakOpenAIChunk(await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort }), toolNameMap);
+      const jsonResponse = decloakOpenAIChunk(await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity }), toolNameMap);
       const usage = jsonResponse.usage || {};
       const recordedUsage = extractUsageFromResponse(jsonResponse);
       ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, jsonResponse);
@@ -439,7 +438,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   try {
     const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
     aggregationState.toolNameMap = toolNameMap;
-    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider }), toolNameMap);
+    const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider }), toolNameMap);
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     const usage = parsed.usage || {};
     ctx.serviceTier = getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, parsed);

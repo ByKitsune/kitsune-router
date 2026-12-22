@@ -13,8 +13,9 @@ import {
   handleForcedSSEToJson,
   parseSSEToOpenAIResponse,
 } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
-import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
+import { handleNonStreamingResponse, translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
+import { createSSEStream } from "../../open-sse/utils/stream.js";
 
 const encoder = new TextEncoder();
 const usage = { prompt_tokens: 13, completion_tokens: 5, total_tokens: 18 };
@@ -118,5 +119,77 @@ describe("Chat placeholder handling while aggregating SSE to JSON", () => {
     expect(body.choices[0].message.tool_calls).toEqual([expectedTool]);
     expect(body.choices[0].finish_reason).toBe("tool_calls");
     expect(body.usage).toMatchObject(usage);
+  });
+});
+
+describe("complete tool turns mislabeled stop by compatible Chat providers (#6196)", () => {
+  async function reply(sourceFormat, transport, finish_reason = "stop", calls = [expectedTool], extra = {}) {
+    const content = "Checking now.";
+    const message = { role: "assistant", content, tool_calls: calls };
+    const chunks = toolChunks();
+    chunks[0] = chat({ role: "assistant", content });
+    chunks[4] = chat({}, finish_reason);
+    const providerResponse = transport === "json"
+      ? Response.json({ choices: [{ index: 0, message, finish_reason, ...extra }], usage })
+      : new Response(source(wire(chunks)), { headers: { "content-type": "text/event-stream" } });
+    const handler = transport === "forced" ? handleForcedSSEToJson : handleNonStreamingResponse;
+    const result = await handler({
+      providerResponse, provider: "offline", model: "wire-model", targetFormat: F.OPENAI, sourceFormat,
+      body: { model: "wire-model", messages: [] }, stream: false, requestStartTime: Date.now(),
+      trackDone: vi.fn(), appendLog: vi.fn(), reqLogger: { logProviderResponse: vi.fn(), logConvertedResponse: vi.fn() },
+    });
+    expect(result.response.status).toBe(200);
+    return result.response.json();
+  }
+
+  it.each(["json", "sse", "forced"])("signals tool_use for Messages clients via %s", async transport => {
+    const result = await reply(F.CLAUDE, transport);
+    expect(result.stop_reason).toBe("tool_use");
+    expect(result.content).toEqual([
+      { type: "text", text: "Checking now." },
+      { type: "tool_use", id: expectedTool.id, name: "lookup", input: JSON.parse(args) },
+    ]);
+    expect(result.usage).toMatchObject({ input_tokens: 13, output_tokens: 5 });
+  });
+
+  it("signals tool_calls after forced SSE aggregation for Chat clients", async () => {
+    const result = await reply(F.OPENAI, "forced");
+    expect(result.choices[0]).toMatchObject({ finish_reason: "tool_calls", message: { tool_calls: [expectedTool] } });
+  });
+
+  it("normalizes only eligible choices when several answers share a JSON response", () => {
+    const message = { content: "Checking now.", tool_calls: [expectedTool] };
+    const choices = [
+      { index: 0, message: { content: "A plain answer" }, finish_reason: "stop" },
+      { index: 1, message, finish_reason: "stop" },
+      { index: 2, message, finish_reason: "length" },
+      { index: 3, message, finish_reason: "other" },
+    ];
+    const result = translateNonStreamingResponse({ choices }, F.OPENAI, F.OPENAI);
+    expect(result.choices.map(choice => choice.finish_reason)).toEqual(["stop", "tool_calls", "length", "tool_calls"]);
+    expect(choices[1].finish_reason).toBe("stop");
+  });
+
+  it("agrees with the live Messages stream after a preamble", async () => {
+    const chunks = toolChunks();
+    chunks[0] = chat({ role: "assistant", content: "Checking now." });
+    chunks[4] = chat({}, "stop");
+    const transform = createSSEStream({ mode: "translate", targetFormat: F.OPENAI, sourceFormat: F.CLAUDE, model: "wire-model" });
+    const raw = await new Response(source(wire(chunks)).pipeThrough(transform)).text();
+    const events = raw.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(events.filter(event => event.type === "message_delta")).toMatchObject([{ delta: { stop_reason: "tool_use" } }]);
+    expect(events.filter(event => event.type === "message_stop")).toHaveLength(1);
+  });
+
+  it.each([["length", "max_tokens"], ["content_filter", "refusal"]])("preserves an explicit %s", async (reason, expected) => {
+    expect((await reply(F.CLAUDE, "forced", reason)).stop_reason).toBe(expected);
+  });
+
+  it("does not promote incomplete calls or provider failures", async () => {
+    const incomplete = await reply(F.OPENAI, "json", "stop", [expectedTool, { id: "unresolved", function: {} }]);
+    expect(incomplete.choices[0].finish_reason).toBe("stop");
+    const failed = await reply(F.OPENAI, "json", "stop", [expectedTool], { native_finish_reason: "network_error" });
+    expect(failed.choices[0].finish_reason).toBe("stop");
+    expect((await reply(F.OPENAI, "json", "error")).choices[0].finish_reason).toBe("error");
   });
 });

@@ -147,3 +147,29 @@ describe("Native provider JSON usage for OpenAI clients", () => {
     });
   });
 });
+
+it("subtracts cached input exactly once when emitting Claude Messages for Responses (#3890)", () => {
+  const usage = {
+    input_tokens: 21729, input_tokens_details: { cache_write_tokens: 0, cached_tokens: 20992 },
+    output_tokens: 11, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 21740,
+  };
+  const value = translateNonStreamingResponse({
+    id: "resp_fixture", object: "response", status: "completed", model: "fixture",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }], usage,
+  }, FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE);
+  expect(value.usage).toMatchObject({ input_tokens: 737, output_tokens: 11, cache_read_input_tokens: 20992 });
+  expect(usage.input_tokens).toBe(21729);
+});
+
+it("uses the same cache accounting for Chat JSON and separates Claude creation from OpenAI writes", () => {
+  const result = translateNonStreamingResponse({
+    id: "chatcmpl-fixture", object: "chat.completion", model: "fixture",
+    choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 1000, completion_tokens: 2, prompt_tokens_details: {
+      cached_tokens: 700, cache_creation_tokens: 100, cache_write_tokens: 20,
+    } },
+  }, FORMATS.OPENAI, FORMATS.CLAUDE);
+  expect(result.usage).toMatchObject({
+    input_tokens: 200, cache_read_input_tokens: 700, cache_creation_input_tokens: 100, output_tokens: 2,
+  });
+});

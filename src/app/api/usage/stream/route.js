@@ -5,7 +5,11 @@ export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   const encoder = new TextEncoder();
-  const state = { closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null, send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false };
+  const state = {
+    closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null,
+    send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false,
+    readingActivity: false, activityDirty: false, lastActivity: null,
+  };
 
   // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.
   const cleanup = (closeBody = false) => {
@@ -56,15 +60,21 @@ export async function GET(request) {
         try {
           do {
             state.dirty = false;
-            if (state.cachedStats) {
-              const { activeRequests, recentRequests, errorProvider } = await getActiveRequests();
-              const quickStats = { ...state.cachedStats, activeRequests, recentRequests, errorProvider };
-              if (!send(`data: ${JSON.stringify(quickStats)}\n\n`)) return;
-            }
+            if (state.cachedStats) await state.sendPending();
+            if (state.closed) return;
+            const priorActivity = state.lastActivity;
             const stats = await getUsageStats();
             if (state.closed) return;
             state.cachedStats = stats;
-            if (!send(`data: ${JSON.stringify(stats)}\n\n`)) return;
+            // A slower aggregate read must not revive a finished request.
+            // An in-flight activity read will publish these new totals itself.
+            if (state.readingActivity) continue;
+            if (state.activityDirty) {
+              await state.sendPending();
+              continue;
+            }
+            const snapshot = priorActivity === state.lastActivity ? stats : { ...stats, ...state.lastActivity };
+            if (!send(`data: ${JSON.stringify(snapshot)}\n\n`)) return;
           } while (state.dirty && !state.closed);
         } catch {
           console.error("[Usage stream] Failed to refresh usage data");
@@ -81,16 +91,28 @@ export async function GET(request) {
         if (send("event: usage-updated\ndata: {}\n\n")) void refreshSnapshot();
       };
 
-      // Lightweight push: only refresh activeRequests + recentRequests on pending changes
+      // Keep activity independent of aggregate reads. Remember updates during
+      // initialization and collapse bursts while an earlier read is in flight.
       state.sendPending = async () => {
-        if (state.closed || !state.cachedStats) return;
+        if (state.closed) return;
+        state.activityDirty = true;
+        if (!state.cachedStats || state.readingActivity) return;
+        state.readingActivity = true;
         try {
-          const { activeRequests, recentRequests, errorProvider } = await getActiveRequests();
-          const stats = { ...state.cachedStats, activeRequests, recentRequests, errorProvider };
-          send(`data: ${JSON.stringify(stats)}\n\n`);
+          do {
+            state.activityDirty = false;
+            const { activeRequests, recentRequests, errorProvider } = await getActiveRequests();
+            if (state.closed) return;
+            if (state.activityDirty) continue;
+            state.lastActivity = { activeRequests, recentRequests, errorProvider };
+            const stats = { ...state.cachedStats, ...state.lastActivity };
+            if (!send(`data: ${JSON.stringify(stats)}\n\n`)) return;
+          } while (state.activityDirty);
         } catch {
           console.error("[Usage stream] Failed to refresh live requests");
           cleanup(true);
+        } finally {
+          state.readingActivity = false;
         }
       };
 

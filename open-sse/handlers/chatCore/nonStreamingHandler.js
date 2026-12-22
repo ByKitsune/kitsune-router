@@ -177,8 +177,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
   return responseBody;
 }
 
-export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, trackDone, appendLog, pxpipe, reqTag, log, serviceTier, signal, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
-  trackDone();
+export async function handleNonStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, onActivity, appendLog, pxpipe, reqTag, log, serviceTier, signal, usageEventId = crypto.randomUUID(), usageTimestamp = new Date().toISOString() }) {
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
   let responseBody;
   let googleChatParts = null;
@@ -189,10 +188,10 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
     try {
       if (targetFormat === FORMATS.OPENAI_RESPONSES) {
-        responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort });
+        responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity });
       } else {
         const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
-        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, provider });
+        const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
@@ -319,16 +318,6 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // `choices`; skip the Chat-Completions-specific post-processing below for it.
   const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
   const isGeminiResponse = !!(translatedResponse?.candidates || translatedResponse?.response?.candidates);
-
-  // Fix finish_reason for tool_calls: some providers return non-standard values (e.g. "other")
-  if (translatedResponse?.choices?.[0]) {
-    const choice = translatedResponse.choices[0];
-    const msg = choice.message;
-    const hasToolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0;
-    if (hasToolCalls && !["tool_calls", "length", "content_filter", "network_error"].includes(choice.finish_reason)) {
-      choice.finish_reason = "tool_calls";
-    }
-  }
 
   // Ensure OpenAI-required fields
   if (!isClaudeMessageResponse && !isResponsesResponse && !isGeminiResponse) {

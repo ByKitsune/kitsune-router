@@ -103,10 +103,13 @@ export function compressToolNames(sourceFormat, body) {
   for (const item of input) {
     if (RESPONSE_NAMED_ITEMS.has(item?.type)) usedNames.add(item.name);
   }
-  const choices = isResponses && body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS && Array.isArray(body.tool_choice.tools)
-    ? body.tool_choice.tools : [body.tool_choice];
+  // Responses uses a flat subset, Chat nests the same selectors one level
+  // deeper. Reserve unmodified selector names before choosing any aliases.
+  const allowed = body.tool_choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+    ? body.tool_choice.allowed_tools ?? body.tool_choice : null;
+  const choices = Array.isArray(allowed?.tools) ? allowed.tools : [body.tool_choice];
   for (const choice of choices) {
-    const forcedName = isResponses ? getToolName(choice) : isClaude ? choice?.name : choice?.function?.name;
+    const forcedName = getToolName(choice);
     if (typeof forcedName === "string") usedNames.add(forcedName);
   }
   const scopedCalls = namespacedCallIds(input);
@@ -204,9 +207,13 @@ export function compressToolNames(sourceFormat, body) {
   if (body.tool_choice && typeof body.tool_choice === "object") {
     if (isClaude && body.tool_choice.type === "tool" && originalToShort.has(body.tool_choice.name)) {
       newToolChoice = { ...body.tool_choice, name: originalToShort.get(body.tool_choice.name) };
-    } else if (isResponses && body.tool_choice.type === RESPONSES_TOOL.ALLOWED_TOOLS && Array.isArray(body.tool_choice.tools)) {
-      const renamed = body.tool_choice.tools.map(renameTool);
-      if (renamed.some((tool, index) => tool !== body.tool_choice.tools[index])) newToolChoice = { ...body.tool_choice, tools: renamed };
+    } else if (Array.isArray(allowed?.tools)) {
+      const renamed = allowed.tools.map(tool =>
+        isResponses || (tool?.type === OPENAI_BLOCK.FUNCTION && tool.namespace == null) ? renameTool(tool) : tool);
+      if (renamed.some((tool, index) => tool !== allowed.tools[index])) {
+        const group = { ...allowed, tools: renamed };
+        newToolChoice = allowed === body.tool_choice ? group : { ...body.tool_choice, allowed_tools: group };
+      }
     } else if (isResponses && body.tool_choice.namespace == null
       && [RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(body.tool_choice.type)
       && originalToShort.has(body.tool_choice.name)) {

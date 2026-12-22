@@ -5,7 +5,7 @@ import { STREAM_STALL_TIMEOUT_MS } from "../config/runtimeConfig.js";
 
 const EMPTY_USAGE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 
-export async function convertResponsesStreamToJson(stream, { signal, onAbort, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS } = {}) {
+export async function convertResponsesStreamToJson(stream, { signal, onAbort, onActivity, stallTimeoutMs = STREAM_STALL_TIMEOUT_MS } = {}) {
   let response = { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "in_progress" };
   let usage = null;
   let serviceTier;
@@ -54,7 +54,7 @@ export async function convertResponsesStreamToJson(stream, { signal, onAbort, st
   if (!stream?.getReader) fail("Missing upstream Responses stream");
   else {
     try {
-      await consumeSSEStream(stream, processEvent, { signal, deadline: () => completionDeadline, idleTimeoutMs: stallTimeoutMs });
+      await consumeSSEStream(stream, processEvent, { signal, onActivity, deadline: () => completionDeadline, idleTimeoutMs: stallTimeoutMs });
       if (!terminal && !failure) fail("Responses stream closed before a terminal event");
     } catch (error) {
       if (signal?.aborted) {

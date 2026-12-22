@@ -44,6 +44,7 @@ function accountUsageKey(connectionId, model, provider) {
 }
 
 const PENDING_TIMEOUT_MS = 60 * 1000;
+const PENDING_ATTEMPT_IDLE_MS = 15 * 60 * 1000;
 const RECENT_USAGE_LIMIT = 20;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const HOUR_MS = 3600000;
@@ -367,8 +368,43 @@ function changePendingBucket(bucket, delta) {
   if (!Object.keys(account).length) delete pendingRequests.byAccount[bucket.connectionId];
 }
 
+// A chat attempt owns its counter. A late abort, EOF or timer cannot retire a
+// sibling on the same connection. Only the aggregate is visible in /api/usage.
+function startPendingAttempt(modelKey, provider, connectionId) {
+  const bucket = { modelKey, connectionId };
+  changePendingBucket(bucket, 1);
+  scheduleStatsEvent("pending");
+  let lastActivity = Date.now();
+  let timer;
+  const finish = (failed = false) => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
+    changePendingBucket(bucket, -1);
+    if (failed && provider) {
+      lastErrorProvider.provider = provider.toLowerCase();
+      lastErrorProvider.ts = Date.now();
+    }
+    scheduleStatsEvent("pending");
+  };
+  // Refresh a timestamp per chunk, not a timer per token. A watchdog is only
+  // rescheduled when it actually wakes up during a long-running stream.
+  const checkIdle = () => {
+    if (!timer) return;
+    const remaining = PENDING_ATTEMPT_IDLE_MS - (Date.now() - lastActivity);
+    if (remaining <= 0) { finish(); return; }
+    timer = setTimeout(checkIdle, remaining);
+    timer.unref?.();
+  };
+  timer = setTimeout(checkIdle, PENDING_ATTEMPT_IDLE_MS);
+  timer.unref?.();
+  return { finish, touch: () => { lastActivity = Date.now(); } };
+}
+
 export function trackPendingRequest(model, provider, connectionId, started, error = false) {
   const modelKey = provider ? `${model} (${provider})` : model;
+  if (started?.owned) return startPendingAttempt(modelKey, provider, connectionId);
+  // Preserve the short, tuple-based watchdog for old boolean callers.
   const timerKey = JSON.stringify([connectionId || null, modelKey]);
   let bucket = pendingBuckets.get(timerKey);
   if (started) {
