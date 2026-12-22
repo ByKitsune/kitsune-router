@@ -161,6 +161,57 @@ describe("usage dashboard stream", () => {
     expect(emitter.listenerCount("pending")).toBe(0);
   });
 
+  it("bounds queued snapshots and database reads when the subscriber stops reading", async () => {
+    const stream = await openStream();
+    try {
+      await stream.read();
+      for (let i = 0; i < 100; i++) {
+        emitter.emit("update");
+        emitter.emit("pending");
+        // Let each refresh complete so single-flight sharing alone cannot hide a backlog.
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect(getUsageStats.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(getActiveRequests.mock.calls.length).toBeLessThanOrEqual(4);
+      getUsageStats.mockResolvedValue({ totalRequests: 104, activeRequests: [] });
+      getActiveRequests.mockResolvedValue({ activeRequests: [{ provider: "latest" }] });
+      const messages = [];
+      while (messages.length < 8) {
+        const message = await stream.read();
+        messages.push(message);
+        if (message.includes('"totalRequests":104')) break;
+      }
+      expect(messages.at(-1)).toContain('"totalRequests":104');
+      expect(messages.filter(message => message.includes("usage-updated"))).toHaveLength(2);
+      expect(messages.filter(message => message.includes('"provider":"latest"'))).toHaveLength(1);
+    } finally {
+      await stream.reader.cancel();
+    }
+  });
+
+  it("reconciles pending activity even when no commit arrives after backpressure", async () => {
+    const stream = await openStream();
+    try {
+      await stream.read();
+      for (let i = 0; i < 100; i++) {
+        emitter.emit("pending");
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect(getActiveRequests.mock.calls.length).toBeLessThanOrEqual(3);
+      getActiveRequests.mockResolvedValue({ activeRequests: [{ provider: "latest" }] });
+      const messages = [];
+      while (messages.length < 4) {
+        const message = await stream.read();
+        messages.push(message);
+        if (message.includes("latest")) break;
+      }
+      expect(messages.at(-1)).toContain("latest");
+      expect(getUsageStats).toHaveBeenCalledOnce();
+    } finally {
+      await stream.reader.cancel();
+    }
+  });
+
   it("closes usage and console subscriptions before HTTP drain and rejects late subscriptions", async () => {
     const consoleEmitter = new EventEmitter();
     vi.doMock("@/lib/consoleLogBuffer", () => ({

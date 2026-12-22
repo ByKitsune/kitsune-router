@@ -9,6 +9,7 @@ export async function GET(request) {
     closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null,
     send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false,
     readingActivity: false, activityDirty: false, lastActivity: null,
+    deferredUpdate: false, deferredActivity: false,
   };
 
   // Idempotent: safe to call from request.signal abort, cancel(), or enqueue failure.
@@ -51,6 +52,17 @@ export async function GET(request) {
         }
       };
 
+      // A paused reader needs the latest totals and activity when it resumes.
+      // Never queue serialized snapshots while full, including reads already
+      // in flight when the subscriber stopped draining the stream.
+      const sendSnapshot = (snapshot) => {
+        if (controller.desiredSize <= 0) {
+          state.deferredActivity = true;
+          return true;
+        }
+        return send(`data: ${JSON.stringify(snapshot)}\n\n`);
+      };
+
       // Preserve the existing full-stat messages for other stream consumers, but
       // coalesce recalculations when several committed updates arrive at once.
       const refreshSnapshot = async () => {
@@ -74,7 +86,7 @@ export async function GET(request) {
               continue;
             }
             const snapshot = priorActivity === state.lastActivity ? stats : { ...stats, ...state.lastActivity };
-            if (!send(`data: ${JSON.stringify(snapshot)}\n\n`)) return;
+            if (!sendSnapshot(snapshot)) return;
           } while (state.dirty && !state.closed);
         } catch {
           console.error("[Usage stream] Failed to refresh usage data");
@@ -88,6 +100,12 @@ export async function GET(request) {
       // lets period-filtered clients refresh without treating pending events or
       // all-time snapshots as selected-period totals.
       state.send = () => {
+        if (state.closed) return;
+        if (controller.desiredSize <= 0) {
+          state.deferredUpdate = true;
+          return;
+        }
+        state.deferredUpdate = false;
         if (send("event: usage-updated\ndata: {}\n\n")) void refreshSnapshot();
       };
 
@@ -95,6 +113,11 @@ export async function GET(request) {
       // initialization and collapse bursts while an earlier read is in flight.
       state.sendPending = async () => {
         if (state.closed) return;
+        if (controller.desiredSize <= 0) {
+          state.deferredActivity = true;
+          return;
+        }
+        state.deferredActivity = false;
         state.activityDirty = true;
         if (!state.cachedStats || state.readingActivity) return;
         state.readingActivity = true;
@@ -106,7 +129,7 @@ export async function GET(request) {
             if (state.activityDirty) continue;
             state.lastActivity = { activeRequests, recentRequests, errorProvider };
             const stats = { ...state.cachedStats, ...state.lastActivity };
-            if (!send(`data: ${JSON.stringify(stats)}\n\n`)) return;
+            if (!sendSnapshot(stats)) return;
           } while (state.activityDirty);
         } catch {
           console.error("[Usage stream] Failed to refresh live requests");
@@ -133,14 +156,22 @@ export async function GET(request) {
       if (state.closed) return;
 
       state.keepalive = setInterval(() => {
-        send(": ping\n\n");
+        if (controller.desiredSize > 0) send(": ping\n\n");
       }, 25000);
+    },
+
+    pull() {
+      if (state.closed) return;
+      // A committed refresh also samples live activity. One update marker
+      // covers all commits missed by period-filtered clients while paused.
+      if (state.deferredUpdate) state.send();
+      else if (state.deferredActivity) void state.sendPending();
     },
 
     cancel() {
       cleanup();
     },
-  });
+  }, { highWaterMark: 3 }); // one update marker, one activity frame and one aggregate
 
   return new Response(stream, {
     headers: {

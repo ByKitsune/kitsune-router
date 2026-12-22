@@ -58,6 +58,17 @@ describe("offline database CLI", () => {
     expect(readFileSync(file).equals(before)).toBe(true);
   });
 
+  it("reports the indexed schema on inspect and copy, and rejects unreviewed versions", async () => {
+    edit(db => {
+      for (const sql of TABLES.usageHistory.indexes) db.exec(sql);
+      db.exec("UPDATE _meta SET value='7' WHERE key='backupSchemaVersion'");
+    });
+    expect((await databaseCommand("inspect", [file])).backupSchemaVersion).toBe(7);
+    expect((await databaseCommand("copy-snapshot", [file, dest])).backupSchemaVersion).toBe(7);
+    edit(db => db.exec("UPDATE _meta SET value='8' WHERE key='backupSchemaVersion'"));
+    await expect(databaseCommand("inspect", [file])).rejects.toThrow(/Unsupported database schema/);
+  });
+
   it("publishes a private copy without granting native projection or overwriting files", async () => {
     edit(db => { native(db); enqueue(db, "event"); });
     const before = readFileSync(file);

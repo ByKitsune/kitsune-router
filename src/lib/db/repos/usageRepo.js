@@ -287,8 +287,13 @@ async function getConnectionMapCached() {
 function readRecentUsage(db, apiKey = null) {
   // The outbox commits each attempt once. The row identity distinguishes equal
   // requests, including rows committed by another process or recovered at startup.
+  // For a selected key, rank IDs in the covering key/time index before
+  // loading the 20 payloads. Replay can commit older timestamps last.
+  const tail = apiKey === null ? "ORDER BY id DESC LIMIT ?" : `WHERE id IN (
+      SELECT id FROM usageHistory WHERE apiKey = ? ORDER BY id DESC LIMIT ?
+    ) ORDER BY id DESC`;
   const rows = db.all(`SELECT id, timestamp, provider, model, endpoint, status, promptTokens, completionTokens,
-      cost, tokens, meta, ttftMs, totalMs FROM usageHistory${apiKey === null ? "" : " WHERE apiKey = ?"} ORDER BY id DESC LIMIT ?`,
+      cost, tokens, meta, ttftMs, totalMs FROM usageHistory ${tail}`,
     apiKey === null ? [RECENT_USAGE_LIMIT] : [apiKey, RECENT_USAGE_LIMIT]);
   return rows.map(row => {
     const tokens = parseJson(row.tokens, {}) || {};
@@ -944,7 +949,10 @@ export async function getKeyUsage(period = "7d", keyId = null) {
   const dateStart = usagePeriodStart(period, now);
   const db = await getAdapter();
   const params = dateStart ? [dateStart, now.toISOString()] : [now.toISOString()];
-  if (keyId !== null) params.push(keyId);
+  // Restrict the aggregate itself. Filtering only the outer LEFT JOIN
+  // materializes totals for every other key, even for a missing ID.
+  const scope = keyId === null ? "" : " AND apiKey = (SELECT key FROM apiKeys WHERE id = ?)";
+  if (keyId !== null) params.push(keyId, keyId);
   return db.all(
     `WITH totals AS (
        SELECT apiKey, COUNT(*) AS requests,
@@ -953,7 +961,7 @@ export async function getKeyUsage(period = "7d", keyId = null) {
               MAX(timestamp) AS lastUsed
        FROM usageHistory
        WHERE ${dateStart ? "timestamp >= ? AND " : ""}timestamp <= ? AND ${CANONICAL_USAGE_TIMESTAMP_SQL}
-         AND apiKey IS NOT NULL AND apiKey <> ''
+         AND apiKey IS NOT NULL AND apiKey <> ''${scope}
        GROUP BY apiKey
      )
      SELECT k.id AS keyId, k.name AS keyName, COALESCE(t.requests, 0) AS requests,
@@ -1279,6 +1287,8 @@ async function calculateUsageStats(period, db, release, keyId) {
       }
     }
   } else {
+    // This snapshot accepts only canonical UTC timestamps. Lexical order is
+    // chronological, avoiding two Date allocations per dimension per row.
     stats.totalRequests = snapshot.history.length;
     for (const r of snapshot.history) {
       const tokens = parseJson(r.tokens, {}) || {};
@@ -1317,7 +1327,7 @@ async function calculateUsageStats(period, db, release, keyId) {
       stats.byModel[modelKey].cachedTokens += cachedTokens;
       stats.byModel[modelKey].cost = addNullableCost(stats.byModel[modelKey].cost, entryCost);
       addCostComponents(stats.byModel[modelKey], components);
-      if (new Date(r.timestamp) > new Date(stats.byModel[modelKey].lastUsed)) stats.byModel[modelKey].lastUsed = r.timestamp;
+      if (r.timestamp > stats.byModel[modelKey].lastUsed) stats.byModel[modelKey].lastUsed = r.timestamp;
 
       if (r.connectionId) {
         const accountName = connectionMap[r.connectionId] || `Account ${r.connectionId.slice(0, 8)}...`;
@@ -1332,7 +1342,7 @@ async function calculateUsageStats(period, db, release, keyId) {
         stats.byAccount[accountKey].cachedTokens += cachedTokens;
         stats.byAccount[accountKey].cost = addNullableCost(stats.byAccount[accountKey].cost, entryCost);
         addCostComponents(stats.byAccount[accountKey], components);
-        if (new Date(r.timestamp) > new Date(stats.byAccount[accountKey].lastUsed)) stats.byAccount[accountKey].lastUsed = r.timestamp;
+        if (r.timestamp > stats.byAccount[accountKey].lastUsed) stats.byAccount[accountKey].lastUsed = r.timestamp;
       }
 
       if (r.apiKey && typeof r.apiKey === "string") {
@@ -1351,7 +1361,7 @@ async function calculateUsageStats(period, db, release, keyId) {
         ake.requests++; ake.promptTokens += promptTokens; ake.completionTokens += completionTokens; ake.cachedTokens += cachedTokens;
         ake.cost = addNullableCost(ake.cost, entryCost);
         addCostComponents(ake, components);
-        if (new Date(r.timestamp) > new Date(ake.lastUsed)) ake.lastUsed = r.timestamp;
+        if (r.timestamp > ake.lastUsed) ake.lastUsed = r.timestamp;
       } else {
         const akKey = `local-no-key|${r.model}|${r.provider || "unknown"}`;
         if (!stats.byApiKey[akKey]) {
@@ -1362,7 +1372,7 @@ async function calculateUsageStats(period, db, release, keyId) {
         ake.requests++; ake.promptTokens += promptTokens; ake.completionTokens += completionTokens; ake.cachedTokens += cachedTokens;
         ake.cost = addNullableCost(ake.cost, entryCost);
         addCostComponents(ake, components);
-        if (new Date(r.timestamp) > new Date(ake.lastUsed)) ake.lastUsed = r.timestamp;
+        if (r.timestamp > ake.lastUsed) ake.lastUsed = r.timestamp;
       }
 
       const endpoint = r.endpoint || "Unknown";
@@ -1375,7 +1385,7 @@ async function calculateUsageStats(period, db, release, keyId) {
       epe.requests++; epe.promptTokens += promptTokens; epe.completionTokens += completionTokens; epe.cachedTokens += cachedTokens;
       epe.cost = addNullableCost(epe.cost, entryCost);
       addCostComponents(epe, components);
-      if (new Date(r.timestamp) > new Date(epe.lastUsed)) epe.lastUsed = r.timestamp;
+      if (r.timestamp > epe.lastUsed) epe.lastUsed = r.timestamp;
     }
   }
 

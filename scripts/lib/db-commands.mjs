@@ -1,4 +1,4 @@
-// Offline interoperability with the gateway's schema 6 / migration 4 snapshots.
+// Offline interoperability with the gateway's schema 6 and 7 / migration 4 snapshots.
 // Never bootstrap the JS store, migrations or a worker for these commands.
 import { Database, constants } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -55,7 +55,9 @@ function verify(db) {
   check(db.query("PRAGMA quick_check(1)").get().quick_check === "ok", "Database integrity check failed");
   const tables = new Set(db.query("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'").all().map(row => row.name));
   check(tableNames.every(name => tables.has(name)), "Incomplete database schema");
-  check(meta(db, "backupSchemaVersion") === "6" && meta(db, "schemaVersion") === "4", "Unsupported database schema");
+  // Version 7 only adds a reporting index. Keep the allowlist explicit so
+  // subsequent application upgrades still require interoperability review.
+  check(["6", "7"].includes(meta(db, "backupSchemaVersion")) && meta(db, "schemaVersion") === "4", "Unsupported database schema");
   check(db.query("SELECT 1 FROM pragma_index_list('usageHistory') WHERE name='idx_uh_event' AND [unique]=1 AND partial=0").get()
     && db.query("SELECT count(*)=1 AND min(name)='eventId' AS ok FROM pragma_index_info('idx_uh_event')").get().ok,
   "Missing usage event uniqueness constraint");
@@ -89,7 +91,7 @@ function summary(db, readOnly = true) {
   const settings = JSON.parse(db.query("SELECT data FROM settings WHERE id=1").get()?.data ?? "{}");
   check(object(settings), "Invalid settings JSON");
   const tables = Object.fromEntries(tableNames.map(name => [name, db.query("SELECT count(*) AS n FROM " + name).get().n]));
-  return { readOnly, backupSchemaVersion: 6, schemaVersion: 4, tables,
+  return { readOnly, backupSchemaVersion: Number(meta(db, "backupSchemaVersion")), schemaVersion: 4, tables,
     requireApiKey: process.env.REQUIRE_API_KEY === "true" || settings.requireApiKey !== false };
 }
 

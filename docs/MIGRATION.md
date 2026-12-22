@@ -138,6 +138,8 @@ pre-upgrade snapshot provides the rollback database for a version 4 install.
 
 Schema target 6 and migration 4 add `catalogPricingObservations`. On startup, valid observations in `DATA_DIR/model-pricing-observations/` are imported once with their original timestamps and checksums. The source files stay in place. A damaged record keeps its timestamp and marks pricing unavailable for that observation. Directory access failures leave the import pending for the next startup. Bundled prices remain available subject to their original validity window. Catalog updates keep operator overrides and previously accepted usage quotes. New observations append to SQLite, so rolling back to the schema 5 backup restores the earlier database state and its original files.
 
+Schema target 7 retains migration ledger 4 and adds the partial index `idx_uh_key_ts` for usage reports filtered by API key. The first startup builds the index after creating a verified backup. Plan for additional disk space and startup time proportional to keyed history. No existing usage record or provider credential needs conversion. Before rolling back to an older server that rejects target 7, stop the service and restore the verified pre-upgrade database with its matching installation secrets. Keep a separate copy of newer activity. Restoring an older snapshot excludes later writes. Treat all snapshots as sensitive. [Upgrade tests and measurements](audit/2026-12-22-storage-followup.md)
+
 The schema and its version stamps commit in one transaction. Startup checks
 the prepared schema again while holding the SQLite write lock. It can accept
 a completed upgrade by a peer running the same release. An unreadable snapshot,

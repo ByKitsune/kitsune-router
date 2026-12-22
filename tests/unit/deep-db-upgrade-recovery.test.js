@@ -200,7 +200,8 @@ describe("safe additive upgrade and indexed account creation", () => {
     for (const [name, definition] of Object.entries(TABLES)) {
       old.exec(buildCreateTableSql(name, definition));
       for (const index of definition.indexes || []) {
-        if (index.includes("idx_uo_fifo") || index.includes("idx_uo_failed")) continue;
+        if (index.includes("idx_uh_key_ts")) continue;
+        if (target < 5 && (index.includes("idx_uo_fifo") || index.includes("idx_uo_failed"))) continue;
         if (target >= 4 || !index.includes("idx_pc_provider_auth_name")) old.exec(index);
       }
     }
@@ -210,9 +211,9 @@ describe("safe additive upgrade and indexed account creation", () => {
     return old;
   }
 
-  it.each([3, 4])("updates a schema %i installation without losing queued accounting or repricing retained usage", async target => {
+  it.each([3, 4, 6])("updates a schema %i installation without losing queued accounting or repricing retained usage", async target => {
     vi.useFakeTimers();
-    const old = await previousDatabase(target === 4 ? "3" : "2", target);
+    const old = await previousDatabase({ 3: "2", 4: "3", 6: "4" }[target], target);
     const timestamp = "2026-11-17T12:00:00.000Z";
     const event = { eventId: "retained-queued-event", timestamp, dateKey: "2026-11-17", provider: "openai", model: "retained-model", tokens: { prompt_tokens: 9, completion_tokens: 2 }, cost: 0.125,
       inputCost: 0.1, cachedCost: 0, outputCost: 0.025, quote: { timestamp, pricing: { input: 5, output: 25 }, provenance: "synthetic-old-accepted-quote" } };
@@ -223,6 +224,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     const db = await getAdapter();
     expect(db.get("SELECT payload FROM usageOutbox").payload).toBe(serialized);
+    expect(db.all("PRAGMA index_info(idx_uh_key_ts)").map(row => row.name)).toEqual(["apiKey", "timestamp"]);
     expect(db.all("PRAGMA index_list(usageOutbox)").map(row => row.name)).toEqual(expect.arrayContaining(["idx_uo_fifo", "idx_uo_failed"]));
     expect(db.get("SELECT value FROM _meta WHERE key='backupSchemaVersion'").value).toBe(String(SCHEMA_VERSION));
     const { flushUsageQueue } = await import("@/lib/db/repos/usageRepo.js");
@@ -238,7 +240,8 @@ describe("safe additive upgrade and indexed account creation", () => {
     expect(backups).toHaveLength(1);
     const before = new Database(path.join(directory, "db", "backups", backups[0], "data.sqlite"), { readonly: true, create: false });
     expect(before.prepare("SELECT payload FROM usageOutbox").get().payload).toBe(serialized);
-    expect(before.prepare("PRAGMA index_list(usageOutbox)").all().map(row => row.name)).not.toContain("idx_uo_fifo");
+    expect(before.prepare("PRAGMA index_list(usageOutbox)").all().some(row => row.name === "idx_uo_fifo")).toBe(target >= 5);
+    expect(before.prepare("PRAGMA index_list(usageHistory)").all().map(row => row.name)).not.toContain("idx_uh_key_ts");
     expect(before.prepare("SELECT cost FROM usageHistory").get().cost).toBeNull();
     before.close();
     await closeDb();
