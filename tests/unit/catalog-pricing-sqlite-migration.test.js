@@ -29,14 +29,16 @@ afterEach(async () => {
 
 describe("SQLite catalog pricing upgrades", () => {
   it("backs up schema 5, imports the old observations, and preserves operator quotes and settled usage", async () => {
-    const { TABLES, buildCreateTableSql } = await import("../../src/lib/db/schema.js");
+    const { SCHEMA_VERSION, TABLES, buildCreateTableSql } = await import("../../src/lib/db/schema.js");
     fs.mkdirSync(path.join(directory, "db"));
     const old = new DatabaseSync(path.join(directory, "db", "data.sqlite"));
     try {
       for (const [name, definition] of Object.entries(TABLES)) {
         if (name === "catalogPricingObservations") continue;
         old.exec(buildCreateTableSql(name, definition));
-        for (const index of definition.indexes || []) old.exec(index);
+        for (const index of definition.indexes || []) {
+          if (!index.includes("idx_uh_key_ts")) old.exec(index);
+        }
       }
       old.exec("INSERT INTO _meta VALUES ('schemaVersion','3'),('backupSchemaVersion','5'),('appVersion','1.1.2')");
       old.prepare("INSERT INTO kv(scope,key,value) VALUES('pricing',?,?)").run("openrouter", JSON.stringify({ [model]: { input: 99 } }));
@@ -55,7 +57,9 @@ describe("SQLite catalog pricing upgrades", () => {
     const sqlite = installSqlitePricingObservationStore();
     const backup = fs.readdirSync(path.join(directory, "db", "backups"));
     expect(backup).toHaveLength(1);
-    expect(backup[0]).toContain("schema-5-to-6");
+    expect(backup[0]).toContain(`schema-5-to-${SCHEMA_VERSION}-`);
+    expect(db.get("SELECT value FROM _meta WHERE key='backupSchemaVersion'").value).toBe(String(SCHEMA_VERSION));
+    expect(db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='idx_uh_key_ts'").n).toBe(1);
     expect(db.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe("4");
     expect(db.get("SELECT COUNT(*) as count FROM catalogPricingObservations").count).toBe(1);
     expect(fs.readdirSync(legacy.directory)).toEqual(files);
