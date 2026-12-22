@@ -242,6 +242,8 @@ def operator_policy(args):
             status, _, _ = request(port, "/api/usage/stats?period=all&keyId=unknown")
             check(status == 404, f"unknown usage key resolved: {status}")
             print("ok per-provider Google setting and scoped dashboard key reports")
+            if os.environ.get("KITSUNE_CHECK_GOOGLE_UI") == "1":
+                subprocess.run(["node", ROOT / "tools/google_ui.mjs", str(port)], check=True, timeout=180)
 
 
 def main():

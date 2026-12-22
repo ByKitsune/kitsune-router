@@ -8,9 +8,25 @@
 
 Kitsune Router connects coding tools, agents and SDKs to the providers **you choose** through a local dashboard and compatible APIs. Configure accounts, model combos, fallback, translation and usage tracking without a required ByKitsune account or a prescribed provider order. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
-## Version 1.1.1
+## Rust gateway · 2.0.0-alpha.1
 
-The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
+[`master`](https://github.com/ByKitsune/kitsune-router/tree/master) contains the Rust gateway and its compatibility worker. [`js`](https://github.com/ByKitsune/kitsune-router/tree/js) preserves the previous JavaScript source at `d22352d`. The default gateway keeps the dashboard and provider adapters running on a local Bun worker. Standalone Rust covers a subset of the API. See the [endpoint matrix](gateway/research/endpoints.md) and [test results](gateway/research/validation.md).
+
+Build from the repository root with stable Rust, a C compiler, Python 3 and Bun 1.4.5. Use a fresh data directory for this alpha. The worker can migrate an existing database on startup.
+
+```sh
+cargo build --release --locked --manifest-path gateway/Cargo.toml
+python3 gateway/tools/build_worker.py
+./gateway/start.sh
+```
+
+Open the [dashboard](http://localhost:20128/dashboard). For standalone Rust, skip the worker build and follow the [configuration guide](gateway/README.md#rust-mandiri). Review the [provider updates](gateway/research/client-updates.md) and [November and December upstream review](gateway/research/9router.md).
+
+**Google account warning.** Using Gemini CLI or Antigravity OAuth in a third-party gateway can cause suspension or a permanent ban. Both profiles are disabled by default. [The operator guide](gateway/research/google.md) explains the separate opt-ins, their effect on saved accounts and the official client options.
+
+## JavaScript application · version 1.1.1
+
+The rest of this page covers the bundled v1 application. Published `1.1.1` artifacts contain the JavaScript version. [1.1.2 source changes](CHANGELOG.md#112)
 
 The source branch includes the December 12 publisher release review, updated models.dev pricing and capability references, and separate Codex and OpenAI API routes for GPT-6.3 Astra. [Client releases](docs/audit/2026-12-12-client-releases.md) · [Model inventory](docs/audit/2026-12-12-modelsdev-refresh.md)
 

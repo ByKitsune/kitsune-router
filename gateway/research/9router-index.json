@@ -1,0 +1,2701 @@
+{
+  "repo": "https://github.com/decolua/9router",
+  "revision": "e6214d74f5830fb8f2301cdf449d471031f0e154",
+  "as_of": "2026-12-22",
+  "since": "2026-11-01T00:00:00Z",
+  "issue_query": "repo:decolua/9router is:issue created:2026-11-01..2026-12-22",
+  "issues": [
+    {
+      "number": 6254,
+      "created": "2026-12-22T13:16:12Z",
+      "state": "open"
+    },
+    {
+      "number": 6252,
+      "created": "2026-12-22T12:29:20Z",
+      "state": "open"
+    },
+    {
+      "number": 6247,
+      "created": "2026-12-22T04:04:16Z",
+      "state": "open"
+    },
+    {
+      "number": 6244,
+      "created": "2026-12-22T03:59:35Z",
+      "state": "open"
+    },
+    {
+      "number": 6243,
+      "created": "2026-12-22T03:02:35Z",
+      "state": "open"
+    },
+    {
+      "number": 6241,
+      "created": "2026-12-21T21:48:54Z",
+      "state": "open"
+    },
+    {
+      "number": 6239,
+      "created": "2026-12-21T12:35:29Z",
+      "state": "open"
+    },
+    {
+      "number": 6228,
+      "created": "2026-12-20T12:35:02Z",
+      "state": "open"
+    },
+    {
+      "number": 6227,
+      "created": "2026-12-20T12:35:00Z",
+      "state": "open"
+    },
+    {
+      "number": 6226,
+      "created": "2026-12-20T12:34:59Z",
+      "state": "open"
+    },
+    {
+      "number": 6225,
+      "created": "2026-12-20T12:01:41Z",
+      "state": "open"
+    },
+    {
+      "number": 6224,
+      "created": "2026-12-20T11:18:46Z",
+      "state": "open"
+    },
+    {
+      "number": 6221,
+      "created": "2026-12-20T09:18:18Z",
+      "state": "open"
+    },
+    {
+      "number": 6220,
+      "created": "2026-12-20T09:00:47Z",
+      "state": "open"
+    },
+    {
+      "number": 6218,
+      "created": "2026-12-20T08:23:36Z",
+      "state": "closed"
+    },
+    {
+      "number": 6215,
+      "created": "2026-12-20T00:01:29Z",
+      "state": "open"
+    },
+    {
+      "number": 6212,
+      "created": "2026-12-19T13:48:45Z",
+      "state": "open"
+    },
+    {
+      "number": 6210,
+      "created": "2026-12-19T03:34:27Z",
+      "state": "open"
+    },
+    {
+      "number": 6203,
+      "created": "2026-12-18T17:36:07Z",
+      "state": "open"
+    },
+    {
+      "number": 6201,
+      "created": "2026-12-18T12:17:53Z",
+      "state": "open"
+    },
+    {
+      "number": 6200,
+      "created": "2026-12-18T11:34:25Z",
+      "state": "open"
+    },
+    {
+      "number": 6198,
+      "created": "2026-12-18T07:39:08Z",
+      "state": "open"
+    },
+    {
+      "number": 6196,
+      "created": "2026-12-18T06:38:00Z",
+      "state": "open"
+    },
+    {
+      "number": 6194,
+      "created": "2026-12-18T04:17:16Z",
+      "state": "open"
+    },
+    {
+      "number": 6193,
+      "created": "2026-12-18T03:34:45Z",
+      "state": "open"
+    },
+    {
+      "number": 6188,
+      "created": "2026-12-17T11:52:47Z",
+      "state": "open"
+    },
+    {
+      "number": 6187,
+      "created": "2026-12-17T09:59:19Z",
+      "state": "open"
+    },
+    {
+      "number": 6186,
+      "created": "2026-12-17T04:08:14Z",
+      "state": "open"
+    },
+    {
+      "number": 6185,
+      "created": "2026-12-17T03:44:48Z",
+      "state": "open"
+    },
+    {
+      "number": 6183,
+      "created": "2026-12-17T02:06:55Z",
+      "state": "open"
+    },
+    {
+      "number": 6176,
+      "created": "2026-12-16T13:32:51Z",
+      "state": "open"
+    },
+    {
+      "number": 6175,
+      "created": "2026-12-16T13:26:43Z",
+      "state": "open"
+    },
+    {
+      "number": 6173,
+      "created": "2026-12-16T12:52:14Z",
+      "state": "open"
+    },
+    {
+      "number": 6137,
+      "created": "2026-12-15T19:51:07Z",
+      "state": "open"
+    },
+    {
+      "number": 6136,
+      "created": "2026-12-15T18:34:32Z",
+      "state": "open"
+    },
+    {
+      "number": 6135,
+      "created": "2026-12-15T18:16:16Z",
+      "state": "open"
+    },
+    {
+      "number": 6134,
+      "created": "2026-12-15T18:16:13Z",
+      "state": "open"
+    },
+    {
+      "number": 6133,
+      "created": "2026-12-15T18:15:25Z",
+      "state": "open"
+    },
+    {
+      "number": 6132,
+      "created": "2026-12-15T18:05:51Z",
+      "state": "open"
+    },
+    {
+      "number": 6126,
+      "created": "2026-12-15T15:34:42Z",
+      "state": "open"
+    },
+    {
+      "number": 6125,
+      "created": "2026-12-15T15:33:39Z",
+      "state": "open"
+    },
+    {
+      "number": 6124,
+      "created": "2026-12-15T14:53:06Z",
+      "state": "open"
+    },
+    {
+      "number": 6122,
+      "created": "2026-12-15T14:48:53Z",
+      "state": "open"
+    },
+    {
+      "number": 6120,
+      "created": "2026-12-15T13:22:19Z",
+      "state": "open"
+    },
+    {
+      "number": 6119,
+      "created": "2026-12-15T12:12:18Z",
+      "state": "open"
+    },
+    {
+      "number": 6118,
+      "created": "2026-12-15T11:02:52Z",
+      "state": "open"
+    },
+    {
+      "number": 6117,
+      "created": "2026-12-15T10:57:54Z",
+      "state": "open"
+    },
+    {
+      "number": 6115,
+      "created": "2026-12-15T10:11:43Z",
+      "state": "open"
+    },
+    {
+      "number": 6113,
+      "created": "2026-12-15T06:05:32Z",
+      "state": "open"
+    },
+    {
+      "number": 6108,
+      "created": "2026-12-14T23:20:38Z",
+      "state": "closed"
+    },
+    {
+      "number": 6106,
+      "created": "2026-12-14T23:07:59Z",
+      "state": "open"
+    },
+    {
+      "number": 6105,
+      "created": "2026-12-14T17:29:36Z",
+      "state": "open"
+    },
+    {
+      "number": 6101,
+      "created": "2026-12-14T12:13:47Z",
+      "state": "open"
+    },
+    {
+      "number": 6100,
+      "created": "2026-12-14T11:43:20Z",
+      "state": "open"
+    },
+    {
+      "number": 6099,
+      "created": "2026-12-14T09:39:17Z",
+      "state": "open"
+    },
+    {
+      "number": 6098,
+      "created": "2026-12-14T09:07:36Z",
+      "state": "open"
+    },
+    {
+      "number": 6097,
+      "created": "2026-12-14T09:04:19Z",
+      "state": "open"
+    },
+    {
+      "number": 6093,
+      "created": "2026-12-14T07:49:08Z",
+      "state": "open"
+    },
+    {
+      "number": 6091,
+      "created": "2026-12-14T03:17:30Z",
+      "state": "open"
+    },
+    {
+      "number": 6088,
+      "created": "2026-12-14T00:13:28Z",
+      "state": "open"
+    },
+    {
+      "number": 6085,
+      "created": "2026-12-13T17:33:40Z",
+      "state": "open"
+    },
+    {
+      "number": 6079,
+      "created": "2026-12-13T05:57:19Z",
+      "state": "closed"
+    },
+    {
+      "number": 6077,
+      "created": "2026-12-13T05:07:34Z",
+      "state": "open"
+    },
+    {
+      "number": 6075,
+      "created": "2026-12-12T21:03:50Z",
+      "state": "open"
+    },
+    {
+      "number": 6073,
+      "created": "2026-12-12T14:09:35Z",
+      "state": "closed"
+    },
+    {
+      "number": 6071,
+      "created": "2026-12-12T11:22:08Z",
+      "state": "open"
+    },
+    {
+      "number": 6070,
+      "created": "2026-12-12T10:34:02Z",
+      "state": "open"
+    },
+    {
+      "number": 6069,
+      "created": "2026-12-12T10:21:42Z",
+      "state": "open"
+    },
+    {
+      "number": 6068,
+      "created": "2026-12-12T08:12:44Z",
+      "state": "open"
+    },
+    {
+      "number": 6061,
+      "created": "2026-12-11T21:15:18Z",
+      "state": "open"
+    },
+    {
+      "number": 6060,
+      "created": "2026-12-11T19:50:50Z",
+      "state": "open"
+    },
+    {
+      "number": 6059,
+      "created": "2026-12-11T19:47:23Z",
+      "state": "open"
+    },
+    {
+      "number": 6058,
+      "created": "2026-12-11T17:19:36Z",
+      "state": "open"
+    },
+    {
+      "number": 6057,
+      "created": "2026-12-11T15:48:01Z",
+      "state": "open"
+    },
+    {
+      "number": 6054,
+      "created": "2026-12-11T12:12:53Z",
+      "state": "closed"
+    },
+    {
+      "number": 6044,
+      "created": "2026-12-10T09:39:54Z",
+      "state": "open"
+    },
+    {
+      "number": 6043,
+      "created": "2026-12-10T09:00:27Z",
+      "state": "open"
+    },
+    {
+      "number": 6042,
+      "created": "2026-12-10T04:10:38Z",
+      "state": "open"
+    },
+    {
+      "number": 6040,
+      "created": "2026-12-10T01:54:49Z",
+      "state": "closed"
+    },
+    {
+      "number": 6039,
+      "created": "2026-12-09T23:31:27Z",
+      "state": "open"
+    },
+    {
+      "number": 6037,
+      "created": "2026-12-09T18:56:12Z",
+      "state": "open"
+    },
+    {
+      "number": 6035,
+      "created": "2026-12-09T01:15:28Z",
+      "state": "open"
+    },
+    {
+      "number": 6034,
+      "created": "2026-12-09T01:15:26Z",
+      "state": "open"
+    },
+    {
+      "number": 6032,
+      "created": "2026-12-09T01:08:34Z",
+      "state": "open"
+    },
+    {
+      "number": 6031,
+      "created": "2026-12-09T01:08:33Z",
+      "state": "open"
+    },
+    {
+      "number": 6028,
+      "created": "2026-12-08T14:48:59Z",
+      "state": "open"
+    },
+    {
+      "number": 6016,
+      "created": "2026-12-08T01:44:35Z",
+      "state": "closed"
+    },
+    {
+      "number": 6013,
+      "created": "2026-12-07T15:25:37Z",
+      "state": "open"
+    },
+    {
+      "number": 6012,
+      "created": "2026-12-07T15:25:03Z",
+      "state": "open"
+    },
+    {
+      "number": 6011,
+      "created": "2026-12-07T15:09:47Z",
+      "state": "open"
+    },
+    {
+      "number": 6001,
+      "created": "2026-12-06T21:44:12Z",
+      "state": "open"
+    },
+    {
+      "number": 6000,
+      "created": "2026-12-06T21:17:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5999,
+      "created": "2026-12-06T20:03:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5997,
+      "created": "2026-12-06T16:59:29Z",
+      "state": "open"
+    },
+    {
+      "number": 5996,
+      "created": "2026-12-06T16:39:42Z",
+      "state": "open"
+    },
+    {
+      "number": 5994,
+      "created": "2026-12-06T05:17:17Z",
+      "state": "open"
+    },
+    {
+      "number": 5993,
+      "created": "2026-12-06T04:24:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5988,
+      "created": "2026-12-06T03:08:54Z",
+      "state": "open"
+    },
+    {
+      "number": 5987,
+      "created": "2026-12-05T23:59:33Z",
+      "state": "closed"
+    },
+    {
+      "number": 5986,
+      "created": "2026-12-05T23:44:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5985,
+      "created": "2026-12-05T22:11:22Z",
+      "state": "closed"
+    },
+    {
+      "number": 5982,
+      "created": "2026-12-05T10:06:18Z",
+      "state": "open"
+    },
+    {
+      "number": 5981,
+      "created": "2026-12-05T10:00:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5971,
+      "created": "2026-12-04T22:17:20Z",
+      "state": "open"
+    },
+    {
+      "number": 5970,
+      "created": "2026-12-04T14:02:36Z",
+      "state": "open"
+    },
+    {
+      "number": 5969,
+      "created": "2026-12-04T14:00:58Z",
+      "state": "open"
+    },
+    {
+      "number": 5968,
+      "created": "2026-12-04T10:01:38Z",
+      "state": "open"
+    },
+    {
+      "number": 5961,
+      "created": "2026-12-03T16:45:57Z",
+      "state": "open"
+    },
+    {
+      "number": 5957,
+      "created": "2026-12-03T14:44:17Z",
+      "state": "open"
+    },
+    {
+      "number": 5955,
+      "created": "2026-12-03T13:59:54Z",
+      "state": "open"
+    },
+    {
+      "number": 5952,
+      "created": "2026-12-03T08:00:08Z",
+      "state": "closed"
+    },
+    {
+      "number": 5951,
+      "created": "2026-12-03T07:19:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5943,
+      "created": "2026-12-02T14:56:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5937,
+      "created": "2026-12-02T02:51:58Z",
+      "state": "open"
+    },
+    {
+      "number": 5936,
+      "created": "2026-12-02T01:56:57Z",
+      "state": "open"
+    },
+    {
+      "number": 5934,
+      "created": "2026-12-01T18:43:09Z",
+      "state": "open"
+    },
+    {
+      "number": 5931,
+      "created": "2026-12-01T12:04:21Z",
+      "state": "open"
+    },
+    {
+      "number": 5923,
+      "created": "2026-11-30T11:08:57Z",
+      "state": "open"
+    },
+    {
+      "number": 5922,
+      "created": "2026-11-30T05:07:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5915,
+      "created": "2026-11-28T17:23:39Z",
+      "state": "open"
+    },
+    {
+      "number": 5914,
+      "created": "2026-11-28T16:05:33Z",
+      "state": "open"
+    },
+    {
+      "number": 5911,
+      "created": "2026-11-28T06:02:32Z",
+      "state": "open"
+    },
+    {
+      "number": 5910,
+      "created": "2026-11-28T04:18:06Z",
+      "state": "closed"
+    },
+    {
+      "number": 5908,
+      "created": "2026-11-28T01:19:03Z",
+      "state": "closed"
+    },
+    {
+      "number": 5907,
+      "created": "2026-11-27T20:57:43Z",
+      "state": "open"
+    },
+    {
+      "number": 5905,
+      "created": "2026-11-27T09:11:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5893,
+      "created": "2026-11-27T03:03:52Z",
+      "state": "closed"
+    },
+    {
+      "number": 5892,
+      "created": "2026-11-27T02:52:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5886,
+      "created": "2026-11-27T00:27:45Z",
+      "state": "open"
+    },
+    {
+      "number": 5883,
+      "created": "2026-11-26T20:24:03Z",
+      "state": "open"
+    },
+    {
+      "number": 5875,
+      "created": "2026-11-26T13:01:08Z",
+      "state": "open"
+    },
+    {
+      "number": 5873,
+      "created": "2026-11-26T08:58:28Z",
+      "state": "open"
+    },
+    {
+      "number": 5872,
+      "created": "2026-11-26T08:44:50Z",
+      "state": "open"
+    },
+    {
+      "number": 5871,
+      "created": "2026-11-26T08:05:22Z",
+      "state": "open"
+    },
+    {
+      "number": 5858,
+      "created": "2026-11-25T11:29:01Z",
+      "state": "open"
+    },
+    {
+      "number": 5857,
+      "created": "2026-11-25T09:38:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5854,
+      "created": "2026-11-25T07:08:20Z",
+      "state": "open"
+    },
+    {
+      "number": 5848,
+      "created": "2026-11-25T03:40:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5845,
+      "created": "2026-11-24T22:16:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5843,
+      "created": "2026-11-24T19:27:32Z",
+      "state": "closed"
+    },
+    {
+      "number": 5835,
+      "created": "2026-11-24T13:40:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5833,
+      "created": "2026-11-24T10:44:26Z",
+      "state": "open"
+    },
+    {
+      "number": 5830,
+      "created": "2026-11-24T07:01:12Z",
+      "state": "open"
+    },
+    {
+      "number": 5828,
+      "created": "2026-11-24T02:29:37Z",
+      "state": "open"
+    },
+    {
+      "number": 5824,
+      "created": "2026-11-23T16:09:07Z",
+      "state": "open"
+    },
+    {
+      "number": 5822,
+      "created": "2026-11-23T09:15:41Z",
+      "state": "open"
+    },
+    {
+      "number": 5821,
+      "created": "2026-11-23T06:59:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5815,
+      "created": "2026-11-22T17:32:01Z",
+      "state": "open"
+    },
+    {
+      "number": 5814,
+      "created": "2026-11-22T15:02:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5812,
+      "created": "2026-11-22T14:07:48Z",
+      "state": "open"
+    },
+    {
+      "number": 5810,
+      "created": "2026-11-22T11:10:46Z",
+      "state": "open"
+    },
+    {
+      "number": 5803,
+      "created": "2026-11-21T20:57:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5801,
+      "created": "2026-11-21T20:01:35Z",
+      "state": "open"
+    },
+    {
+      "number": 5800,
+      "created": "2026-11-21T18:32:30Z",
+      "state": "open"
+    },
+    {
+      "number": 5797,
+      "created": "2026-11-21T15:53:48Z",
+      "state": "open"
+    },
+    {
+      "number": 5795,
+      "created": "2026-11-21T12:59:12Z",
+      "state": "open"
+    },
+    {
+      "number": 5794,
+      "created": "2026-11-21T10:40:43Z",
+      "state": "open"
+    },
+    {
+      "number": 5789,
+      "created": "2026-11-20T16:21:30Z",
+      "state": "open"
+    },
+    {
+      "number": 5788,
+      "created": "2026-11-20T16:02:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5785,
+      "created": "2026-11-20T15:30:54Z",
+      "state": "closed"
+    },
+    {
+      "number": 5783,
+      "created": "2026-11-20T14:10:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5779,
+      "created": "2026-11-20T08:39:42Z",
+      "state": "open"
+    },
+    {
+      "number": 5778,
+      "created": "2026-11-20T08:39:33Z",
+      "state": "open"
+    },
+    {
+      "number": 5777,
+      "created": "2026-11-20T08:35:40Z",
+      "state": "open"
+    },
+    {
+      "number": 5773,
+      "created": "2026-11-20T01:27:17Z",
+      "state": "open"
+    },
+    {
+      "number": 5763,
+      "created": "2026-11-19T14:09:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5762,
+      "created": "2026-11-19T13:56:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5761,
+      "created": "2026-11-19T13:33:35Z",
+      "state": "open"
+    },
+    {
+      "number": 5759,
+      "created": "2026-11-19T12:10:47Z",
+      "state": "open"
+    },
+    {
+      "number": 5756,
+      "created": "2026-11-19T10:36:14Z",
+      "state": "open"
+    },
+    {
+      "number": 5750,
+      "created": "2026-11-18T22:50:15Z",
+      "state": "open"
+    },
+    {
+      "number": 5748,
+      "created": "2026-11-18T14:07:23Z",
+      "state": "open"
+    },
+    {
+      "number": 5739,
+      "created": "2026-11-18T00:18:50Z",
+      "state": "closed"
+    },
+    {
+      "number": 5736,
+      "created": "2026-11-17T17:42:27Z",
+      "state": "closed"
+    },
+    {
+      "number": 5735,
+      "created": "2026-11-17T15:37:01Z",
+      "state": "open"
+    },
+    {
+      "number": 5732,
+      "created": "2026-11-17T13:21:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5721,
+      "created": "2026-11-16T20:40:49Z",
+      "state": "open"
+    },
+    {
+      "number": 5718,
+      "created": "2026-11-16T15:01:45Z",
+      "state": "open"
+    },
+    {
+      "number": 5717,
+      "created": "2026-11-16T14:05:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5715,
+      "created": "2026-11-16T12:34:42Z",
+      "state": "open"
+    },
+    {
+      "number": 5714,
+      "created": "2026-11-16T03:58:16Z",
+      "state": "open"
+    },
+    {
+      "number": 5713,
+      "created": "2026-11-16T02:16:13Z",
+      "state": "closed"
+    },
+    {
+      "number": 5710,
+      "created": "2026-11-15T20:12:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5705,
+      "created": "2026-11-15T15:53:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5704,
+      "created": "2026-11-15T14:58:16Z",
+      "state": "open"
+    },
+    {
+      "number": 5700,
+      "created": "2026-11-15T11:40:58Z",
+      "state": "open"
+    },
+    {
+      "number": 5698,
+      "created": "2026-11-15T05:50:06Z",
+      "state": "open"
+    },
+    {
+      "number": 5696,
+      "created": "2026-11-15T04:38:27Z",
+      "state": "open"
+    },
+    {
+      "number": 5695,
+      "created": "2026-11-15T03:24:06Z",
+      "state": "open"
+    },
+    {
+      "number": 5693,
+      "created": "2026-11-15T01:16:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5692,
+      "created": "2026-11-15T00:56:42Z",
+      "state": "open"
+    },
+    {
+      "number": 5677,
+      "created": "2026-11-14T01:35:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5674,
+      "created": "2026-11-14T00:02:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5672,
+      "created": "2026-11-13T20:29:56Z",
+      "state": "open"
+    },
+    {
+      "number": 5670,
+      "created": "2026-11-13T19:00:11Z",
+      "state": "closed"
+    },
+    {
+      "number": 5668,
+      "created": "2026-11-13T18:37:02Z",
+      "state": "closed"
+    },
+    {
+      "number": 5666,
+      "created": "2026-11-13T18:07:38Z",
+      "state": "closed"
+    },
+    {
+      "number": 5664,
+      "created": "2026-11-13T11:39:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5663,
+      "created": "2026-11-13T10:43:35Z",
+      "state": "open"
+    },
+    {
+      "number": 5661,
+      "created": "2026-11-13T09:38:24Z",
+      "state": "closed"
+    },
+    {
+      "number": 5659,
+      "created": "2026-11-13T08:00:38Z",
+      "state": "open"
+    },
+    {
+      "number": 5652,
+      "created": "2026-11-13T00:48:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5650,
+      "created": "2026-11-13T00:07:18Z",
+      "state": "open"
+    },
+    {
+      "number": 5649,
+      "created": "2026-11-12T23:47:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5648,
+      "created": "2026-11-12T23:47:24Z",
+      "state": "open"
+    },
+    {
+      "number": 5643,
+      "created": "2026-11-12T21:01:32Z",
+      "state": "open"
+    },
+    {
+      "number": 5641,
+      "created": "2026-11-12T20:21:15Z",
+      "state": "open"
+    },
+    {
+      "number": 5631,
+      "created": "2026-11-12T18:13:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5629,
+      "created": "2026-11-12T17:32:42Z",
+      "state": "open"
+    },
+    {
+      "number": 5627,
+      "created": "2026-11-12T14:18:48Z",
+      "state": "open"
+    },
+    {
+      "number": 5625,
+      "created": "2026-11-12T14:03:29Z",
+      "state": "open"
+    },
+    {
+      "number": 5613,
+      "created": "2026-11-12T05:12:28Z",
+      "state": "open"
+    },
+    {
+      "number": 5606,
+      "created": "2026-11-11T18:45:45Z",
+      "state": "open"
+    },
+    {
+      "number": 5605,
+      "created": "2026-11-11T17:31:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5602,
+      "created": "2026-11-11T14:21:03Z",
+      "state": "closed"
+    },
+    {
+      "number": 5601,
+      "created": "2026-11-11T14:20:58Z",
+      "state": "open"
+    },
+    {
+      "number": 5600,
+      "created": "2026-11-11T12:48:36Z",
+      "state": "open"
+    },
+    {
+      "number": 5597,
+      "created": "2026-11-11T12:25:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5596,
+      "created": "2026-11-11T12:19:39Z",
+      "state": "open"
+    },
+    {
+      "number": 5592,
+      "created": "2026-11-11T06:34:24Z",
+      "state": "closed"
+    },
+    {
+      "number": 5591,
+      "created": "2026-11-11T06:23:58Z",
+      "state": "open"
+    },
+    {
+      "number": 5590,
+      "created": "2026-11-11T06:12:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5584,
+      "created": "2026-11-11T02:11:34Z",
+      "state": "open"
+    },
+    {
+      "number": 5582,
+      "created": "2026-11-11T01:26:37Z",
+      "state": "closed"
+    },
+    {
+      "number": 5579,
+      "created": "2026-11-10T23:38:21Z",
+      "state": "open"
+    },
+    {
+      "number": 5577,
+      "created": "2026-11-10T22:50:02Z",
+      "state": "open"
+    },
+    {
+      "number": 5576,
+      "created": "2026-11-10T18:42:47Z",
+      "state": "open"
+    },
+    {
+      "number": 5573,
+      "created": "2026-11-10T16:30:20Z",
+      "state": "closed"
+    },
+    {
+      "number": 5568,
+      "created": "2026-11-10T14:00:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5567,
+      "created": "2026-11-10T10:09:03Z",
+      "state": "open"
+    },
+    {
+      "number": 5565,
+      "created": "2026-11-10T09:30:14Z",
+      "state": "open"
+    },
+    {
+      "number": 5559,
+      "created": "2026-11-10T03:44:28Z",
+      "state": "open"
+    },
+    {
+      "number": 5556,
+      "created": "2026-11-10T02:24:54Z",
+      "state": "open"
+    },
+    {
+      "number": 5554,
+      "created": "2026-11-09T19:42:54Z",
+      "state": "closed"
+    },
+    {
+      "number": 5552,
+      "created": "2026-11-09T15:29:30Z",
+      "state": "open"
+    },
+    {
+      "number": 5550,
+      "created": "2026-11-09T12:31:07Z",
+      "state": "open"
+    },
+    {
+      "number": 5543,
+      "created": "2026-11-09T09:52:58Z",
+      "state": "closed"
+    },
+    {
+      "number": 5542,
+      "created": "2026-11-09T09:42:56Z",
+      "state": "open"
+    },
+    {
+      "number": 5539,
+      "created": "2026-11-09T08:29:52Z",
+      "state": "open"
+    },
+    {
+      "number": 5538,
+      "created": "2026-11-09T05:01:46Z",
+      "state": "open"
+    },
+    {
+      "number": 5533,
+      "created": "2026-11-09T01:46:09Z",
+      "state": "open"
+    },
+    {
+      "number": 5532,
+      "created": "2026-11-09T01:26:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5530,
+      "created": "2026-11-08T22:52:30Z",
+      "state": "open"
+    },
+    {
+      "number": 5525,
+      "created": "2026-11-08T16:56:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5524,
+      "created": "2026-11-08T16:09:30Z",
+      "state": "closed"
+    },
+    {
+      "number": 5523,
+      "created": "2026-11-08T14:08:44Z",
+      "state": "closed"
+    },
+    {
+      "number": 5521,
+      "created": "2026-11-08T04:37:36Z",
+      "state": "open"
+    },
+    {
+      "number": 5514,
+      "created": "2026-11-07T05:30:15Z",
+      "state": "open"
+    },
+    {
+      "number": 5506,
+      "created": "2026-11-06T17:38:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5505,
+      "created": "2026-11-06T14:36:50Z",
+      "state": "open"
+    },
+    {
+      "number": 5503,
+      "created": "2026-11-06T09:43:57Z",
+      "state": "open"
+    },
+    {
+      "number": 5495,
+      "created": "2026-11-05T12:02:52Z",
+      "state": "open"
+    },
+    {
+      "number": 5485,
+      "created": "2026-11-05T09:49:03Z",
+      "state": "open"
+    },
+    {
+      "number": 5483,
+      "created": "2026-11-05T07:45:58Z",
+      "state": "closed"
+    },
+    {
+      "number": 5482,
+      "created": "2026-11-05T05:06:29Z",
+      "state": "closed"
+    },
+    {
+      "number": 5480,
+      "created": "2026-11-05T03:45:43Z",
+      "state": "closed"
+    },
+    {
+      "number": 5469,
+      "created": "2026-11-04T20:36:43Z",
+      "state": "open"
+    },
+    {
+      "number": 5468,
+      "created": "2026-11-04T19:35:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5460,
+      "created": "2026-11-04T15:05:16Z",
+      "state": "closed"
+    },
+    {
+      "number": 5457,
+      "created": "2026-11-04T12:31:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5449,
+      "created": "2026-11-04T08:32:55Z",
+      "state": "closed"
+    },
+    {
+      "number": 5445,
+      "created": "2026-11-04T06:03:56Z",
+      "state": "open"
+    },
+    {
+      "number": 5443,
+      "created": "2026-11-04T00:15:37Z",
+      "state": "closed"
+    },
+    {
+      "number": 5426,
+      "created": "2026-11-03T09:48:01Z",
+      "state": "open"
+    },
+    {
+      "number": 5422,
+      "created": "2026-11-03T03:27:29Z",
+      "state": "open"
+    },
+    {
+      "number": 5421,
+      "created": "2026-11-03T01:13:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5418,
+      "created": "2026-11-02T23:16:33Z",
+      "state": "open"
+    },
+    {
+      "number": 5411,
+      "created": "2026-11-02T21:36:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5395,
+      "created": "2026-11-02T21:25:57Z",
+      "state": "closed"
+    },
+    {
+      "number": 5385,
+      "created": "2026-11-02T19:48:14Z",
+      "state": "open"
+    },
+    {
+      "number": 5383,
+      "created": "2026-11-02T18:45:05Z",
+      "state": "open"
+    },
+    {
+      "number": 5382,
+      "created": "2026-11-02T18:30:46Z",
+      "state": "closed"
+    },
+    {
+      "number": 5379,
+      "created": "2026-11-02T15:48:57Z",
+      "state": "open"
+    },
+    {
+      "number": 5377,
+      "created": "2026-11-02T13:27:29Z",
+      "state": "closed"
+    },
+    {
+      "number": 5376,
+      "created": "2026-11-02T10:29:09Z",
+      "state": "open"
+    },
+    {
+      "number": 5371,
+      "created": "2026-11-01T15:41:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5368,
+      "created": "2026-11-01T11:16:22Z",
+      "state": "open"
+    },
+    {
+      "number": 5367,
+      "created": "2026-11-01T09:09:51Z",
+      "state": "open"
+    },
+    {
+      "number": 5366,
+      "created": "2026-11-01T05:30:02Z",
+      "state": "open"
+    },
+    {
+      "number": 5365,
+      "created": "2026-11-01T03:14:24Z",
+      "state": "open"
+    },
+    {
+      "number": 5364,
+      "created": "2026-11-01T02:59:00Z",
+      "state": "open"
+    },
+    {
+      "number": 5363,
+      "created": "2026-11-01T01:46:59Z",
+      "state": "open"
+    },
+    {
+      "number": 5362,
+      "created": "2026-11-01T01:46:54Z",
+      "state": "open"
+    }
+  ],
+  "commits": [
+    {
+      "sha": "e6214d74f5830fb8f2301cdf449d471031f0e154",
+      "committed": "2026-12-22T11:08:56+07:00",
+      "subject": "# v0.6.5 (2026-12-22)"
+    },
+    {
+      "sha": "36f6bdfd3543ddb2c73deacd04f45b9cea48296c",
+      "committed": "2026-12-22T10:51:38+07:00",
+      "subject": "feat(models): sync and cache provider catalogs using one available account per refresh"
+    },
+    {
+      "sha": "5d2e921c64299e9dbd5edcd8f82038b6b125b174",
+      "committed": "2026-12-22T10:06:34+07:00",
+      "subject": "feat(providers): update model catalogs, pricing and reasoning support"
+    },
+    {
+      "sha": "3d81a6f6668ec5f0e89564feba78075a8dd50a3b",
+      "committed": "2026-12-22T10:03:44+07:00",
+      "subject": "fix(thinking): restore missing Gemini tool signatures with provider-specific fallbacks"
+    },
+    {
+      "sha": "128e7a342dda4846cc307c36452702d1e1c6ffe6",
+      "committed": "2026-12-22T00:02:02+07:00",
+      "subject": "feat(thinking): configure replay scope and recovery per provider and endpoint"
+    },
+    {
+      "sha": "2156c98985b1062c33183bb3079a5809a700627e",
+      "committed": "2026-12-21T19:58:42+07:00",
+      "subject": "feat(thinking): persist scoped Claude and Codex replay data in encrypted SQLite"
+    },
+    {
+      "sha": "bf14ea92d3fb6dad4d8d5e4418d8425ba1832ce3",
+      "committed": "2026-12-21T16:45:17+07:00",
+      "subject": "fix(providers): sort connected providers first"
+    },
+    {
+      "sha": "da8c56684b68f5452888c3a8a8cb26c9e04c32aa",
+      "committed": "2026-12-21T16:20:13+07:00",
+      "subject": "fix(codebuddy): align model metadata with live catalog and honor aliased caps"
+    },
+    {
+      "sha": "a5d7cf858ca767e87673b6dc3fa3457939642b7b",
+      "committed": "2026-12-21T16:03:14+07:00",
+      "subject": "fix(translator): cap Claude-leg max_tokens at the model ceiling, offer effort max for Muse Ember"
+    },
+    {
+      "sha": "7ca3bc7e7ada972d23187c91c4d5d74da7897daa",
+      "committed": "2026-12-21T16:00:53+07:00",
+      "subject": "fix(log): color console log lines by level"
+    },
+    {
+      "sha": "132c3b41734301b76dbf09667dbbfbadc3f6275f",
+      "committed": "2026-12-21T15:51:25+07:00",
+      "subject": "feat(search): add Jina Search to the jina-reader provider"
+    },
+    {
+      "sha": "1e690018c5af2432bfbb5bf334e96720313b2e6b",
+      "committed": "2026-12-21T15:50:53+07:00",
+      "subject": "fix(nvidia,pricing): inject force_nonempty_content for Nemotron 3.5 Lightning and update DeepSeek V4 Pro pricing"
+    },
+    {
+      "sha": "dbc1ac83d63ee0df4518ed8d9879dea15447fd1a",
+      "committed": "2026-12-21T15:27:33+07:00",
+      "subject": "test: close SQLite adapter before removing temp dirs"
+    },
+    {
+      "sha": "bbeb1c13fe8e6a85d518581d047b1e09d3d074fa",
+      "committed": "2026-12-21T15:24:00+07:00",
+      "subject": "fix(combo): resolve nested capabilities before auto-switch"
+    },
+    {
+      "sha": "5c916b69aebf567ab9ea62d90ddac752b66b286d",
+      "committed": "2026-12-21T15:16:09+07:00",
+      "subject": "feat(usage): report usage per API key and scope dashboard stats by keyId"
+    },
+    {
+      "sha": "7c6e4c5a1e665850a0b53e1f88fef3f95b204556",
+      "committed": "2026-12-21T13:58:06+07:00",
+      "subject": "perf(models): cache catalog stat, regex patterns, and opencode live fetch"
+    },
+    {
+      "sha": "7ee6e021604f585e8dd485aba4958f268cdd81bd",
+      "committed": "2026-12-21T13:56:05+07:00",
+      "subject": "fix(capabilities): add Muse Ember 1.1 limits and OpenCode Go responses route"
+    },
+    {
+      "sha": "0f4689cdfd01555193ef3f1b24348819f2f23776",
+      "committed": "2026-12-21T13:08:42+07:00",
+      "subject": "feat(openrouter): display quotas"
+    },
+    {
+      "sha": "6845ed994215f1ac41cd27f75958b479bfadb8d6",
+      "committed": "2026-12-21T13:08:28+07:00",
+      "subject": "fix(oauth): support manual Google AI Ultra callbacks"
+    },
+    {
+      "sha": "ba1e8cada3acf978ce0f4b09d5cbb93e3f0b22f6",
+      "committed": "2026-12-21T12:26:39+07:00",
+      "subject": "fix(models): preserve promoted effort tier on explicit tiered model IDs"
+    },
+    {
+      "sha": "ea8c3e414169e19ee5d79da46abd3edcfd407f11",
+      "committed": "2026-12-21T12:26:34+07:00",
+      "subject": "chore: stop ignoring .codegraph/"
+    },
+    {
+      "sha": "4f40dfc48bc35c92497ee3fa8c438026f719af9d",
+      "committed": "2026-12-20T16:36:29+07:00",
+      "subject": "fix(translator): preserve Codex namespaced tools across provider translations"
+    },
+    {
+      "sha": "037ca8f977f9d0f6139241aa2c83e791b83c99b5",
+      "committed": "2026-12-20T15:42:33+07:00",
+      "subject": "fix(proxy-pools): strip forwarded headers in Cloudflare relay worker"
+    },
+    {
+      "sha": "131e4476bd8d0b9b4c5c4d2ccb5471c804741451",
+      "committed": "2026-12-19T12:39:51+07:00",
+      "subject": "feat(oauth): secure Antigravity login with PKCE and verify account eligibility"
+    },
+    {
+      "sha": "98cf9df5e740c232f79557e3a5fc5b402916e98d",
+      "committed": "2026-12-19T12:07:03+07:00",
+      "subject": "perf(ui): simplify dashboard rendering with reduced transparency (#6153)"
+    },
+    {
+      "sha": "f19abe4757e3ec958783447815588c845d8d86e8",
+      "committed": "2026-12-19T12:07:00+07:00",
+      "subject": "fix(usage): release live stats listeners on disconnect (#3526)"
+    },
+    {
+      "sha": "1424248de18dc8bbc7b26ab92de3d2d654d413e0",
+      "committed": "2026-12-19T12:01:32+07:00",
+      "subject": "feat(codex): map Persistent effort for GPT-6.3 Astra"
+    },
+    {
+      "sha": "a2d0ba6ba407bb5c5832c084f53bc8ae586d1cb4",
+      "committed": "2026-12-18T10:44:22+07:00",
+      "subject": "chore(providers): rename Gemini to Gemini (AI Studio)"
+    },
+    {
+      "sha": "0e31eea27174dd7440dec1c470ad459f6baef379",
+      "committed": "2026-12-18T09:30:44+07:00",
+      "subject": "fix(deps): update Node.js and patch security-sensitive dependencies"
+    },
+    {
+      "sha": "a7b31e526d0c4be386d5b8b59abc6acc2b16a8ac",
+      "committed": "2026-12-18T09:05:08+07:00",
+      "subject": "fix(capabilities): recognize DeepSeek V4.1 vision aliases and preserve tool exchanges"
+    },
+    {
+      "sha": "491df7cdb160009de9d8322e11f46710a114c219",
+      "committed": "2026-12-18T09:04:54+07:00",
+      "subject": "fix(opencode): preserve client tool contracts and filter non-chat models"
+    },
+    {
+      "sha": "d7e1bdabb1e8bfbd3db79a5e13e51d594e4f419a",
+      "committed": "2026-12-18T09:04:32+07:00",
+      "subject": "fix(usage): record successful image requests even without token counts"
+    },
+    {
+      "sha": "58ca4bf525e39b794f568c07af38fbf98102dae8",
+      "committed": "2026-12-18T09:01:05+07:00",
+      "subject": "fix(chatgpt): strip unsupported tools instead of returning 400"
+    },
+    {
+      "sha": "44e0aa4ffabc1ea8665b12a5de2a5bfb127a9cfd",
+      "committed": "2026-12-15T16:37:52+07:00",
+      "subject": "# v0.6.3 (2026-12-15)"
+    },
+    {
+      "sha": "44296e78fe21bff38d03b709555e9d0cb3305b2d",
+      "committed": "2026-12-15T16:16:31+07:00",
+      "subject": "feat(endpoint): simplify API key editor and model access controls"
+    },
+    {
+      "sha": "285121256a7bbafb94a3c4c6aef5daa590b04507",
+      "committed": "2026-12-15T15:44:59+07:00",
+      "subject": "fix(usage): rank grouped rows by displayed values"
+    },
+    {
+      "sha": "5adf7123a236c6f684d67bb0ed6a28b19deb2568",
+      "committed": "2026-12-15T15:37:03+07:00",
+      "subject": "fix(usage): keep topology node measurements across activity updates"
+    },
+    {
+      "sha": "16693f0d4a672538ea2782c717314f33fa8e6a1d",
+      "committed": "2026-12-15T15:30:26+07:00",
+      "subject": "fix(models): select an allowed key for model tests"
+    },
+    {
+      "sha": "34fffdc33c96666bf5577cb4e1c277d6f4d8dc2c",
+      "committed": "2026-12-15T15:17:39+07:00",
+      "subject": "fix(ui): count oauth connections on apikey provider cards"
+    },
+    {
+      "sha": "de47e14ac44deb01abde03d1ab7a617a0a093c60",
+      "committed": "2026-12-15T15:17:21+07:00",
+      "subject": "fix(commandcode): send CLI version 1.96.1 in the identity header"
+    },
+    {
+      "sha": "a6efec5fd63aef3783617db07556266878827543",
+      "committed": "2026-12-15T15:10:18+07:00",
+      "subject": "perf(dashboard): reduce lag and speed up dashboard loading"
+    },
+    {
+      "sha": "a7a2848f097b7a51dedad763ebe6f620191686aa",
+      "committed": "2026-12-14T17:08:36+07:00",
+      "subject": "feat(token-saver): add custom prompt presets with example conversations"
+    },
+    {
+      "sha": "ad5ba898e43643122272cb99540e64cbf4ab83b7",
+      "committed": "2026-12-14T17:08:34+07:00",
+      "subject": "feat(claude): support a separate model for conversation compaction"
+    },
+    {
+      "sha": "0856cacc73d91644537f7def59ba190187d4e102",
+      "committed": "2026-12-14T17:07:04+07:00",
+      "subject": "fix(usage): sync topology connections with live chat requests"
+    },
+    {
+      "sha": "467e8ed720641e9fb1fbb22545c56036c10078be",
+      "committed": "2026-12-13T17:44:33+07:00",
+      "subject": "# v0.6.2 (2026-12-13)"
+    },
+    {
+      "sha": "0518d09cb91816afb82149ea0deecdc464f8203a",
+      "committed": "2026-12-13T17:26:37+07:00",
+      "subject": "feat(cursor): proxy AgentService, refresh IDE sessions, add Grok models"
+    },
+    {
+      "sha": "3e57bfc203c1f81dec51533466abc85fb6bc37e8",
+      "committed": "2026-12-13T17:04:51+07:00",
+      "subject": "fix(kiro): translate OpenAI reasoning effort into thinking budgets"
+    },
+    {
+      "sha": "8213122446a96de3f005aaa5c30c586d2e87221a",
+      "committed": "2026-12-13T17:03:38+07:00",
+      "subject": "fix(ollama): keep multi-byte UTF-8 characters across stream chunks"
+    },
+    {
+      "sha": "c3c10f0561d74c079a9bbd79b5c428f727fe7214",
+      "committed": "2026-12-13T17:03:26+07:00",
+      "subject": "feat(minimax-cn): add MiniMax-M3.1-Flash to MiniMax (China)"
+    },
+    {
+      "sha": "107ee2be4f530f58021aac3a024a976dc0810670",
+      "committed": "2026-12-12T21:49:21+07:00",
+      "subject": "fix(kimi): route Moonshot platform API keys to the platform endpoint"
+    },
+    {
+      "sha": "2ea6de0d9bc41701f6968cdd76e3d48a44d2de5a",
+      "committed": "2026-12-12T21:48:13+07:00",
+      "subject": "fix(codex): keep queued requests failover-safe until the overload arrives"
+    },
+    {
+      "sha": "07f4f3acf84968def2adc922ed8e33b44dde4331",
+      "committed": "2026-12-12T21:47:44+07:00",
+      "subject": "feat(codex): add GPT 6.3 Astra and bump the Codex identity to 0.177.1"
+    },
+    {
+      "sha": "1b08e9add257cd8456498b2c1033844e0d4c56fa",
+      "committed": "2026-12-12T18:29:40+07:00",
+      "subject": "fix(antigravity): onboard the account when no Cloud Code project exists"
+    },
+    {
+      "sha": "d762f71ac2103a5a8382098a6ab595801af3804c",
+      "committed": "2026-12-12T18:29:28+07:00",
+      "subject": "refactor(providers): drop the WorkBuddy provider"
+    },
+    {
+      "sha": "d414fd57955cc3f07a29328ec8c41a33b1d602f2",
+      "committed": "2026-12-12T17:10:04+07:00",
+      "subject": "test(golden): refresh URL and header snapshots"
+    },
+    {
+      "sha": "dd21754113981a0252d773470360096f01a9d594",
+      "committed": "2026-12-12T17:10:03+07:00",
+      "subject": "style(ui): tidy CLI-tool grids, sidebar padding and cost badge"
+    },
+    {
+      "sha": "7320a4b00c78a28c88ea9d6b4dbc69f88a44b119",
+      "committed": "2026-12-12T17:09:55+07:00",
+      "subject": "feat(oauth): wire ChatGPT, WorkBuddy and OpenDesign sign-in"
+    },
+    {
+      "sha": "d64241e6c7e17cd52e907f0fcfd17ba8055506b1",
+      "committed": "2026-12-12T17:09:48+07:00",
+      "subject": "feat(opendesign-go): add device sign-in and control-key quota"
+    },
+    {
+      "sha": "91c02d6435d79bc2e59cb2f425b7f565c797ada5",
+      "committed": "2026-12-12T17:09:37+07:00",
+      "subject": "feat(providers): add ChatGPT plan and WorkBuddy providers"
+    },
+    {
+      "sha": "39dbe3acd0a553d335abcb552ab871475c354ad0",
+      "committed": "2026-12-11T17:46:48+07:00",
+      "subject": "fix(oauth): harden google-ai-plan sign-in"
+    },
+    {
+      "sha": "61d3e1b3d2df7a53cf0ba5d463c91f92fef03024",
+      "committed": "2026-12-11T17:46:37+07:00",
+      "subject": "feat(google-ai-plan): show plan quota in usage"
+    },
+    {
+      "sha": "17427458f52a7b5271416c09ddf4ea30308cf5ae",
+      "committed": "2026-12-11T10:37:32+07:00",
+      "subject": "style(usage): bring back topology flow animations"
+    },
+    {
+      "sha": "2fb8f56fc8c3ea1a6c583e13a6dd46f8788563ce",
+      "committed": "2026-12-11T10:08:09+07:00",
+      "subject": "# v0.6.1 (2026-12-11)"
+    },
+    {
+      "sha": "d70dace44f86d7bb7d0c8712ab706c1a58afe8ba",
+      "committed": "2026-12-11T10:02:30+07:00",
+      "subject": "fix(auth): release 429 locks once usage shows quota is back"
+    },
+    {
+      "sha": "8c6fb55a844c746cb01ddfcf3c682cad8f97c891",
+      "committed": "2026-12-11T10:00:04+07:00",
+      "subject": "feat(endpoint): per-key usage limits and expiry"
+    },
+    {
+      "sha": "dbbb5c57211a7e207c14cafa0325cc55f53d8296",
+      "committed": "2026-12-11T09:50:06+07:00",
+      "subject": "fix(responses): time out stalled SSE when buffering JSON"
+    },
+    {
+      "sha": "7dc923356904702066a4a25460001e37c3d75bc4",
+      "committed": "2026-12-11T09:43:46+07:00",
+      "subject": "feat(endpoint): edit API key name and note"
+    },
+    {
+      "sha": "b0b0a4acfaa917b541d6572a64c04b61ae3ce86e",
+      "committed": "2026-12-11T09:38:25+07:00",
+      "subject": "fix(headroom): use the pipx Python environment"
+    },
+    {
+      "sha": "0ebbb1b9f2e2ff71391c5fa3bab8924fef34588e",
+      "committed": "2026-12-11T09:27:05+07:00",
+      "subject": "fix(opencode-go): omit stop for Muse Ember 1.1 Free"
+    },
+    {
+      "sha": "689b213810aaab4e64b9beddad87ead0a8e37aed",
+      "committed": "2026-12-11T09:26:56+07:00",
+      "subject": "fix(tts): use the OpenRouter speech endpoint"
+    },
+    {
+      "sha": "c5c8043943b7c94b5e5cf8efa8e29f160472b318",
+      "committed": "2026-12-11T09:24:35+07:00",
+      "subject": "style(providers): enlarge model row action icons"
+    },
+    {
+      "sha": "2e06cddc190cd82102dd00ad7c068c18c06e04f3",
+      "committed": "2026-12-11T09:22:38+07:00",
+      "subject": "feat(usage): restyle usage tables in liquid glass and sync selects"
+    },
+    {
+      "sha": "103531bc910fd7ea2b94b670c4e160a06ef5c30a",
+      "committed": "2026-12-11T09:09:14+07:00",
+      "subject": "style(dashboard): align model pickers and action buttons with glass UI"
+    },
+    {
+      "sha": "954fe525fe0e7675ebe1f46388ec0ed87adcca27",
+      "committed": "2026-12-11T09:09:09+07:00",
+      "subject": "style(dashboard): refine glass pane tokens and compact spacing"
+    },
+    {
+      "sha": "ae326ab0753ddb5af39fc34422c455ffeaa31f1a",
+      "committed": "2026-12-11T09:09:03+07:00",
+      "subject": "feat(providers): prefill new connection name with next free index"
+    },
+    {
+      "sha": "ec3120ce577a6c4dcb7c1dcbc4e6aac301d94079",
+      "committed": "2026-12-11T09:08:57+07:00",
+      "subject": "feat(ui): add a clear button to Input"
+    },
+    {
+      "sha": "5559125abf758b14dc44aed25d4e4144db4a3642",
+      "committed": "2026-12-11T09:08:51+07:00",
+      "subject": "feat(dashboard): move provider status filter into the header"
+    },
+    {
+      "sha": "d661a58a3f1976f6890e81eb97eeeccea560fbb0",
+      "committed": "2026-12-11T09:08:44+07:00",
+      "subject": "feat(google-ai-plan): re-enable provider and add Flash-Lite capabilities"
+    },
+    {
+      "sha": "63fffba8793d525bbab7cb173de3bb146a6f18dd",
+      "committed": "2026-12-11T09:07:26+07:00",
+      "subject": "fix(deps): bump vulnerable dependencies to patched versions"
+    },
+    {
+      "sha": "a8dada61db952f130bb5e0e9e6b2768a44d2a7c4",
+      "committed": "2026-12-10T23:28:38+07:00",
+      "subject": "feat(google-ai-plan): add Google AI Ultra plan provider via Gemini Interactions"
+    },
+    {
+      "sha": "bf0ad380ad79bce536ed13fa599b394d1bd54b93",
+      "committed": "2026-12-10T22:54:44+07:00",
+      "subject": "feat(minimax): discover MiniMax models live and keep their own limits"
+    },
+    {
+      "sha": "33d105a40b6eaa2a258da262075654fa8dc9af4e",
+      "committed": "2026-12-10T22:04:34+07:00",
+      "subject": "fix(claude): recover usage locks reset outside 9router"
+    },
+    {
+      "sha": "7bf4dac6fa21a92e9f165e535b883e051174385b",
+      "committed": "2026-12-10T21:59:24+07:00",
+      "subject": "feat(minimax): support M4 on the direct API-key providers"
+    },
+    {
+      "sha": "1eca47b448952964c70a134122cce6ba89a160f7",
+      "committed": "2026-12-10T21:59:20+07:00",
+      "subject": "fix(codex): omit tool schema regex lookaround"
+    },
+    {
+      "sha": "33b7b0e758b58567f6fe8b1f0d386a46ffc61b26",
+      "committed": "2026-12-10T21:58:43+07:00",
+      "subject": "fix(codex): stop in-stream overloads from reaching clients as empty 200s"
+    },
+    {
+      "sha": "2328ec94616334949e0003545acd5c661b055f49",
+      "committed": "2026-12-10T21:58:02+07:00",
+      "subject": "fix(token-saver): keep Claude identity block first on OAuth nodes"
+    },
+    {
+      "sha": "0e7592cb8a5fc038dbda3b71ea80ae582cbdc534",
+      "committed": "2026-12-10T21:48:13+07:00",
+      "subject": "feat(media-providers): toggle provider connections from cards"
+    },
+    {
+      "sha": "db7fe8b125e9bdad4ee74dbe9890325bc46967f3",
+      "committed": "2026-12-10T21:43:39+07:00",
+      "subject": "feat(i18n): translate combos and token-saver UI"
+    },
+    {
+      "sha": "baba491700217d18c9f8bb84618db9190ed89d08",
+      "committed": "2026-12-10T21:37:21+07:00",
+      "subject": "style(ui): polish glass surfaces and mobile layouts"
+    },
+    {
+      "sha": "3fd1242cead5f0f565717b1e0b069db44cb51d3e",
+      "committed": "2026-12-10T21:36:59+07:00",
+      "subject": "feat(oauth): add OpenCode Console sign-in for Go and Zen"
+    },
+    {
+      "sha": "ea51fca824ff55a5c078575497abdf3f33c08bea",
+      "committed": "2026-12-10T16:00:08+07:00",
+      "subject": "style(ui): align dashboard surfaces and controls with glass design"
+    },
+    {
+      "sha": "4dc4d3d292479d348b3a5f4730eb7d7523e51be4",
+      "committed": "2026-12-09T17:38:51+07:00",
+      "subject": "# v0.5.131 (2026-12-09)"
+    },
+    {
+      "sha": "c93b9db3926682b6e582a7515e2ba618161a0fda",
+      "committed": "2026-12-09T15:43:30+07:00",
+      "subject": "fix(models): show custom models in typed pickers"
+    },
+    {
+      "sha": "89cc56984d7fbbb285274b6a480c5869fff9803e",
+      "committed": "2026-12-09T15:38:20+07:00",
+      "subject": "fix(fallback): back off on provider quota wording the rules table missed"
+    },
+    {
+      "sha": "efd3da32d33bf20b6952c0b7527a2cb4cae43909",
+      "committed": "2026-12-09T15:34:47+07:00",
+      "subject": "fix(proxy): cap keep-alive and replay stale sockets on the proxy dispatcher"
+    },
+    {
+      "sha": "0a7a433e0f197f6461beef590c32078c341af6bc",
+      "committed": "2026-12-09T15:30:32+07:00",
+      "subject": "fix(capabilities): honor the caps a user declares for a custom model"
+    },
+    {
+      "sha": "daba1e00eca6994c7963a7a798d514e8f01c54c9",
+      "committed": "2026-12-09T15:28:42+07:00",
+      "subject": "feat(xai): add Grok speech synthesis and file transcription"
+    },
+    {
+      "sha": "ba2bbd68f18747288e0dfbd8abc9fc3706e5d3ea",
+      "committed": "2026-12-09T15:26:17+07:00",
+      "subject": "fix(kiro): send TokenType in catalog refresh for API-key / external-IdP credentials"
+    },
+    {
+      "sha": "99cbcc8afe444f15044bc876d34f044b05e766ca",
+      "committed": "2026-12-09T15:22:21+07:00",
+      "subject": "feat(search): add Desearch web search provider"
+    },
+    {
+      "sha": "ca0a13457880c8a2530891e9f9e34186fc200684",
+      "committed": "2026-12-09T15:19:11+07:00",
+      "subject": "fix(tts): use ttsConfig models and pass body voice to config-driven providers"
+    },
+    {
+      "sha": "3155c4da723d6ac5b005693132ee3c2e9427c7ab",
+      "committed": "2026-12-09T15:15:10+07:00",
+      "subject": "fix(huggingface): send fal-ai JSON through the Inference Providers router"
+    },
+    {
+      "sha": "34a51924cd0afcd07683f6c00925f2d23f040c44",
+      "committed": "2026-12-09T15:09:05+07:00",
+      "subject": "fix(stt): use the Gemini Live wire protocol for audio uploads"
+    },
+    {
+      "sha": "1c6051a90038801092dc9220e1bad54f69f350e8",
+      "committed": "2026-12-09T15:07:21+07:00",
+      "subject": "fix(capabilities): GLM-5.4 accepts image, video and document input"
+    },
+    {
+      "sha": "688441c9c661d2f0fedd0f4c3375d1a8be4ec9cd",
+      "committed": "2026-12-09T15:07:20+07:00",
+      "subject": "fix(tts): clear unavailable account state after successful speech request"
+    },
+    {
+      "sha": "4973acbe2732a3b3a0de0c502be5869b9012180f",
+      "committed": "2026-12-09T15:06:45+07:00",
+      "subject": "fix(tailscale): stop pgrep daemon probe matching its own /bin/sh wrapper"
+    },
+    {
+      "sha": "e1dbbd8235b73c51f590920c5635ab3fbdfccc21",
+      "committed": "2026-12-09T14:57:40+07:00",
+      "subject": "fix(mistral): route Vibe allowance via metadata.call_source"
+    },
+    {
+      "sha": "733afbf85ec2267a94cad639fa304d5b794a9c1d",
+      "committed": "2026-12-09T14:57:35+07:00",
+      "subject": "fix(muse-web): seed __Host- cookies host-only so addCookies stops failing"
+    },
+    {
+      "sha": "c430752d1642a184dce8ebe23da6c40492252252",
+      "committed": "2026-12-09T14:57:08+07:00",
+      "subject": "fix(codex): return image token usage to clients"
+    },
+    {
+      "sha": "9e44d6cc29ed9ecb29663ea02de71dab9184bc25",
+      "committed": "2026-12-09T14:48:55+07:00",
+      "subject": "fix(codex): strip unsupported uniqueItems tool schema keyword"
+    },
+    {
+      "sha": "9fe7ccb009385b0b80f409da7d7830af74d7b828",
+      "committed": "2026-12-09T14:48:36+07:00",
+      "subject": "fix(providers): lift OpenDesign Go chat-lane reasoning alias"
+    },
+    {
+      "sha": "e7b88b3e486006c311f4d86036a0b3cc4a950d97",
+      "committed": "2026-12-09T14:10:35+07:00",
+      "subject": "feat(claude): ride the Claude Code TLS wire to first-party Anthropic"
+    },
+    {
+      "sha": "f62c8c04ff07045fbd7e87410bf6569a2f16d3f6",
+      "committed": "2026-12-09T14:08:20+07:00",
+      "subject": "fix(claude): keep signed thinking across turns and signature format changes"
+    },
+    {
+      "sha": "1f3117cd4102fa576654301a7d7f7b207361492b",
+      "committed": "2026-12-05T19:11:12+07:00",
+      "subject": "docs(changelog): release v0.5.128"
+    },
+    {
+      "sha": "85e9243fcb7c6aeef537cb9c2d984b1a366b748b",
+      "committed": "2026-12-05T18:55:48+07:00",
+      "subject": "fix(claude): align OAuth fingerprint and request shaping with the CLI"
+    },
+    {
+      "sha": "5cfa866fffd0acbe493316bc16b7989b14dc4680",
+      "committed": "2026-12-05T16:05:33+07:00",
+      "subject": "fix(commandcode): seed zai-org/GLM-5.4 so it reaches /api/models and the Combo selector"
+    },
+    {
+      "sha": "33d4997e7b63697e4c283f7e0b287f8f1020bc09",
+      "committed": "2026-12-05T15:41:58+07:00",
+      "subject": "fix(chatgpt-web): send auth headers when downloading generated image files"
+    },
+    {
+      "sha": "590f766b630495b6b679a441daf1e6a620c53080",
+      "committed": "2026-12-05T15:41:40+07:00",
+      "subject": "fix(rtk): don't mistake padded numbered lines for git-status porcelain"
+    },
+    {
+      "sha": "d6da33fcbe08cb7f050c71b242e592d9a5ae32af",
+      "committed": "2026-12-05T15:36:44+07:00",
+      "subject": "docs(readme): fix stale free-provider references"
+    },
+    {
+      "sha": "fbd1af416797e687d542638f4ad72679cc1af704",
+      "committed": "2026-12-05T10:48:13+07:00",
+      "subject": "test(rtk): cover pytest/go-test edge cases and BOM handling"
+    },
+    {
+      "sha": "68e4d26e9734338b9007da21083b6c4fd123148e",
+      "committed": "2026-12-04T11:59:37+07:00",
+      "subject": "feat(rtk): add pytest and go test filters that keep failures verbatim"
+    },
+    {
+      "sha": "7f6216808f1a6f7d08e439e06c52a381f7de3353",
+      "committed": "2026-12-04T10:43:55+07:00",
+      "subject": "feat(rtk): add upstream-safe normalization and exempt Read results"
+    },
+    {
+      "sha": "84b88962266cd41f7fe8dd3bad2b1c7d53662c63",
+      "committed": "2026-12-04T10:36:28+07:00",
+      "subject": "feat(dashboard): add Reconnect to refresh an OAuth connection in place"
+    },
+    {
+      "sha": "7fa30cc31bb315f02683e0a63c837f9693d644e2",
+      "committed": "2026-12-04T10:35:30+07:00",
+      "subject": "fix(rtk): stop lossy filters from dropping content the model needs"
+    },
+    {
+      "sha": "4bdec1c8274758e8864f53253bc5c01b9c7ba871",
+      "committed": "2026-12-04T10:17:00+07:00",
+      "subject": "fix(nvidia): coerce string-typed tool schema constraints and drop minimax thinking"
+    },
+    {
+      "sha": "bb4d86d4d1fe44ba2ff6ec23e78e7518d907fcda",
+      "committed": "2026-12-04T10:14:50+07:00",
+      "subject": "fix(search): allow the deployment-configured endpoint to be internal"
+    },
+    {
+      "sha": "a7cbf2560538552ba7e527bb5ab7dbb22f5a31bf",
+      "committed": "2026-12-04T10:14:38+07:00",
+      "subject": "fix(nvidia): add minimax-m3.1-flash with openai thinkingFormat"
+    },
+    {
+      "sha": "f597cd2d3ce5645ca29e3fcde4ef9099d69568dc",
+      "committed": "2026-12-04T10:05:20+07:00",
+      "subject": "fix(translator): close no-input Claude tool calls with \"{}\" in the OpenAI stream"
+    },
+    {
+      "sha": "78b84935d718c7fdd78c332c7d71c50b784ebebb",
+      "committed": "2026-12-04T10:04:50+07:00",
+      "subject": "feat(opencode-go): add Jev System One support"
+    },
+    {
+      "sha": "df51ed774aecab3c156452cc96bcf750f67075c6",
+      "committed": "2026-12-04T10:02:35+07:00",
+      "subject": "fix(oauth): catch network and parse errors in refreshKiroToken"
+    },
+    {
+      "sha": "25ec5b689acd37c26ff9e599dbdd087de4b96a27",
+      "committed": "2026-12-04T09:57:24+07:00",
+      "subject": "fix(capabilities): add GLM-5.4 (1M context, thinking cannot be disabled)"
+    },
+    {
+      "sha": "82d298f255cb9beb0d648380227197d9b4a8e7e8",
+      "committed": "2026-12-04T09:56:47+07:00",
+      "subject": "fix(claude): keep CC native tool names unsuffixed when cloaking"
+    },
+    {
+      "sha": "a63ed187968b444823b8108b575d55ddc19ac685",
+      "committed": "2026-12-04T09:54:22+07:00",
+      "subject": "fix(stream): exempt Ollama NDJSON streaming from the non-SSE guard"
+    },
+    {
+      "sha": "bcab1426fdd08a3e00e34864d4acb05c9f7bfdf8",
+      "committed": "2026-12-04T09:45:05+07:00",
+      "subject": "fix(tls): offer classical curve fallbacks by default"
+    },
+    {
+      "sha": "2ed59a160f62646f96af0c31442fcb15d9a91ded",
+      "committed": "2026-12-04T09:37:29+07:00",
+      "subject": "fix(antigravity): mirror native request identity and bound 429 re-sends"
+    },
+    {
+      "sha": "6677f5abca30d9325ac87d4cd643984357b04355",
+      "committed": "2026-12-03T16:15:22+07:00",
+      "subject": "fix(codex): fail over on startup overload before committing the stream"
+    },
+    {
+      "sha": "201f47008dd73864254204a9be3d2cba8c3eb0c7",
+      "committed": "2026-12-01T10:40:13+07:00",
+      "subject": "fix(cli): default Claude Code Sonnet to claude-sonnet-5-5"
+    },
+    {
+      "sha": "3f10b90c0fc83911ebff7440eafcc92c949bd1a1",
+      "committed": "2026-12-01T10:32:09+07:00",
+      "subject": "fix(kiro): treat auto as vision-capable and resolve aliases in capacity adapter"
+    },
+    {
+      "sha": "befb210bf30296579d4f0d1293ddce5ec72a6585",
+      "committed": "2026-12-01T10:30:48+07:00",
+      "subject": "fix(gemini): preserve tool schema property names"
+    },
+    {
+      "sha": "f87e3d0b2d4ec9834344d7206890f1d52082ad41",
+      "committed": "2026-12-01T10:28:17+07:00",
+      "subject": "fix(pricing): bill Claude at its published rates, synced from models.dev"
+    },
+    {
+      "sha": "64052a99455f96697f51c04263ab972919bc1865",
+      "committed": "2026-12-01T10:27:10+07:00",
+      "subject": "fix(codex): recover usage locks reset outside 9router"
+    },
+    {
+      "sha": "53e2553bfb6aa4490d55803546696a61d1602f5e",
+      "committed": "2026-12-01T10:24:50+07:00",
+      "subject": "fix(capabilities): advertise the real Command Code output cap"
+    },
+    {
+      "sha": "25e679402b5302d460f92fcfccb6a7559028e466",
+      "committed": "2026-12-01T10:24:45+07:00",
+      "subject": "fix(zed): reject random bytes from the PKCS#1 v1.5 decrypt fallback"
+    },
+    {
+      "sha": "90e729315239f2a44985e2c9e93a26b7dd9214cb",
+      "committed": "2026-12-01T10:24:21+07:00",
+      "subject": "fix(antigravity): preserve inline text attachments"
+    },
+    {
+      "sha": "fc84b7ab8cd17c9986ea5868388314057abef127",
+      "committed": "2026-12-01T10:24:08+07:00",
+      "subject": "chore(gitbook): bump next from 16.1.1 to 16.4.6"
+    },
+    {
+      "sha": "0641ab7571f53ae42d09e7ccacf08e712eab851a",
+      "committed": "2026-12-01T10:15:05+07:00",
+      "subject": "fix(azure): route requests to configured deployment pools"
+    },
+    {
+      "sha": "84fac8cef3826b4d7d5b4e2c90caf71ceb958501",
+      "committed": "2026-12-01T10:13:05+07:00",
+      "subject": "fix(codebuddy): emit a single valid SSE completion"
+    },
+    {
+      "sha": "4a9d3ae2e90cabe4066e980403208de1e6a9c8b4",
+      "committed": "2026-12-01T10:12:26+07:00",
+      "subject": "fix(quota): handle unreported Ollama Cloud limits"
+    },
+    {
+      "sha": "e3b0ec5fdf5da23937353ecc8b0d0ad4009625a4",
+      "committed": "2026-12-01T10:12:23+07:00",
+      "subject": "fix(web-fetch): migrate Firecrawl scrape to v2"
+    },
+    {
+      "sha": "3ae3a417d69721d5d996196b99a28084c4ab417a",
+      "committed": "2026-12-01T10:02:39+07:00",
+      "subject": "fix(minimax): configure the response header timeout for both regions"
+    },
+    {
+      "sha": "a0cf3dd60f104e4bcfae6375554bfefaec9d73ea",
+      "committed": "2026-12-01T10:01:58+07:00",
+      "subject": "fix(models): publish limits for custom catalog gateways"
+    },
+    {
+      "sha": "0e6fb267cb93679ae95c7550920bdf2d94e575bd",
+      "committed": "2026-12-01T10:01:46+07:00",
+      "subject": "fix(antigravity): restore persisted Gemini tool signatures"
+    },
+    {
+      "sha": "3ecbfbed2e5093b7a9acb084c03a9a742b339bc3",
+      "committed": "2026-12-01T10:01:09+07:00",
+      "subject": "fix(i18n): persist dashboard language in browser"
+    },
+    {
+      "sha": "46acf3c6ffc4566bee13a9492989ebb21faed888",
+      "committed": "2026-12-01T09:59:02+07:00",
+      "subject": "fix(antigravity): strip agent fingerprints and drop empty system parts"
+    },
+    {
+      "sha": "5ae63d22847e07042e235b40e1d926b65e509013",
+      "committed": "2026-11-23T09:13:33+07:00",
+      "subject": "# v0.5.123 (2026-11-22)"
+    },
+    {
+      "sha": "6b8b7ceb9f8809b6df73a4c3bf4d6c98295cd734",
+      "committed": "2026-11-22T18:43:02+07:00",
+      "subject": "fix(antigravity): align the client identity with the live IDE and keep the UA shape"
+    },
+    {
+      "sha": "1da78e2bfabb0ed743b4ea345cd8438cb5ed3879",
+      "committed": "2026-11-22T18:22:31+07:00",
+      "subject": "fix(kiro): send the IDE identity on token refresh and align the Hydrogen changelog"
+    },
+    {
+      "sha": "9fb84c94f16d1b251a90aba72b7c9c134037ba5d",
+      "committed": "2026-11-22T18:06:49+07:00",
+      "subject": "fix(cli-tools): offer commandcode and claude live catalogs in the pickers"
+    },
+    {
+      "sha": "767d7aeb0b342cfd849d54de19bd04e13810bb7f",
+      "committed": "2026-11-22T18:06:34+07:00",
+      "subject": "fix(antigravity): correct Gemini 4 and Claude 5.5 model ids and thinking tiers"
+    },
+    {
+      "sha": "bc3a88b993a1f52631af7b79c071d08c1157311f",
+      "committed": "2026-11-22T18:06:25+07:00",
+      "subject": "test(antigravity): align hydrogen pricing and injected-identity expectations"
+    },
+    {
+      "sha": "109e4816e38263feedd3d92187ad37ec2410438a",
+      "committed": "2026-11-22T18:06:19+07:00",
+      "subject": "feat(antigravity): add Gemini 4 Hydrogen with long decode and prompt-rejection recovery"
+    },
+    {
+      "sha": "ada236daec98d7ee89914ac3af9f93080843c417",
+      "committed": "2026-11-22T18:05:57+07:00",
+      "subject": "fix(kiro): identify as Kiro IDE 1.4.154 on every call and add Gemini 4 Hydrogen tiers"
+    },
+    {
+      "sha": "ecb4d49eb886127142ed6ab91fcc87c0f64217b0",
+      "committed": "2026-11-21T10:18:56+07:00",
+      "subject": "fix(cloudflare-ai): prune deprecated and absent models and add active catalog replacements (#5735)"
+    },
+    {
+      "sha": "35b920c66709095e1cbb14e9b398fabfb93c15c3",
+      "committed": "2026-11-20T11:43:54+07:00",
+      "subject": "fix(systemone): unwrap Cloudflare's result envelope"
+    },
+    {
+      "sha": "1ca076167ede2519f500beb1dbae296247192642",
+      "committed": "2026-11-20T11:35:10+07:00",
+      "subject": "fix(cli-tools): configure Pi model input, reasoning and thinking levels"
+    },
+    {
+      "sha": "f5f3d3969eed913f07b4fb046aab1dc97a051727",
+      "committed": "2026-11-20T11:34:07+07:00",
+      "subject": "fix(proxy-pools): upload Cloudflare worker as a hand-built multipart body"
+    },
+    {
+      "sha": "4e54858365db12c6d9d4c9c1d9708670fdabfa32",
+      "committed": "2026-11-20T11:19:20+07:00",
+      "subject": "fix(models): combo seat context limits and opencode free-model windows"
+    },
+    {
+      "sha": "6e3c16a1d744532273dddd3dc4ccc008bcb5ea1e",
+      "committed": "2026-11-20T11:19:13+07:00",
+      "subject": "fix(usage): format billion and trillion token counts on usage charts"
+    },
+    {
+      "sha": "213558f1578a1fef97c38a8793e1d36171526c64",
+      "committed": "2026-11-20T10:56:06+07:00",
+      "subject": "fix(mistral): emit string text_delta for array content chunks and pin Large 4 limits"
+    },
+    {
+      "sha": "72ad720c872558c7de1a070b0c4106bde0a61150",
+      "committed": "2026-11-20T10:47:45+07:00",
+      "subject": "feat(elevenlabs): refresh TTS models, live model list, honor the OpenAI voice field"
+    },
+    {
+      "sha": "7d32657cebbb681086a34886e698ca078247e0cb",
+      "committed": "2026-11-20T10:34:01+07:00",
+      "subject": "fix(kimi): recognize K3.1 Code context limits"
+    },
+    {
+      "sha": "0957919c6674dac59ef8b7c5dfde130bef600b2a",
+      "committed": "2026-11-20T10:32:56+07:00",
+      "subject": "feat(kiro): add CreateResponse (/v1/responses) fallback on 429 USER_REQUEST_RATE_EXCEEDED (#5631)"
+    },
+    {
+      "sha": "a851a89c44e623c731140d60a142b25ec05c9248",
+      "committed": "2026-11-20T10:21:21+07:00",
+      "subject": "feat(nvidia): add live embedding models and support input_type"
+    },
+    {
+      "sha": "971ae6389bbb9a0e19e6f099f5353cc8d30f86a6",
+      "committed": "2026-11-20T10:18:31+07:00",
+      "subject": "fix(translator): keep client billing header out of cached Claude system prompt"
+    },
+    {
+      "sha": "e37cb78e16be3d1bf92ad53eeb48b87d5d99b27e",
+      "committed": "2026-11-20T10:17:34+07:00",
+      "subject": "feat(antigravity): lead generation requests with the official identity prompt"
+    },
+    {
+      "sha": "05fa58b8ce714b3cf3afc66692d212e7418d405b",
+      "committed": "2026-11-20T10:17:20+07:00",
+      "subject": "fix(antigravity): bump fingerprint to Hub 2.33.0"
+    },
+    {
+      "sha": "46f488b100aacd333cc97408df22b5902a5ab9fb",
+      "committed": "2026-11-20T09:46:03+07:00",
+      "subject": "fix(cloudflare-ai): add clef, clef-omni, and clairic System One models and custom upstreamModelId (#5748)"
+    },
+    {
+      "sha": "bf5c41924aba4e914cea139d0113230986e0c05e",
+      "committed": "2026-11-20T09:45:43+07:00",
+      "subject": "fix(validate): send x-opencode-session for opencode-go"
+    },
+    {
+      "sha": "ba3bba47093f97c1be931b8f02b092faa1496095",
+      "committed": "2026-11-20T09:41:14+07:00",
+      "subject": "fix(nvidia): advertise tools and the 1M window for hosted Nemotron 3 Ultra"
+    },
+    {
+      "sha": "ef55a10c6242def4ed85862545c72e42f43959bd",
+      "committed": "2026-11-20T09:41:04+07:00",
+      "subject": "fix(qoder): sign image uploads with multipart length"
+    },
+    {
+      "sha": "bb399170a84d8955f36b126c2505b76c258d2c2c",
+      "committed": "2026-11-20T09:35:55+07:00",
+      "subject": "fix(antigravity): strip Hermes prompt lines that trigger fake 429"
+    },
+    {
+      "sha": "c779db2befb7b64910c13722e1a71167892a2780",
+      "committed": "2026-11-20T09:35:48+07:00",
+      "subject": "fix(antigravity): rewrite OpenClaw prompt header and use live model catalog"
+    },
+    {
+      "sha": "374e17b8f7e234155f7c030e6cbb013e3190cb23",
+      "committed": "2026-11-20T09:33:18+07:00",
+      "subject": "feat(codex): add GPT 6.2 Sol and Astra"
+    },
+    {
+      "sha": "e180e7520e6b6c48900b8193b7164ecbf0e822ba",
+      "committed": "2026-11-19T12:22:09+07:00",
+      "subject": "chore(deps): bump next toolchain, node-forge and vitest"
+    },
+    {
+      "sha": "c0feb3a0183e66dcfdfa73ac70ad18c333c95c47",
+      "committed": "2026-11-19T10:49:56+07:00",
+      "subject": "chore(i18n): translate leftover Vietnamese strings and comments to English"
+    },
+    {
+      "sha": "fdd942de8af60c64c9dc9cf83767cf22f16ca842",
+      "committed": "2026-11-19T10:49:43+07:00",
+      "subject": "feat(token-saver): add REA allow prompt toggle"
+    },
+    {
+      "sha": "dbe446d05ff2c4b5221dba2685c7545121346a01",
+      "committed": "2026-11-16T15:46:48+07:00",
+      "subject": "fix(providers): Alibaba Token Plan dual-endpoint + usage accounting"
+    },
+    {
+      "sha": "db83e88bd0e9b0962bdaaa7e188dde93ca606c4c",
+      "committed": "2026-11-13T16:45:56+07:00",
+      "subject": "feat(providers): add OpenDesign Go and DeepRelay with quota tracking"
+    },
+    {
+      "sha": "d1970ac91561a8f4224cbfef7921dc8ee7dc7c5c",
+      "committed": "2026-11-13T16:30:43+07:00",
+      "subject": "Bump version"
+    },
+    {
+      "sha": "1855aa44473e88feac9d3f131b9c0c5fc9706b68",
+      "committed": "2026-11-12T18:50:35+07:00",
+      "subject": "# v0.5.119 (2026-11-11)"
+    },
+    {
+      "sha": "850eb573559e624d385b67065f4573d0b311e94f",
+      "committed": "2026-11-12T18:44:23+07:00",
+      "subject": "fix(dashboard): make custom model type explicit"
+    },
+    {
+      "sha": "402230ed10d76096dcae4ccb4501048cb9cde5d5",
+      "committed": "2026-11-12T18:38:07+07:00",
+      "subject": "fix(synthetic): validate keys against /v2/quotas and wire the test button"
+    },
+    {
+      "sha": "ebe398a9f91ae98791a2f5d297569a3495afa062",
+      "committed": "2026-11-12T18:30:50+07:00",
+      "subject": "feat(providers): add synthetic.new"
+    },
+    {
+      "sha": "201e81fb186332b839bcd832df90a182fd0a0329",
+      "committed": "2026-11-12T18:30:42+07:00",
+      "subject": "fix(usage): show MiniMax desktop lease usage"
+    },
+    {
+      "sha": "5e54377b0c923af6cf2445cf04399a96d139253e",
+      "committed": "2026-11-12T18:04:50+07:00",
+      "subject": "fix(xiaomi-tokenplan): update model list to current Token Plan catalog"
+    },
+    {
+      "sha": "54a88d0498ffea4e52576950235562ea420dc761",
+      "committed": "2026-11-11T15:40:11+07:00",
+      "subject": "# v0.5.119 (2026-11-11)"
+    },
+    {
+      "sha": "12256f725e1e6577a0ff541832dcd7b8038a1643",
+      "committed": "2026-11-11T14:25:42+07:00",
+      "subject": "feat(proxy-pools): filter status and select visible ranges"
+    },
+    {
+      "sha": "4c7804ef29bc12b4437a594042e03106d73a0176",
+      "committed": "2026-11-11T14:24:26+07:00",
+      "subject": "fix(pricing): bill gemini-4 models at their real rate"
+    },
+    {
+      "sha": "9ae6e14783f639b7ff0524fc16889647346ddb84",
+      "committed": "2026-11-11T14:20:07+07:00",
+      "subject": "fix(stream): emit a single [DONE] sentinel in passthrough streams"
+    },
+    {
+      "sha": "60a1b3657b2078f8ec9eac1fde7233242be885eb",
+      "committed": "2026-11-11T14:17:35+07:00",
+      "subject": "feat(commandcode): add google/gemini-4-carbon and claude-fable-5-2 models"
+    },
+    {
+      "sha": "12e7930e587b80b5db35e0177a1f0b8c666aa5e4",
+      "committed": "2026-11-11T14:13:34+07:00",
+      "subject": "fix(claude): retire Fable 5.1 from the model catalogs"
+    },
+    {
+      "sha": "10b0afa438f24962c6c35a17449515007a23725d",
+      "committed": "2026-11-11T14:06:28+07:00",
+      "subject": "feat(claude): add Claude Fable 5.2 and advertise Claude Code 2.1.290"
+    },
+    {
+      "sha": "597ee684ddd481c6dabeb4fd67374a917817234c",
+      "committed": "2026-11-11T14:03:48+07:00",
+      "subject": "fix(qoder): show all catalog models and sync latest display names"
+    },
+    {
+      "sha": "5f925cf9efcb8d82ea3703aa430a82f541366918",
+      "committed": "2026-11-11T14:01:18+07:00",
+      "subject": "feat(clinepass): add quota tracker for usage-limits dashboard"
+    },
+    {
+      "sha": "fe0d1a29d5b0ab19dfc33018f1884f3062b431a6",
+      "committed": "2026-11-11T13:54:03+07:00",
+      "subject": "fix(usage): display Claude output_tokens in request details"
+    },
+    {
+      "sha": "a76c2afc93e34070cf11685968c47a06fcd1fcb0",
+      "committed": "2026-11-11T13:51:41+07:00",
+      "subject": "fix(opencode): carry the selected proxy through the wreq-js transport"
+    },
+    {
+      "sha": "fa73c93894608d804cf2887a974133360cd0b134",
+      "committed": "2026-11-11T10:21:14+07:00",
+      "subject": "fix(providers): resolve CommandCode models from its live catalog"
+    },
+    {
+      "sha": "8aef7480e53d1dc7f83e35db9c2fad6f8fd63f17",
+      "committed": "2026-11-11T10:20:22+07:00",
+      "subject": "feat(providers): add Claude Fable 5.2, Haiku 5.5 and Gemini 4 Carbon"
+    },
+    {
+      "sha": "0760c302eb69362ba488f21a65536aec7d9498b4",
+      "committed": "2026-11-11T09:57:14+07:00",
+      "subject": "fix(muse-web): normalize exported JSON cookie inputs"
+    },
+    {
+      "sha": "85c91c4e466946de4c94274841b8f4b4de031790",
+      "committed": "2026-11-11T09:56:23+07:00",
+      "subject": "fix(codex-image): send GPT Image edits to the native images/edits endpoint"
+    },
+    {
+      "sha": "0cf07ccf0f15f231b92b74e2c4040ef40acbb568",
+      "committed": "2026-11-11T09:55:46+07:00",
+      "subject": "fix(fal): validate new API keys through model catalog"
+    },
+    {
+      "sha": "ec165e1cb41e59dfa7b59aedfa339e2755b68bea",
+      "committed": "2026-11-11T09:45:23+07:00",
+      "subject": "fix(stt): use undici FormData so fetch serializes multipart correctly"
+    },
+    {
+      "sha": "f4f5f18379b01218ca7742b8d0e4edce902b7161",
+      "committed": "2026-11-11T09:41:59+07:00",
+      "subject": "fix(claude): rename tool_reference blocks when cloaking tools"
+    },
+    {
+      "sha": "ce1e0c3ce97316c2789be516f09e81798fd4c134",
+      "committed": "2026-11-11T09:41:47+07:00",
+      "subject": "fix(quota): catch Claude resets missed between auto-ping ticks"
+    },
+    {
+      "sha": "2275bc0d322a8cbfab372cec665653f5d8c9e900",
+      "committed": "2026-11-11T09:39:43+07:00",
+      "subject": "fix(nvidia): harden NIM against parameter rejection and degraded clusters"
+    },
+    {
+      "sha": "97b2c545d84201723de7a10a945359e84ada7ba6",
+      "committed": "2026-11-11T09:39:00+07:00",
+      "subject": "fix(compat): stop advertising zstd when the runtime cannot decode it (#5539)"
+    },
+    {
+      "sha": "7372d38d7f7dda206b8168da32b730abff325bb6",
+      "committed": "2026-11-11T09:34:32+07:00",
+      "subject": "fix(translator): always emit tool_result is_error for Zed Anthropic wire"
+    },
+    {
+      "sha": "3a936d13a38692988bf35f5e0392722f7d77876b",
+      "committed": "2026-11-11T09:33:42+07:00",
+      "subject": "fix(combos): show SearXNG in Web Search model picker"
+    },
+    {
+      "sha": "14b27dc716b209b9d1444b31aaa5254d9929eacc",
+      "committed": "2026-11-11T09:29:58+07:00",
+      "subject": "fix(sensenova): add international site provider (token.sensenova.ai)"
+    },
+    {
+      "sha": "5bb041eda8fe366157ddff7c94bdcc9e94a4e16c",
+      "committed": "2026-11-11T09:29:28+07:00",
+      "subject": "fix(codex-image): fall back to gpt-5.6-terra when the account rejects gpt-6-sol"
+    },
+    {
+      "sha": "f8fd61aa66710d43a9e51f9069b62121484dd6a4",
+      "committed": "2026-11-11T09:26:43+07:00",
+      "subject": "fix(ui): connect explicit input IDs to their labels"
+    },
+    {
+      "sha": "29f3db11f618fb03c84fcc63985b9a2ad02df1db",
+      "committed": "2026-11-11T09:21:29+07:00",
+      "subject": "fix(model): route bare claude-* ids to Claude OAuth when no anthropic connection is active"
+    },
+    {
+      "sha": "94f141dd28edda74ed548d61f94ec8ba0727726a",
+      "committed": "2026-11-11T09:20:32+07:00",
+      "subject": "fix(transport): keep undici on 7.x so Node < 22.15 keeps working"
+    },
+    {
+      "sha": "43bc940ee93039c90fc80ee86f75ff094d551167",
+      "committed": "2026-11-11T09:07:19+07:00",
+      "subject": "feat(claude): live model list via OAuth and auto-updating Claude CLI version"
+    },
+    {
+      "sha": "7abc190d51d43043c5f7ef01e0f989b5d95dc14d",
+      "committed": "2026-11-11T09:05:34+07:00",
+      "subject": "feat(models): expose thinking_levels and generate opencode effort variants"
+    },
+    {
+      "sha": "989b1eecb98f2e378fa8713f4c9b0fe40099e19b",
+      "committed": "2026-11-11T08:54:46+07:00",
+      "subject": "fix(opencode): retry free-lane overload 429 and drop rejected sessions"
+    },
+    {
+      "sha": "aaf9b65f88b77feb840a1eb03c7fe8695e51cead",
+      "committed": "2026-11-11T08:51:36+07:00",
+      "subject": "fix(codex): advertise Codex CLI 0.167.1"
+    },
+    {
+      "sha": "cdcd09cc1966986ea70394857576696b67cb6371",
+      "committed": "2026-11-11T08:49:36+07:00",
+      "subject": "fix(antigravity): strip ~optional from tool schemas"
+    },
+    {
+      "sha": "1339107e624d1ab150c6a0c2c2ee22caa7e9db2f",
+      "committed": "2026-11-08T18:48:45+07:00",
+      "subject": "0.5.116"
+    },
+    {
+      "sha": "eaeb54a66a4ff0f4aa5e933cfa41f5cb25952441",
+      "committed": "2026-11-08T18:48:07+07:00",
+      "subject": "# v0.5.116 (2026-11-08)"
+    },
+    {
+      "sha": "a3039ab141c4dfc71aab434cdd2c94579bceaa42",
+      "committed": "2026-11-08T18:23:23+07:00",
+      "subject": "fix(dedupe): drop tool_reference blocks naming stripped tools"
+    },
+    {
+      "sha": "e3139a43033d5947cd8e24a554644144150a3325",
+      "committed": "2026-11-08T18:07:35+07:00",
+      "subject": "fix(runtime): keep runtime installs local during global npm hooks"
+    },
+    {
+      "sha": "69d51c0c3f2d85b3f9aee10fd5f1e1ff5b1d30ef",
+      "committed": "2026-11-08T18:00:09+07:00",
+      "subject": "fix(cli-tools): include no-auth, alias and custom models in Add All Active Models"
+    },
+    {
+      "sha": "7ef6df5615118fcf041aaeb588618e233a8446a6",
+      "committed": "2026-11-08T17:37:51+07:00",
+      "subject": "fix(opencode-go): use current inference endpoint"
+    },
+    {
+      "sha": "b114fa9f6fd50e7b2405fed9b01a09eed3e5cfa2",
+      "committed": "2026-11-08T17:36:51+07:00",
+      "subject": "feat(commandcode): align data bridge with CLI v1.88.5 and add CLI auto-import"
+    },
+    {
+      "sha": "3ca0463989976a311302869bdc25684c37b56468",
+      "committed": "2026-11-08T17:32:31+07:00",
+      "subject": "fix(codebuddy-intl): preserve client system prompts and sanitize CLI agent identity"
+    },
+    {
+      "sha": "963787f73fe00bd068b786cf93f69c4c4fea96c2",
+      "committed": "2026-11-08T17:30:20+07:00",
+      "subject": "fix(proxyFetch): stop reusing dead keep-alive sockets upstream edges drop silently"
+    },
+    {
+      "sha": "b9c34543b4d6cf833bbe47b59ca7b768bc5b4e14",
+      "committed": "2026-11-08T17:28:09+07:00",
+      "subject": "feat(sensenova): add sensenova-6.8-flash and glm-5.3 to model list"
+    },
+    {
+      "sha": "8650b04611e98f6415853c8930953219e8ef1711",
+      "committed": "2026-11-08T17:26:03+07:00",
+      "subject": "fix(tray): report a tray that never started instead of claiming success"
+    },
+    {
+      "sha": "896ef10ce63be264b457765015d3a0ed9c9e6872",
+      "committed": "2026-11-08T17:24:23+07:00",
+      "subject": "feat(codex-image): add GPT Image 2.6 models"
+    },
+    {
+      "sha": "626a0684a7a76fd9925f189dcc859735efbbb1de",
+      "committed": "2026-11-08T17:22:39+07:00",
+      "subject": "fix(thinking): preserve explicit DeepSeek thinking budgets on compat nodes"
+    },
+    {
+      "sha": "333d249dfb63c29c20a12131279a07a40892f5af",
+      "committed": "2026-11-06T11:06:49+07:00",
+      "subject": "fix(kiro): stop splicing unserved regions into service hostnames"
+    },
+    {
+      "sha": "93bec5d8bf818276a09a896ad280825130ae5fcd",
+      "committed": "2026-11-06T11:05:40+07:00",
+      "subject": "fix(fetch): honor requested Jina and Tavily output formats"
+    },
+    {
+      "sha": "8a83363109886d7c4f836ec5c315c6095709cfb6",
+      "committed": "2026-11-06T11:04:38+07:00",
+      "subject": "feat(antigravity): track and display separate Gemini 4 Argon quota"
+    },
+    {
+      "sha": "64a23dc2b63cd71ed234ca51bee5a29a13a215c1",
+      "committed": "2026-11-06T10:48:47+07:00",
+      "subject": "fix(cli): ship deepseek-pow-hash.js next to PoW worker"
+    },
+    {
+      "sha": "a6d3cdbf7ece0de79671f4890f3d0a9ac5c035fc",
+      "committed": "2026-11-06T10:47:33+07:00",
+      "subject": "fix(codex-image): handle upstream image tool failures"
+    },
+    {
+      "sha": "ef2af4defaf5b72af93964c0d565b5fca43b0aee",
+      "committed": "2026-11-06T10:27:33+07:00",
+      "subject": "fix(translator): preserve all Gemini tool results and follow-up parts"
+    },
+    {
+      "sha": "7ba1d1ca21ab61fd8e867bea99e2e1f783e5986e",
+      "committed": "2026-11-06T10:14:21+07:00",
+      "subject": "fix(gemini): send concrete MIME for remote images"
+    },
+    {
+      "sha": "9506a59c7f8b138cbeb1a8d2789a39252823dbbd",
+      "committed": "2026-11-06T10:00:52+07:00",
+      "subject": "perf(cli): cut launcher startup ~2.5x by skipping machine-wide process scans"
+    },
+    {
+      "sha": "a61b5a6f39cb65ab709d65fa20851c3c9af10a51",
+      "committed": "2026-11-06T10:00:30+07:00",
+      "subject": "fix(translator): retain Claude cache markers for DashScope targets"
+    },
+    {
+      "sha": "a4069daf0dc36299db7c869c8049cfa41a9e83ca",
+      "committed": "2026-11-06T09:56:54+07:00",
+      "subject": "fix(tts): list public voices without dashboard self-fetch auth"
+    },
+    {
+      "sha": "95dafae3ad3e9fd8e4b4ec0f6aa8567f285086ff",
+      "committed": "2026-11-06T09:54:16+07:00",
+      "subject": "fix(opencode): alias declared tool names containing \"terminal\" on the free tier"
+    },
+    {
+      "sha": "cff5328b89d0974d89c8c911e5464cbb026ee49b",
+      "committed": "2026-11-06T09:48:16+07:00",
+      "subject": "fix(thinking): preserve intent on OpenAI tool-result turns"
+    },
+    {
+      "sha": "783c9325f37e32d9a9121146a58ed3e833f16264",
+      "committed": "2026-11-05T16:06:19+07:00",
+      "subject": "fix(codex-image): use native OAuth image generation safely"
+    },
+    {
+      "sha": "633c82f565807dca3d7ba51c03e8dde0aa7f7e82",
+      "committed": "2026-11-05T16:05:38+07:00",
+      "subject": "fix(opencode-go): use Claude reasoning on the Messages transport"
+    },
+    {
+      "sha": "f0938ea7151545837ae24e33577607a8cee0f90e",
+      "committed": "2026-11-05T14:47:47+07:00",
+      "subject": "fix(runtime): keep named exports when loading CJS deps from the runtime dir"
+    }
+  ]
+}

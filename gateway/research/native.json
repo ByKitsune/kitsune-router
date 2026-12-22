@@ -1,0 +1,1570 @@
+[
+  {
+    "provider": "bykitsune",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "offline-probe"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "offline-probe"
+      }
+    ]
+  },
+  {
+    "provider": "ftstoresz",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "ft-ai-unsensor"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "ft-ai-unsensor"
+      }
+    ]
+  },
+  {
+    "provider": "alicode-intl",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "qwen3.7-plus"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "qwen3.7-plus"
+      }
+    ]
+  },
+  {
+    "provider": "alicode",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "qwen3.7-plus"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "qwen3.7-plus"
+      }
+    ]
+  },
+  {
+    "provider": "anthropic",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "claude",
+        "model": "claude-opus-5-5"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "claude-opus-5-5"
+      }
+    ]
+  },
+  {
+    "provider": "antigravity",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "assemblyai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "aws-polly",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "azure",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "black-forest-labs",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "blackbox",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "claude-fable-5"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "claude-fable-5"
+      }
+    ]
+  },
+  {
+    "provider": "brave-search",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "byteplus",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "seed-2-0-pro-260328"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "seed-2-0-pro-260328"
+      }
+    ]
+  },
+  {
+    "provider": "cartesia",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "cerebras",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "gpt-oss-120b"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "gpt-oss-120b"
+      }
+    ]
+  },
+  {
+    "provider": "chutes",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "moonshotai/Kimi-K3-TEE"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "moonshotai/Kimi-K3-TEE"
+      }
+    ]
+  },
+  {
+    "provider": "claude",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "cline",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "clinepass",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "cloudflare-ai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "codebuddy-cn",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "codex",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "cohere",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "command-a-03-2025"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "command-a-03-2025"
+      }
+    ]
+  },
+  {
+    "provider": "comfyui",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "commandcode",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "coqui",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "cursor",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "deepgram",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "deepseek",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "deepseek-flash"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "deepseek-flash"
+      }
+    ]
+  },
+  {
+    "provider": "edge-tts",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "elevenlabs",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "exa",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "fal-ai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "featherless",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Pro"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Pro"
+      }
+    ]
+  },
+  {
+    "provider": "firecrawl",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "fireworks",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "accounts/fireworks/models/deepseek-v3p1"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "accounts/fireworks/models/deepseek-v3p1"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "fireworks/qwen3-embedding-8b"
+      }
+    ]
+  },
+  {
+    "provider": "gemini-cli",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "gemini",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "gemini",
+        "transport": "gemini",
+        "model": "gemini-3.8-flash"
+      }
+    ]
+  },
+  {
+    "provider": "github",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "gitlab",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "glm-cn",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "glm-5.3"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "glm-5.3"
+      }
+    ]
+  },
+  {
+    "provider": "glm",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "glm-5.3"
+      }
+    ]
+  },
+  {
+    "provider": "google-pse",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "google-tts",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "grok-cli",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "grok-web",
+    "auth": "cookie",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "groq",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "openai/gpt-oss-120b"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "openai/gpt-oss-120b"
+      },
+      {
+        "input": "stt",
+        "transport": "stt",
+        "model": "whisper-large-v3"
+      }
+    ]
+  },
+  {
+    "provider": "huggingface",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "hyperbolic",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "Qwen/QwQ-32B"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "Qwen/QwQ-32B"
+      }
+    ]
+  },
+  {
+    "provider": "iflow",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "inworld",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "jina-ai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "jina-embeddings-v5-text-small"
+      }
+    ]
+  },
+  {
+    "provider": "jina-reader",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "kilocode",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "kimchi",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "kimi",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "kiro",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "linkup",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "local-device",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "mimo-free",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "minimax-cn",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "MiniMax-M4"
+      }
+    ]
+  },
+  {
+    "provider": "minimax",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "MiniMax-M4"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "minimax-image-01"
+      }
+    ]
+  },
+  {
+    "provider": "mistral",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "zai-glm-5-3"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "zai-glm-5-3"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "codestral-embed-2505"
+      }
+    ]
+  },
+  {
+    "provider": "mmf",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "nanobanana",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "nebius",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Flash-0731"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Flash-0731"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "Qwen/Qwen3-Embedding-8B"
+      }
+    ]
+  },
+  {
+    "provider": "nvidia",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "minimaxai/minimax-m2.7"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "minimaxai/minimax-m2.7"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "nvidia/nv-embedqa-e5-v5"
+      },
+      {
+        "input": "tts",
+        "transport": "tts",
+        "model": "fastpitch"
+      }
+    ]
+  },
+  {
+    "provider": "ollama-local",
+    "auth": "optional",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "ollama",
+        "transport": "ollama",
+        "model": "offline-probe"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "offline-probe"
+      },
+      {
+        "input": "tts",
+        "transport": "tts",
+        "model": "offline-probe"
+      }
+    ]
+  },
+  {
+    "provider": "ollama",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "ollama",
+        "transport": "ollama",
+        "model": "gpt-oss:120b"
+      }
+    ]
+  },
+  {
+    "provider": "ollama-search",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "openai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "gpt-6.3-astra"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "gpt-6-astra"
+      },
+      {
+        "input": "openai-responses",
+        "transport": "openai-responses",
+        "model": "gpt-6.3-astra"
+      },
+      {
+        "input": "compact",
+        "transport": "compact",
+        "model": "gpt-6-astra"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "gpt-image-2.5-flare"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "text-embedding-3-large"
+      },
+      {
+        "input": "stt",
+        "transport": "stt",
+        "model": "gpt-transcribe"
+      },
+      {
+        "input": "tts",
+        "transport": "tts",
+        "model": "offline-probe"
+      }
+    ]
+  },
+  {
+    "provider": "opencode-go",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "glm-5.3-flash"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "deepseek-v4-pro"
+      },
+      {
+        "input": "openai-responses",
+        "transport": "openai-responses",
+        "model": "deepseek-v4-pro"
+      },
+      {
+        "input": "gemini",
+        "transport": "gemini",
+        "model": "gemini-4-argon"
+      }
+    ]
+  },
+  {
+    "provider": "opencode",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "opencode-zen",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "deepseek-v4.1-flash"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "claude-fable-5"
+      },
+      {
+        "input": "openai-responses",
+        "transport": "openai-responses",
+        "model": "gpt-5"
+      },
+      {
+        "input": "gemini",
+        "transport": "gemini",
+        "model": "gemini-3.5-flash"
+      }
+    ]
+  },
+  {
+    "provider": "openrouter",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "minimax/minimax-m3.1-flash:free"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "openai/gpt-6.3-astra"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "openai/dall-e-3"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "openai/text-embedding-3-large"
+      }
+    ]
+  },
+  {
+    "provider": "perplexity-web",
+    "auth": "cookie",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "perplexity",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "offline-probe"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "offline-probe"
+      }
+    ]
+  },
+  {
+    "provider": "perplexity-agent",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai-responses",
+        "transport": "openai-responses",
+        "model": "anthropic/claude-fable-5"
+      }
+    ]
+  },
+  {
+    "provider": "playht",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "qoder",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "recraft",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "recraftv4_1_flash"
+      }
+    ]
+  },
+  {
+    "provider": "runwayml",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "sdwebui",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "searchapi",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "searxng",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "serper",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "siliconflow",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Pro"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "deepseek-ai/DeepSeek-V4-Pro"
+      }
+    ]
+  },
+  {
+    "provider": "stability-ai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "tavily",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "together",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "moonshotai/Kimi-K3.1-Pro"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "moonshotai/Kimi-K3.1-Pro"
+      }
+    ]
+  },
+  {
+    "provider": "topaz",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "tortoise",
+    "auth": "none",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "venice",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "venice-uncensored-1-2"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "venice-uncensored-1-2"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "venice-sd35"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "text-embedding-3-large"
+      }
+    ]
+  },
+  {
+    "provider": "vercel-ai-gateway",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "recursive/flint-v1.1"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "meta/muse-ember-1.1"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "offline-probe"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "offline-probe"
+      }
+    ]
+  },
+  {
+    "provider": "vertex-partner",
+    "auth": "service_account",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "vertex",
+    "auth": "service_account",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "volcengine-ark",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "Doubao-Seed-2.0-Code"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "Doubao-Seed-2.0-Code"
+      }
+    ]
+  },
+  {
+    "provider": "voyage-ai",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "voyage-4-large"
+      }
+    ]
+  },
+  {
+    "provider": "xai",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "xiaomi-mimo",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "mimo-v2.6-pro"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "mimo-v2.6-pro"
+      }
+    ]
+  },
+  {
+    "provider": "xiaomi-tokenplan",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "mimo-v2.6-pro"
+      },
+      {
+        "input": "claude",
+        "transport": "claude",
+        "model": "mimo-v2.6-pro"
+      }
+    ]
+  },
+  {
+    "provider": "youcom",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "alims-intl",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "qwen4-max"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "qwen4-max"
+      }
+    ]
+  },
+  {
+    "provider": "codebuddy-intl",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "zed",
+    "auth": "oauth",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "api-airforce",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "anthropic/claude-3.7-sonnet"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "anthropic/claude-3.7-sonnet"
+      }
+    ]
+  },
+  {
+    "provider": "baidu",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "ernie-5.0-thinking-preview"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "ernie-5.0-thinking-preview"
+      }
+    ]
+  },
+  {
+    "provider": "bazaarlink",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "auto:free"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "auto:free"
+      }
+    ]
+  },
+  {
+    "provider": "bluesminds",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "gpt-4.1"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "gpt-4.1"
+      }
+    ]
+  },
+  {
+    "provider": "kilo-gateway",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "kilo-auto/free"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "kilo-auto/free"
+      }
+    ]
+  },
+  {
+    "provider": "llm7",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "gpt-5.5"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "gpt-5.5"
+      }
+    ]
+  },
+  {
+    "provider": "sambanova",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "MiniMax-M2.7"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "MiniMax-M2.7"
+      }
+    ]
+  },
+  {
+    "provider": "tencent",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "hy3-preview"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "hy3-preview"
+      }
+    ]
+  },
+  {
+    "provider": "morph",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "morph-v3-large"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "morph-v3-large"
+      }
+    ]
+  },
+  {
+    "provider": "poolside",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "poolside/laguna-s-2.1"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "poolside/laguna-s-2.1"
+      }
+    ]
+  },
+  {
+    "provider": "tokenrouter",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "minimax/minimax-m3.1-flash"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "MiniMax-M3"
+      },
+      {
+        "input": "image",
+        "transport": "image",
+        "model": "bytedance-seed/seedream-4.5"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "google/gemini-embedding-2"
+      }
+    ]
+  },
+  {
+    "provider": "selfhosted-stt",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "stt",
+        "transport": "stt",
+        "model": "whisper-1"
+      }
+    ]
+  },
+  {
+    "provider": "selfhosted-tts",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "selfhosted-embedding",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "embedding"
+      }
+    ]
+  },
+  {
+    "provider": "fish-audio",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "alitp-intl",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "auto"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "auto"
+      }
+    ]
+  },
+  {
+    "provider": "xquik",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": true,
+    "builtRequests": []
+  },
+  {
+    "provider": "paraloncloud",
+    "auth": "apikey",
+    "enabledInRegistry": true,
+    "adapterRequired": false,
+    "builtRequests": [
+      {
+        "input": "openai",
+        "transport": "openai",
+        "model": "qwen3.8-27b"
+      },
+      {
+        "input": "claude",
+        "transport": "openai",
+        "model": "qwen3.8-27b"
+      },
+      {
+        "input": "embedding",
+        "transport": "embedding",
+        "model": "multilingual-e5-small"
+      }
+    ]
+  }
+]

@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 **History boundary:** 0.x entries retain their original ZenRouter names, package records, release URLs, evidence paths and dated verification. They are not Kitsune publications or proof about the current source. Use the [current installation guide](docs/INSTALLATION.md) and [migration guide](docs/MIGRATION.md), not archived upgrade commands.
 
+## [Unreleased]
+
+- Add the Rust gateway 2.0.0-alpha.1 with a local Bun compatibility worker, standalone HTTP routes, offline routing tools and SQLite usage tracking. [Build and coverage](gateway/README.md)
+- Keep all 123 provider presets. Update 14 client references including Claude Code, Codex and Gemini CLI, and add Claude 5.6 model support. [Version evidence](gateway/research/client-updates.md)
+- Require explicit operator consent per provider before using Gemini CLI or Antigravity OAuth. Warn of suspension or a permanent ban, validate account and project eligibility, and bind sign-in to a single-use PKCE challenge. [Google account risk](gateway/research/google.md)
+- Fix nested combo media selection, tool stream endings, Codex namespace translation, DeepSeek history trimming, model probes and provider ordering. Add per-key dashboard usage reporting and more precise image accounting. [Upstream changes and regression tests](gateway/research/9router.md)
+
 ## [1.1.2]
 
 Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).

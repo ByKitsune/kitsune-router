@@ -1,0 +1,760 @@
+[
+  {
+    "repo": "AUTOMATIC1111/stable-diffusion-webui",
+    "commit": "82a973c04367123ae98bd9abdf80d9eda9b910e2",
+    "type": "implementasi",
+    "match": {
+      "sdwebui": "."
+    }
+  },
+  {
+    "repo": "BerriAI/litellm",
+    "commit": "d24e34f28faddbf6de29eb74913eb5810353121e",
+    "type": "pihak ketiga",
+    "match": {
+      "fireworks": "^litellm/llms/fireworks_ai/",
+      "deepseek": "^litellm/llms/deepseek/",
+      "featherless": "^litellm/llms/featherless_ai/",
+      "hyperbolic": "^litellm/llms/hyperbolic/",
+      "morph": "^litellm/llms/morph/",
+      "recraft": "^litellm/llms/recraft/",
+      "searchapi": "^litellm/llms/searchapi/",
+      "serper": "^litellm/llms/serper/",
+      "topaz": "^litellm/llms/topaz/",
+      "youcom": "^litellm/llms/you_com/",
+      "glm": "^litellm/llms/zai/",
+      "alims-intl": "^litellm/llms/dashscope/",
+      "alitp-intl": "^litellm/llms/dashscope/",
+      "volcengine-ark": "^litellm/llms/volcengine/",
+      "jina-ai": "^litellm/llms/jina_ai/",
+      "vertex-partner": "^litellm/llms/vertex_ai/",
+      "glm-cn": "^litellm/llms/bigmodel/",
+      "google-pse": "^litellm/llms/google_pse/"
+    }
+  },
+  {
+    "repo": "Comfy-Org/ComfyUI",
+    "commit": "ea055412d7c3bc86773d5a12e877d39ea66ac3cb",
+    "type": "implementasi",
+    "match": {
+      "comfyui": "."
+    }
+  },
+  {
+    "repo": "Exafunction/codeium.vim",
+    "commit": "c5c027c31ba8afd38a718c650f363437fbaeb4bc",
+    "type": "terkait",
+    "match": {
+      "windsurf": "."
+    }
+  },
+  {
+    "repo": "GoogleCloudPlatform/generative-ai",
+    "commit": "8441a8ea38f0ea78ad185f2845ed6a38b6689ff2",
+    "type": "contoh/dok.",
+    "match": {
+      "vertex-partner": "vertex|anthropic"
+    }
+  },
+  {
+    "repo": "Kilo-Org/kilocode",
+    "commit": "e4a0dc3bc035b629809a1083c05ea16c7f26bca2",
+    "type": "SDK/klien",
+    "match": {
+      "kilocode": ".",
+      "kilo-gateway": "."
+    }
+  },
+  {
+    "repo": "MiniMax-AI/MiniMax-MCP-JS",
+    "commit": "8032f830203a1c61e56760b1680db923654bcb1b",
+    "type": "contoh/dok.",
+    "match": {
+      "minimax": ".",
+      "minimax-cn": "."
+    }
+  },
+  {
+    "repo": "Minimax-AI/MiniMax-MCP",
+    "commit": "2904f3333474cc020676b6c91676656bc4d03b3b",
+    "type": "contoh/dok.",
+    "match": {
+      "minimax": ".",
+      "minimax-cn": "."
+    }
+  },
+  {
+    "repo": "MoonshotAI/kimi-cli",
+    "commit": "9ab1286b8fe4e6bcd116949a27ce5e0ac3389c82",
+    "type": "SDK/klien",
+    "match": {
+      "kimi": "."
+    }
+  },
+  {
+    "repo": "NVIDIA/GenerativeAIExamples",
+    "commit": "20729c2b259be8f6b5425f800528c7a96fa1ccb1",
+    "type": "contoh/dok.",
+    "match": {
+      "nvidia": "."
+    }
+  },
+  {
+    "repo": "OpenRouterTeam/ai-sdk-provider",
+    "commit": "7a235a4cad7624ed60db913b96f5f0f6bd8c8d33",
+    "type": "SDK/klien",
+    "match": {
+      "openrouter": "."
+    }
+  },
+  {
+    "repo": "OpenRouterTeam/python-sdk",
+    "commit": "f2ea9024e3f053ccb6f4503430388dd26d59d20c",
+    "type": "SDK/klien",
+    "match": {
+      "openrouter": "."
+    }
+  },
+  {
+    "repo": "OpenRouterTeam/typescript-sdk",
+    "commit": "54de22d0202249673764169f7bf023d162269925",
+    "type": "SDK/klien",
+    "match": {
+      "openrouter": "."
+    }
+  },
+  {
+    "repo": "QwenLM/qwen-code",
+    "commit": "b56cdc4d30f4d3b04ccaf1a9b498afb3b513e132",
+    "type": "terkait",
+    "match": {
+      "alicode": ".",
+      "alicode-intl": ".",
+      "alims-intl": ".",
+      "alitp-intl": "."
+    }
+  },
+  {
+    "repo": "TencentCloud/tencentcloud-sdk-nodejs",
+    "commit": "a38024d06fce5a0854df9ceccf1184eef7e022e1",
+    "type": "SDK/klien",
+    "match": {
+      "tencent": "hunyuan"
+    }
+  },
+  {
+    "repo": "TencentCloud/tencentcloud-sdk-python",
+    "commit": "8bccbace2d6bd34221c72a3e4e93ddf9318c3598",
+    "type": "SDK/klien",
+    "match": {
+      "tencent": "hunyuan"
+    }
+  },
+  {
+    "repo": "XiaomiMiMo/MiMo-V2-Flash",
+    "commit": "162287a0d5455e4ec997db63d0420244b96d3a8a",
+    "type": "contoh/dok.",
+    "match": {
+      "xiaomi-mimo": ".",
+      "xiaomi-tokenplan": ".",
+      "mimo-free": "."
+    }
+  },
+  {
+    "repo": "ZhipuAI/zhipuai-sdk-python",
+    "commit": "a979a110d81df26a5e0a0fdefa88f26095481529",
+    "type": "terkait",
+    "match": {
+      "glm-cn": "."
+    }
+  },
+  {
+    "repo": "anomalyco/opencode",
+    "commit": "be543f843f8ae6a3a86102927a9f5038ae8b4287",
+    "type": "SDK/klien",
+    "match": {
+      "opencode": ".",
+      "opencode-zen": ".",
+      "opencode-go": "."
+    }
+  },
+  {
+    "repo": "anthropics/anthropic-sdk-python",
+    "commit": "2cadad6b88c0abbf225e30b9ae880b1cdb776515",
+    "type": "SDK/klien",
+    "match": {
+      "anthropic": ".",
+      "claude": ".",
+      "vertex-partner": "vertex|anthropic"
+    }
+  },
+  {
+    "repo": "anthropics/anthropic-sdk-typescript",
+    "commit": "56c4595c20485ef3533ff79cbf2e24b30984a6c1",
+    "type": "SDK/klien",
+    "match": {
+      "anthropic": "."
+    }
+  },
+  {
+    "repo": "anthropics/claude-code",
+    "commit": "efbf289785ba5cb8c5fbfd199d41d5cab0948f4a",
+    "type": "contoh/dok.",
+    "match": {
+      "claude": "."
+    }
+  },
+  {
+    "repo": "assemblyai/assemblyai-python-sdk",
+    "commit": "c6b45ec6e4c97eb5301671136d0e3a720db49d73",
+    "type": "SDK/klien",
+    "match": {
+      "assemblyai": "."
+    }
+  },
+  {
+    "repo": "aws/amazon-q-developer-cli",
+    "commit": "15cc8f3cd18c4272925ce1c7053268eedff1ea0a",
+    "type": "terkait",
+    "match": {
+      "kiro": "(chat|send_message|generate_assistant)"
+    }
+  },
+  {
+    "repo": "aws/aws-sdk-js-v3",
+    "commit": "9825f5b998ddf4c934891addafa2192eada59e59",
+    "type": "SDK/klien",
+    "match": {
+      "aws-polly": "client-polly"
+    }
+  },
+  {
+    "repo": "baidubce/bce-qianfan-sdk",
+    "commit": "6cacf6002140a3249c1c8d557def462c29c129c5",
+    "type": "SDK/klien",
+    "match": {
+      "baidu": "completion|chat"
+    }
+  },
+  {
+    "repo": "black-forest-labs/flux",
+    "commit": "802fb4713906133fcbd0d8dc5351620ca4773036",
+    "type": "implementasi",
+    "match": {
+      "black-forest-labs": "."
+    }
+  },
+  {
+    "repo": "brave/brave-search-mcp-server",
+    "commit": "11c2711b32429dc0e867edc9ba8de34ebd857f78",
+    "type": "SDK/klien",
+    "match": {
+      "brave-search": "."
+    }
+  },
+  {
+    "repo": "cartesia-ai/cartesia-python",
+    "commit": "39b8711f556bd0341c9ecb37260fc5ffca9c34e8",
+    "type": "SDK/klien",
+    "match": {
+      "cartesia": "."
+    }
+  },
+  {
+    "repo": "cerebras/cerebras-cloud-sdk-python",
+    "commit": "324dd2d264f6243c097490430974b0e8029646a7",
+    "type": "SDK/klien",
+    "match": {
+      "cerebras": "."
+    }
+  },
+  {
+    "repo": "chutesai/chutes",
+    "commit": "08d79872854a664de16b32b14cd0bf947e427517",
+    "type": "SDK/klien",
+    "match": {
+      "chutes": "."
+    }
+  },
+  {
+    "repo": "cline/cline",
+    "commit": "9989d14323e87ca176c90916100e9437751b9129",
+    "type": "SDK/klien",
+    "match": {
+      "cline": ".",
+      "clinepass": "."
+    }
+  },
+  {
+    "repo": "cloudflare/cloudflare-python",
+    "commit": "528eb8e8d494640dceac0db648bb23a0407808fc",
+    "type": "SDK/klien",
+    "match": {
+      "cloudflare-ai": "/ai[./_]|workers_ai"
+    }
+  },
+  {
+    "repo": "cohere-ai/cohere-python",
+    "commit": "f63a28b5e4523d71a3dfbe18f27773a5043acf56",
+    "type": "SDK/klien",
+    "match": {
+      "cohere": "."
+    }
+  },
+  {
+    "repo": "coqui-ai/TTS",
+    "commit": "dbf1a08a0d4e47fdad6172e433eeb34bc6b13b4e",
+    "type": "implementasi",
+    "match": {
+      "coqui": "."
+    }
+  },
+  {
+    "repo": "deepgram/deepgram-python-sdk",
+    "commit": "3f8ee3ca1a2258ce17b00630adfa05fc7a4a6456",
+    "type": "SDK/klien",
+    "match": {
+      "deepgram": "."
+    }
+  },
+  {
+    "repo": "deepseek-ai/awesome-deepseek-integration",
+    "commit": "172dc8b74a0d549f4bce9850f7fe6a25b37a5ac7",
+    "type": "contoh/dok.",
+    "match": {
+      "deepseek": "."
+    }
+  },
+  {
+    "repo": "elevenlabs/elevenlabs-python",
+    "commit": "dd5a38bf11cc691322a474df245dfa5c1625cd8c",
+    "type": "SDK/klien",
+    "match": {
+      "elevenlabs": "."
+    }
+  },
+  {
+    "repo": "exa-labs/exa-py",
+    "commit": "50f0bee5e29b3636c74510b21d758ef8749e29e4",
+    "type": "SDK/klien",
+    "match": {
+      "exa": "."
+    }
+  },
+  {
+    "repo": "fal-ai/fal-js",
+    "commit": "b0f587d6efe5558ae15980d5ba1b8399f587502f",
+    "type": "SDK/klien",
+    "match": {
+      "fal-ai": "."
+    }
+  },
+  {
+    "repo": "fishaudio/fish-audio-python",
+    "commit": "d9809475ea9ec5d28b8151cd8020906768848c13",
+    "type": "SDK/klien",
+    "match": {
+      "fish-audio": "."
+    }
+  },
+  {
+    "repo": "github/copilot-sdk",
+    "commit": "8db76d4eb77d3e26f4df8ae3d86d2d51cac086d2",
+    "type": "SDK/klien",
+    "match": {
+      "github": "copilot|chat|model"
+    }
+  },
+  {
+    "repo": "google-gemini/gemini-cli",
+    "commit": "153967b395520a79fb9c1839eaa47c0fb73764c0",
+    "type": "SDK/klien",
+    "match": {
+      "gemini-cli": "."
+    }
+  },
+  {
+    "repo": "googleapis/google-api-python-client",
+    "commit": "66adda091c795bee356fa5289e3093226c92ad7d",
+    "type": "SDK/klien",
+    "match": {
+      "google-pse": "customsearch"
+    }
+  },
+  {
+    "repo": "googleapis/google-cloud-node",
+    "commit": "8df08d86620787f76a8fc98df4beeee883309c33",
+    "type": "SDK/klien",
+    "match": {
+      "vertex-partner": "vertex|anthropic"
+    }
+  },
+  {
+    "repo": "googleapis/google-cloud-python",
+    "commit": "515161faa57f67ea3f9d6a1d5eb3b4b6a4a6d11f",
+    "type": "SDK/klien",
+    "match": {
+      "google-tts": "texttospeech",
+      "vertex": "vertex|models.py"
+    }
+  },
+  {
+    "repo": "googleapis/python-genai",
+    "commit": "0e6e46712f53d3de837f6bbf6f061cc6778ab0ef",
+    "type": "SDK/klien",
+    "match": {
+      "gemini": "^google/genai/",
+      "vertex": "vertex|models.py"
+    }
+  },
+  {
+    "repo": "groq/groq-python",
+    "commit": "55066d94acca028c3cb74e050f2711b80ade6298",
+    "type": "SDK/klien",
+    "match": {
+      "groq": "."
+    }
+  },
+  {
+    "repo": "huggingface/huggingface_hub",
+    "commit": "db026174ef7ee8e24ec513de1244f896993eada2",
+    "type": "SDK/klien",
+    "match": {
+      "huggingface": "inference"
+    }
+  },
+  {
+    "repo": "huggingface/text-embeddings-inference",
+    "commit": "e5bae877d23aa17f2f5d44717efb0a7c72e7de44",
+    "type": "implementasi",
+    "match": {
+      "selfhosted-embedding": "."
+    }
+  },
+  {
+    "repo": "iflow-ai/iflow-cli",
+    "commit": "4642808afbc6580ac117d930f6c64ac0d84955c7",
+    "type": "contoh/dok.",
+    "match": {
+      "iflow": "."
+    }
+  },
+  {
+    "repo": "inworld-ai/tts",
+    "commit": "eb6dbfd219ffda231d1a93503068c9a452d616c7",
+    "type": "SDK/klien",
+    "match": {
+      "inworld": "."
+    }
+  },
+  {
+    "repo": "jina-ai/reader",
+    "commit": "a9c8d46c1e4f8a2f4a4fe19e0f154c115d2aa974",
+    "type": "implementasi",
+    "match": {
+      "jina-reader": "."
+    }
+  },
+  {
+    "repo": "kirodotdev/Kiro",
+    "commit": "efac9e3a1e15f48b347d83bf6e8d1488e6808520",
+    "type": "terkait",
+    "match": {
+      "kiro": "."
+    }
+  },
+  {
+    "repo": "linkupplatform/linkup-python-sdk",
+    "commit": "b792db49b59337e2fda7e59de3fa97ab5184eaf3",
+    "type": "SDK/klien",
+    "match": {
+      "linkup": "."
+    }
+  },
+  {
+    "repo": "mendableai/firecrawl",
+    "commit": "25528c1c5e872a67638ddabebeffc331f6d77db2",
+    "type": "implementasi",
+    "match": {
+      "firecrawl": "."
+    }
+  },
+  {
+    "repo": "microsoft/azure-sdk-for-js",
+    "commit": "dbc49d5c17617ca744510e1dc35aba5eb2f4175c",
+    "type": "SDK/klien",
+    "match": {
+      "azure": "azure"
+    }
+  },
+  {
+    "repo": "microsoft/vscode-copilot-chat",
+    "commit": "5863f5a7088958050792b5dccbe8b46c6e13eccc",
+    "type": "SDK/klien",
+    "match": {
+      "github": "copilot|chat|model"
+    }
+  },
+  {
+    "repo": "mistralai/client-python",
+    "commit": "5e93c246460f71a2503d1a43a6f4af2102d9334d",
+    "type": "SDK/klien",
+    "match": {
+      "mistral": "."
+    }
+  },
+  {
+    "repo": "mudler/LocalAI",
+    "commit": "69dd0fcf3dc9fe643536a5ae51282de519a9040a",
+    "type": "implementasi",
+    "match": {
+      "selfhosted-tts": ".",
+      "selfhosted-stt": ".",
+      "selfhosted-embedding": "."
+    }
+  },
+  {
+    "repo": "nebius/pysdk",
+    "commit": "b5f4ee925fdda06bd02dc5f779216aa3ce76b19a",
+    "type": "SDK/klien",
+    "match": {
+      "nebius": "."
+    }
+  },
+  {
+    "repo": "neonbjb/tortoise-tts",
+    "commit": "8a2563ecabe93c4fb626f876dd0c52c966edef2f",
+    "type": "implementasi",
+    "match": {
+      "tortoise": "."
+    }
+  },
+  {
+    "repo": "ollama/ollama",
+    "commit": "587e5b47c83ac2a273595f3040d0cac7b8e4f475",
+    "type": "implementasi",
+    "match": {
+      "ollama": ".",
+      "ollama-local": ".",
+      "ollama-search": "."
+    }
+  },
+  {
+    "repo": "ollama/ollama-python",
+    "commit": "93430ada283e8ea069ee157c749fd3985a6cda34",
+    "type": "implementasi",
+    "match": {
+      "ollama": ".",
+      "ollama-local": ".",
+      "ollama-search": "."
+    }
+  },
+  {
+    "repo": "openai/codex",
+    "commit": "5724afb4a6b58ac06794e1cbae1ab4c633555245",
+    "type": "SDK/klien",
+    "match": {
+      "codex": "."
+    }
+  },
+  {
+    "repo": "openai/openai-go",
+    "commit": "90c828ef7c0f82253d21ebea96bf5f8dc17b016f",
+    "type": "SDK/klien",
+    "match": {
+      "openai": "."
+    }
+  },
+  {
+    "repo": "openai/openai-node",
+    "commit": "2e91126c0ce6dfd7b27e6b3d9832fbbfc79f1b3b",
+    "type": "SDK/klien",
+    "match": {
+      "openai": "^src/",
+      "azure": "azure"
+    }
+  },
+  {
+    "repo": "openai/openai-python",
+    "commit": "2bdd5f620922cc96a54fd478bc6730db1496d8eb",
+    "type": "SDK/klien",
+    "match": {
+      "openai": "^src/openai/",
+      "azure": "azure"
+    }
+  },
+  {
+    "repo": "openai/whisper",
+    "commit": "86098128c0b4f24f0e2aa2994de830614b474227",
+    "type": "implementasi",
+    "match": {
+      "selfhosted-stt": "."
+    }
+  },
+  {
+    "repo": "perplexityai/perplexity-py",
+    "commit": "6f8e47be962f311e485283849825bbed078589bb",
+    "type": "SDK/klien",
+    "match": {
+      "perplexity": ".",
+      "perplexity-agent": "."
+    }
+  },
+  {
+    "repo": "playht/pyht",
+    "commit": "cfb2b3179ab8bedf4396f826e73f1fe4de372516",
+    "type": "SDK/klien",
+    "match": {
+      "playht": "."
+    }
+  },
+  {
+    "repo": "rany2/edge-tts",
+    "commit": "eae23b11ee3924134bcaa4c6fdd09bfcbba309d3",
+    "type": "terkait",
+    "match": {
+      "edge-tts": "."
+    }
+  },
+  {
+    "repo": "runwayml/sdk-python",
+    "commit": "e686bd7c1f186ee03704e010e522f3b5ef3a8edb",
+    "type": "SDK/klien",
+    "match": {
+      "runwayml": "."
+    }
+  },
+  {
+    "repo": "sambanova/sambanova-python",
+    "commit": "b7dcb63c60fea3aca35eac3a1f6b18617859ca11",
+    "type": "SDK/klien",
+    "match": {
+      "sambanova": "."
+    }
+  },
+  {
+    "repo": "searxng/searxng",
+    "commit": "3d7dbb6a3d56a70ee3126750a152168a9baca078",
+    "type": "implementasi",
+    "match": {
+      "searxng": "."
+    }
+  },
+  {
+    "repo": "siliconflow/siliconcloud",
+    "commit": "ab00eefcf075f0374165d47b8aad3d284f3a1a9a",
+    "type": "contoh/dok.",
+    "match": {
+      "siliconflow": "."
+    }
+  },
+  {
+    "repo": "stability-ai/stability-sdk",
+    "commit": "1154e82382879cef720d2258a348896d314d77e0",
+    "type": "SDK/klien",
+    "match": {
+      "stability-ai": "."
+    }
+  },
+  {
+    "repo": "tavily-ai/tavily-python",
+    "commit": "46505f119e6ac0f30d63a4dce0ed9f923705ad97",
+    "type": "SDK/klien",
+    "match": {
+      "tavily": "."
+    }
+  },
+  {
+    "repo": "togethercomputer/together-python",
+    "commit": "37da5cd6f46bd88ac163d70ecdf8371d360f23c7",
+    "type": "SDK/klien",
+    "match": {
+      "together": "."
+    }
+  },
+  {
+    "repo": "vercel/ai",
+    "commit": "382a415a50546d406089df7392668d04043f327d",
+    "type": "SDK/klien",
+    "match": {
+      "vercel-ai-gateway": "gateway",
+      "deepseek": "^packages/deepseek/"
+    }
+  },
+  {
+    "repo": "volcengine/volcengine-python-sdk",
+    "commit": "f05868f2d9beb866c2d8eb947a394001497b296a",
+    "type": "SDK/klien",
+    "match": {
+      "volcengine-ark": "ark"
+    }
+  },
+  {
+    "repo": "voyage-ai/voyageai-python",
+    "commit": "460b08164694d4131eac7044c1f4758a8a54472b",
+    "type": "SDK/klien",
+    "match": {
+      "voyage-ai": "."
+    }
+  },
+  {
+    "repo": "xai-org/xai-cookbook",
+    "commit": "251399fe661f59231f5044794c3b6cc4ecaffd89",
+    "type": "contoh/dok.",
+    "match": {
+      "xai": "."
+    }
+  },
+  {
+    "repo": "xai-org/xai-sdk-python",
+    "commit": "884ba42c74408c37eddcc8092e0299dbd8dd38ac",
+    "type": "SDK/klien",
+    "match": {
+      "xai": "."
+    }
+  },
+  {
+    "repo": "zed-industries/zed",
+    "commit": "424843ec7fd80495be12ed3d7daaa4f4dbc4dacf",
+    "type": "SDK/klien",
+    "match": {
+      "zed": "language_model|zed_llm|zed_provider"
+    }
+  },
+  {
+    "repo": "anomalyco/models.dev",
+    "commit": "8290d39942e758910f0b13eb3336bbcb9cefeffb",
+    "type": "katalog pihak ketiga",
+    "match": {
+      "venice": "^providers/venice/provider.toml$",
+      "commandcode": "^providers/commandcode/provider.toml$",
+      "paraloncloud": "^providers/paraloncloud/provider.toml$",
+      "poolside": "^providers/poolside/provider.toml$",
+      "gitlab": "^providers/gitlab/provider.toml$"
+    }
+  },
+  {
+    "repo": "byteplus-sdk/byteplus-python-sdk-v2",
+    "commit": "a1741f77781cce43d1b7af43d5eeacc6712c49e9",
+    "type": "SDK/klien",
+    "match": {
+      "byteplus": "^byteplussdkarkruntime/"
+    }
+  },
+  {
+    "repo": "WebAudio/web-speech-api",
+    "commit": "3c9c3f88c4905ec8cb5585b2521a5879f8153ac9",
+    "type": "spesifikasi",
+    "match": {
+      "local-device": "^index.bs$"
+    }
+  },
+  {
+    "repo": "anthropics/claude-code-action",
+    "commit": "42fe31ceb91c00e91831f65c280aa1daebd1b29f",
+    "type": "klien",
+    "match": {
+      "claude": "^src/"
+    }
+  }
+]
