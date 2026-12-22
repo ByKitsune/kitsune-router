@@ -1,4 +1,5 @@
-import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
+import { OPENAI_BLOCK } from "../translator/schema/index.js";
+import { detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible } from "../services/provider.js";
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
 import { claude56Family } from "../translator/concerns/claude56.js";
@@ -309,7 +310,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // native passthrough. Reject unsupported routes before any billable dispatch.
   const capabilityModel = stripThinkingSuffix(model);
   const declared = await getDeclaredModelCaps(provider, capabilityModel);
-  const capabilities = withDeclaredCapabilities(getCapabilitiesForModel(provider, capabilityModel), declared, provider, capabilityModel);
+  let capabilities = withDeclaredCapabilities(getCapabilitiesForModel(provider, capabilityModel), declared, provider, capabilityModel);
+  // An unlisted compatible Chat model can accept native audio even when
+  // there is no catalog entry (#6244). Preserve its input instead of silently
+  // turning the request into text. An explicit operator denial is terminal.
+  const directAudio = sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI
+    && Array.isArray(body.messages) && body.messages.some(message => Array.isArray(message?.content)
+      && message.content.some(block => block?.type === OPENAI_BLOCK.INPUT_AUDIO))
+    && isOpenAICompatible(provider);
+  if (directAudio) {
+    if (declared?.audioInput === false) {
+      return requestParameterError({ code: "unsupported_parameter", param: "messages",
+        message: "Audio input is disabled for this custom model. Review its capabilities before sending audio." });
+    }
+    capabilities = { ...capabilities, audioInput: true };
+  }
   let hasDocuments;
   try {
     hasDocuments = rejectUnsupportedDocuments(body, capabilities);
@@ -332,7 +347,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // CLI warmup/title bypasses are text optimizations, not permission to return
   // synthetic success after silently ignoring unsupported attachments.
   const preserveToolPolicy = hasClaudeToolAllowlist(sourceFormat, targetFormat, body);
-  const bypassResponse = hasDocuments || preserveToolPolicy ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
+  const bypassResponse = hasDocuments || directAudio || preserveToolPolicy ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
   if (bypassResponse) return bypassResponse;
   // Other legacy media downgrade policies remain translation-only.
   if (!passthrough) {
