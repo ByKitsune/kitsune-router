@@ -16,4 +16,4 @@ claude --model my-route
 
 仪表盘修改 `~/.claude/settings.json` 中的 `env`，不是虚构顶级 `baseUrl`/`defaultModel`。先审阅和备份。Claude Desktop 是另一产品，本文不是其通用配置方法。
 
-`/api/health` 与认证 `/v1/models` 只检查网关/目录，不证明工具、媒体、文档能力或账户权限。远程使用自己的 HTTPS 源站，不附加 `/v1`，没有默认 Kitsune 托管端点。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。
+`/api/health` 与认证 `/v1/models` 只检查网关/目录，不证明工具、媒体、文档能力或账户权限。远程使用自己的 HTTPS 源站，不附加 `/v1`，没有默认 Kitsune 托管端点。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。

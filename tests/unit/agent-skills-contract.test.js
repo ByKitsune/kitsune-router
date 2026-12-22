@@ -22,7 +22,7 @@ describe("published agent skills are usable without paid smoke calls", () => {
     const index = read("skills/README.md");
     for (const { id } of SKILLS) {
       expect(index).toContain(getSkillRawUrl(id));
-      expect(getSkillBlobUrl(id)).toBe(`https://github.com/ByKitsune/kitsune-router/blob/js/skills/${id}/SKILL.md`);
+      expect(getSkillBlobUrl(id)).toBe(`https://github.com/ByKitsune/kitsune-router/blob/master/skills/${id}/SKILL.md`);
     }
   });
 

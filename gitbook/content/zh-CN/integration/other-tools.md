@@ -21,6 +21,6 @@ print(response.choices[0].message.content)
 
 私下设置两个客户端变量，分别保存已有 key 与模型，不会自动创建 key。不要放入上游 refresh token。
 
-OpenCode 旧预设使用 `provider.kitsunerouter` 和模型 `kitsunerouter/my-route`；V2 使用 `providers`/`package`/`settings`，不能混用。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) 的 JavaScript、Codex TOML 和 Claude Code 源站示例。
+OpenCode 旧预设使用 `provider.kitsunerouter` 和模型 `kitsunerouter/my-route`；V2 使用 `providers`/`package`/`settings`，不能混用。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) 的 JavaScript、Codex TOML 和 Claude Code 源站示例。
 
-远程须使用自己的 HTTPS 地址，没有默认 Kitsune 托管端点。健康路径 `/api/health`，目录 `/v1/models`；测试不证明实时权限/账单，遵守配额与取消。见 [排查](/zh-CN/troubleshooting/) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。
+远程须使用自己的 HTTPS 地址，没有默认 Kitsune 托管端点。健康路径 `/api/health`，目录 `/v1/models`；测试不证明实时权限/账单，遵守配额与取消。见 [排查](/zh-CN/troubleshooting/) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。

@@ -17,4 +17,4 @@ my-route を要求
 
 不明な枠は無制限ではありません。不正要求・キャンセルでアカウントを使い切らず、有料出力上限を黙って増やしたり文書・設定を捨てたりしません。部分出力と発生済み使用量は無料再試行ではありません。地域・枠・規約を守り、全ルート失敗も考慮してください。
 
-[使用量](/ja/features/quota-tracking/) · [構成](https://github.com/ByKitsune/kitsune-router/blob/js/docs/ARCHITECTURE.md)。無停止、固定削減、絶対的金額上限は保証しません。
+[使用量](/ja/features/quota-tracking/) · [構成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md)。無停止、固定削減、絶対的金額上限は保証しません。

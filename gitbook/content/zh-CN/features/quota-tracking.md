@@ -7,7 +7,7 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 - 按路由使用真实输入、输出及缓存计数；缺失值不虚构为零。
 - 配额可能按账户、模型、服务或窗口划分。探测失败不等于重新获得额度或账户无效。
 - **未知价格不等于免费。** 已知小计加未定价请求数不是完整总额。
-- 实际速度档位可能不同于请求档位；订阅积分不是 API 美元账单。见 [速度](https://github.com/ByKitsune/kitsune-router/blob/js/docs/PROCESSING-SPEED.md)。
+- 实际速度档位可能不同于请求档位；订阅积分不是 API 美元账单。见 [速度](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md)。
 - 重试可能计费；客户端取消不证明上游已停止计费。token 上限不是完整金额预算。
 
 ## 仪表盘刷新
@@ -18,12 +18,12 @@ Kitsune Router 在本地记录用量，并显示受支持上游提供的配额/�
 
 ## 价格覆盖范围
 
-models.dev 参考值保留精确的提供商产品和模型 ID。只有兼容的公开按量付费文本 token 费率可用于目录估算；订阅、媒体单位、条件费率或询价产品不会自动成为 token 价格。调度器每六小时尝试获取并验证完整目录。每次观测仅从实际观测时刻起适用，有效时间不足24小时，并按请求的记录时间选择。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但保留已保存观测的读取。历史费用不会重新定价，缺失的费用组件仍为未知，参考值不是账单。参见[当前完整注册表审查](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md)。
+models.dev 参考值保留精确的提供商产品和模型 ID。只有兼容的公开按量付费文本 token 费率可用于目录估算；订阅、媒体单位、条件费率或询价产品不会自动成为 token 价格。调度器每六小时尝试获取并验证完整目录。每次观测仅从实际观测时刻起适用，有效时间不足24小时，并按请求的记录时间选择。获取失败或 HTTP 304 不会延长有效期；`MODEL_CATALOG_SYNC=off` 关闭网络刷新，但保留已保存观测的读取。历史费用不会重新定价，缺失的费用组件仍为未知，参考值不是账单。参见[当前完整注册表审查](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)。
 
 用量账本目前不保存 OpenCode 返回的 `usage.cost` 和 Go 额度字段。请在提供商的仪表盘查看这些数值；额度不等于现金收费。
 
 ## 存储与监控
 
-配置和活跃用量共享 `${DATA_DIR}/db/data.sqlite`。`usage.json`/`db.json` 仅是历史迁移输入。使用绝对路径，停止后备份整个目录，包括密钥、身份与证书。见 [运维](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md)。
+配置和活跃用量共享 `${DATA_DIR}/db/data.sqlite`。`usage.json`/`db.json` 仅是历史迁移输入。使用绝对路径，停止后备份整个目录，包括密钥、身份与证书。见 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。
 
 先检查当前需认证的 `/api/metrics` 输出再写告警，勿对滚动窗口快照盲用 `rate()`/`increase()`。`/api/health` 不验证实时上游权限，历史测试数量也不证明当前版本。压缩没有固定节省比例，真实费用以上游账单为准。

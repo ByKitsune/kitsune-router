@@ -11,4 +11,4 @@
 
 不明な枠は不明のままです。高速階層は多く消費する場合があり、API 米ドル価格は契約請求ではありません。[使用量](/ja/features/quota-tracking/)。ByKitsune 必須・スポンサー優先なし。[API キー](/ja/providers/cheap/) · [無料・ローカル](/ja/providers/free/)。
 
-[移行](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) で OAuth 秘密を保持してください。すべての資格情報の保存時暗号化は保証しません。
+[移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) で OAuth 秘密を保持してください。すべての資格情報の保存時暗号化は保証しません。

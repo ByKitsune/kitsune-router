@@ -15,4 +15,4 @@ Product plans and transports differ. A public API subscription, coding-plan allo
 
 Quota windows are route/account-specific where observed; unknown values stay unknown. Fast/Ultrafast selection is separate from reasoning and may consume more allowance. API reference USD rates do not become subscription invoices. See [usage](/en/features/quota-tracking/).
 
-No ByKitsune account or hosted purchase is required, and no sponsor is automatically prioritized. [API-key providers](/en/providers/cheap/) and [free/local options](/en/providers/free/) can be ordered as you choose. Preserve OAuth/secrets during [migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md); not all locally stored credentials are guaranteed encrypted at rest.
+No ByKitsune account or hosted purchase is required, and no sponsor is automatically prioritized. [API-key providers](/en/providers/cheap/) and [free/local options](/en/providers/free/) can be ordered as you choose. Preserve OAuth/secrets during [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md); not all locally stored credentials are guaranteed encrypted at rest.

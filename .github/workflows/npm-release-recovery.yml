@@ -26,7 +26,7 @@ env:
 
 jobs:
   github-release:
-    if: github.repository == 'ByKitsune/kitsune-router' && github.ref == 'refs/heads/js'
+    if: github.repository == 'ByKitsune/kitsune-router' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

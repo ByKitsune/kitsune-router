@@ -12,4 +12,4 @@ Nối upstream được phép và tạo key trước. `my-route` chỉ có sau k
 
 Giữ cấu hình khác, xem preset. Provider **`kitsunerouter`**, lệnh **`kitsune-router`**; không đưa secret OAuth vào ví dụ/issue.
 
-`/api/health` không chứng minh inference. Kiểm tra tools/media, tôn trọng retry/cancel. Remote cần HTTPS có auth do bạn quản lý, không cloud Kitsune mặc định. [Công cụ khác](/vi/integration/other-tools/) · [Khắc phục](/vi/troubleshooting/) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+`/api/health` không chứng minh inference. Kiểm tra tools/media, tôn trọng retry/cancel. Remote cần HTTPS có auth do bạn quản lý, không cloud Kitsune mặc định. [Công cụ khác](/vi/integration/other-tools/) · [Khắc phục](/vi/troubleshooting/) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

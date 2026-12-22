@@ -6,13 +6,13 @@ set -e
 # https://github.com/ByKitsune/kitsune-router
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/js/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/js/install.sh | bash -s -- --dir ~/.kitsune-router/app --source --branch js
+#   curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/install.sh | bash -s -- --dir ~/.kitsune-router/app --source --branch master
 #
 # Options:
 #   --dir PATH      Custom install directory (default: ~/.kitsune-router/app for source fallback)
 #   --source        Build from the JS checkout instead of the registry
-#   --branch NAME   Git branch to clone (default: js)
+#   --branch NAME   Git branch to clone (default: master)
 #   --help          Show help
 #   --no-build      Skip build step when using source fallback
 #   --skip-deps     Skip system dependency auto-install
@@ -46,7 +46,7 @@ REPO_URL="https://github.com/ByKitsune/kitsune-router.git"
 KITSUNE_ROUTER_HOME="${KITSUNE_ROUTER_HOME:-$HOME/.kitsune-router}"
 INSTALL_DIR=""
 INSTALL_DIR_EXPLICIT=false
-BRANCH="js"
+BRANCH="master"
 SOURCE_ONLY=false
 SKIP_BUILD=false
 SKIP_DEPS=false
@@ -91,8 +91,8 @@ while [[ $# -gt 0 ]]; do
       echo ""
       echo "Usage: install.sh [OPTIONS]"
       echo "  --dir PATH     Install directory for source fallback (default: ~/.kitsune-router/app)"
-      echo "  --source       Build from source. A clean legacy master can migrate to js"
-      echo "  --branch NAME  Git branch (default: js)"
+      echo "  --source       Build from source. Keep existing checkout on the selected branch"
+      echo "  --branch NAME  Git branch (default: master)"
       echo "  --no-build     Skip build step"
       echo "  --skip-deps    Skip system dependency auto-install"
       echo "  --runtime NAME Only 'bun' is supported (Node.js support removed)"
@@ -407,7 +407,7 @@ prepare_source_checkout() {
   INSTALL_DIR=$(cd -- "$INSTALL_DIR" && pwd -P) || return 1
 
   if [ -e "$INSTALL_DIR/.git" ] || [ -L "$INSTALL_DIR/.git" ]; then
-    local checkout_root current_branch before_head fetched_head start_branch migrate=false
+    local checkout_root current_branch before_head fetched_head
     if [ -L "$INSTALL_DIR/.git" ]; then
       log_error "Refusing a symbolic-link Git directory at $INSTALL_DIR"
       return 1
@@ -415,26 +415,17 @@ prepare_source_checkout() {
     checkout_root=$(git -C "$INSTALL_DIR" rev-parse --show-toplevel) || return 1
     checkout_root=$(cd -- "$checkout_root" && pwd -P) || return 1
     [ "$checkout_root" = "$INSTALL_DIR" ] || { log_error "Install directory is not the checkout root"; return 1; }
-    current_branch=$(git -C "$INSTALL_DIR" symbolic-ref --quiet --short HEAD) || { log_error "Detached checkout; select $BRANCH manually before updating"; return 1; }
-    start_branch=$current_branch
-    if [ "$current_branch" != "$BRANCH" ]; then
-      # Only explicit source updates may move an old JS checkout. A branch
-      # that already contains the Rust gateway must never be repurposed.
-      if [ "$SOURCE_ONLY" = true ] && [ "$current_branch" = master ] && [ "$BRANCH" = js ] &&
-         ! git -C "$INSTALL_DIR" cat-file -e HEAD:gateway/Cargo.toml 2>/dev/null &&
-         ! git -C "$INSTALL_DIR" show-ref --verify --quiet refs/heads/js; then
-        migrate=true
-      else
-        log_error "Checkout is on $current_branch, not $BRANCH; no branch switch attempted"
-        return 1
-      fi
+    current_branch=$(git -C "$INSTALL_DIR" symbolic-ref --quiet HEAD) || { log_error "Detached checkout; select $BRANCH manually before updating"; return 1; }
+    current_branch=${current_branch#refs/heads/}
+    [ "$current_branch" = "$BRANCH" ] || { log_error "Checkout is on $current_branch, not $BRANCH; no branch switch attempted"; return 1; }
+    if git -C "$INSTALL_DIR" cat-file -e HEAD:gateway/Cargo.toml 2>/dev/null; then
+      log_error "Rust checkout detected. Use a separate directory for the JavaScript router."
+      return 1
     fi
     source_checkout_is_clean || return 1
     before_head=$(git -C "$INSTALL_DIR" rev-parse --verify HEAD) || return 1
     log_info "Fetching origin branch $BRANCH for $INSTALL_DIR..."
-    local refspec="refs/heads/$BRANCH"
-    if [ "$migrate" = true ]; then refspec="refs/heads/js:refs/remotes/origin/js"; fi
-    if ! git -C "$INSTALL_DIR" fetch --no-tags origin "$refspec"; then
+    if ! git -C "$INSTALL_DIR" fetch --no-tags origin "refs/heads/$BRANCH"; then
       log_error "Fetch failed; checkout retained without update or default-branch fallback"
       return 1
     fi
@@ -446,19 +437,9 @@ prepare_source_checkout() {
     # Recheck after the network operation. Do not hide changes in an automatic
     # stash, overwrite ignored files, or merge a different concurrently selected branch.
     source_checkout_is_clean || return 1
-    current_branch=$(git -C "$INSTALL_DIR" symbolic-ref --quiet --short HEAD) || return 1
-    [ "$current_branch" = "$start_branch" ] && [ "$(git -C "$INSTALL_DIR" rev-parse --verify HEAD)" = "$before_head" ] || { log_error "Checkout changed during fetch; no update attempted"; return 1; }
-    if [ "$migrate" = true ]; then
-      # A --depth 1 master clone normally fetches only master. Retain its
-      # existing refspecs and add js, then create a *new* local branch.
-      if ! git -C "$INSTALL_DIR" config --get-all remote.origin.fetch | grep -Eq '^\+?refs/heads/(js|\*):refs/remotes/origin/(js|\*)$'; then
-        git -C "$INSTALL_DIR" remote set-branches --add origin js || return 1
-      fi
-      git -C "$INSTALL_DIR" checkout --no-overwrite-ignore --no-track -b js "$fetched_head" || return 1
-      git -C "$INSTALL_DIR" branch --set-upstream-to=origin/js js || return 1
-      log_success "Migrated to origin/js. Local master remains at $before_head."
-      return 0
-    fi
+    current_branch=$(git -C "$INSTALL_DIR" symbolic-ref --quiet HEAD) || return 1
+    current_branch=${current_branch#refs/heads/}
+    [ "$current_branch" = "$BRANCH" ] && [ "$(git -C "$INSTALL_DIR" rev-parse --verify HEAD)" = "$before_head" ] || { log_error "Checkout changed during fetch; no update attempted"; return 1; }
     if ! git -C "$INSTALL_DIR" -c merge.autoStash=false merge --ff-only --no-edit --no-overwrite-ignore "$fetched_head"; then
       log_error "Fast-forward update refused; existing files retained. Resolve the checkout manually."
       return 1

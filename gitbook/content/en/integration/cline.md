@@ -20,4 +20,4 @@ Use the dashboard's Cline preset only after reviewing its changes. Keep unrelate
 
 Test a small request, then the specific tool/vision workflow you need. Catalog entries do not guarantee a connected account's entitlement or every parameter on a translation route. Unsupported controls can fail explicitly. Optional token compression is workload-dependent and has no fixed savings percentage.
 
-Respect 429/503 retry deadlines; adding accounts is not permission to bypass provider limits. For remote use, configure your own authenticated HTTPS origin. No ByKitsune account or default hosted endpoint is required. [Integration reference](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Troubleshooting](/en/troubleshooting/).
+Respect 429/503 retry deadlines; adding accounts is not permission to bypass provider limits. For remote use, configure your own authenticated HTTPS origin. No ByKitsune account or default hosted endpoint is required. [Integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Troubleshooting](/en/troubleshooting/).

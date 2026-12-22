@@ -75,14 +75,14 @@ Read only what the requested operation needs. Stable raw URLs:
 
 | Capability | Skill |
 |---|---|
-| Chat/code | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-chat/SKILL.md |
-| Images | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-image/SKILL.md |
-| Video | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-video/SKILL.md |
-| Speech output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-tts/SKILL.md |
-| Transcription | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-stt/SKILL.md |
-| Embeddings | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-embeddings/SKILL.md |
-| Web search | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-web-search/SKILL.md |
-| Web fetch | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-web-fetch/SKILL.md |
+| Chat/code | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-chat/SKILL.md |
+| Images | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-image/SKILL.md |
+| Video | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-video/SKILL.md |
+| Speech output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-tts/SKILL.md |
+| Transcription | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-stt/SKILL.md |
+| Embeddings | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-embeddings/SKILL.md |
+| Web search | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-search/SKILL.md |
+| Web fetch | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-fetch/SKILL.md |
 
 ## Handle failures and report evidence
 

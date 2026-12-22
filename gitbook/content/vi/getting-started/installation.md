@@ -21,9 +21,9 @@ Launcher có thể mặc định lắng nghe mọi giao diện. Thêm `--host 12
 
 Chạy ở gốc kho chính thức đã xác nhận hoặc checkout hiện có, không thư mục `app/`.
 
-Chỉ cài **mới**, tạo secret một lần trong `kitsune-router.source.env` riêng (POSIX shell/Bun). `next dev` không dùng bộ sinh launcher: đăng nhập lỗi nếu thiếu `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự. Nâng cấp giữ JWT/API/identity secret và `DATA_DIR` hiệu lực theo [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Xem giá trị ví dụ khác chỉ cho cài mới; không công khai/commit `kitsune-router.source.env`.
+Chỉ cài **mới**, tạo secret một lần trong `kitsune-router.source.env` riêng (POSIX shell/Bun). `next dev` không dùng bộ sinh launcher: đăng nhập lỗi nếu thiếu `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự. Nâng cấp giữ JWT/API/identity secret và `DATA_DIR` hiệu lực theo [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Xem giá trị ví dụ khác chỉ cho cài mới; không công khai/commit `kitsune-router.source.env`.
 
-Dùng Bun để phát triển và chạy production từ mã nguồn. [Cài từ mã nguồn với Bun](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INSTALLATION.md#source-checkout)
+Dùng Bun để phát triển và chạy production từ mã nguồn. [Cài từ mã nguồn với Bun](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
@@ -55,4 +55,4 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 Production: `bun run build` rồi `HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. `DATA_DIR` phải tuyệt đối; đặt `INITIAL_PASSWORD` mạnh trước khi mở truy cập.
 
-Mặc định `~/.kitsune-router` hoặc `%APPDATA%\kitsune-router` trên Windows. CSDL đang dùng là `db/data.sqlite`, không phải `db.json`; giữ secret, danh tính, auth và chứng chỉ. Dừng và sao lưu toàn bộ trạng thái cũ; `DATA_DIR` tường minh không bị chuyển. [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md) · [Bắt đầu](/vi/getting-started/quick-start/). Tài liệu không xác nhận test/build hiện tại.
+Mặc định `~/.kitsune-router` hoặc `%APPDATA%\kitsune-router` trên Windows. CSDL đang dùng là `db/data.sqlite`, không phải `db.json`; giữ secret, danh tính, auth và chứng chỉ. Dừng và sao lưu toàn bộ trạng thái cũ; `DATA_DIR` tường minh không bị chuyển. [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md) · [Bắt đầu](/vi/getting-started/quick-start/). Tài liệu không xác nhận test/build hiện tại.

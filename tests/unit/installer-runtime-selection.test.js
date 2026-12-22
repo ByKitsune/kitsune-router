@@ -130,7 +130,7 @@ function seedSourceCheckout(setup) {
   fs.writeFileSync(path.join(seed, "package.json"), JSON.stringify({ name: "kitsune-router-app", version: "1.1.2" }));
   fs.writeFileSync(path.join(seed, "cli", "cli.js"), CLI_STUB);
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
-  git(seed, "init", "--quiet", "-b", "js");
+  git(seed, "init", "--quiet", "-b", "master");
   git(seed, "add", ".");
   git(seed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture");
   git(setup.dir, "clone", "--quiet", "--bare", seed, origin);
@@ -209,7 +209,7 @@ describe.skipIf(!hasBash)("installer runtime selection (pure Bun)", () => {
     const setup = setupSandbox();
     const installDir = seedSourceCheckout(setup);
     const { result, output, log } = runInstaller(setup, {
-      args: ["--dir", installDir, "--branch", "js", "--no-build"],
+      args: ["--dir", installDir, "--branch", "master", "--no-build"],
       env: { FAKE_BUN_ADD_WORKS: "false" },
     });
     expect(result.status, output).toBe(0);
@@ -218,7 +218,7 @@ describe.skipIf(!hasBash)("installer runtime selection (pure Bun)", () => {
     expect(output).toContain("Skipped build (--no-build)");
   });
 
-  it("installs the js source branch without touching the published package", () => {
+  it("installs the master JS source branch without touching the published package", () => {
     const setup = setupSandbox();
     const installDir = seedSourceCheckout(setup);
     const { result, output, log } = runInstaller(setup, { args: ["--dir", installDir, "--source"] });

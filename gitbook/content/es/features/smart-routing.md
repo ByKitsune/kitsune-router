@@ -17,4 +17,4 @@ Crea `my-route` primero. Ordena modelos habilitados por capacidad, privacidad, l
 
 Cuota desconocida no es ilimitada. Cancelación y errores de solicitud no deben agotar cuentas; no se debe elevar silenciosamente un límite pagado ni eliminar documentos/parámetros. Salida parcial y uso incurrido no son un reintento gratuito. Respeta cuotas, regiones y términos: todos los miembros pueden fallar.
 
-[Uso](/es/features/quota-tracking/) · [Arquitectura](https://github.com/ByKitsune/kitsune-router/blob/js/docs/ARCHITECTURE.md). Sin garantía de cero interrupciones, ahorro fijo o límite monetario absoluto.
+[Uso](/es/features/quota-tracking/) · [Arquitectura](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md). Sin garantía de cero interrupciones, ahorro fijo o límite monetario absoluto.

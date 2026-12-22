@@ -98,7 +98,7 @@ function calls(file) {
   return result;
 }
 
-function prepare(f, { branch = "master", directory = f.checkout, source = false } = {}) {
+function prepare(f, { branch = "master", directory = f.checkout } = {}) {
   const result = spawnSync(bash, ["--noprofile", "--norc", "-c", `
 set -e
 ${configuration}
@@ -110,7 +110,6 @@ git() {
 REPO_URL=${quote(f.remoteUrl)}
 INSTALL_DIR=${quote(directory)}
 BRANCH=${quote(branch)}
-SOURCE_ONLY=${source ? "true" : "false"}
 prepare_source_checkout
 `], { cwd: f.directory, env: { ...f.env, FIXTURE_GIT_LOG: f.log }, encoding: "utf8", timeout: 5000 });
   expect(result.error, result.stderr).toBeUndefined();
@@ -118,7 +117,7 @@ prepare_source_checkout
   const commands = calls(f.log);
   // Refusal is not safe if it first resets, cleans, stashes, or switches away
   // from the operator's checkout. Inspect commands, not just exit status.
-  expect(commands.filter(args => args.some(arg => ["reset", "clean", "stash", "switch"].includes(arg) || (arg === "checkout" && (!source || result.status !== 0))))).toEqual([]);
+  expect(commands.filter(args => args.some(arg => ["reset", "clean", "stash", "checkout", "switch"].includes(arg)))).toEqual([]);
   return { ...result, commands, output: result.stdout + result.stderr };
 }
 
@@ -126,39 +125,16 @@ function head(f) { return git(f, f.checkout, "rev-parse", "HEAD"); }
 function status(f) { return git(f, f.checkout, "status", "--porcelain=v1", "--untracked-files=all"); }
 
 describe.skipIf(!bash)("installer source checkout safety through real disposable Git repositories", () => {
-  it("migrates a clean single-branch master only on explicit --source, keeping both histories", () => {
-    const f = sourceFixture({ clone: false });
-    git(f, f.directory, "clone", "--quiet", "--depth", "1", "--branch", "master", "--", f.remoteUrl, f.checkout);
-    fs.writeFileSync(path.join(f.seed, "next.txt"), "js build");
-    const upstream = commit(f, f.seed, "new JS version");
-    git(f, f.seed, "push", "--quiet", "origin", "HEAD:refs/heads/js");
-    const blocked = prepare(f, { branch: "js" });
-    expect(blocked.status).not.toBe(0);
-    const result = prepare(f, { branch: "js", source: true });
-    expect(result.status, result.output).toBe(0);
-    expect(head(f)).toBe(upstream);
-    expect(git(f, f.checkout, "rev-parse", "master")).toBe(f.initial);
-    expect(git(f, f.checkout, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/js");
-    expect(status(f)).toBe("");
-    expect(prepare(f, { branch: "js", source: true }).status).toBe(0);
-  });
-
-  it.each(["dirty", "diverged", "existing-js", "rust"])("does not migrate %s master", (kind) => {
+  it("keeps an existing Rust checkout even if the requested branch matches", () => {
     const f = sourceFixture();
-    git(f, f.seed, "push", "--quiet", "origin", "HEAD:refs/heads/js");
-    if (kind === "existing-js") git(f, f.checkout, "branch", "js");
-    else if (kind === "rust") {
-      fs.mkdirSync(path.join(f.checkout, "gateway"));
-      fs.writeFileSync(path.join(f.checkout, "gateway/Cargo.toml"), "[package]");
-      commit(f, f.checkout, "Rust branch");
-    } else {
-      fs.writeFileSync(path.join(f.checkout, "local.txt"), "local");
-      if (kind === "diverged") commit(f, f.checkout, "local commit");
-    }
-    const before = [head(f), status(f)];
-    expect(prepare(f, { branch: "js", source: true }).status).not.toBe(0);
-    expect([head(f), status(f)]).toEqual(before);
-    expect(git(f, f.checkout, "branch", "--show-current")).toBe("master");
+    fs.mkdirSync(path.join(f.checkout, "gateway"));
+    fs.writeFileSync(path.join(f.checkout, "gateway", "Cargo.toml"), "[package]");
+    git(f, f.checkout, "add", "gateway");
+    commit(f, f.checkout, "Rust checkout");
+    const before = git(f, f.checkout, "rev-parse", "HEAD");
+    const result = prepare(f);
+    expect(result.output).toContain("Rust checkout detected");
+    expect(git(f, f.checkout, "rev-parse", "HEAD")).toBe(before);
   });
 
   it("clones the requested branch into an empty directory using only a local bare remote", () => {
@@ -259,6 +235,16 @@ describe.skipIf(!bash)("installer source checkout safety through real disposable
     expect(git(f, f.checkout, "symbolic-ref", "--short", "HEAD")).toBe("master");
     expect(fs.readFileSync(path.join(f.checkout, "upstream.txt"), "utf8")).toBe("new upstream bytes\n");
     expect(result.commands).toContainEqual(["-C", f.checkout, "-c", "merge.autoStash=false", "merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", upstream]);
+  });
+
+  it("fetches the branch when a local tag is also named master", () => {
+    const f = sourceFixture();
+    git(f, f.checkout, "tag", "master");
+    const upstream = advanceRemote(f);
+    const result = prepare(f);
+    expect(result.status, result.output).toBe(0);
+    expect(head(f)).toBe(upstream);
+    expect(git(f, f.checkout, "rev-parse", "refs/tags/master")).toBe(f.initial);
   });
 
   it("retains an ignored operator file when a fast-forward would otherwise overwrite it", () => {

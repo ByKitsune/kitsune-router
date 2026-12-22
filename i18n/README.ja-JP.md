@@ -18,7 +18,7 @@ ByKitsune は主要な公式プロバイダーとして一覧の先頭に表示�
 
 ### 2026年11月の配布履歴
 
-**1.0.8 は npm・GitHub Release・正規 GHCR に公開済みです。** SQLite/tray の依存保持を修正しています。公開物の識別子、検証結果と取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。GHCR の匿名 pull-grant では HTTP 401 を観測しており、認証付き取得とは別に扱います。この応答だけでは visibility が private とも、公開ワークフローの書込権限が不足したとも判断しません。
+**1.0.8 は npm・GitHub Release・正規 GHCR に公開済みです。** SQLite/tray の依存保持を修正しています。公開物の識別子、検証結果と取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。GHCR の匿名 pull-grant では HTTP 401 を観測しており、認証付き取得とは別に扱います。この応答だけでは visibility が private とも、公開ワークフローの書込権限が不足したとも判断しません。
 
 **公開 npm 版の確認:** Node 24.19.0／npm 11.17.0 で、レジストリー上の正確な `@bykitsune/router@1.0.8` に対する一度限りのスクリプト承認を使った通常のグローバルインストールを確認しました。その後のオフライン CLI 起動 2 回、help/version、キー・セッション・mode 0600 の秘密情報の保持、後片付けが成功し、警告・エラーや起動時 npm 実行は観測されませんでした。確認した環境の結果と限界は上の記録を参照してください。
 

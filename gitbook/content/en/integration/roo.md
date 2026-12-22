@@ -18,4 +18,4 @@ Review dashboard preset changes and keep other editor/provider settings. Custom 
 
 Check `/api/health` for gateway/storage health; it does not prove live inference. Test required tools/media explicitly, respect reset/retry guidance and surface unsupported controls rather than deleting request intent. Use an operator-managed authenticated HTTPS endpoint for remote access. There is no default Kitsune cloud endpoint or compulsory ByKitsune account.
 
-[Other tools](/en/integration/other-tools/) · [Troubleshooting](/en/troubleshooting/) · [Migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+[Other tools](/en/integration/other-tools/) · [Troubleshooting](/en/troubleshooting/) · [Migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

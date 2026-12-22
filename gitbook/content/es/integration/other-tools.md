@@ -21,6 +21,6 @@ print(response.choices[0].message.content)
 
 Define las variables privadamente con clave/ruta existentes, no un refresh token. No crean claves.
 
-OpenCode antiguo usa `provider.kitsunerouter` y `kitsunerouter/my-route`; V2 usa `providers`/`package`/`settings`. No mezcles esquemas. La [referencia](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) incluye JavaScript, Codex TOML y origen de Claude Code.
+OpenCode antiguo usa `provider.kitsunerouter` y `kitsunerouter/my-route`; V2 usa `providers`/`package`/`settings`. No mezcles esquemas. La [referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) incluye JavaScript, Codex TOML y origen de Claude Code.
 
-Remoto: tu HTTPS, sin endpoint alojado por defecto. Health `/api/health`, catálogo `/v1/models`; pruebas no prueban permisos/facturas. Respeta cuota/cancelación. [Diagnóstico](/es/troubleshooting/) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+Remoto: tu HTTPS, sin endpoint alojado por defecto. Health `/api/health`, catálogo `/v1/models`; pruebas no prueban permisos/facturas. Respeta cuota/cancelación. [Diagnóstico](/es/troubleshooting/) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

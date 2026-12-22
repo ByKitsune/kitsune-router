@@ -2,9 +2,9 @@
 
 ## Kitsune Router 1.1.2 — 候选源码
 
-本节记录准备发布的候选源码。通过控制台备份数据库时，需要提供当前密码和有效的网关 API 密钥。Headroom 的可选组件在独立的 Python 环境中运行，其控制台链接会继续通过 Kitsune 代理访问。兼容性修复保留了 Kiro 的账户专属模型目录、Codex 的工具调用结果以及 Antigravity 报告的令牌用量。[技术更新日志](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.1.2.md)
+本节记录准备发布的候选源码。通过控制台备份数据库时，需要提供当前密码和有效的网关 API 密钥。Headroom 的可选组件在独立的 Python 环境中运行，其控制台链接会继续通过 Kitsune 代理访问。兼容性修复保留了 Kiro 的账户专属模型目录、Codex 的工具调用结果以及 Antigravity 报告的令牌用量。[技术更新日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
 
-CLI 工具页面显示经发行方核实的客户端版本。模型目录新增聊天端点和退役通知，并更新了输入、输出和缓存价格。 [客户端版本](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-client-releases.md) · [模型和价格](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md)
+CLI 工具页面显示经发行方核实的客户端版本。模型目录新增聊天端点和退役通知，并更新了输入、输出和缓存价格。 [客户端版本](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [模型和价格](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
 
 12 月 12 日的目录为 Codex 和 OpenAI API 分别新增 GPT-6.3 Astra 路由。依赖更新包括 Next.js 16.5.1 和 Playwright 1.66.0。
 
@@ -34,7 +34,7 @@ CLI 工具页面显示经发行方核实的客户端版本。模型目录新增�
 - 媒体请求显式传递账户代理及取消策略；搜索、网页和远程图片读取若无法保留 DNS 固定、私有地址及重定向校验，则拒绝所选代理路由。
 
 来源、回归结果、明确的策略变化和平台／真实账户限制见
-[依赖与运行时审计](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-dependency-runtime-audit.md)及[上游对照审计](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-upstream-reconciliation.md)。
+[依赖与运行时审计](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-dependency-runtime-audit.md)及[上游对照审计](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-upstream-reconciliation.md)。
 
 ### 深入稳定性审计
 
@@ -47,7 +47,7 @@ CLI 工具页面显示经发行方核实的客户端版本。模型目录新增�
 - 保留跨格式转换中的工具、内容、缓存与用量语义，并加强执行器／OAuth 的取消、
   凭据作用域及重定向拒绝。
 
-[深入稳定性审计](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-deep-stability-audit.md)
+[深入稳定性审计](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-deep-stability-audit.md)
 将本次后续阶段、实际 issue 调查及验证，与同日先前结果和已发布产物分别记录。
 
 ## Kitsune Router 1.0.8 — 安装器修复
@@ -63,7 +63,7 @@ CLI 工具页面显示经发行方核实的客户端版本。模型目录新增�
 54 项集中测试覆盖。依赖图保持不变，继续使用 Undici **8.12.4**。
 
 以上是准备阶段的集中验证记录，不能替代发布或常规安装候选的实际结果；各渠道的实际发布结果
-与可获取性以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
+与可获取性以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
 现有 1.0.7／1.0.6 标签及产物保持不变。
 
 ### 精确源码与分发结果确认
@@ -75,7 +75,7 @@ CLI 工具页面显示经发行方核实的客户端版本。模型目录新增�
 并各有 32 项浏览器检查通过、0 次重试。
 
 GitHub Release、npm 和 GHCR 的发布、读回及访问权限须分别确认。当前实际结果及可用的
-获取方式以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
+获取方式以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
 源码 CI 成功本身不证明任一渠道已完成发布或可匿名获取。
 
 ### 已发布产物与公开 registry 安装验证
@@ -83,7 +83,7 @@ GitHub Release、npm 和 GHCR 的发布、读回及访问权限须分别确认�
 1.0.8 的 [GitHub Release／npm 工作流 42096709552](https://github.com/ByKitsune/kitsune-router/actions/runs/42096709552)
 和[规范 GHCR 工作流 42096714778](https://github.com/ByKitsune/kitsune-router/actions/runs/42096714778)均已成功。
 不可变标签 `v1.0.8` 与源码 `1314af7b228e91226be4e8bbc3beff962dd5ae60` 保持不变。
-公开 npm 原始归档与较早的 CI 候选产物分别核验；完整哈希和验证范围保存在[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)中。
+公开 npm 原始归档与较早的 CI 候选产物分别核验；完整哈希和验证范围保存在[发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)中。
 
 在 Node **24.19.0**／npm **11.17.0** 下，对公开 registry 的精确版本 `@bykitsune/router@1.0.8`
 使用一次性全局安装脚本批准后，完成正常安装。随后两次离线 CLI 启动与 help/version 均通过，
@@ -99,10 +99,10 @@ visibility 为 private，也不证明发布处理缺少写入权限；实际访�
 原生 SQLite 测试 fixture 的执行预算为 30 秒；此调整仅限测试工具，不改变生产迁移行为。
 
 依赖图保持不变，继续使用 Undici **8.12.4**。GitHub Release、npm 和 GHCR 各渠道的
-实际发布结果与可获取性以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
+实际发布结果与可获取性以 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。
 本次准备不表示发布已经完成，也不修改现有 1.0.6 标签或历史产物记录。
 
-**发布后的结果与已知问题：** 1.0.7 已从不可变源码 `b7f77d07` 发布到 npm、GHCR 和 GitHub Release。现已发现顺序执行 `--no-save` 安装会使 SQLite/tray 相互裁剪。受限离线 CLI 在静默的同步自修复中进行了 4 次 npm `ENETUNREACH` 重试，30 秒内未达到 health；未观察到最终驱动选择，也没有启用 SQL.js 作为验证前提。因此，这一观测不能证明永久性数据库故障。实际结果与后续修复准备分别记录在 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)。
+**发布后的结果与已知问题：** 1.0.7 已从不可变源码 `b7f77d07` 发布到 npm、GHCR 和 GitHub Release。现已发现顺序执行 `--no-save` 安装会使 SQLite/tray 相互裁剪。受限离线 CLI 在静默的同步自修复中进行了 4 次 npm `ENETUNREACH` 重试，30 秒内未达到 health；未观察到最终驱动选择，也没有启用 SQL.js 作为验证前提。因此，这一观测不能证明永久性数据库故障。实际结果与后续修复准备分别记录在 [发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)。
 
 ## Kitsune Router 1.0.6 — 2026-11-05 源码后续更新
 
@@ -114,9 +114,9 @@ visibility 为 private，也不证明发布处理缺少写入权限；实际访�
 源码验证不代表 npm/GHCR 已发布、已部署或实际账户拥有模型使用权限。
 原有产物记录保持不变；升级时请保留现有私有数据和密钥。
 
-[源码技术说明](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.6.md) · [源码与产物状态](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.6.md)。
+[源码技术说明](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.6.md) · [源码与产物状态](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.6.md)。
 
-后续稳定版读回选择了 **Undici 8.12.4**。源码／runtime 验证与 GitHub Release、npm、GHCR 的发布／读回是独立门槛；各渠道的实际结果和可获取性以 [1.0.6 发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。本条补充不自行宣称发布完成或上游账户权限。
+后续稳定版读回选择了 **Undici 8.12.4**。源码／runtime 验证与 GitHub Release、npm、GHCR 的发布／读回是独立门槛；各渠道的实际结果和可获取性以 [1.0.6 发布验证记录](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)为准。本条补充不自行宣称发布完成或上游账户权限。
 
 ## Kitsune Router 1.0.5 — 2026-10-31 源码收尾
 
@@ -129,11 +129,11 @@ visibility 为 private，也不证明发布处理缺少写入权限；实际访�
 GitHub Release 或生产部署。原有 1.0.2 产物记录及标签保持不变；受阻的提供商来源
 和未知价格仍保留文档中说明的限制。
 
-[源码技术说明](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.5.md) · [源码与产物状态](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.5.md).
+[源码技术说明](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.5.md) · [源码与产物状态](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.5.md).
 
 稳定版 npm 依赖更新还同步 Next/React，处理 SAML/PKI 兼容性，并修复 CI 依赖审计，保留原有安全检查。
 
-[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
+[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
 
 ## 未发布 — 定价、模型能力与本地化审查
 
@@ -145,7 +145,7 @@ GitHub Release 或生产部署。原有 1.0.2 产物记录及标签保持不变�
 - 增加只读价格诊断，说明有效费率来源和未映射状态；保留Ollama缓存计数并适配Cloud余额回退。
 - 修复动态文本与属性翻译，保护代码和标识符，并扩展UI文本目录与语言字典。
 
-[完整审查与验证边界](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/22-pricing-capability-localization-2026-10.md)。
+[完整审查与验证边界](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/22-pricing-capability-localization-2026-10.md)。
 
 ## 未发布 — 2026-10-29 源码跟进
 
@@ -163,7 +163,7 @@ GitHub Release 或生产部署。原有 1.0.2 产物记录及标签保持不变�
   路由现在显示未知，已保存的历史费用不变。精确提供商/模型参考价格不是账单；只有少量
   文本模型在采集后 24 小时内可用于估算。
 
-[源码审查与限制](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
+[源码审查与限制](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
 
 ## 未发布 — 仪表盘、移动导航与 agent skills
 
@@ -171,8 +171,8 @@ GitHub Release 或生产部署。原有 1.0.2 产物记录及标签保持不变�
 图像、移动快捷导航和可搜索的语言选择器。全部九个项目 skill 均按网关实际的
 模型发现、认证、请求与响应处理进行审查。这些变更不会移动不可变的 1.0.2 标签，
 也不代表新的 npm/容器、托管文档或生产部署。参见
-[源码变更日志](https://github.com/ByKitsune/kitsune-router/blob/js/CHANGELOG.md#unreleased)
-和 [UI 设计指南](https://github.com/ByKitsune/kitsune-router/blob/js/docs/UI-DESIGN.md)。
+[源码变更日志](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased)
+和 [UI 设计指南](https://github.com/ByKitsune/kitsune-router/blob/master/docs/UI-DESIGN.md)。
 
 ## Kitsune Router 1.0.2 — 私有容器已发布，匿名访问待确认，npm 受阻
 
@@ -180,13 +180,13 @@ GitHub Release 或生产部署。原有 1.0.2 产物记录及标签保持不变�
 
 npm `40469972263` 门槛/docs/pack 通过，但 publish 被 **E403** 拒绝，要求 2FA 或启用 bypass 2fa 的 granular token；公开读回 HTTP 404。原始 CI 产物 `12718343077`，SHA-256 `a52d736ade6b8cbcf17ba114c9b55018956a7f1b35c4280edcae2912de8a3114`，与本地 tarball 字节不同；两者独立 help/version/runtime/upgrade smoke 均通过，原状态/密钥保留，秘密 0600，优雅退出 0。用户 GitHub UI token 替换未确认，不追溯认定 1.0.1 错误原因。
 
-早期 GHCR `40469972099` 在构建/推送前失败，首次恢复 `40483141695` 因调用者 `GITHUB_SHA` context 在 registry 前停止。PR #4 合并于 `802c61bf`，采用明确 API 源码验证。成功恢复 **`40485038668`** 用该 tooling 发布不变 runtime `65c8b97d`，门槛 9,041/100 跳过/零失败，labels/SLSA v1/SPDX 验证及 `latest` 提升通过。独立认证读回确认 `1.0.2`/`latest` 索引 **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**。已发布镜像 `af6416b6` 经 16 层/rootfs 校验及六种真实 SSH start/restart 场景通过，健康版本 1.0.2、密钥稳定/0600。包仍 **private**，Public 选择未确认，匿名 grant HTTP 401。npm 受阻；无 GitHub Release/生产部署，预览未更新。早期失败、tooling/runtime 和各产物身份保持分离。[1.0.2 证据](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.2.md) · [技术日志](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.2.md)。
+早期 GHCR `40469972099` 在构建/推送前失败，首次恢复 `40483141695` 因调用者 `GITHUB_SHA` context 在 registry 前停止。PR #4 合并于 `802c61bf`，采用明确 API 源码验证。成功恢复 **`40485038668`** 用该 tooling 发布不变 runtime `65c8b97d`，门槛 9,041/100 跳过/零失败，labels/SLSA v1/SPDX 验证及 `latest` 提升通过。独立认证读回确认 `1.0.2`/`latest` 索引 **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**。已发布镜像 `af6416b6` 经 16 层/rootfs 校验及六种真实 SSH start/restart 场景通过，健康版本 1.0.2、密钥稳定/0600。包仍 **private**，Public 选择未确认，匿名 grant HTTP 401。npm 受阻；无 GitHub Release/生产部署，预览未更新。早期失败、tooling/runtime 和各产物身份保持分离。[1.0.2 证据](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md) · [技术日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.2.md)。
 
 ## Kitsune Router 1.0.1 — 不可变尝试，未建立发布成功
 
 `v1.0.1` 固定于 **`745834026a5a9f55dffce40c0ad01bf3106e8237`**；PR #1 合并至 master `ce752a9f`。SSH **9,039 通过、100 跳过、零失败**，CI `40463259397` 通过。GHCR `40465152324` 精确源码门槛 **9,038 通过、一项失败**（`db-scoped-cache:216`），在登录/推送前停止；未发布规范 1.0.1 镜像。
 
-npm `40465152995` 精确门槛/docs build/pack 通过，但 publish 失败；冗长输出截断最终错误，原因尚未知。原始产物 `12716498091` 已保存，tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`；2026-10-27 公开读回 HTTP 404，未创建 GitHub Release 1.0.1。见 [尝试记录](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.1.md)。历史迁移测试 **58 总数包含八项拒绝**，生产对不可读 same-UID 状态仍 fail-closed；限定 UID 65534 Linux 证据不是普遍非 root 支持，原生 Windows/macOS 迁移未验证。ByKitsune PR #6 在 `73a14982` 合并，无生产部署。旧数量不验证 1.0.2。
+npm `40465152995` 精确门槛/docs build/pack 通过，但 publish 失败；冗长输出截断最终错误，原因尚未知。原始产物 `12716498091` 已保存，tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`；2026-10-27 公开读回 HTTP 404，未创建 GitHub Release 1.0.1。见 [尝试记录](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.1.md)。历史迁移测试 **58 总数包含八项拒绝**，生产对不可读 same-UID 状态仍 fail-closed；限定 UID 65534 Linux 证据不是普遍非 root 支持，原生 Windows/macOS 迁移未验证。ByKitsune PR #6 在 `73a14982` 合并，无生产部署。旧数量不验证 1.0.2。
 
 ## Kitsune Router 1.0.0 — 保留尝试标签，未发布 npm/GHCR
 
@@ -196,7 +196,7 @@ npm `40465152995` 精确门槛/docs build/pack 通过，但 publish 失败；冗
 
 先停止旧写入者并整目录备份。默认迁移可验证复制 `~/.zenrouter`/`~/.9router` 到 `~/.kitsune-router`，保留原件且不覆盖已有目标；显式 `DATA_DIR` 优先。保留秘密、auth、加密派生输入和受信任证书。变量 `KITSUNE_ROUTER_*`、扩展头 `x-kitsune-router-*`；标准 `/v1/*` 与端口 20128 不变。
 
-此失败尝试未发布 npm/GHCR。保留旧标签、范围与证据，当前 1.0.2 接续仍待完成。[尝试记录](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.0.md) · [历史技术日志](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.0.md) · [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。
+此失败尝试未发布 npm/GHCR。保留旧标签、范围与证据，当前 1.0.2 接续仍待完成。[尝试记录](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.0.md) · [历史技术日志](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.0.md) · [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
 
 > **历史边界：** 下列内容保留当时 ZenRouter 名称、产物、URL 和测试证据，不是 Kitsune 0.x 发布，也不验证当前源代码。请用 [当前安装](/zh-CN/getting-started/installation/) 而非历史升级命令。下方 Unreleased 工作记录于品牌迁移提案之前。
 

@@ -12,4 +12,4 @@ Conecta un upstream permitido, crea la clave y consulta `/v1/models`. Configura 
 
 Identificador **`kitsunerouter`**; ejecutable **`kitsune-router`**. Revisa presets y conserva proveedores/contexto/editor; no comprometas claves en Git.
 
-Health `/api/health` no prueba permisos ni medios. Prueba el protocolo requerido y evita multiplicar reintentos pagados entre cliente/gateway. Remoto: tu HTTPS `/v1`, sin cuenta ByKitsune requerida. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).
+Health `/api/health` no prueba permisos ni medios. Prueba el protocolo requerido y evita multiplicar reintentos pagados entre cliente/gateway. Remoto: tu HTTPS `/v1`, sin cuenta ByKitsune requerida. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).

@@ -8,15 +8,15 @@ Reading a skill does not connect an account, grant provider entitlement, publish
 
 | Guide | Use it for | Stable raw URL |
 |---|---|---|
-| **Entry / setup** | URL, secure gateway authentication, health, discovery and shared error policy | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md |
-| Chat / code | OpenAI/Anthropic JSON and SSE, tools, completion and cancellation | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-chat/SKILL.md |
-| Images | Discovered image models, supported controls and verified image output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-image/SKILL.md |
-| Video | Account-scoped asynchronous jobs and bounded polling | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-video/SKILL.md |
-| Text to speech | Voice/model controls and safe binary audio output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-tts/SKILL.md |
-| Speech to text | Audio uploads, supported formats and transcription results | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-stt/SKILL.md |
-| Embeddings | Batching, dimensions, input ordering and vector-index compatibility | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-embeddings/SKILL.md |
-| Web search | Configured web/X routes, citations, pagination and retrieval limits | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-web-search/SKILL.md |
-| Web fetch | Public URL extraction, provider selectors and normalized content | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router-web-fetch/SKILL.md |
+| **Entry / setup** | URL, secure gateway authentication, health, discovery and shared error policy | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md |
+| Chat / code | OpenAI/Anthropic JSON and SSE, tools, completion and cancellation | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-chat/SKILL.md |
+| Images | Discovered image models, supported controls and verified image output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-image/SKILL.md |
+| Video | Account-scoped asynchronous jobs and bounded polling | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-video/SKILL.md |
+| Text to speech | Voice/model controls and safe binary audio output | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-tts/SKILL.md |
+| Speech to text | Audio uploads, supported formats and transcription results | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-stt/SKILL.md |
+| Embeddings | Batching, dimensions, input ordering and vector-index compatibility | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-embeddings/SKILL.md |
+| Web search | Configured web/X routes, citations, pagination and retrieval limits | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-search/SKILL.md |
+| Web fetch | Public URL extraction, provider selectors and normalized content | https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router-web-fetch/SKILL.md |
 
 The dashboard at `/dashboard/skills` exposes the same nine guides and copyable links. The raw URLs track `master`; for an audited automation workflow, pin a reviewed commit instead of assuming future content is unchanged.
 
@@ -26,7 +26,7 @@ Give your agent the entry link and the actual task:
 
 ```text
 Read this guide, discover the models configured on my gateway, and use the relevant capability only for my request:
-https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md
+https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md
 ```
 
 Provide `KITSUNE_ROUTER_URL` through the environment (default loopback origin: `http://127.0.0.1:20128`, **without `/v1`**). If API-key enforcement is enabled, securely bind `KITSUNE_ROUTER_KEY` before discovery and inference. The gateway key is not your dashboard password or upstream provider key. Do not paste secret values into prompts or saved examples.

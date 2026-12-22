@@ -11,4 +11,4 @@ API công khai, coding plan và quyền IDE không thay thế nhau. Không cam k
 
 Quota chưa rõ giữ chưa rõ; tốc độ premium có thể tốn thêm. Giá API USD không phải hóa đơn thuê bao. [Usage](/vi/features/quota-tracking/). Không cần ByKitsune, không ưu tiên tài trợ. [API-key](/vi/providers/cheap/) · [Miễn phí/local](/vi/providers/free/).
 
-Giữ secret OAuth khi [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md); không đảm bảo mọi credential mã hóa khi lưu.
+Giữ secret OAuth khi [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md); không đảm bảo mọi credential mã hóa khi lưu.

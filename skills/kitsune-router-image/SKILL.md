@@ -5,7 +5,7 @@ description: Generate images through a configured Kitsune Router gateway. Discov
 
 # Kitsune Router — Image generation
 
-Use this skill for image creation. Provider-specific editing/reference-image inputs are optional capabilities, not a universal image-edit API. Setup and the other capabilities are indexed in the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md).
+Use this skill for image creation. Provider-specific editing/reference-image inputs are optional capabilities, not a universal image-edit API. Setup and the other capabilities are indexed in the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md).
 
 ## Establish the route
 

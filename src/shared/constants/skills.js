@@ -2,11 +2,10 @@
 // Each skill = 1 raw GitHub URL the user copies and pastes to any AI agent.
 
 const REPO = "ByKitsune/kitsune-router";
-const BRANCH = "js";
+const BRANCH = "master";
 const SKILL_PATH = "skills";
 
 export const SKILLS_REPO_URL = `https://github.com/${REPO}`;
-export const SKILLS_TREE_URL = `${SKILLS_REPO_URL}/tree/${BRANCH}/${SKILL_PATH}`;
 export const SKILLS_RAW_BASE = `https://raw.githubusercontent.com/${REPO}/refs/heads/${BRANCH}/${SKILL_PATH}`;
 export const SKILLS_BLOB_BASE = `https://github.com/${REPO}/blob/${BRANCH}/${SKILL_PATH}`;
 

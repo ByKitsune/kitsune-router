@@ -5,7 +5,7 @@ description: Extract user-authorized public URLs through configured Kitsune Rout
 
 # Kitsune Router — Web Fetch
 
-Use for reading/extracting a specific user-authorized public page. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md. Keep gateway credentials in secure bindings and do not copy session cookies or provider keys into the target URL. Upstream extraction may be billable.
+Use for reading/extracting a specific user-authorized public page. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md. Keep gateway credentials in secure bindings and do not copy session cookies or provider keys into the target URL. Upstream extraction may be billable.
 
 ## Initialize and discover
 

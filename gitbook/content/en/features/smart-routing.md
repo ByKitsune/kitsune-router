@@ -22,4 +22,4 @@ Create `my-route` yourself and select exact currently enabled models. Order can 
 - Existing partial output and incurred usage must not be disguised as a free retry or successful empty response.
 - Routing does not bypass provider terms, regional restrictions, billing or entitlement. Multiple providers can all be unavailable.
 
-Review [usage](/en/features/quota-tracking/) and the [architecture](https://github.com/ByKitsune/kitsune-router/blob/js/docs/ARCHITECTURE.md) for implementation details. Costs are estimates; retries can incur upstream usage. No zero-downtime, never-exceed-budget or fixed-savings guarantee is made.
+Review [usage](/en/features/quota-tracking/) and the [architecture](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md) for implementation details. Costs are estimates; retries can incur upstream usage. No zero-downtime, never-exceed-budget or fixed-savings guarantee is made.

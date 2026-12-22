@@ -76,7 +76,7 @@ describe("immutable recovery source", () => {
     const env = {
       GITHUB_REPOSITORY: repository.full_name,
       GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_REF: "refs/heads/js",
+      GITHUB_REF: "refs/heads/master",
       GITHUB_SHA: sha,
       RECOVERY_TAG: tag,
       ORIGINAL_RUN_ID: String(runId),
@@ -96,7 +96,7 @@ describe("immutable recovery source", () => {
     ["another run", { id: runId + 1 }],
     ["another workflow", { workflow_id: workflowId + 1 }],
     ["a renamed workflow", { path: ".github/workflows/other.yml" }],
-    ["a branch dispatch", { head_branch: "js" }],
+    ["a branch dispatch", { head_branch: "master" }],
     ["a different commit", { head_sha: "b".repeat(40) }],
     ["a pull request", { event: "pull_request" }],
     ["an unfinished run", { status: "in_progress", conclusion: null }],
@@ -105,8 +105,8 @@ describe("immutable recovery source", () => {
     expect(() => validateOriginalRun({ ...run, ...overrides }, source)).toThrow();
   });
 
-  it.each(["push", "workflow_dispatch"])("binds successful %s CI jobs to their js commit and run", event => {
-    const ci = { ...run, path: ".github/workflows/ci.yml", event, head_branch: "js", conclusion: "success" };
+  it.each(["push", "workflow_dispatch"])("binds successful %s CI jobs to their master commit and run", event => {
+    const ci = { ...run, path: ".github/workflows/ci.yml", event, head_branch: "master", conclusion: "success" };
     const expected = { sha, event, workflowId };
     expect(eligibleCiRun(ci, expected)).toBe(true);
     for (const bad of [

@@ -10,7 +10,7 @@ const exact = (value, pattern) => typeof value === "string" && pattern.exec(valu
 
 export function validateRecoverySource({ env = process.env, command: run = command } = {}) {
   assert.equal(env.GITHUB_REPOSITORY, "ByKitsune/kitsune-router", "Untrusted recovery repository");
-  assert.equal(env.GITHUB_REF, "refs/heads/js", "Dispatch recovery tooling from the reviewed default branch");
+  assert.equal(env.GITHUB_REF, "refs/heads/master", "Dispatch recovery tooling from the reviewed default branch");
   assert(exact(env.GITHUB_SHA, /^[a-f0-9]{40}$/), "Invalid recovery tooling SHA");
   assert(exact(env.RECOVERY_SOURCE_SHA, /^[a-f0-9]{40}$/), "Explicit immutable source SHA required");
   assert(exact(env.RECOVERY_TAG, /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/), "Invalid immutable recovery tag");

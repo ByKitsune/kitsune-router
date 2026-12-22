@@ -248,7 +248,7 @@ it("recovers through the reviewed workflow without a pack or a second npm publis
   expect(workflow).toContain("workflow_dispatch:");
   expect(workflow).toContain("scripts/recover-npm-release.mjs");
   const [staging, registry] = workflow.split(/^  registry:$/m);
-  expect(staging).toContain("github.ref == 'refs/heads/js'");
+  expect(staging).toContain("github.ref == 'refs/heads/master'");
   expect(staging).not.toContain("secrets.NPM_TOKEN");
   expect(registry).toContain("needs: github-release");
   expect(registry).toContain("secrets.NPM_TOKEN");

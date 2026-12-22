@@ -20,7 +20,7 @@ Kandidat sumber 1.1.2 memuat daftar versi klien yang diperiksa pada 12 Desember,
 
 ### Riwayat rilis November 2026
 
-**Versi 1.0.8 telah dipublikasikan melalui npm, GitHub Release, dan GHCR resmi.** [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) memuat verifikasi integritas, provenance, serta instalasi dan runtime paket publik. Publikasi/runtime GHCR diverifikasi dengan autentikasi; grant pull anonim mengembalikan HTTP 401 tanpa membuktikan pengaturan visibilitas paket.
+**Versi 1.0.8 telah dipublikasikan melalui npm, GitHub Release, dan GHCR resmi.** [Catatan publikasi](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) memuat verifikasi integritas, provenance, serta instalasi dan runtime paket publik. Publikasi/runtime GHCR diverifikasi dengan autentikasi; grant pull anonim mengembalikan HTTP 401 tanpa membuktikan pengaturan visibilitas paket.
 
 Patch ini mempertahankan dependensi runtime SQLite/tray. Untuk npm 11.17, tinjau lifecycle CLI yang tepat mengikuti [panduan instalasi](../docs/INSTALLATION.md#npm-1117-script-review); persetujuan sekali pakai hanya berlaku pada instalasi global versi tersebut.
 

@@ -23,4 +23,4 @@ This is a request example, not a database/import schema. Create the combo first.
 
 No provider category or sponsor has a mandatory position. A lower-priced model may not support the same media, structured output or tools. Unknown cost/limits stay unknown. The gateway may reject an unsupported request rather than remove its intent. Fallback is bounded and does not promise uninterrupted service or a monetary spending cap.
 
-Use [smart routing](/en/features/smart-routing/) and [quota/cost tracking](/en/features/quota-tracking/) to understand errors and incurred usage. Migration preserves saved combos; do not recreate a blank database to rename the product. Read [migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+Use [smart routing](/en/features/smart-routing/) and [quota/cost tracking](/en/features/quota-tracking/) to understand errors and incurred usage. Migration preserves saved combos; do not recreate a blank database to rename the product. Read [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

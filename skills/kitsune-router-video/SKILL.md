@@ -5,7 +5,7 @@ description: Submit and monitor user-authorized asynchronous video jobs through 
 
 # Kitsune Router — Asynchronous video generation
 
-Use this skill for supported text/image-to-video creation, video edits or extensions. Read the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md) for setup. This implementation currently routes video through xAI's video API; it is not a generic video-combo endpoint.
+Use this skill for supported text/image-to-video creation, video edits or extensions. Read the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md) for setup. This implementation currently routes video through xAI's video API; it is not a generic video-combo endpoint.
 
 ## Establish access and scope
 

@@ -37,7 +37,7 @@ histories; it does not require loading complete request payloads.
 
 ## Source repository and upstream updates
 
-Kitsune JS tracks `origin/js`. Configure the two comparison remotes once in a fresh clone. Remote names are local Git configuration. [Kitsune](https://github.com/ByKitsune/kitsune-router) · [9Router](https://github.com/decolua/9router) · [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
+Kitsune tracks `origin/master`. Configure the two comparison remotes once in a fresh clone. Remote names are local Git configuration. [Kitsune](https://github.com/ByKitsune/kitsune-router) · [9Router](https://github.com/decolua/9router) · [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)
 
 ```bash
 git remote add --no-tags 9router https://github.com/decolua/9router.git

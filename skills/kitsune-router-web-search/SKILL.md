@@ -5,7 +5,7 @@ description: Search web or public X content through configured Kitsune Router /v
 
 # Kitsune Router — Web Search
 
-Use only for the user's requested research. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md. Search can use paid upstream APIs; a provider's presence does not prove entitlement or a free tier. Do not print gateway/provider credentials.
+Use only for the user's requested research. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md. Search can use paid upstream APIs; a provider's presence does not prove entitlement or a free tier. Do not print gateway/provider credentials.
 
 ## Initialize and discover
 

@@ -16,4 +16,4 @@ Biến chứa khóa gateway đã cấp, không refresh token upstream và không
 
 Preset ghi `env` trong `~/.claude/settings.json`, không các trường tự đặt `baseUrl`/`defaultModel`. Xem lại và backup. Claude Desktop là sản phẩm khác; đây không là công thức cấu hình desktop chung.
 
-`/api/health` và `/v1/models` có auth không chứng minh tools/media/document/quyền tài khoản. Remote dùng origin HTTPS riêng không `/v1`, không dịch vụ Kitsune hosted mặc định. [Tham khảo](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+`/api/health` và `/v1/models` có auth không chứng minh tools/media/document/quyền tài khoản. Remote dùng origin HTTPS riêng không `/v1`, không dịch vụ Kitsune hosted mặc định. [Tham khảo](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

@@ -16,4 +16,4 @@ La variable contiene una clave del gateway emitida, no un refresh token upstream
 
 El preset modifica `env` en `~/.claude/settings.json`, no campos superiores inventados `baseUrl`/`defaultModel`. Revisa/respalda antes. Claude Desktop es otro producto; esto no es una receta universal para él.
 
-Health `/api/health` y catálogo autenticado `/v1/models` no prueban herramientas, documentos o permisos. Remoto: tu origen HTTPS sin `/v1`, no un servicio Kitsune incluido. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
+Health `/api/health` y catálogo autenticado `/v1/models` no prueban herramientas, documentos o permisos. Remoto: tu origen HTTPS sin `/v1`, no un servicio Kitsune incluido. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).

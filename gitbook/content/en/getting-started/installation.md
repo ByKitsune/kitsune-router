@@ -21,9 +21,9 @@ The launcher can bind to all interfaces by default. For local-only use, append `
 
 Run at the root of the confirmed repository or an existing checkout, not an `app/` subdirectory.
 
-For a **fresh** source install only, generate the session secret once in private external `kitsune-router.source.env` (POSIX shell/Bun). `next dev` does not use the launcher's generator: dashboard login fails without a strong `JWT_SECRET` of at least 32 characters. For upgrades retain the effective existing JWT/API/identity secrets and absolute `DATA_DIR` using the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Review other example values only for fresh setup; never commit or print `kitsune-router.source.env`.
+For a **fresh** source install only, generate the session secret once in private external `kitsune-router.source.env` (POSIX shell/Bun). `next dev` does not use the launcher's generator: dashboard login fails without a strong `JWT_SECRET` of at least 32 characters. For upgrades retain the effective existing JWT/API/identity secrets and absolute `DATA_DIR` using the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Review other example values only for fresh setup; never commit or print `kitsune-router.source.env`.
 
-Use Bun for source development and production. [Bun source setup](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INSTALLATION.md#source-checkout)
+Use Bun for source development and production. [Bun source setup](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
@@ -59,6 +59,6 @@ For production source builds use `bun run build` followed by `HOSTNAME=127.0.0.1
 
 Defaults are `~/.kitsune-router` or `%APPDATA%\kitsune-router` on Windows. An explicit `DATA_DIR` stays authoritative. Active state is SQLite at `db/data.sqlite`, not `db.json`; retain `secrets.json`, `machine-id`, `auth/` and `mitm/` too.
 
-Stop ZenRouter/9Router and helpers, back up the whole private directory, and read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Default startup can verify/copy legacy state without deleting originals or overwriting an existing destination. Preserve secrets, crypto derivation constants and trusted roots. Containers keep the same volume/mount at the effective `DATA_DIR` (`/app/data` by default); retain supported custom paths rather than replacing them.
+Stop ZenRouter/9Router and helpers, back up the whole private directory, and read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Default startup can verify/copy legacy state without deleting originals or overwriting an existing destination. Preserve secrets, crypto derivation constants and trusted roots. Containers keep the same volume/mount at the effective `DATA_DIR` (`/app/data` by default); retain supported custom paths rather than replacing them.
 
-Set a strong `INITIAL_PASSWORD` before exposure; then follow [quick start](/en/getting-started/quick-start/). For canonical GHCR access and linux/amd64 limitations, see [Docker](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md).
+Set a strong `INITIAL_PASSWORD` before exposure; then follow [quick start](/en/getting-started/quick-start/). For canonical GHCR access and linux/amd64 limitations, see [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md).
