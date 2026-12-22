@@ -15,7 +15,7 @@ import { decloakStreamChunk } from "./claudeCloaking.js";
 import { restoreOpenAIToolNameDeltas } from "./toolCompressor.js";
 import { sanitizeClientError } from "./clientErrors.js";
 import { extractResponseError, geminiResponseError, responseErrorToClient } from "../translator/concerns/responseError.js";
-import { geminiFinishReason } from "../translator/concerns/finishReason.js";
+import { geminiFinishReason, responsesSchemaError } from "../translator/concerns/finishReason.js";
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
@@ -375,6 +375,9 @@ export function createSSEStream(options = {}) {
     delete data.prompt_filter_results;
     accumulateToolCalls(toolCallStore, data);
     if (terminal) {
+      if (data.type === "response.failed" && responsesSchemaError(data.response?.error?.code)) {
+        markFailed(data.response.error.message, extractResponseError(data));
+      }
       await finalizeStream();
       clientTerminalSeen = true;
     }

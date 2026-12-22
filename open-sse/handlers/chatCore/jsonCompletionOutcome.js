@@ -2,7 +2,7 @@ import { responsesToolIdentity } from "../../translator/concerns/responsesNamesp
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
-import { fromOpenAIFinish, geminiFinishReason } from "../../translator/concerns/finishReason.js";
+import { fromOpenAIFinish, geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
 import { toGeminiUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
@@ -236,7 +236,8 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
 
   const usage = responseBody.usage || {};
   const truncated = ["length", "max_tokens"].includes(choice.finish_reason);
-  const status = truncated ? "incomplete" : "completed";
+  const error = responsesSchemaError(choice.finish_reason);
+  const status = error ? "failed" : truncated ? "incomplete" : "completed";
 
   return {
     id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
@@ -247,8 +248,8 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
     ...(typeof responseBody.service_tier === "string" ? { service_tier: responseBody.service_tier } : {}),
     ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
     background: false,
-    error: null,
-    output,
+    error,
+    output: error ? [] : output,
     usage: {
       input_tokens: usage.prompt_tokens || usage.input_tokens || 0,
       output_tokens: usage.completion_tokens || usage.output_tokens || 0,
