@@ -8,6 +8,12 @@
 
 Kitsune Router connects coding tools, agents and SDKs to the providers **you choose** through a local dashboard and compatible APIs. Configure accounts, model combos, fallback, translation and usage tracking without a required ByKitsune account or a prescribed provider order. Requests still go to the upstreams you configure; local-first does not mean offline inference.
 
+## JavaScript on master
+
+[**Update an existing installation**](docs/audit/2026-12-22-js-router.md#updating-a-running-source-installation) · [Balance concurrent requests](docs/LOAD-BALANCING.md) · [Bun CLI and JSON profiles](docs/audit/2026-12-22-js-router.md#source-cli) · [Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway)
+
+The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to rotate equally loaded accounts and distribute overlapping requests. The [December 22 review](docs/audit/2026-12-22-js-router.md) covers provider updates and usage recording. **Google can suspend or permanently ban accounts for third-party Gemini CLI or Antigravity OAuth use.** Both profiles require [explicit opt-in](docs/audit/2026-12-22-js-router.md#google-oauth-risk).
+
 ## Version 1.1.1
 
 The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
@@ -68,7 +74,7 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 The canonical repository is available; an existing checkout can also be used. The launcher can bind beyond loopback by default; for a local-only session use `kitsune-router --host 127.0.0.1` (or append `--host 127.0.0.1` to bunx). Set a strong `INITIAL_PASSWORD` in your private environment before exposing the service. Open `http://localhost:20128/dashboard`, connect a permitted upstream, create/copy a gateway API key, and select a model actually listed by your installation.
 
-For a production build, run `bun run build` and start it with `bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Bun imports the committed npm lockfile during frozen installation. See the [source installation guide](docs/INSTALLATION.md#source-checkout).
+For a production build, run `bun run build` and start it with `bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Bun installs from the committed `bun.lock`. See the [source installation guide](docs/INSTALLATION.md#source-checkout).
 
 Application and documentation fonts are included in their locked dependency trees; their builds do not fetch Google Fonts. Install dependencies before building.
 

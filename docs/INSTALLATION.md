@@ -46,7 +46,7 @@ Removing the package does not remove your state. Do not delete data as a trouble
 
 ## Source checkout
 
-Use **Bun >=1.4.4** from the checkout root. `bun install --frozen-lockfile` imports the committed `package-lock.json` without rewriting it. npm and Bun share this lockfile.
+Use **Bun >=1.4.4** from the checkout root. `bun install --frozen-lockfile` reads the project's committed `bun.lock`. Keep `package-lock.json` synchronized for dependency and release checks. For existing services, follow the [source upgrade procedure](audit/2026-12-22-js-router.md#updating-a-running-source-installation).
 The installer provisions Bun 1.4.5 when it needs to install Bun. Current CI and source container builds use the same runtime pin, and the test suite runs on Bun.
 
 The initialization below is for a **fresh source install** (POSIX shell and Bun). `next dev` does not run the CLI's secret generator, and source/standalone execution must not assume automatic secret provisioning. A strong `JWT_SECRET` of at least 32 characters is required; otherwise dashboard login fails. Generate it once into private external `kitsune-router.source.env`, reuse it on restarts, and never commit or print it. For existing state, retain the original effective `JWT_SECRET`, `API_KEY_SECRET`, `MACHINE_ID_SALT` and absolute `DATA_DIR` using [migration](MIGRATION.md), not new generated values.

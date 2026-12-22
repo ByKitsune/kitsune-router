@@ -1,0 +1,759 @@
+{
+  "repository": "https://github.com/decolua/9router",
+  "as_of": "2026-12-22",
+  "revision": "e6214d74f5830fb8f2301cdf449d471031f0e154",
+  "baseline": "https://github.com/ByKitsune/kitsune-router/blob/42b9175f90b6c190653c6437f17c3ca68a43a737/gateway/research/9router-index.json",
+  "scope": "Additional issue search results outside the creation-date index. Sorted by issue number. Inclusion does not establish a bug in Kitsune or a fix.",
+  "issues": [
+    {
+      "number": 5359,
+      "updated": "2026-11-02T19:47:48Z",
+      "state": "open"
+    },
+    {
+      "number": 5345,
+      "updated": "2026-10-30T15:41:46Z",
+      "state": "open"
+    },
+    {
+      "number": 5334,
+      "updated": "2026-10-30T06:31:23Z",
+      "state": "open"
+    },
+    {
+      "number": 5319,
+      "updated": "2026-11-19T15:50:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5299,
+      "updated": "2026-10-28T17:04:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5295,
+      "updated": "2026-10-28T14:50:47Z",
+      "state": "open"
+    },
+    {
+      "number": 5282,
+      "updated": "2026-11-18T04:57:32Z",
+      "state": "open"
+    },
+    {
+      "number": 5278,
+      "updated": "2026-10-28T00:58:02Z",
+      "state": "open"
+    },
+    {
+      "number": 5275,
+      "updated": "2026-11-01T11:17:45Z",
+      "state": "open"
+    },
+    {
+      "number": 5268,
+      "updated": "2026-12-05T12:13:27Z",
+      "state": "closed"
+    },
+    {
+      "number": 5253,
+      "updated": "2026-10-26T16:55:22Z",
+      "state": "open"
+    },
+    {
+      "number": 5249,
+      "updated": "2026-12-07T01:26:08Z",
+      "state": "open"
+    },
+    {
+      "number": 5245,
+      "updated": "2026-11-16T03:17:38Z",
+      "state": "closed"
+    },
+    {
+      "number": 5236,
+      "updated": "2026-10-26T08:34:17Z",
+      "state": "open"
+    },
+    {
+      "number": 5228,
+      "updated": "2026-12-17T07:22:39Z",
+      "state": "closed"
+    },
+    {
+      "number": 5202,
+      "updated": "2026-10-25T10:01:55Z",
+      "state": "open"
+    },
+    {
+      "number": 5188,
+      "updated": "2026-10-28T19:39:07Z",
+      "state": "open"
+    },
+    {
+      "number": 5185,
+      "updated": "2026-11-27T04:06:37Z",
+      "state": "open"
+    },
+    {
+      "number": 5177,
+      "updated": "2026-10-24T13:49:53Z",
+      "state": "open"
+    },
+    {
+      "number": 5169,
+      "updated": "2026-11-18T01:53:26Z",
+      "state": "open"
+    },
+    {
+      "number": 5149,
+      "updated": "2026-11-26T14:12:11Z",
+      "state": "open"
+    },
+    {
+      "number": 5128,
+      "updated": "2026-10-30T02:07:33Z",
+      "state": "closed"
+    },
+    {
+      "number": 5113,
+      "updated": "2026-11-18T05:15:50Z",
+      "state": "open"
+    },
+    {
+      "number": 5111,
+      "updated": "2026-10-22T09:59:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5097,
+      "updated": "2026-11-20T08:40:29Z",
+      "state": "open"
+    },
+    {
+      "number": 5083,
+      "updated": "2026-10-21T12:13:46Z",
+      "state": "open"
+    },
+    {
+      "number": 5081,
+      "updated": "2026-12-15T18:05:17Z",
+      "state": "open"
+    },
+    {
+      "number": 5074,
+      "updated": "2026-10-21T09:14:44Z",
+      "state": "open"
+    },
+    {
+      "number": 5068,
+      "updated": "2026-11-14T06:43:24Z",
+      "state": "closed"
+    },
+    {
+      "number": 5033,
+      "updated": "2026-10-20T14:36:25Z",
+      "state": "open"
+    },
+    {
+      "number": 5030,
+      "updated": "2026-12-10T22:21:13Z",
+      "state": "open"
+    },
+    {
+      "number": 5025,
+      "updated": "2026-12-05T12:13:25Z",
+      "state": "closed"
+    },
+    {
+      "number": 5024,
+      "updated": "2026-10-22T02:10:07Z",
+      "state": "open"
+    },
+    {
+      "number": 5018,
+      "updated": "2026-10-18T23:13:45Z",
+      "state": "open"
+    },
+    {
+      "number": 5005,
+      "updated": "2026-11-05T19:05:47Z",
+      "state": "open"
+    },
+    {
+      "number": 5001,
+      "updated": "2026-10-18T06:39:17Z",
+      "state": "open"
+    },
+    {
+      "number": 4992,
+      "updated": "2026-10-25T04:26:40Z",
+      "state": "closed"
+    },
+    {
+      "number": 4985,
+      "updated": "2026-10-24T16:54:55Z",
+      "state": "open"
+    },
+    {
+      "number": 4983,
+      "updated": "2026-10-20T07:39:23Z",
+      "state": "open"
+    },
+    {
+      "number": 4971,
+      "updated": "2026-10-19T19:46:07Z",
+      "state": "open"
+    },
+    {
+      "number": 4921,
+      "updated": "2026-10-15T19:12:05Z",
+      "state": "open"
+    },
+    {
+      "number": 4875,
+      "updated": "2026-10-31T09:27:49Z",
+      "state": "open"
+    },
+    {
+      "number": 4865,
+      "updated": "2026-10-25T21:54:58Z",
+      "state": "open"
+    },
+    {
+      "number": 4858,
+      "updated": "2026-10-24T14:39:40Z",
+      "state": "open"
+    },
+    {
+      "number": 4853,
+      "updated": "2026-10-15T06:03:28Z",
+      "state": "open"
+    },
+    {
+      "number": 4845,
+      "updated": "2026-10-15T13:00:45Z",
+      "state": "closed"
+    },
+    {
+      "number": 4832,
+      "updated": "2026-10-15T11:43:20Z",
+      "state": "open"
+    },
+    {
+      "number": 4829,
+      "updated": "2026-10-17T04:07:47Z",
+      "state": "open"
+    },
+    {
+      "number": 4788,
+      "updated": "2026-11-19T15:35:58Z",
+      "state": "open"
+    },
+    {
+      "number": 4771,
+      "updated": "2026-10-12T17:33:16Z",
+      "state": "open"
+    },
+    {
+      "number": 4766,
+      "updated": "2026-10-12T12:59:04Z",
+      "state": "open"
+    },
+    {
+      "number": 4760,
+      "updated": "2026-12-02T15:08:38Z",
+      "state": "closed"
+    },
+    {
+      "number": 4745,
+      "updated": "2026-11-19T21:08:30Z",
+      "state": "open"
+    },
+    {
+      "number": 4738,
+      "updated": "2026-10-11T08:01:27Z",
+      "state": "open"
+    },
+    {
+      "number": 4736,
+      "updated": "2026-10-11T07:26:59Z",
+      "state": "open"
+    },
+    {
+      "number": 4734,
+      "updated": "2026-10-11T05:03:04Z",
+      "state": "open"
+    },
+    {
+      "number": 4726,
+      "updated": "2026-12-16T12:49:02Z",
+      "state": "open"
+    },
+    {
+      "number": 4673,
+      "updated": "2026-11-26T16:38:13Z",
+      "state": "open"
+    },
+    {
+      "number": 4670,
+      "updated": "2026-11-25T04:14:51Z",
+      "state": "open"
+    },
+    {
+      "number": 4664,
+      "updated": "2026-12-18T07:23:48Z",
+      "state": "open"
+    },
+    {
+      "number": 4663,
+      "updated": "2026-11-22T05:05:03Z",
+      "state": "open"
+    },
+    {
+      "number": 4640,
+      "updated": "2026-12-05T12:13:26Z",
+      "state": "closed"
+    },
+    {
+      "number": 4638,
+      "updated": "2026-10-12T09:02:27Z",
+      "state": "open"
+    },
+    {
+      "number": 4624,
+      "updated": "2026-10-06T02:07:33Z",
+      "state": "open"
+    },
+    {
+      "number": 4568,
+      "updated": "2026-10-24T14:15:10Z",
+      "state": "open"
+    },
+    {
+      "number": 4557,
+      "updated": "2026-11-13T08:39:13Z",
+      "state": "open"
+    },
+    {
+      "number": 4549,
+      "updated": "2026-10-03T12:41:55Z",
+      "state": "open"
+    },
+    {
+      "number": 4535,
+      "updated": "2026-10-02T07:52:42Z",
+      "state": "open"
+    },
+    {
+      "number": 4529,
+      "updated": "2026-11-15T13:25:17Z",
+      "state": "open"
+    },
+    {
+      "number": 4509,
+      "updated": "2026-10-01T03:27:31Z",
+      "state": "open"
+    },
+    {
+      "number": 4498,
+      "updated": "2026-09-30T15:58:35Z",
+      "state": "open"
+    },
+    {
+      "number": 4496,
+      "updated": "2026-09-30T14:53:57Z",
+      "state": "open"
+    },
+    {
+      "number": 4470,
+      "updated": "2026-10-05T11:11:00Z",
+      "state": "open"
+    },
+    {
+      "number": 4345,
+      "updated": "2026-10-08T19:29:59Z",
+      "state": "open"
+    },
+    {
+      "number": 4297,
+      "updated": "2026-09-24T04:15:52Z",
+      "state": "open"
+    },
+    {
+      "number": 4277,
+      "updated": "2026-09-29T15:03:39Z",
+      "state": "open"
+    },
+    {
+      "number": 4276,
+      "updated": "2026-09-29T15:03:25Z",
+      "state": "open"
+    },
+    {
+      "number": 4271,
+      "updated": "2026-09-23T06:52:12Z",
+      "state": "open"
+    },
+    {
+      "number": 4261,
+      "updated": "2026-09-24T02:24:01Z",
+      "state": "closed"
+    },
+    {
+      "number": 4255,
+      "updated": "2026-11-15T23:49:13Z",
+      "state": "open"
+    },
+    {
+      "number": 4250,
+      "updated": "2026-12-11T21:44:34Z",
+      "state": "open"
+    },
+    {
+      "number": 4248,
+      "updated": "2026-11-15T14:58:24Z",
+      "state": "open"
+    },
+    {
+      "number": 4246,
+      "updated": "2026-09-25T02:17:39Z",
+      "state": "open"
+    },
+    {
+      "number": 4231,
+      "updated": "2026-09-21T15:07:22Z",
+      "state": "open"
+    },
+    {
+      "number": 4186,
+      "updated": "2026-12-14T13:56:14Z",
+      "state": "open"
+    },
+    {
+      "number": 4167,
+      "updated": "2026-09-23T12:05:40Z",
+      "state": "open"
+    },
+    {
+      "number": 4140,
+      "updated": "2026-11-22T04:38:21Z",
+      "state": "open"
+    },
+    {
+      "number": 4129,
+      "updated": "2026-10-24T15:51:25Z",
+      "state": "closed"
+    },
+    {
+      "number": 4127,
+      "updated": "2026-10-14T14:01:11Z",
+      "state": "open"
+    },
+    {
+      "number": 4126,
+      "updated": "2026-10-16T13:11:02Z",
+      "state": "open"
+    },
+    {
+      "number": 4125,
+      "updated": "2026-10-12T22:39:43Z",
+      "state": "closed"
+    },
+    {
+      "number": 4122,
+      "updated": "2026-12-07T16:51:33Z",
+      "state": "open"
+    },
+    {
+      "number": 4118,
+      "updated": "2026-10-19T21:23:30Z",
+      "state": "open"
+    },
+    {
+      "number": 4104,
+      "updated": "2026-12-01T08:38:42Z",
+      "state": "open"
+    },
+    {
+      "number": 4101,
+      "updated": "2026-10-19T05:08:50Z",
+      "state": "open"
+    },
+    {
+      "number": 4098,
+      "updated": "2026-10-24T14:42:00Z",
+      "state": "open"
+    },
+    {
+      "number": 4085,
+      "updated": "2026-12-16T12:57:28Z",
+      "state": "open"
+    },
+    {
+      "number": 4072,
+      "updated": "2026-09-15T03:41:54Z",
+      "state": "open"
+    },
+    {
+      "number": 4070,
+      "updated": "2026-11-25T04:14:53Z",
+      "state": "open"
+    },
+    {
+      "number": 4049,
+      "updated": "2026-09-14T04:21:04Z",
+      "state": "closed"
+    },
+    {
+      "number": 4016,
+      "updated": "2026-11-14T06:43:35Z",
+      "state": "closed"
+    },
+    {
+      "number": 4015,
+      "updated": "2026-09-13T06:35:18Z",
+      "state": "open"
+    },
+    {
+      "number": 4013,
+      "updated": "2026-12-15T18:15:37Z",
+      "state": "open"
+    },
+    {
+      "number": 3929,
+      "updated": "2026-11-26T07:39:52Z",
+      "state": "closed"
+    },
+    {
+      "number": 3928,
+      "updated": "2026-12-05T13:10:06Z",
+      "state": "closed"
+    },
+    {
+      "number": 3918,
+      "updated": "2026-09-26T15:23:45Z",
+      "state": "open"
+    },
+    {
+      "number": 3897,
+      "updated": "2026-12-16T15:15:26Z",
+      "state": "open"
+    },
+    {
+      "number": 3874,
+      "updated": "2026-11-25T11:20:38Z",
+      "state": "open"
+    },
+    {
+      "number": 3839,
+      "updated": "2026-11-19T20:23:35Z",
+      "state": "open"
+    },
+    {
+      "number": 3796,
+      "updated": "2026-09-16T08:14:34Z",
+      "state": "open"
+    },
+    {
+      "number": 3763,
+      "updated": "2026-12-05T13:09:59Z",
+      "state": "closed"
+    },
+    {
+      "number": 3710,
+      "updated": "2026-10-27T05:00:58Z",
+      "state": "open"
+    },
+    {
+      "number": 3701,
+      "updated": "2026-11-12T06:05:51Z",
+      "state": "open"
+    },
+    {
+      "number": 3675,
+      "updated": "2026-09-23T21:38:39Z",
+      "state": "open"
+    },
+    {
+      "number": 3588,
+      "updated": "2026-12-13T09:00:18Z",
+      "state": "open"
+    },
+    {
+      "number": 3510,
+      "updated": "2026-10-19T21:23:28Z",
+      "state": "open"
+    },
+    {
+      "number": 3463,
+      "updated": "2026-09-24T12:07:39Z",
+      "state": "open"
+    },
+    {
+      "number": 3409,
+      "updated": "2026-10-24T14:20:24Z",
+      "state": "open"
+    },
+    {
+      "number": 3398,
+      "updated": "2026-09-20T15:15:00Z",
+      "state": "open"
+    },
+    {
+      "number": 3358,
+      "updated": "2026-11-26T13:52:26Z",
+      "state": "open"
+    },
+    {
+      "number": 3312,
+      "updated": "2026-10-31T08:15:07Z",
+      "state": "open"
+    },
+    {
+      "number": 3232,
+      "updated": "2026-10-14T03:14:22Z",
+      "state": "open"
+    },
+    {
+      "number": 3059,
+      "updated": "2026-12-13T10:42:37Z",
+      "state": "closed"
+    },
+    {
+      "number": 3041,
+      "updated": "2026-09-26T17:27:52Z",
+      "state": "open"
+    },
+    {
+      "number": 3017,
+      "updated": "2026-10-16T14:15:24Z",
+      "state": "open"
+    },
+    {
+      "number": 2976,
+      "updated": "2026-12-13T10:42:49Z",
+      "state": "closed"
+    },
+    {
+      "number": 2938,
+      "updated": "2026-11-15T09:13:00Z",
+      "state": "open"
+    },
+    {
+      "number": 2902,
+      "updated": "2026-10-02T15:55:05Z",
+      "state": "open"
+    },
+    {
+      "number": 2720,
+      "updated": "2026-10-18T10:05:23Z",
+      "state": "open"
+    },
+    {
+      "number": 2690,
+      "updated": "2026-10-11T06:08:43Z",
+      "state": "open"
+    },
+    {
+      "number": 2661,
+      "updated": "2026-12-05T08:36:57Z",
+      "state": "open"
+    },
+    {
+      "number": 1995,
+      "updated": "2026-12-16T15:13:51Z",
+      "state": "open"
+    },
+    {
+      "number": 1974,
+      "updated": "2026-12-21T16:33:45Z",
+      "state": "closed"
+    },
+    {
+      "number": 1692,
+      "updated": "2026-09-30T08:36:30Z",
+      "state": "open"
+    },
+    {
+      "number": 1677,
+      "updated": "2026-11-24T10:43:00Z",
+      "state": "open"
+    },
+    {
+      "number": 1557,
+      "updated": "2026-09-30T08:36:04Z",
+      "state": "open"
+    },
+    {
+      "number": 1534,
+      "updated": "2026-12-02T04:07:02Z",
+      "state": "closed"
+    },
+    {
+      "number": 1523,
+      "updated": "2026-11-25T04:12:40Z",
+      "state": "open"
+    },
+    {
+      "number": 1512,
+      "updated": "2026-11-03T14:26:51Z",
+      "state": "open"
+    },
+    {
+      "number": 1419,
+      "updated": "2026-12-16T03:51:11Z",
+      "state": "closed"
+    },
+    {
+      "number": 1298,
+      "updated": "2026-12-03T15:26:27Z",
+      "state": "open"
+    },
+    {
+      "number": 1094,
+      "updated": "2026-12-10T04:41:48Z",
+      "state": "open"
+    },
+    {
+      "number": 1092,
+      "updated": "2026-12-16T03:51:28Z",
+      "state": "closed"
+    },
+    {
+      "number": 1091,
+      "updated": "2026-12-16T03:51:32Z",
+      "state": "closed"
+    },
+    {
+      "number": 1089,
+      "updated": "2026-12-16T03:51:00Z",
+      "state": "closed"
+    },
+    {
+      "number": 1053,
+      "updated": "2026-12-16T03:51:58Z",
+      "state": "open"
+    },
+    {
+      "number": 1002,
+      "updated": "2026-12-16T03:52:04Z",
+      "state": "open"
+    },
+    {
+      "number": 993,
+      "updated": "2026-11-11T02:22:38Z",
+      "state": "open"
+    },
+    {
+      "number": 987,
+      "updated": "2026-09-14T03:16:33Z",
+      "state": "open"
+    },
+    {
+      "number": 476,
+      "updated": "2026-12-04T09:54:40Z",
+      "state": "closed"
+    }
+  ]
+}
