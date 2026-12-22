@@ -5,6 +5,8 @@ const MAX_ACTIVE_ADMISSIONS = 256;
 const ADMISSION_COMMIT_SIZE = 64;
 const ADMISSION_COMMIT_BYTES = 512 * 1024;
 const BATCH_SIZE = 20;
+const BACKLOG_THRESHOLD = 64;
+const BACKLOG_BATCH_SIZE = 128;
 const BATCH_BYTES = 256 * 1024;
 const BATCH_WRITE_MS = 8;
 
@@ -19,6 +21,7 @@ export function initializeOutbox(db, project, onProjected = () => {}) {
     timer: null, timerDue: 0, stopped: false, project, onProjected,
     accepted: 0, projected: 0, duplicates: 0, retries: 0, rejected: 0, errors: 0,
     commitBatches: 0, groupedReceipts: 0, commitBatchMax: 0, commitFailures: 0,
+    projectionBatches: 0, projectionBatchMax: 0,
     maxAdmissions: admissionLimit(process.env.USAGE_ADMISSION_MAX_EVENTS, 4096, MAX_EVENTS),
     maxAdmissionBytes: admissionLimit(process.env.USAGE_ADMISSION_MAX_BYTES, 16 * 1024 * 1024, MAX_BYTES),
     activeAdmissions: 0, admissionBytes: 0, admissionTimer: null, firstAdmission: null, lastAdmission: null,
@@ -144,21 +147,24 @@ function encodeOutboxRecord(state, payload) {
 
 function commitOutboxRecords(db, state, records) {
   const outcomes = db.transaction(() => {
-    let count, storedBytes;
+    const limits = db.get(`SELECT
+      (SELECT value FROM _meta WHERE key = 'usageOutboxDepth') AS depth,
+      (SELECT value FROM _meta WHERE key = 'usageOutboxBytes') AS bytes`);
+    let count = Number(limits.depth || 0);
+    let storedBytes = Number(limits.bytes || 0);
     return records.map(({ eventId, serialized, bytes, acceptedAt }) => {
-      if (hasAcceptedUsage(db, eventId)) return { eventId, accepted: true, duplicate: true };
-      if (count === undefined) {
-        const limits = db.get(`SELECT
-          (SELECT value FROM _meta WHERE key = 'usageOutboxDepth') AS depth,
-          (SELECT value FROM _meta WHERE key = 'usageOutboxBytes') AS bytes`);
-        count = Number(limits.depth || 0);
-        storedBytes = Number(limits.bytes || 0);
-      }
-      if (count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES) {
+      // The pricing pre-check can race another process. Keep both identity
+      // checks in the insert under the writer lock. Only re-read duplicates
+      // or a full queue so a prior receipt always takes precedence over capacity.
+      const full = count >= MAX_EVENTS || storedBytes + bytes > MAX_BYTES;
+      const inserted = !full && db.run(`INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt)
+        SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM usageHistory WHERE eventId = ?)
+        ON CONFLICT(eventId) DO NOTHING`, [eventId, serialized, bytes, acceptedAt, eventId]);
+      if (!inserted || !inserted.changes) {
+        if (hasAcceptedUsage(db, eventId)) return { eventId, accepted: true, duplicate: true };
+        if (!full) throw new Error("Usage outbox insert was ignored");
         return Object.assign(new Error("Durable usage outbox is full; retry acceptance"), { code: "USAGE_OUTBOX_FULL", eventId });
       }
-      db.run("INSERT INTO usageOutbox(eventId, payload, bytes, acceptedAt) VALUES(?, ?, ?, ?)",
-        [eventId, serialized, bytes, acceptedAt]);
       count++;
       storedBytes += bytes;
       return { eventId, accepted: true, duplicate: false };
@@ -262,8 +268,24 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
     // ready backlog under the writer lock for each small FIFO batch. The
     // event-specific path already has a unique index lookup.
     const source = eventId ? "usageOutbox" : "usageOutbox INDEXED BY idx_uo_fifo";
-    const rows = db.all(`SELECT eventId, payload, bytes, attempts FROM ${source} WHERE ${eligible} ORDER BY acceptedAt, rowid LIMIT ?`,
-      [...params, BATCH_SIZE]);
+    const fifo = `FROM ${source} WHERE ${eligible} ORDER BY acceptedAt, rowid LIMIT ?`;
+    let limit = 1;
+    if (!eventId) {
+      // Bound the payload read itself, not just the later projection loop.
+      // The writer lock keeps the eligible FIFO prefix stable between scans.
+      const sizes = db.all(`SELECT bytes ${fifo}`, [...params, BACKLOG_BATCH_SIZE]);
+      const maxRows = sizes.length >= BACKLOG_THRESHOLD ? BACKLOG_BATCH_SIZE : BATCH_SIZE;
+      let bytes = 0;
+      limit = 0;
+      for (const row of sizes) {
+        if (limit >= maxRows || (limit && bytes + row.bytes > BATCH_BYTES)) break;
+        bytes += row.bytes;
+        limit++;
+      }
+      if (!limit) return;
+      moreReady = sizes.length > limit || sizes.length === BACKLOG_BATCH_SIZE;
+    }
+    const rows = db.all(`SELECT eventId, payload, bytes, attempts ${fifo}`, [...params, limit]);
     if (rows.length > 1 && hasWriterLock(db) === true) {
       // Most events complete together. Accumulate the daily totals while the
       // writer owns this batch and flush one summary per touched day.
@@ -278,7 +300,7 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
         }));
         projected = group.updated;
         processed = group.visited;
-        moreReady = processed < rows.length || rows.length === BATCH_SIZE;
+        moreReady ||= processed < rows.length;
         return;
       } catch (error) {
         // A failed savepoint leaves its siblings queued. An engine rollback
@@ -309,10 +331,12 @@ export function projectOutboxBatch(db, { eventId = null, force = false } = {}) {
         if (eventId) { projectionError = error; return false; }
       }
     });
-    moreReady = visited < rows.length || rows.length === BATCH_SIZE;
+    moreReady ||= visited < rows.length;
   });
 
   if (processed || retries) {
+    state.projectionBatches++;
+    state.projectionBatchMax = Math.max(state.projectionBatchMax, processed + retries);
     state.projected += projected;
     state.retries += retries;
     if (projected) {
@@ -336,9 +360,11 @@ export function usageOutboxMetrics(db) {
   return {
     accepted: state.accepted, projected: state.projected, duplicates: state.duplicates, retries: state.retries,
     errors: state.errors, rejected: state.rejected, accepting: state.admissions.size,
-    activeAdmissions: state.activeAdmissions, admissionBytes: state.admissionBytes,
+    activeAdmissions: state.activeAdmissions, waitingAdmissions: state.admissions.size - state.activeAdmissions,
+    admissionBytes: state.admissionBytes,
     commitBatches: state.commitBatches, groupedReceipts: state.groupedReceipts,
     commitBatchMax: state.commitBatchMax, commitFailures: state.commitFailures,
+    projectionBatches: state.projectionBatches, projectionBatchMax: state.projectionBatchMax,
     depth: queue.depth, bytes: queue.bytes, failedEvents: queue.failedEvents || 0,
     oldestAgeMs: queue.oldest == null ? 0 : Math.max(0, Date.now() - queue.oldest),
   };

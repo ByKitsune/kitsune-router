@@ -108,15 +108,32 @@ export async function getPricing() {
   return merged;
 }
 
+// One burst of requests can arrive while the same immutable pricing inputs
+// are being loaded. Share only the in-flight read, never the final quote:
+// the tariff, timestamp, node identity and provenance are per request.
+const pendingPricingInputs = new WeakMap();
+
+async function loadPricingInputs(db) {
+  const revision = readScopeRevision(db, ["pricing", "nodes"]);
+  const [userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
+    getSavedPricing(), import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"), import("open-sse/translator/concerns/thinkingUnified.js"),
+  ]);
+  return { revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix };
+}
+
+function pricingInputs(db) {
+  const pending = pendingPricingInputs.get(db);
+  if (pending) return pending;
+  const read = loadPricingInputs(db).finally(() => pendingPricingInputs.delete(db));
+  pendingPricingInputs.set(db, read);
+  return read;
+}
+
 export async function getPricingForModel(provider, model, options = {}) {
   if (!model) return null;
   const db = await getAdapter();
   for (;;) {
-    const revision = readScopeRevision(db, ["pricing", "nodes"]);
-    const userPricing = await getSavedPricing();
-    const [{ getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
-      import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"), import("open-sse/translator/concerns/thinkingUnified.js"),
-    ]);
+    const { revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix } = await pricingInputs(db);
     let node;
     if (/^(?:openai|anthropic)-compatible-/.test(provider || "")) {
       const { getProviderNodeById } = await import("./nodesRepo.js");

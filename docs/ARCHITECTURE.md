@@ -230,13 +230,22 @@ transactions temporarily use `FULL`. [SQLite synchronous modes](https://sqlite.o
 Declarative schema/backup target 5 indexes `usageOutbox(acceptedAt)` for FIFO
 projection. Ties use SQLite rowids. A partial index covers previously failed
 events. One SQLite snapshot reads the trigger-maintained queue depth and bytes,
-the oldest acceptance time, and the failure count. The projector yields after
-20 items, 256 KiB or approximately eight milliseconds of work, then resumes
-on the next event-loop turn when a ready backlog remains. Each batch reads and
-writes one daily summary per affected date and increments the lifetime counter
-once. History, summaries, and removal from the outbox commit in the same write.
-If the grouped savepoint fails, the projector retries individual events in
-savepoints while it still holds the write transaction.
+the oldest acceptance time, and the failure count. Under the SQLite writer
+lock, the projector inspects the byte sizes of the first 128 eligible rows
+in FIFO order. With fewer than 64 ready events, it projects at most 20 per
+turn. At 64 or more it can project up to 128, subject to the same 256 KiB
+payload limit and an approximate eight-millisecond work budget. At least
+one eligible event can make progress. Serialization, commit and contention
+can take longer. Remaining work resumes on the next event-loop turn.
+
+Each batch reads and writes one daily summary per affected date and increments
+the lifetime counter once. History, summaries, and removal from the outbox
+commit in the same write. If the grouped savepoint fails, the projector retries
+individual events in savepoints while it still holds the write transaction.
+Concurrent pricing calls share an in-flight read of saved prices per database.
+Each quote still checks scope revisions and resolves its own provider, node,
+model, service tier and timestamp. See [native SQLite measurements and queue
+metrics](audit/2026-12-22-usage-throughput.md).
 
 Usage stats aggregate recent requests by minute in SQLite and compute exact
 latency ranks from grouped counts. Concurrent requests for the same period can

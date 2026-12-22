@@ -175,7 +175,10 @@ export async function GET(request) {
         if (Number.isFinite(result.value[field])) lines.push(line(`kitsunerouter_background_queue_${field}`, result.value[field], { queue }));
       }
       for (const [metric, field] of [["commit_batches_total", "commitBatches"], ["grouped_receipts_total", "groupedReceipts"],
-        ["commit_batch_max", "commitBatchMax"], ["commit_failures_total", "commitFailures"]]) {
+        ["commit_batch_max", "commitBatchMax"], ["commit_failures_total", "commitFailures"],
+        ["active_admissions", "activeAdmissions"], ["waiting_admissions", "waitingAdmissions"],
+        ["admission_bytes", "admissionBytes"], ["oldest_age_ms", "oldestAgeMs"], ["failed_events", "failedEvents"],
+        ["projection_batches_total", "projectionBatches"], ["projection_batch_max", "projectionBatchMax"]]) {
         if (Number.isFinite(result.value[field])) lines.push(line(`kitsunerouter_background_queue_${metric}`, result.value[field], { queue }));
       }
     }

@@ -436,19 +436,25 @@ function projectUsageTransaction(db, project) {
 }
 
 function recordProjectedUsage(db, entry, days) {
-  if (db.get(`SELECT id FROM usageHistory WHERE eventId = ?`, [entry.eventId])) return null;
   const tokens = entry.tokens || {};
   const projectedCachedTokens = reportedCachedTokens(tokens);
   const canonical = canonicalUsageTimestamp(entry.timestamp);
   const timestamp = canonical ?? entry.timestamp ?? "";
   const sourceTimestamp = entry.sourceTimestamp ?? (canonical !== null && canonical !== entry.timestamp ? entry.timestamp : null);
-  db.run(
-    `INSERT INTO usageHistory(eventId, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, ttftMs, totalMs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  const inserted = db.run(
+    `INSERT INTO usageHistory(eventId, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, ttftMs, totalMs) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(eventId) DO NOTHING`,
     [entry.eventId, timestamp, sourceTimestamp, entry.provider, entry.model, entry.connectionId, entry.apiKey, entry.endpoint,
       tokens.prompt_tokens ?? tokens.input_tokens ?? 0, tokens.completion_tokens ?? tokens.output_tokens ?? 0,
       entry.cost, entry.status, stringifyJson(tokens), stringifyJson({ inputCost: entry.inputCost, cachedCost: entry.cachedCost, outputCost: entry.outputCost, quote: entry.quote, dateKey: entry.dateKey, canonicalTokens: entry.canonicalTokens, projectedCachedTokens }),
       Number.isFinite(entry.latency?.ttft) && entry.latency.ttft > 0 ? Math.round(entry.latency.ttft) : null,
       Number.isFinite(entry.latency?.total) && entry.latency.total > 0 ? Math.round(entry.latency.total) : null]);
+  // The unique event index also covers replay from an older writer. Only
+  // check history on the exceptional path so an ignored insert cannot be
+  // mistaken for a duplicate and silently removed from the durable queue.
+  if (!inserted.changes) {
+    if (db.get("SELECT 1 FROM usageHistory WHERE eventId = ?", [entry.eventId])) return false;
+    throw new Error("Usage history insert was ignored");
+  }
   const dateKey = entry.dateKey || (canonical !== null ? getLocalDateKey(timestamp) : null);
   if (dateKey !== null) {
     let day = days.get(dateKey);

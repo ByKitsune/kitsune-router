@@ -292,3 +292,16 @@ describe("metrics reconcile terminal events separately from usage/UI logs", () =
     expect(run(false)).toEqual({});
   });
 });
+
+it("exports usage queue pressure and projection batches without exposing event IDs", async () => {
+  await record({ eventId: secretMarkers[2] });
+  const response = await scrape();
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  for (const metric of ["active_admissions", "waiting_admissions", "admission_bytes", "oldest_age_ms", "failed_events"]) {
+    expect(body).toContain(`kitsunerouter_background_queue_${metric}{queue="usage"} 0`);
+  }
+  expect(body).toContain('kitsunerouter_background_queue_projection_batches_total{queue="usage"} 1');
+  expect(body).toContain('kitsunerouter_background_queue_projection_batch_max{queue="usage"} 1');
+  expect(body).not.toContain(secretMarkers[2]);
+});

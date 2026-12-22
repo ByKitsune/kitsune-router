@@ -363,6 +363,9 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(() => admitUsage(state, "overflow", 1, waiting)).toThrow(expect.objectContaining({
       code: "USAGE_ACCEPT_BUSY", eventId: "overflow",
     }));
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({
+      accepting: 257, activeAdmissions: 256, waitingAdmissions: 1, admissionBytes: state.maxAdmissionBytes,
+    });
     const settled = Promise.allSettled(jobs);
     await db.closeDb();
     adapter = null;
@@ -393,6 +396,85 @@ describe("durable usage acceptance and exactly-once projection", () => {
       .toEqual(Array.from({ length: projected }, (_, i) => `queued-${i + 2}`));
     const totals = adapter.get("SELECT COUNT(*) AS depth, SUM(bytes) AS bytes FROM usageOutbox");
     expect(await usage.getUsageQueueMetrics()).toMatchObject({ ...totals, failedEvents: 1, oldestAgeMs: 0 });
+  });
+
+  it("projects a large ready FIFO prefix in one bounded write while retaining leases and retry delays", async () => {
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    await Promise.all(Array.from({ length: 160 }, (_, i) => queueOutboxAcceptance(adapter, frozenRequest(`wave-${i}`))));
+    adapter.run("UPDATE usageOutbox SET nextAttemptAt = ?, attempts = 1 WHERE eventId = 'wave-0'", [Date.now() + 10000]);
+    adapter.run("UPDATE usageOutbox SET leaseUntil = ? WHERE eventId = 'wave-1'", [Date.now() + 10000]);
+    const writes = vi.spyOn(adapter, "run");
+    // Hold the monotonic clock still so only the row bound can end this batch.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    expect(projectOutboxBatch(adapter)).toBe(128);
+    clock.mockRestore();
+    expect(adapter.all("SELECT eventId FROM usageHistory ORDER BY id").map(r => r.eventId))
+      .toEqual(Array.from({ length: 128 }, (_, i) => `wave-${i + 2}`));
+    expect(writes.mock.calls.filter(([sql]) => sql.startsWith("INSERT INTO usageDaily"))).toHaveLength(1);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({
+      projectionBatches: 1, projectionBatchMax: 128, depth: 32, failedEvents: 1,
+    });
+    expect(JSON.parse(adapter.get("SELECT data FROM usageDaily").data).requests).toBe(128);
+    expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("128");
+  });
+
+  it("caps the FIFO payload read before materializing a large record backlog", async () => {
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    await Promise.all(Array.from({ length: 65 }, (_, i) => queueOutboxAcceptance(adapter, {
+      ...frozenRequest(`bytes-${i}`), padding: i < 2 ? "x".repeat(150 * 1024) : "",
+    })));
+    const reads = vi.spyOn(adapter, "all");
+    expect(projectOutboxBatch(adapter)).toBe(1);
+    const query = reads.mock.calls.find(([sql]) => sql.startsWith("SELECT eventId, payload, bytes"));
+    expect(query[1].at(-1)).toBe(1);
+    expect(adapter.get("SELECT eventId FROM usageHistory").eventId).toBe("bytes-0");
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 64, projectionBatchMax: 1 });
+  });
+
+  it("never acknowledges an ignored insert or discards a receipt without matching history", async () => {
+    const { queueOutboxAcceptance, projectOutboxBatch } = await import("@/lib/db/helpers/usageOutbox.js");
+    const entry = frozenRequest("ignored");
+    adapter.exec("CREATE TRIGGER ignore_acceptance BEFORE INSERT ON usageOutbox BEGIN SELECT RAISE(IGNORE); END");
+    await expect(queueOutboxAcceptance(adapter, entry)).rejects.toThrow(/ignored/);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 0, commitFailures: 1, accepted: 0 });
+    adapter.exec("DROP TRIGGER ignore_acceptance");
+    await queueOutboxAcceptance(adapter, entry);
+    adapter.exec("CREATE TRIGGER ignore_history BEFORE INSERT ON usageHistory BEGIN SELECT RAISE(IGNORE); END");
+    expect(projectOutboxBatch(adapter)).toBe(0);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 1, failedEvents: 1, projected: 0 });
+    adapter.exec("DROP TRIGGER ignore_history");
+    expect(projectOutboxBatch(adapter, { force: true })).toBe(1);
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 0, projected: 1 });
+  });
+
+  it("coalesces a burst of pricing reads without mixing tariff periods or stale overrides", async () => {
+    const { getPricingForModel } = await import("@/lib/db/repos/pricingRepo.js");
+    const read = vi.spyOn(adapter, "get");
+    const quotes = await Promise.all(Array.from({ length: 48 }, (_, i) =>
+      getPricingForModel("gemini", "gemini-3.8-flash", {
+        timestamp: i % 2 ? "2026-12-31T12:00:00Z" : "2027-01-01T12:00:00Z",
+      })));
+    expect(read.mock.calls.filter(([, params]) => params?.[0] === "cacheRevision:pricing").length).toBeLessThanOrEqual(3);
+    expect(quotes[0].input).toBeGreaterThan(quotes[1].input);
+    for (const [i, quote] of quotes.entries()) expect(quote.input).toBe(quotes[i % 2].input);
+    expect((await getPricingForModel(provider, model)).input).toBe(2);
+    await db.updatePricing({ [provider]: { [model]: { input: 17 } } });
+    expect((await getPricingForModel(provider, model)).input).toBe(17);
+  });
+
+  it("discards an in-flight burst snapshot when the pricing revision changes before use", async () => {
+    const { getPricingForModel } = await import("@/lib/db/repos/pricingRepo.js");
+    const read = adapter.all.bind(adapter);
+    let checks = 0;
+    vi.spyOn(adapter, "all").mockImplementation((sql, params) => {
+      if (sql.includes("FROM _meta WHERE key IN") && ++checks === 2) {
+        adapter.run("UPDATE kv SET value = ? WHERE scope = 'pricing' AND key = ?",
+          [JSON.stringify({ [model]: { input: 31, output: 42 } }), provider]);
+      }
+      return read(sql, params);
+    });
+    const quotes = await Promise.all(Array.from({ length: 12 }, () => getPricingForModel(provider, model)));
+    for (const quote of quotes) expect(quote).toMatchObject({ input: 31, output: 42 });
   });
 
   it("wakes the projector before the next idle poll when new usage is accepted", async () => {
