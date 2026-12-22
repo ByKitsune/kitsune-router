@@ -1,5 +1,7 @@
 # Kitsune Router — historical audit & knowledge map
 
+The [JavaScript reliability follow-up](2026-12-22-reliability.md) covers chat attempt limits, optional per-account usage caps, [catalog performance](2026-12-22-catalog-performance.md), [tool selection and replay](2026-12-22-tool-followup.md), [usage reports, dashboard buffering and SQLite schema 7](2026-12-22-storage-followup.md).
+
 The December 22 [9Router review](2026-12-22-9router-ports.md) maps upstream issues and patches to their JavaScript changes and test cases. The [search index](2026-12-22-9router-index.json) covers updates from October through December 22.
 
 The December 22 [model and price inventory](2026-12-22-model-pricing.md) covers [Claude](2026-12-22-claude-models.md), [Codex](2026-12-22-codex-pricing.md), [OpenCode](2026-12-22-opencode-models.md) and hosted gateways. The [usage guide](2026-12-22-price-history.md) describes updating saved estimates.

@@ -4,6 +4,8 @@ These changes describe the source candidate. Package and container publication h
 
 ## 9Router follow-up
 
+The [second review](audit/2026-12-22-reliability.md) adds optional chat attempt limits and fresh quota checks for capped Claude and Codex accounts. It extends scoped tool selections, corrects Ollama custom calls, completes TokenRouter model discovery and avoids redundant catalog reads. SQLite schema 7 indexes retained usage by key and timestamp. Paused readers of the live Usage stream consume a bounded queue.
+
 The [upstream review](audit/2026-12-22-9router-ports.md) records the original PRs, the local reproductions and differences in behavior. Nested combos now exhaust compatible branches first. Tool selection survives name compression and compatible format changes. Messages usage separates cache reads consistently in JSON and streaming. The dashboard tracks overlapping calls independently and reports prefix conflicts before saving.
 
 Jina Reader gains web and news search. OpenRouter gains account quota reporting and 54 speech models on the dedicated speech endpoint. Existing connections and stored usage records require no conversion.

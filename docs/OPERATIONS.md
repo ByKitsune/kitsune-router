@@ -16,7 +16,7 @@ For measured usage-admission limits, queue drain times and the workload used for
 
 ### Automatic schema updates
 
-The current source upgrades existing SQLite state to schema version 6 at startup. It retains the pending usage indexes from version 5 and adds a dedicated table for dated model pricing observations. Keep the same absolute `DATA_DIR` and installation secrets. Startup copies validated legacy pricing observations into SQLite with their original observation times. It keeps the original files, pricing overrides and settled usage. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
+The current source upgrades existing SQLite state to schema version 7 at startup. It preserves pending usage indexes and dated model pricing observations, and adds a partial index for per-key usage reports. Allow time and disk space for the initial backup and index build. Keep the same absolute `DATA_DIR` and installation secrets. Startup copies validated legacy pricing observations into SQLite with their original observation times. It keeps the original files, pricing overrides and settled usage. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
 
 Integrity checks run before mutation. Schema changes require a verified pre-change
 backup. Startup stops if it cannot create that backup. Keep a separately verified
@@ -110,6 +110,14 @@ The startup scheduler and manual models.dev refresh share one active fetch per p
 The bundled December 12 snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. New validated refreshes append observations to SQLite. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-12-modelsdev-refresh.md)
 
 Usage Overview also estimates recorded requests at the rates available now. The comparison uses the latest catalog observations and saved overrides, then applies the original request's delivered tier, token counts and cache counters. It rechecks prices while the dashboard is open. The comparison uses individual request histories because a daily legacy total cannot establish each request's tier or token thresholds. Incomplete quotes remain unknown. Recorded cost and provider-reported charges stay available separately. The authenticated `/api/usage/current-pricing` endpoint supports `today`, `24h`, `7d`, `30d`, `60d` and `all` through its `period` query parameter.
+
+## Limit retries and reserve account quota
+
+**Profile → Routing Strategy → Chat attempt limits** sets the maximum number of account selections and the time allowed to start new attempts per model. Provider and combo limits apply together. Disable transient retries in the same editor for faster failover. Active responses keep streaming.
+
+**Providers → Codex or Claude Code → Edit → Account usage limits** sets separate percentages of usage for five-hour and weekly windows. Empty fields leave the corresponding window unrestricted. At 50%, the router stops selecting that account once a fresh observation shows half the allowance used. The router also skips capped accounts when it cannot verify the configured windows. An unavailable usage endpoint can therefore prevent routing. Concurrent requests and delayed provider reports can exceed the observed threshold. Background auto-ping skips capped accounts.
+
+Both settings are optional. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
 
 ## Diagnose safely
 
