@@ -1,5 +1,6 @@
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import { NextResponse } from "next/server";
+import { invalidateModelsResponse } from "@/lib/modelsResponseCache.js";
 import { getProviderConnectionById } from "@/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
@@ -23,7 +24,7 @@ import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveGoogleOAuthModels } from "open-sse/services/googleOAuthModels.js";
 import { resolveCodexModels } from "open-sse/services/codexModels.js";
-import { fetchProviderLiveModels, normalizeLiveModel } from "@/shared/utils/providerLiveModels";
+import { deriveModelsUrl, fetchProviderLiveModels, invalidateApiKeyCatalog, normalizeLiveModel } from "@/shared/utils/providerLiveModels";
 import {
   VSCODE_VERSION,
   COPILOT_CHAT_VERSION,
@@ -67,13 +68,13 @@ const createOpenAIModelsConfig = (url) => ({
   parseResponse: parseOpenAIStyleModels
 });
 
-const createNativeApiModelsConfig = (provider) => ({
+const createNativeApiModelsConfig = (provider, useCache = false) => ({
   customResolver: async (connection, proxyOptions, signal) => {
     if (!connection.apiKey) return { error: "No valid API key found", status: 401 };
     let models;
     try {
       models = await fetchProviderLiveModels(provider, connection.apiKey, {
-        useCache: false, proxyOptions, signal, allowEmptyCatalog: true, throwHttpErrors: true,
+        useCache, proxyOptions, signal, allowEmptyCatalog: true, throwHttpErrors: true,
       });
     } catch (error) {
       signal?.throwIfAborted();
@@ -497,21 +498,11 @@ export async function GET(request, { params }) {
       });
     }
 
-    const config = PROVIDER_MODELS_CONFIG[connection.provider];
+    // Registry-backed discovery, including TokenRouter, must distinguish a
+    // successful empty list from HTTP/auth failures and unsupported providers.
+    const config = PROVIDER_MODELS_CONFIG[connection.provider] || (deriveModelsUrl(connection.provider)
+      ? createNativeApiModelsConfig(connection.provider, !refresh) : null);
     if (!config) {
-      // Generic fallback for API-key providers that declare a /models endpoint in
-      // their registry entry (nvidia, openrouter, groq, ...). The caller falls
-      // back to the static list when this returns empty.
-      if (connection.apiKey) {
-        const live = await fetchProviderLiveModels(connection.provider, connection.apiKey, { useCache: !refresh, proxyOptions, signal: request.signal });
-        if (live?.length) {
-          return NextResponse.json({
-            provider: connection.provider,
-            connectionId: connection.id,
-            models: filterAdvertisedModels(connection.provider, live),
-          });
-        }
-      }
       return NextResponse.json(
         { error: `Provider ${connection.provider} does not support models listing` },
         { status: 400 }
@@ -525,6 +516,7 @@ export async function GET(request, { params }) {
       if (result.error) {
         return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }
+      if (refresh && !result.warning) await invalidateModelsResponse();
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
@@ -563,6 +555,12 @@ export async function GET(request, { params }) {
     const data = result.data;
     const models = config.parseResponse(data).map((model) => normalizeLiveModel(connection.provider, model)).filter(Boolean);
 
+    if (refresh && connection.apiKey && token === connection.apiKey) {
+      // Legacy adapters parse their own wire format. Let public discovery
+      // rebuild with its own parser instead of publishing raw dashboard rows.
+      invalidateApiKeyCatalog(connection.provider, connection.apiKey);
+      await invalidateModelsResponse();
+    }
     return NextResponse.json({
       provider: connection.provider,
       connectionId: connection.id,

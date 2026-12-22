@@ -147,6 +147,19 @@ describe("DB Concurrency — atomic safety", () => {
     expect(await read()).toEqual([]);
   });
 
+  it("removes a provider wildcard across aliases without forgetting individual blocks", async () => {
+    const { createDisabledModelMatcher } = await import("@/shared/utils/disabledModels.js");
+    const read = () => db.getDisabledByProvider("tokenrouter", ["tr"]);
+    await db.disableModels("tokenrouter", ["vendor/blocked"]);
+    await db.disableModels("tr", ["*", "vendor/also-blocked"]);
+    expect(createDisabledModelMatcher("tokenrouter", await read())("vendor/new")).toBe(true);
+    await db.enableModels("tokenrouter", ["*"]);
+    expect((await read()).sort()).toEqual(["vendor/also-blocked", "vendor/blocked"]);
+    expect(createDisabledModelMatcher("tr", await read())("vendor/new")).toBe(false);
+    await db.enableModels("tr", []);
+    expect(await read()).toEqual([]);
+  });
+
   it("updateSettings parallel → no merge loss", async () => {
     const N = 50;
     await db.updateSettings({ counter: 0 });

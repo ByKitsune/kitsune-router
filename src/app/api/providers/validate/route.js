@@ -11,6 +11,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
+import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 
@@ -399,6 +400,12 @@ export async function POST(request) {
           break;
         }
 
+        case "tokenrouter": {
+          const result = await validateTokenRouterKey(apiKey, fetch);
+          isValid = result.valid;
+          error = result.error;
+          break;
+        }
         case "bykitsune":
         case "deepseek":
         case "groq":

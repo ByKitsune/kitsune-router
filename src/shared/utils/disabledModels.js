@@ -18,7 +18,7 @@ export function disabledModelIdsByProvider(table, provider, ...additionalKeys) {
     .flatMap(key => Array.isArray(table?.[key]) ? table[key] : []);
 }
 
-export function createDisabledModelMatcher(provider, ids) {
+export function createDisabledModelMatcher(provider, ids, { wildcard = true } = {}) {
   const canonical = canonicalizeProviderId(provider);
   const alias = PROVIDER_ID_TO_ALIAS[canonical] || canonical;
   const modelIdentity = id => {
@@ -30,6 +30,7 @@ export function createDisabledModelMatcher(provider, ids) {
   const wires = new Set();
   const reviewWires = new Set();
   for (const id of ids) {
+    if (wildcard && typeof id === "string" && id.trim() === "*") return () => true;
     if (typeof id !== "string" || !id.trim()) continue;
     const { route, review, wire } = modelIdentity(id);
     routes.add(route);

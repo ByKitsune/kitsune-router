@@ -19,6 +19,7 @@ import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clie
 import {
   MODEL_CATALOG_CACHE_TTL_MS as CACHE_TTL_MS,
   MODEL_CATALOG_TIMEOUT_MS as TIMEOUT_MS,
+  MODEL_CATALOG_ERROR_COOLDOWN_MS as ERROR_COOLDOWN_MS,
   MODEL_CATALOG_MAX_BYTES as MAX_CATALOG_BYTES,
   MODEL_CATALOG_MAX_PAGES as MAX_CATALOG_PAGES,
   MODEL_CATALOG_MAX_CACHE_ENTRIES as MAX_CACHE_ENTRIES,
@@ -44,27 +45,39 @@ export function normalizeLiveModel(providerId, model, native = model) {
 
 const KNOWN_URL_SUFFIXES = ["/chat/completions", "/completions", "/messages"];
 
-const cache = new Map(); // one credential-scoped catalog per provider
+const cache = new Map();
+const pending = new Map();
 let cacheBytes = 0;
 let generation = 0;
 let importGeneration = getDbImportGeneration();
 
-function removeCachedCatalog(providerId) {
-  const previous = cache.get(providerId);
-  if (previous) cacheBytes -= previous.bytes;
-  cache.delete(providerId);
+function cacheKey(providerId, apiKey, authProfile) {
+  const credential = createHash("sha256").update(String(apiKey)).digest("hex");
+  return JSON.stringify([providerId, authProfile, credential]);
 }
 
-function cacheModels(providerId, entry) {
-  removeCachedCatalog(providerId);
-  const bytes = Buffer.byteLength(JSON.stringify(entry.models));
+export function invalidateApiKeyCatalog(providerId, apiKey) {
+  const key = cacheKey(providerId, apiKey);
+  pending.delete(key);
+  removeCachedCatalog(key);
+}
+
+function removeCachedCatalog(key) {
+  const previous = cache.get(key);
+  if (previous) cacheBytes -= previous.bytes;
+  cache.delete(key);
+}
+
+function cacheModels(key, models) {
+  removeCachedCatalog(key);
+  const bytes = Buffer.byteLength(JSON.stringify(models));
   if (bytes > MAX_CACHE_BYTES) return;
   const now = Date.now();
   for (const [id, previous] of cache) if (previous.expiresAt <= now) removeCachedCatalog(id);
   while (cache.size && (cache.size >= MAX_CACHE_ENTRIES || cacheBytes + bytes > MAX_CACHE_BYTES)) {
     removeCachedCatalog(cache.keys().next().value);
   }
-  cache.set(providerId, { ...entry, models: structuredClone(entry.models), bytes, expiresAt: now + CACHE_TTL_MS });
+  cache.set(key, { models: structuredClone(models), bytes, expiresAt: now + (models === null ? ERROR_COOLDOWN_MS : CACHE_TTL_MS) });
   cacheBytes += bytes;
 }
 
@@ -142,23 +155,56 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
   if (importGeneration !== getDbImportGeneration()) clearProviderLiveModelsCache();
   const version = generation;
   const importedVersion = importGeneration;
-  const credential = createHash("sha256").update(String(apiKey)).digest("hex");
+  const url = deriveModelsUrl(providerId);
+  if (!url || (authProfile !== undefined && typeof authProfile !== "string")) return null;
+  const key = cacheKey(providerId, apiKey, authProfile);
 
-  // Configured account egress must not reuse another account's cached catalog.
+  // No cross-account or cross-egress reuse. A caller-owned signal cannot
+  // cancel a shared read, and explicit refresh always starts a new one.
   const cacheAllowed = !proxyOptions?.strictProxy && !proxyOptions?.connectionProxyEnabled && !proxyOptions?.vercelRelayUrl;
+  const share = cacheAllowed && useCache && !callerSignal && !throwHttpErrors;
   if (useCache && cacheAllowed) {
-    const cached = cache.get(providerId);
-    if (cached?.credential === credential && cached.authProfile === authProfile && Date.now() < cached.expiresAt) {
-      cache.delete(providerId);
-      cache.set(providerId, cached);
-      if (!cached.models.length && !allowEmptyCatalog) return null;
+    const cached = cache.get(key);
+    if (cached && Date.now() < cached.expiresAt && (cached.models || !throwHttpErrors)) {
+      cache.delete(key);
+      cache.set(key, cached);
+      if (!cached.models || (!cached.models.length && !allowEmptyCatalog)) return null;
       return structuredClone(cached.models);
+    }
+    const active = pending.get(key);
+    if (share && active?.share) {
+      const models = await active.promise.catch(() => null);
+      if (version !== generation || importedVersion !== getDbImportGeneration()) return null;
+      return models && (models.length || allowEmptyCatalog) ? structuredClone(models) : null;
     }
   }
 
-  const url = deriveModelsUrl(providerId);
-  if (!url) return null;
+  const operation = { share, promise: null };
+  const tracked = cacheAllowed && (pending.has(key) || pending.size < MAX_CACHE_ENTRIES);
+  if (tracked) pending.set(key, operation);
+  try {
+    operation.promise = requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, callerSignal });
+    const models = await operation.promise;
+    callerSignal?.throwIfAborted();
+    if (version !== generation || importedVersion !== getDbImportGeneration()) return null;
+    // An earlier in-flight read must not overwrite a newer manual refresh.
+    if (pending.get(key) === operation) cacheModels(key, models);
+    return models.length || allowEmptyCatalog ? models : null;
+  } catch (error) {
+    callerSignal?.throwIfAborted();
+    const httpError = Number.isInteger(error?.status);
+    if ((httpError && throwHttpErrors) || (!httpError && proxyOptions?.strictProxy)) throw error;
+    const transient = error?.status === 429 || error?.status >= 500 || error?.name === "AbortError" || error?.name === "TimeoutError" || error?.name === "TypeError";
+    if (share && pending.get(key) === operation && transient) {
+      cacheModels(key, null);
+    }
+    return null;
+  } finally {
+    if (pending.get(key) === operation) pending.delete(key);
+  }
+}
 
+async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, callerSignal }) {
   let tid;
   try {
     const provider = REGISTRY.find(entry => entry.id === providerId);
@@ -191,12 +237,9 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
       }, proxyOptions);
       if (!res.ok) {
         void res.body?.cancel().catch(() => {});
-        if (throwHttpErrors) {
-          const error = new Error(`Model catalog request failed (${res.status})`);
-          error.status = res.status;
-          throw error;
-        }
-        return null;
+        const error = new Error(`Model catalog request failed (${res.status})`);
+        error.status = res.status;
+        throw error;
       }
       const data = await readModelCatalogResponse(res, signal, budget);
       // OpenAI-style { data: [...] }, { models: [...] }, or a bare array.
@@ -306,16 +349,7 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
         return true;
       });
 
-    if (!models.length && !allowEmptyCatalog) return null;
-    // Do not publish a catalog requested with pre-import credentials or policy.
-    if (version !== generation || importedVersion !== getDbImportGeneration()) return null;
-    if (cacheAllowed) cacheModels(providerId, { credential, authProfile, models });
     return models;
-  } catch (error) {
-    callerSignal?.throwIfAborted();
-    if (throwHttpErrors && Number.isInteger(error?.status)) throw error;
-    if (proxyOptions?.strictProxy === true) throw error;
-    return null;
   } finally {
     clearTimeout(tid);
   }
@@ -323,6 +357,7 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
 
 export function clearProviderLiveModelsCache() {
   cache.clear();
+  pending.clear();
   cacheBytes = 0;
   generation++;
   importGeneration = getDbImportGeneration();

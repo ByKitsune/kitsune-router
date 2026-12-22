@@ -44,7 +44,9 @@ export async function enableModels(providerAlias, ids, additionalKeys = []) {
   if (!providerAlias) return;
   const db = await getAdapter();
   const keys = disabledModelProviderKeys(providerAlias, ...additionalKeys);
-  const remove = Array.isArray(ids) && ids.length ? createDisabledModelMatcher(providerAlias, ids) : null;
+  // Removing the wildcard restores the previous per-model restrictions.
+  // An empty id list is still the explicit enable-all operation.
+  const remove = Array.isArray(ids) && ids.length ? createDisabledModelMatcher(providerAlias, ids, { wildcard: false }) : null;
   db.transaction(() => {
     for (const key of keys) {
       const row = db.get(`SELECT value FROM kv WHERE scope = ? AND key = ?`, [SCOPE, key]);

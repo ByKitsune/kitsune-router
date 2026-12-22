@@ -368,6 +368,8 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       || staticAlias
     ).trim();
     const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
+    // A disabled provider must not trigger a catalog probe or token refresh.
+    if (isDisabled("*")) continue;
     const providerModels = [...getModelsByProviderId(providerId)];
     // Ollama's TTS candidates are stored under ttsConfig, not the unfiltered
     // general model table used by chat pickers. Keep their kind in this index,
@@ -453,7 +455,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       .map((modelId) => {
         // Registry/live rows are native wire IDs. Only configured whitelist
         // values may carry a router prefix; an exact native match wins.
-        if (typeof modelId !== "string" || !hasExplicitEnabledModels || providerModels.some((m) => m.id === modelId)) return modelId;
+        if (typeof modelId !== "string" || !hasExplicitEnabledModels || staticRows.has(modelId)) return modelId;
         if (modelId.startsWith(`${outputAlias}/`)) {
           return modelId.slice(outputAlias.length + 1);
         }
@@ -532,13 +534,13 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       // { id, name } — no per-model capability data. Fall back to the same
       // pattern-matched capabilities the dashboard uses (useModelCaps.js) so
       // dynamically-discovered LLM models still surface vision/reasoning/search/tools.
+      const staticCaps = kind === LLM_KIND || kind === "imageToText" ? getCapabilitiesForModel(providerId, modelId) : null;
       const baseCaps = {
         ...applyReviewedCapabilities({
-          ...(kind === LLM_KIND || kind === "imageToText"
-            ? getCapabilitiesForModel(providerId, modelId)
+          ...(staticCaps
             // Explicit unknowns also block chat defaults in the declaration overlay.
             // Static, reviewed, live and operator numeric limits still take precedence.
-            : { tools: false, reasoning: false, search: false, contextWindow: null, maxInput: null, maxOutput: null }),
+            ?? { tools: false, reasoning: false, search: false, contextWindow: null, maxInput: null, maxOutput: null }),
           ...modelMetadata(staticRows.get(modelId)?.get(kind)),
           ...capabilitiesFromServiceKind(kind),
         }, providerId, modelId),
@@ -575,10 +577,9 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
         // (often just { tools: true }), so fill the gaps from the static
         // table rather than emitting null and leaving clients to guess.
         if (!Number.isFinite(contextWindow) || !Number.isFinite(maxOutput)) {
-          const fallback = getCapabilitiesForModel(providerId, modelId);
           const kimiLiveModel = providerId === "kimi" && liveRows.has(modelId);
-          if (!Number.isFinite(contextWindow) && !(kimiLiveModel && contextWindow === null)) contextWindow = fallback.contextWindow;
-          if (!Number.isFinite(maxOutput) && !(kimiLiveModel && maxOutput === null)) maxOutput = fallback.maxOutput;
+          if (!Number.isFinite(contextWindow) && !(kimiLiveModel && contextWindow === null)) contextWindow = staticCaps.contextWindow;
+          if (!Number.isFinite(maxOutput) && !(kimiLiveModel && maxOutput === null)) maxOutput = staticCaps.maxOutput;
         }
         if (Number.isFinite(contextWindow)) model.context_length = contextWindow;
         if (Number.isFinite(caps?.maxInput) && caps.maxInput > 0) model.max_input_tokens = caps.maxInput;

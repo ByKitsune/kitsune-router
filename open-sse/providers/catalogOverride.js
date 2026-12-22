@@ -4,6 +4,7 @@
 // invalidates both that copy and its resolved reference cache.
 
 import fs from "node:fs";
+import { MODEL_CATALOG_STAT_INTERVAL_MS } from "../config/modelCatalog.js";
 import path from "node:path";
 import { DATA_DIR } from "@/lib/dataDir.mjs";
 import { MODELS_DEV_CAPABILITY_SOURCE } from "./metadata/modelsDevCapabilities.js";
@@ -22,8 +23,14 @@ const EMPTY = { models: {}, providers: {} };
 const bundledAt = Date.parse(MODELS_DEV_CAPABILITY_SOURCE.retrievedAtUtc);
 let cache = EMPTY;
 let cachedMtime = -1;
+let lastCheckedAt = null;
 
 function load() {
+  // A single discovery pass can read thousands of facts. Check the file
+  // (including absence) once per interval. Local sync invalidates immediately.
+  const now = Date.now();
+  if (lastCheckedAt !== null && now >= lastCheckedAt && now - lastCheckedAt < MODEL_CATALOG_STAT_INTERVAL_MS) return cache;
+  lastCheckedAt = now;
   let mtime;
   try {
     mtime = fs.statSync(CATALOG_FILE).mtimeMs;
@@ -105,6 +112,7 @@ function getNewerReference(bundled) {
 
 // Force a re-read on the next lookup (called right after a sync writes the file).
 export function invalidateCatalog() {
+  lastCheckedAt = null;
   cachedMtime = -1;
 }
 
