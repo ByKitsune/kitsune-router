@@ -47,22 +47,14 @@ export async function getModelInfo(modelStr) {
     // Provider-node prefixes are user-defined. They must not override built-in
     // provider ids/aliases such as `cf`, `cloudflare-ai`, `openai`, or `hf`.
     if (!RESERVED_PROVIDER_PREFIXES.has(parsed.providerAlias)) {
-      const openaiNodes = await getProviderNodes({ type: "openai-compatible" });
-      const matchedOpenAI = openaiNodes.find((node) => node.prefix === parsed.providerAlias);
-      if (matchedOpenAI) {
-        return { provider: matchedOpenAI.id, model: parsed.model };
-      }
-
-      const anthropicNodes = await getProviderNodes({ type: "anthropic-compatible" });
-      const matchedAnthropic = anthropicNodes.find((node) => node.prefix === parsed.providerAlias);
-      if (matchedAnthropic) {
-        return { provider: matchedAnthropic.id, model: parsed.model };
-      }
-
-      const embeddingNodes = await getProviderNodes({ type: "custom-embedding" });
-      const matchedEmbedding = embeddingNodes.find((node) => node.prefix === parsed.providerAlias);
-      if (matchedEmbedding) {
-        return { provider: matchedEmbedding.id, model: parsed.model };
+      // The catalog falls back to a stable ID for colliding legacy prefixes.
+      // Resolve that ID first across all types, in the same cached snapshot.
+      const nodes = await getProviderNodes();
+      const exact = nodes.find(node => node.id === parsed.providerAlias);
+      if (exact) return { provider: exact.id, model: parsed.model };
+      for (const type of ["openai-compatible", "anthropic-compatible", "custom-embedding"]) {
+        const match = nodes.find(node => node.type === type && node.prefix === parsed.providerAlias);
+        if (match) return { provider: match.id, model: parsed.model };
       }
     }
     return {
@@ -108,7 +100,14 @@ export async function getEffectiveModelCapabilities(modelStr) {
 // leaves could claim support for audio + images when no single model has both.
 const MEDIA = new Set(["vision", "pdf", "audioInput", "videoInput"]);
 
-export async function resolveModelCapabilities(modelStrs, required = new Set()) {
+const MAX_CAPABILITY_NODES = 512;
+
+async function readCapabilityNode(name) {
+  const children = await getComboModels(name);
+  return Array.isArray(children) ? { children } : { caps: await getEffectiveModelCapabilities(name) };
+}
+
+export async function resolveModelCapabilities(modelStrs, required = new Set(), { requestFacts, ancestors = [] } = {}) {
   const needs = [...required];
   const hard = needs.filter(cap => MEDIA.has(cap));
   function rank(caps) {
@@ -116,24 +115,32 @@ export async function resolveModelCapabilities(modelStrs, required = new Set()) 
     return needs.every(cap => caps[cap] === true) ? 0 : 1;
   }
 
-  // Share reads only within this request. Memoizing recursive promises here
-  // would deadlock on cycles in imported configuration.
+  // Only the non-recursive reads are reusable between sibling panels or
+  // nested dispatches. Recalculate each rank on private node records because
+  // a Fusion judge or adapter can have different input requirements.
+  // A back edge cannot advertise a sibling reached through a caller's
+  // ancestor. The dispatch guard still rejects an unavoidable cycle.
+  const blocked = new Set(ancestors);
   const nodes = new Map();
   const roots = [...new Set(modelStrs)];
   let frontier = roots;
   for (let depth = 0; frontier.length && depth < 24; depth++) {
     const pending = [...new Set(frontier)].filter(name =>
-      typeof name === "string" && name && !nodes.has(name)).slice(0, 512 - nodes.size);
+      typeof name === "string" && name && !blocked.has(name) && !nodes.has(name)).slice(0, MAX_CAPABILITY_NODES - nodes.size);
     if (!pending.length) break;
     const results = await Promise.all(pending.map(async name => {
-      const children = await getComboModels(name);
-      return Array.isArray(children) ? { children } : { caps: await getEffectiveModelCapabilities(name) };
+      let read = requestFacts?.get(name);
+      if (!read) {
+        read = readCapabilityNode(name);
+        if (requestFacts && requestFacts.size < MAX_CAPABILITY_NODES) requestFacts.set(name, read);
+      }
+      return { ...await read };
     }));
     frontier = [];
     for (const [idx, node] of results.entries()) {
       nodes.set(pending[idx], node);
       if (node.children) {
-        for (const child of node.children.slice(0, 512)) frontier.push(child);
+        for (const child of node.children.slice(0, MAX_CAPABILITY_NODES)) frontier.push(child);
       }
     }
   }
@@ -144,7 +151,7 @@ export async function resolveModelCapabilities(modelStrs, required = new Set()) 
     for (const node of nodes.values()) {
       if (!node.children) continue;
       let best = node.caps;
-      for (const child of node.children.slice(0, 512)) {
+      for (const child of node.children.slice(0, MAX_CAPABILITY_NODES)) {
         const caps = nodes.get(child)?.caps;
         if (caps && (!best || rank(caps) < rank(best))) best = caps;
         if (best && rank(best) === 0) break;

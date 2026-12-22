@@ -1,0 +1,222 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Exercise real combo dispatch (including Fusion trees), resolving declared
+// model capabilities at the app boundary. Stop before a provider is contacted.
+const io = vi.hoisted(() => ({ combos: {}, settings: {}, chat: vi.fn(), facts: vi.fn(), network: vi.fn() }));
+vi.mock("open-sse/index.js", () => ({}));
+vi.mock("@/lib/localDb", () => ({
+  getComboByName: async name => io.combos[name] ? { name, models: io.combos[name] } : null,
+  getSettings: async () => io.settings,
+  getModelAliases: async () => ({}), getProviderNodes: async () => [], isApiKeyRequired: () => false,
+}));
+vi.mock("open-sse/providers/declaredCaps.js", () => ({
+  getDeclaredModelCaps: io.facts,
+}));
+vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => [] }));
+vi.mock("@/sse/services/auth.js", () => ({
+  extractApiKey: () => null, isValidApiKey: async () => true,
+  getProviderCredentials: async () => ({ connectionId: "synthetic", apiKey: "synthetic", providerSpecificData: {} }),
+  markAccountUnavailable: vi.fn(), clearAccountError: vi.fn(),
+}));
+vi.mock("@/sse/services/tokenRefresh.js", () => ({
+  checkAndRefreshToken: async (_provider, credentials) => credentials, updateProviderCredentials: vi.fn(),
+}));
+vi.mock("open-sse/handlers/chatCore.js", () => ({ handleChatCore: io.chat }));
+vi.mock("@/sse/utils/logger.js", () => ({
+  debug() {}, info() {}, warn() {}, error() {}, errorLine() {}, request() {}, maskKey: () => "synthetic",
+}));
+vi.mock("@/sse/utils/requestCorrelation.js", () => ({ correlateResponse: response => response }));
+
+import { handleChat } from "@/sse/handlers/chat.js";
+import { resetComboRotation } from "open-sse/services/combo.js";
+import { resetRateLimiter } from "@/lib/rateLimit/v1Limiter.js";
+
+const primary = "openai/image-a";
+const backup = "openai/image-b";
+const text = "openai/text-only";
+const image = { type: "image_url", image_url: { url: "data:image/png;base64,aW1hZ2U=" } };
+const request = (content = [image], signal, model = "root") => handleChat(new Request("http://localhost/v1/chat/completions", {
+  method: "POST", headers: { "content-type": "application/json" }, signal,
+  body: JSON.stringify({ model, messages: [{ role: "user", content }] }),
+}));
+const seen = () => io.chat.mock.calls.map(([{ body }]) => body.model);
+function fail(terminal = false) {
+  // Model-scoped errors may advance a combo without rotating accounts.
+  const response = Response.json({ error: { message: "model unavailable" } }, {
+    status: 404, headers: terminal ? { "x-should-retry": "false" } : {},
+  });
+  return { localRoutingFailure: true, success: false, status: 404, response };
+}
+
+beforeEach(() => {
+  resetComboRotation();
+  resetRateLimiter();
+  io.combos = { root: ["pool", backup], pool: [primary, text] };
+  io.settings = {};
+  io.facts.mockReset().mockImplementation(async (_provider, name) => ({
+    vision: name.startsWith("image-") || name === "multimedia",
+    audioInput: name === "multimedia", videoInput: name === "multimedia", pdf: name === "multimedia",
+  }));
+  io.chat.mockReset().mockImplementation(async ({ body }) => ({ success: true, response: Response.json(body) }));
+  vi.stubGlobal("fetch", io.network.mockImplementation(() => { throw Error("unexpected network"); }));
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  expect(io.network).not.toHaveBeenCalled();
+});
+
+describe("nested multimodal fallback (9router #6212 / #6213)", () => {
+  it("keeps the original media for a capable sibling ahead of a text-only fallback", async () => {
+    io.chat.mockImplementationOnce(async ({ body }) => {
+      body.messages[0].content = "mutated";
+      return fail();
+    });
+    const response = await request();
+    expect(seen()).toEqual([primary, backup]);
+    expect((await response.json()).messages[0].content).toEqual([image]);
+  });
+
+  it("keeps later choices in depth-first order after all compatible attempts fail", async () => {
+    io.combos.root = ["wrapper", backup, "openai/last"];
+    io.combos.wrapper = ["pool", "openai/other"];
+    io.chat.mockResolvedValueOnce(fail()).mockResolvedValueOnce(fail());
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(seen()).toEqual([primary, backup, text]);
+  });
+
+  it("keeps fallback attempts behind a nested Fusion seat out of earlier attempts", async () => {
+    io.combos.root = ["panel", backup];
+    io.combos.panel = ["pool", "openai/other"];
+    io.settings.comboStrategies = { panel: { fallbackStrategy: "fusion" } };
+    io.chat.mockResolvedValueOnce(fail()).mockResolvedValueOnce(fail()).mockResolvedValueOnce(fail());
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(seen()).toEqual([primary, backup, text, "openai/other"]);
+  });
+
+  it("does not reinsert an exhausted global adapter in a nested fallback", async () => {
+    io.combos = { root: ["pool"], pool: [text] };
+    io.settings.capacityAdapter = { vision: { enabled: true, models: [primary] } };
+    io.chat.mockResolvedValueOnce(fail());
+    await request();
+    expect(seen()).toEqual([primary, text]);
+  });
+
+  it("ranks a nested adapter against a second compatible route on single-model input", async () => {
+    io.settings.capacityAdapter = { vision: { enabled: true, models: ["pool", backup] } };
+    io.chat.mockResolvedValueOnce(fail());
+    await request([image], undefined, "openai/direct-text");
+    expect(seen()).toEqual([primary, backup]);
+  });
+
+  it("does not borrow media support from an ancestor on a recursive edge", async () => {
+    io.combos.pool = ["root", primary];
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(seen()).toEqual([primary]);
+  });
+
+  it("still rejects an unreachable cycle without selecting a provider", async () => {
+    io.combos = { root: ["pool"], pool: ["root"] };
+    const response = await request();
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(seen()).toEqual([]);
+  });
+
+  it("rotates evenly across eligible nested seats without counting text-only seats", async () => {
+    io.combos = { root: ["pool"], pool: [primary, text, backup] };
+    io.settings.comboStrategies = { pool: { fallbackStrategy: "round-robin" } };
+    for (let i = 0; i < 6; i++) await request();
+    expect(seen()).toEqual([primary, backup, primary, backup, primary, backup]);
+  });
+
+  it("does not spend a sticky multimodal turn on an interleaved plain text request", async () => {
+    io.combos = { root: ["pool"], pool: [primary, text, backup] };
+    io.settings.comboStrategies = { pool: { fallbackStrategy: "round-robin" } };
+    io.settings.comboStickyRoundRobinLimit = 2;
+    await request();
+    await request("hello");
+    await request();
+    await request();
+    expect(seen()).toEqual([primary, primary, primary, backup]);
+  });
+
+  it("does not retry a terminal nested attempt or its deferred members", async () => {
+    io.chat.mockResolvedValueOnce(fail(true));
+    const result = await request();
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(seen()).toEqual([primary]);
+  });
+
+  it("does not retry after the caller leaves during a sibling attempt", async () => {
+    const caller = new AbortController();
+    io.chat.mockResolvedValueOnce(fail()).mockImplementationOnce(async () => {
+      caller.abort(new Error("gone"));
+      return fail();
+    });
+    expect((await request([image], caller.signal)).status).toBe(499);
+    expect(seen()).toEqual([primary, backup]);
+  });
+
+  it("reads facts once per leaf and refreshes operator changes on the next request", async () => {
+    io.combos.root = ["outer", backup];
+    io.combos.outer = ["pool", text];
+    await request();
+    expect(io.facts).toHaveBeenCalledTimes(3);
+    io.facts.mockImplementation(async (_provider, name) => ({ vision: name === "image-b" }));
+    await request();
+    expect(io.facts).toHaveBeenCalledTimes(6);
+    expect(seen()).toEqual([primary, backup]);
+  });
+
+  it.each([
+    ["audio", [{ type: "input_audio", input_audio: { format: "wav", data: "YQ==" } }]],
+    ["video", [{ type: "video_url", video_url: { url: "data:video/webm;base64,YQ==" } }]],
+    ["pdf", [{ type: "file", file: { file_data: "data:application/pdf;base64,YQ==" } }]],
+    ["mixed tool output", [{ type: "tool_result", content: "data:image/png;base64,YQ== data:audio/wav;base64,YQ==" }]],
+    ["mixed string", "data:image/jpeg;base64,YQ== data:application/pdf;base64,YQ=="],
+  ])("preserves %s when a single capable leaf is nested", async (_kind, content) => {
+    io.combos = { root: [primary, "pool"], pool: [text, "openai/multimedia"] };
+    const result = await request(content);
+    expect(seen()).toEqual(["openai/multimedia"]);
+    expect((await result.json()).messages[0].content).toEqual(content);
+  });
+
+  it("preserves seat order when a parallel Fusion panel fails in reverse order", async () => {
+    io.settings.comboStrategies = { panel: { fallbackStrategy: "fusion" } };
+    io.combos = { root: ["panel", backup], panel: ["left", "right"],
+      left: [primary, text], right: ["openai/image-c", "openai/other"] };
+    let finishFirst;
+    const held = new Promise(resolve => { finishFirst = resolve; });
+    io.chat.mockImplementation(async ({ body, clientSignal }) => {
+      if (body.model === primary) return held;
+      if (body.model === "openai/image-c") {
+        setTimeout(() => finishFirst(fail()), 15);
+        return fail();
+      }
+      if (body.model === backup) return fail();
+      return { success: true, response: Response.json({ body, aborted: clientSignal.aborted }) };
+    });
+    const response = await request();
+    expect(seen()).toEqual([primary, "openai/image-c", backup, text]);
+    const result = await response.json();
+    expect(result.aborted).toBe(false);
+    expect(result.body.messages[0].content).toEqual([image]);
+  });
+
+  it("advances on a wrapped quota response (#5982) before a degraded seat", async () => {
+    const response = Response.json({ error: { message: "[429] You exceeded your current quota" } },
+      { status: 503, headers: { "Retry-After": "120" } });
+    io.chat.mockResolvedValueOnce({ success: false, localRoutingFailure: true, status: 503, response });
+    expect((await request()).status).toBe(200);
+    expect(seen()).toEqual([primary, backup]);
+  });
+
+  it("retains the original fallback order for text", async () => {
+    io.chat.mockResolvedValueOnce(fail());
+    await request("hi");
+    expect(seen()).toEqual([primary, text]);
+  });
+});

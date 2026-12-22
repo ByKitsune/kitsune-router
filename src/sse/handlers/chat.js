@@ -23,7 +23,7 @@ import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { createClaudeAccessError, createErrorResult, errorResponse, modelRetiredResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { recordClaudeAccessFailure } from "../services/claudeConnectionState.js";
 import { OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS } from "open-sse/config/errorConfig.js";
-import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
+import { handleComboChat, handleFusionChat, detectRequiredCapabilities, mediaCompatibleModels } from "open-sse/services/combo.js";
 import { classifyAvailabilityError } from "open-sse/services/accountFallback.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy, getCapacityAdapterModels } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
@@ -89,10 +89,10 @@ async function shortcutMaySelectGoKimi(modelStr, body, settings, signal) {
   if (typeof modelStr !== "string") return false;
   const required = detectRequiredCapabilities(body);
   const pool = getCapacityAdapterModels(settings, required);
-  const pending = [{ model: modelStr, root: true }];
+  const pending = [{ model: modelStr, root: true, allowAdapter: true }];
   const visited = new Set();
   while (pending.length && !signal?.aborted) {
-    const { model, root } = pending.pop();
+    const { model, root, allowAdapter = false } = pending.pop();
     if (typeof model !== "string" || visited.has(model)) continue;
     visited.add(model);
     const combo = await getComboModels(model);
@@ -113,17 +113,17 @@ async function shortcutMaySelectGoKimi(modelStr, body, settings, signal) {
       }
     }
     // Fusion uses its original panel, not the augmented capacity-adapter list.
-    if (!fusion && pool.length && (root || combo)) {
+    if (!fusion && allowAdapter && pool.length && (root || combo)) {
       const caps = await resolveModelCapabilities([...base, ...pool], required);
       if (signal?.aborted) return false;
       candidates = augmentModelsWithCapacityAdapter(base, required, settings, caps);
     }
     if (combo) {
-      pending.push(...candidates.map(candidate => ({ model: candidate, root: false })));
+      pending.push(...candidates.map(candidate => ({ model: candidate, root: false, allowAdapter: allowAdapter && fusion })));
       // A multi-member fusion can select a separately configured judge that is
       // not in the panel; it receives the original conversation and tools.
       if (fusion && candidates.length > 1 && typeof comboOptions?.judgeModel === "string" && comboOptions.judgeModel.trim()) {
-        pending.push({ model: comboOptions.judgeModel.trim(), root: false });
+        pending.push({ model: comboOptions.judgeModel.trim(), root: false, allowAdapter });
       }
       continue;
     }
@@ -146,7 +146,7 @@ async function shortcutModelsAreRetired(modelStr, body, settings, signal) {
   const retired = new Set();
   let visitedCount = 0;
 
-  async function visit(candidate, root = false) {
+  async function visit(candidate, root = false, allowAdapter = true) {
     if (signal?.aborted || typeof candidate !== "string" || visiting.has(candidate) || visitedCount >= MAX_SHORTCUT_MODELS) return false;
     visitedCount++;
     if (retired.has(candidate)) return true;
@@ -163,7 +163,7 @@ async function shortcutModelsAreRetired(modelStr, body, settings, signal) {
       let candidates = combo || [candidate];
       if (!Array.isArray(candidates) || candidates.length > MAX_SHORTCUT_MODELS ||
           candidates.some(member => typeof member !== "string" || !member.trim())) return false;
-      if (adapterModels.length && (root || combo) && !(combo && strategy === "fusion")) {
+      if (allowAdapter && adapterModels.length && (root || combo) && !(combo && strategy === "fusion")) {
         if (candidates.length + adapterModels.length > MAX_SHORTCUT_MODELS) return false;
         const capabilities = await resolveModelCapabilities([...candidates, ...adapterModels], required);
         if (signal?.aborted) return false;
@@ -171,7 +171,7 @@ async function shortcutModelsAreRetired(modelStr, body, settings, signal) {
       }
       for (const member of candidates) {
         if (!combo && member === candidate) continue;
-        if (!await visit(member)) return false;
+        if (!await visit(member, false, allowAdapter && !!combo && strategy === "fusion")) return false;
       }
       retired.add(candidate);
       return true;
@@ -364,95 +364,119 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     }
   }
 
-  const requiredCapabilities = detectRequiredCapabilities(body);
-
-  // Check if model is a combo (has multiple models with fallback)
   const comboModels = await getComboModels(modelStr);
-  if (comboModels) {
-    // Check for combo-specific strategy first, fallback to global
-    const comboStrategies = settings.comboStrategies || {};
-    const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-    const modelCapabilities = requiredCapabilities.size
-      ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(settings, requiredCapabilities)], requiredCapabilities) : null;
-    const augmentedModels = augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, settings, modelCapabilities);
-    const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
+  const required = detectRequiredCapabilities(body);
+  if (!comboModels && !getCapacityAdapterModels(settings, required).length) {
+    return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, rateLimit, requestContext);
+  }
+  return dispatchChatCombo(body, modelStr, comboModels || [modelStr], {
+    clientRawRequest, request, apiKey, rateLimit, requestContext,
+    ancestors: [], deferred: null, allowAdapter: true, solo: !comboModels,
+  }, required);
+}
 
-    if (comboStrategy === "fusion") {
-      log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
-      return handleFusionChat({
-        body,
-        models: comboModels,
-        modelCapabilities,
-        signal: request?.signal || null,
-        handleSingleModel: (b, m, isPanel, attemptSignal) => {
-          // The body is already parsed; this request only carries per-attempt
-          // cancellation and the original routing/header metadata.
+// Both top-level and nested combos use the same dispatch rules. A media-aware
+// parent can hold a child's incompatible fallback seats until every sibling
+// that can keep the original inputs has had a chance (9router #6212, #6213).
+async function dispatchChatCombo(body, name, members, scope, required = detectRequiredCapabilities(body)) {
+  const { clientRawRequest, request, apiKey, rateLimit, requestContext, ancestors, deferred, allowAdapter, solo } = scope;
+  if (ancestors.length >= 24 || ancestors.includes(name)) {
+    const blocked = errorResponse(400, "Invalid recursive combo or excessive nesting");
+    blocked.headers.set("x-should-retry", "false");
+    return withRateLimitHeaders(blocked, rateLimit);
+  }
+
+  const path = solo ? ancestors : [...ancestors, name];
+  const { settings } = requestContext;
+  const config = settings.comboStrategies?.[name];
+  const strategy = solo ? getActiveAdapterStrategy(required, settings) : config?.fallbackStrategy || settings.comboStrategy || "fallback";
+  const fusion = strategy === "fusion";
+  // A non-Fusion parent has already checked its whole tree and inserted
+  // the global pool if needed. Never reinsert it on each failed branch.
+  const checkAdapter = allowAdapter && !fusion;
+  const pool = checkAdapter ? getCapacityAdapterModels(settings, required) : [];
+  const modelCapabilities = required.size
+    ? await resolveModelCapabilities([...members, ...pool], required, {
+      requestFacts: requestContext.routeFacts ??= new Map(), ancestors: path,
+    }) : null;
+  const candidates = checkAdapter
+    ? augmentModelsWithCapacityAdapter(members, required, settings, modelCapabilities) : members;
+  if (solo && candidates.length === 1) {
+    return handleSingleModelChat(body, name, clientRawRequest, request, apiKey, rateLimit, requestContext);
+  }
+  const eligible = mediaCompatibleModels(candidates, required, modelCapabilities);
+  const compatible = new Set(eligible);
+  const postpone = deferred && eligible.length > 0 && eligible.length < candidates.length;
+  const models = postpone ? eligible : candidates;
+  const options = { body, models, modelCapabilities, requiredCapabilities: required, log, signal: request?.signal || null, comboName: name };
+  if (solo) log.info("CHAT", `Capacity adapter for [${[...required].join(",")}] on "${name}" → trying ${models.join(", ")}`);
+  else log.info("CHAT", `Combo "${name}" with ${models.length} models (strategy: ${strategy})`);
+
+  // Parallel panel completions must not reorder deferred branches. Publish
+  // one queue per seat, in panel order, when the panel has settled.
+  const seats = fusion && deferred ? new Map(models.map(id => [id, []])) : null;
+  try {
+    if (fusion) {
+      return await handleFusionChat({
+        ...options,
+        handleSingleModel: (b, id, isPanel, attemptSignal) => {
           const attemptRequest = attemptSignal ? new Request(request.url, {
             method: request.method || "POST", headers: request.headers, signal: attemptSignal,
           }) : request;
-          let cleanRawReq = clientRawRequest;
+          let raw = clientRawRequest;
           if (isPanel && clientRawRequest) {
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-            cleanRawReq = { ...clientRawRequest, body: cleanBody };
+            raw = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext, [modelStr]);
+          const child = seats?.has(id) ? { ...deferred, attempts: [] } : null;
+          if (child) seats.set(id, child.attempts);
+          return handleSingleModelChat(b, id, raw, attemptRequest, apiKey, rateLimit, requestContext, {
+            ancestors: path, deferred: child, allowAdapter,
+          });
         },
-        log,
-        comboName: modelStr,
-        judgeModel: comboStrategies[modelStr]?.judgeModel,
-        tuning: comboStrategies[modelStr]?.fusionTuning,
+        judgeModel: config?.judgeModel,
+        tuning: config?.fusionTuning,
       });
     }
 
-    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
-    return handleComboChat({
-      body,
-      models: augmentedModels,
-      modelCapabilities,
+    const collect = !deferred && eligible.length > 1 && eligible.some(id => !id.includes("/"));
+    const queue = collect ? { attempts: [], clientRawRequest, request } : deferred;
+    const adapterAdded = candidates === members ? [] : candidates.filter(id => !members.includes(id));
+    return await handleComboChat({
+      ...options,
+      deferredAttempts: collect ? queue.attempts : null,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext, [modelStr]),
+        (b, id) => handleSingleModelChat(b, id, clientRawRequest, request, apiKey, rateLimit, requestContext, {
+          ancestors: path, deferred: compatible.has(id) ? queue : null, allowAdapter: false,
+        }),
         adapterAdded, modelCapabilities
       ),
-      log,
-      signal: request?.signal || null,
-      comboName: modelStr,
-      comboStrategy,
-      comboStickyLimit
+      comboStrategy: strategy,
+      comboStickyLimit: solo ? 1 : settings.comboStickyRoundRobinLimit,
     });
+  } finally {
+    if (seats) {
+      for (const attempts of seats.values()) deferred.attempts.push(...attempts);
+    }
+    if (postpone) {
+      const remaining = candidates.filter(id => !compatible.has(id));
+      // Resume from the original caller, never from a cancelled panel signal
+      // or a panel body stripped of the client's tools.
+      deferred.attempts.push({
+        model: name,
+        run: b => dispatchChatCombo(b, name, remaining, {
+          ...scope, request: deferred.request, clientRawRequest: deferred.clientRawRequest,
+          deferred: null, allowAdapter: false,
+        }),
+      });
+    }
   }
-
-  // Single model request — may still switch to a capacity-adapter model if the
-  // target lacks a capability the request needs (e.g. no vision, request has an image).
-  const modelCapabilities = requiredCapabilities.size
-    ? await resolveModelCapabilities([modelStr, ...getCapacityAdapterModels(settings, requiredCapabilities)], requiredCapabilities) : null;
-  const soloAugmented = augmentModelsWithCapacityAdapter([modelStr], requiredCapabilities, settings, modelCapabilities);
-  if (soloAugmented.length > 1) {
-    const adapterAdded = soloAugmented.filter((m) => m !== modelStr);
-    log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${modelStr}" → trying ${soloAugmented.join(", ")}`);
-    return handleComboChat({
-      body,
-      models: soloAugmented,
-      modelCapabilities,
-      handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext),
-        adapterAdded, modelCapabilities
-      ),
-      log,
-      signal: request?.signal || null,
-      comboName: modelStr,
-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
-    });
-  }
-
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, rateLimit, requestContext);
 }
 
 /**
  * Handle single model chat request
  */
-const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null, ancestors = []) => {
+const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null, comboScope = {}) => {
   const settings = requestContext?.settings || await getSettings();
   const sourceFormat = requestContext?.sourceFormat || (request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null);
   // Optional account pinning, same opt-in header as the image/video endpoints:
@@ -472,63 +496,9 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
     if (comboModels) {
-      if (ancestors.length >= 24 || ancestors.includes(modelStr)) {
-        const blocked = errorResponse(400, "Invalid recursive combo or excessive nesting");
-        blocked.headers.set("x-should-retry", "false");
-        return withRateLimitHeaders(blocked, rateLimit);
-      }
-      const nextPath = [...ancestors, modelStr];
-      const chatSettings = settings;
-      // Check for combo-specific strategy first, fallback to global
-      const comboStrategies = chatSettings.comboStrategies || {};
-      const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-      const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
-      const requiredCapabilities = detectRequiredCapabilities(body);
-      const modelCapabilities = requiredCapabilities.size
-        ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(chatSettings, requiredCapabilities)], requiredCapabilities) : null;
-      const augmentedModels = augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, chatSettings, modelCapabilities);
-      const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
-
-      if (comboStrategy === "fusion") {
-        log.info("CHAT", `Combo "${modelStr}" with ${comboModels.length} models (strategy: fusion)`);
-        return handleFusionChat({
-          body,
-          models: comboModels,
-          modelCapabilities,
-          signal: request?.signal || null,
-          handleSingleModel: (b, m, isPanel, attemptSignal) => {
-            const attemptRequest = attemptSignal ? new Request(request.url, {
-              method: request.method || "POST", headers: request.headers, signal: attemptSignal,
-            }) : request;
-            let cleanRawReq = clientRawRequest;
-            if (isPanel && clientRawRequest) {
-              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-              cleanRawReq = { ...clientRawRequest, body: cleanBody };
-            }
-            return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext, nextPath);
-          },
-          log,
-          comboName: modelStr,
-          judgeModel: comboStrategies[modelStr]?.judgeModel,
-          tuning: comboStrategies[modelStr]?.fusionTuning,
-        });
-      }
-
-      const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
-      log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
-      return handleComboChat({
-        body,
-        models: augmentedModels,
-        modelCapabilities,
-        handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext, nextPath),
-          adapterAdded, modelCapabilities
-        ),
-        log,
-        signal: request?.signal || null,
-        comboName: modelStr,
-        comboStrategy,
-        comboStickyLimit
+      return dispatchChatCombo(body, modelStr, comboModels, {
+        clientRawRequest, request, apiKey, rateLimit, requestContext,
+        ancestors: [], deferred: null, allowAdapter: false, ...comboScope,
       });
     }
     log.warn("CHAT", "Invalid model format", { model: modelStr });

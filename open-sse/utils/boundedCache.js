@@ -56,6 +56,8 @@ export const CACHE_LIMITS = {
   usageCache: 500,
   // One entry per access token in a 429 cooldown.
   oauthCooldown: 500,
+  // One set of rotation cursors per combo or capacity-adapter target.
+  comboRotation: 1024,
   // One entry per provider id.
   providerMutexes: 200,
   // One entry per Codex connection+model pair the ChatGPT plan rejected.

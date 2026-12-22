@@ -13,6 +13,7 @@ import { extractReasoningText } from "../translator/concerns/reasoning.js";
 import { CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 import { cloneRequestBody } from "../utils/requestBody.js";
 import { createSSEParser } from "../utils/sse.js";
+import { CACHE_LIMITS, setBounded } from "../utils/boundedCache.js";
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
 // stripped). Must be prioritized. Soft (e.g. search) only degrades a feature.
@@ -65,51 +66,48 @@ function flattenToolHistory(messages) {
     });
 }
 
-// Reorder combo models by capability fit. Stable; never drops a model (fallback intact).
-// Tier 0: satisfies all hard + all soft. Tier 1: all hard only. Tier 2: rest.
+function capabilitiesForMember(id, modelCapabilities) {
+  const slash = typeof id === "string" ? id.indexOf("/") : -1;
+  const provider = slash > 0 ? id.slice(0, slash) : "";
+  const model = slash > 0 ? id.slice(slash + 1) : id;
+  return modelCapabilities?.get(id) || getCapabilitiesForModel(provider, model);
+}
+
+// An empty set leaves ordinary text dispatch untouched. The server resolves
+// nested combos to the best single reachable leaf for this exact request.
+export function mediaCompatibleModels(models, required, modelCapabilities) {
+  const hard = [...required].filter(cap => HARD_CAPS.has(cap));
+  if (!hard.length) return [];
+  return models.filter(id => {
+    const caps = capabilitiesForMember(id, modelCapabilities);
+    return hard.every(cap => caps[cap] === true);
+  });
+}
+
+// Stable by construction. A model missing only an optional capability such as
+// search still takes precedence over a model that would drop input media.
+function capabilityGroups(models, required, modelCapabilities) {
+  if (!required?.size) return [models, [], []];
+  const hard = [...required].filter(cap => HARD_CAPS.has(cap));
+  const needs = [...required];
+  const groups = [[], [], []];
+  for (const id of models) {
+    const caps = capabilitiesForMember(id, modelCapabilities);
+    const tier = !hard.every(cap => caps[cap] === true) ? 2 : needs.every(cap => caps[cap] === true) ? 0 : 1;
+    groups[tier].push(id);
+  }
+  return groups;
+}
+
 export function reorderByCapabilities(models, required, modelCapabilities = null) {
-  if (!required || required.size === 0 || !Array.isArray(models) || models.length <= 1) return models;
-  const hard = [...required].filter((c) => HARD_CAPS.has(c));
-  const soft = [...required].filter((c) => !HARD_CAPS.has(c));
-
-  const tierOf = (m) => {
-    const slash = typeof m === "string" ? m.indexOf("/") : -1;
-    const provider = slash > 0 ? m.slice(0, slash) : "";
-    const model = slash > 0 ? m.slice(slash + 1) : m;
-    const caps = modelCapabilities?.get(m) || getCapabilitiesForModel(provider, model);
-    if (!hard.every((c) => caps[c] === true)) return 2;
-    return soft.every((c) => caps[c] === true) ? 0 : 1;
-  };
-
-  // Nothing satisfies the hard caps — order is already optimal, return the
-  // caller's array by identity (no reorder, no copy).
-  const tiers = models.map(tierOf);
-  if (tiers.every((t) => t === 2)) return models;
-
-  // Stable sort by tier (Array.prototype.sort is stable in modern engines).
-  return models
-    .map((m, i) => ({ m, i, t: tiers[i] }))
-    .sort((a, b) => a.t - b.t || a.i - b.i)
-    .map((x) => x.m);
+  if (!required?.size || !Array.isArray(models) || models.length <= 1) return models;
+  const ordered = capabilityGroups(models, required, modelCapabilities).flat();
+  return ordered.every((model, index) => model === models[index]) ? models : ordered;
 }
 
-/**
- * Track rotation state per combo (for round-robin strategy)
- * @type {Map<string, { index: number, consecutiveUseCount: number }>}
- */
+// One cursor per combo and input profile. Profiles come only from the fixed
+// capability vocabulary, never a user-provided model list or session id.
 const comboRotationState = new Map();
-
-// Trailing run of items after the last assistant/model turn = the current user
-// turn. It may span several messages (e.g. text + image split across blocks),
-// so we return all of them. History media (older turns) must not pin the combo
-// to a vision model — those get stripped + placeholdered downstream instead.
-function trailingUserItems(arr) {
-  if (!Array.isArray(arr) || arr.length === 0) return [];
-  const isAssistant = (r) => r === "assistant" || r === "model";
-  let i = arr.length - 1;
-  while (i >= 0 && !isAssistant(arr[i]?.role)) i--;
-  return arr.slice(i + 1);
-}
 
 // Detect which capabilities a request needs. Modalities (vision/pdf/audioInput/videoInput)
 // are scanned across the entire conversation history (user & tool turns); "search"/"tools"
@@ -124,6 +122,16 @@ export function detectRequiredCapabilities(body) {
     else if (mime === "application/pdf") required.add("pdf");
     else if (mime.startsWith("audio/")) required.add("audioInput");
     else if (mime.startsWith("video/")) required.add("videoInput");
+  };
+
+  // A tool can return several attachments in one string. Require every
+  // detected input type on the same model, regardless of their order.
+  const scanDataUris = text => {
+    if (typeof text !== "string" || !text.includes("data:")) return;
+    if (text.includes("data:image/")) required.add("vision");
+    if (text.includes("data:audio/")) required.add("audioInput");
+    if (text.includes("data:video/")) required.add("videoInput");
+    if (text.includes("data:application/pdf")) required.add("pdf");
   };
 
   const scanBlock = (b) => {
@@ -144,21 +152,13 @@ export function detectRequiredCapabilities(body) {
     }
     if (t === "tool_result") {
       if (Array.isArray(b.content)) scanContent(b.content);
-      else if (typeof b.content === "string") {
-        if (b.content.includes("data:image/")) required.add("vision");
-        else if (b.content.includes("data:audio/")) required.add("audioInput");
-        else if (b.content.includes("data:video/")) required.add("videoInput");
-        else if (b.content.includes("data:application/pdf")) required.add("pdf");
-      }
+      else scanDataUris(b.content);
     }
     if (Array.isArray(b.functionResponse?.parts)) scanContent(b.functionResponse.parts);
     if (b.functionResponse?.response) {
       const resp = b.functionResponse.response;
       if (typeof resp === "string") {
-        if (resp.includes("data:image/")) required.add("vision");
-        else if (resp.includes("data:audio/")) required.add("audioInput");
-        else if (resp.includes("data:video/")) required.add("videoInput");
-        else if (resp.includes("data:application/pdf")) required.add("pdf");
+        scanDataUris(resp);
       } else if (Array.isArray(resp)) {
         scanContent(resp);
       } else if (typeof resp === "object") {
@@ -206,22 +206,9 @@ export function detectRequiredCapabilities(body) {
     scanContent(m.content);
 
     // Scan output (Responses API function_call_output)
-    if (typeof m.output === "string") {
-      if (m.output.includes("data:image/")) required.add("vision");
-      else if (m.output.includes("data:audio/")) required.add("audioInput");
-      else if (m.output.includes("data:video/")) required.add("videoInput");
-      else if (m.output.includes("data:application/pdf")) required.add("pdf");
-    } else if (Array.isArray(m.output)) {
-      scanContent(m.output);
-    }
-
-    // Scan string content for embedded data URIs
-    if (typeof m.content === "string") {
-      if (m.content.includes("data:image/")) required.add("vision");
-      else if (m.content.includes("data:audio/")) required.add("audioInput");
-      else if (m.content.includes("data:video/")) required.add("videoInput");
-      else if (m.content.includes("data:application/pdf")) required.add("pdf");
-    }
+    if (Array.isArray(m.output)) scanContent(m.output);
+    else scanDataUris(m.output);
+    scanDataUris(m.content);
   };
 
   const isAssistantOrSystemRole = (r) => (
@@ -253,10 +240,7 @@ export function detectRequiredCapabilities(body) {
       }
     }
   } else if (typeof body.input === "string") {
-    if (body.input.includes("data:image/")) required.add("vision");
-    else if (body.input.includes("data:audio/")) required.add("audioInput");
-    else if (body.input.includes("data:video/")) required.add("videoInput");
-    else if (body.input.includes("data:application/pdf")) required.add("pdf");
+    scanDataUris(body.input);
   }
 
   // 3. body.contents / body.request.contents (gemini / antigravity)
@@ -296,51 +280,33 @@ function normalizeStickyLimit(stickyLimit) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
-function rotateModelsFromIndex(models, currentIndex) {
-  const rotatedModels = [...models];
-  for (let i = 0; i < currentIndex; i++) {
-    const moved = rotatedModels.shift();
-    rotatedModels.push(moved);
-  }
-  return rotatedModels;
-}
-
 /**
  * Get rotated model list based on strategy
  * @param {string[]} models - Array of model strings
  * @param {string} comboName - Name of the combo
  * @param {string} strategy - "fallback" or "round-robin"
  * @param {number|string} [stickyLimit=1] - Requests per combo model before switching
+ * @param {string} [profile] - Sorted capabilities of the incoming request
  * @returns {string[]} Rotated models array
  */
-export function getRotatedModels(models, comboName, strategy, stickyLimit = 1) {
+export function getRotatedModels(models, comboName, strategy, stickyLimit = 1, profile = "") {
   if (!models || models.length <= 1 || strategy !== "round-robin") {
     return models;
   }
 
   const rotationKey = comboName || "__default__";
   const normalizedStickyLimit = normalizeStickyLimit(stickyLimit);
-  const existingState = comboRotationState.get(rotationKey);
-  const state = typeof existingState === "number"
-    ? { index: existingState, consecutiveUseCount: 0 }
-    : (existingState || { index: 0, consecutiveUseCount: 0 });
-
+  const cursors = comboRotationState.get(rotationKey) || new Map();
+  setBounded(comboRotationState, rotationKey, cursors, CACHE_LIMITS.comboRotation);
+  const state = cursors.get(profile) || { index: 0, consecutiveUseCount: 0 };
   const currentIndex = state.index % models.length;
-  const rotatedModels = rotateModelsFromIndex(models, currentIndex);
+  const rotatedModels = [...models.slice(currentIndex), ...models.slice(0, currentIndex)];
   const nextUseCount = state.consecutiveUseCount + 1;
-
-  if (nextUseCount >= normalizedStickyLimit) {
-    comboRotationState.set(rotationKey, {
-      index: (currentIndex + 1) % models.length,
-      consecutiveUseCount: 0,
-    });
-  } else {
-    comboRotationState.set(rotationKey, {
-      index: currentIndex,
-      consecutiveUseCount: nextUseCount,
-    });
-  }
-
+  const advance = nextUseCount >= normalizedStickyLimit;
+  cursors.set(profile, {
+    index: advance ? (currentIndex + 1) % models.length : currentIndex,
+    consecutiveUseCount: advance ? 0 : nextUseCount,
+  });
   return rotatedModels;
 }
 
@@ -655,37 +621,46 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
   return { hasContent: hasContent || !ended || !emptyTerminal || !!readError, body: replayedStream };
 }
 
-export async function handleComboChat({ body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1, autoSwitch = true, modelCapabilities = null, signal = null }) {
-  // Apply rotation strategy if enabled
-  let rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit);
-
-  // Auto-switch: float models that satisfy the request's required capabilities to the front.
-  if (autoSwitch) {
-    const required = detectRequiredCapabilities(body);
-    if (required.size > 0) {
-      const reordered = reorderByCapabilities(rotatedModels, required, modelCapabilities);
-      if (reordered[0] !== rotatedModels[0]) {
-        log.info("COMBO", `auto-switch for [${[...required].join(",")}] → ${reordered[0]}`);
-      }
-      rotatedModels = reordered;
+export async function handleComboChat({
+  body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1,
+  autoSwitch = true, modelCapabilities = null, signal = null, deferredAttempts = null, requiredCapabilities = null,
+}) {
+  if (signal?.aborted) return cancelledResponse();
+  const required = autoSwitch ? requiredCapabilities ?? detectRequiredCapabilities(body) : null;
+  const groups = capabilityGroups(models, required, modelCapabilities);
+  const compatibleCount = groups[0].length + groups[1].length;
+  // Rotate only the best group. Rotating all seats first gave the next
+  // eligible model an extra turn for each incompatible seat preceding it.
+  const first = groups.findIndex(group => group.length);
+  if (first >= 0) {
+    if (groups[first][0] !== models[0]) {
+      log.info("COMBO", `auto-switch for [${[...required].join(",")}] → ${groups[first][0]}`);
     }
+    const profile = required?.size ? [...required].sort().join(",") : "";
+    groups[first] = getRotatedModels(groups[first], comboName, comboStrategy, comboStickyLimit, profile);
   }
-  
+  const ordered = groups[first]?.length === models.length ? groups[first] : groups.flat();
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
   let lastResponse = null;
 
-  for (let i = 0; i < rotatedModels.length; i++) {
+  // While compatible models run, nested combos may append their remaining
+  // branches. Try them in arrival order before this combo's own last choices.
+  const attemptCount = () => ordered.length + (deferredAttempts?.length || 0);
+  for (let i = 0; i < attemptCount(); i++) {
     if (signal?.aborted) return cancelledResponse();
-    const modelStr = rotatedModels[i];
-    log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
+    const delayed = i >= compatibleCount && deferredAttempts?.[i - compatibleCount];
+    const offset = i >= compatibleCount ? (deferredAttempts?.length || 0) : 0;
+    const modelStr = delayed ? delayed.model : ordered[i - offset];
+    const run = delayed ? delayed.run : handleSingleModel;
+    log.info("COMBO", `Trying model ${i + 1}/${attemptCount()}: ${modelStr}`);
 
     try {
       // Clone body so in-place mutations in downstream handlers/translators
       // don't corrupt the request for subsequent fallback models (#3619).
       const modelBody = cloneRequestBody(body);
-      const attempt = Promise.resolve().then(() => signal?.aborted ? CALLER_ABORTED : handleSingleModel(modelBody, modelStr));
+      const attempt = Promise.resolve().then(() => signal?.aborted ? CALLER_ABORTED : run(modelBody, modelStr));
       let result = await waitForCaller(attempt, signal);
       if (result === CALLER_ABORTED || signal?.aborted) {
         if (result !== CALLER_ABORTED) discardResponse(result, signal?.reason);
@@ -788,7 +763,7 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
       // For transient errors (503/502/504), wait for cooldown before falling through
       // so a briefly-overloaded provider gets a chance to recover rather than being
       // skipped immediately (fixes: combo falls through on transient 503)
-      if (i + 1 < rotatedModels.length && !availability.kind && !reset && !retryAfter && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      if (i + 1 < attemptCount() && !availability.kind && !reset && !retryAfter && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         if (!await waitForComboDelay(cooldownMs, signal)) return cancelledResponse();
@@ -1155,7 +1130,10 @@ export function stripMultimodalContent(body) {
  * @param {Object} [options.tuning] - Override FUSION_DEFAULTS (minPanel, grace, timeout)
  * @returns {Promise<Response>}
  */
-export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning, modelCapabilities = null, signal = null }) {
+export async function handleFusionChat({
+  body, models, handleSingleModel, log, comboName, judgeModel, tuning,
+  modelCapabilities = null, signal = null, requiredCapabilities = null,
+}) {
   const cancelled = () => errorResponse(499, "Client closed request", { code: "client_aborted" });
   if (signal?.aborted) return cancelled();
   let panel = Array.isArray(models) ? models.filter(Boolean) : [];
@@ -1165,16 +1143,10 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
 
   // Filter panel models by detectRequiredCapabilities(body) so text-only panel
   // members don't receive media requests that cause 400 errors (upstream Issue #3375).
-  const required = detectRequiredCapabilities(body);
+  const required = requiredCapabilities ?? detectRequiredCapabilities(body);
   const mediaCaps = [...required].filter((c) => HARD_CAPS.has(c));
   if (mediaCaps.length > 0) {
-    const capablePanel = panel.filter((m) => {
-      const slash = typeof m === "string" ? m.indexOf("/") : -1;
-      const provider = slash > 0 ? m.slice(0, slash) : "";
-      const model = slash > 0 ? m.slice(slash + 1) : m;
-      const caps = modelCapabilities?.get(m) || getCapabilitiesForModel(provider, model);
-      return mediaCaps.every((c) => caps[c] === true);
-    });
+    const capablePanel = mediaCompatibleModels(panel, required, modelCapabilities);
     if (capablePanel.length > 0) {
       if (capablePanel.length < panel.length) {
         log?.info?.("FUSION", `Filtered panel for [${mediaCaps.join(",")}] from ${panel.length} to ${capablePanel.length} models: [${capablePanel.join(", ")}]`);
