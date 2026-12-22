@@ -78,6 +78,14 @@ describe("model routing", () => {
       });
   });
 
+  it("prefers the stable node ID over another legacy prefix with the same spelling (#6224)", async () => {
+    const ctx = await setupDb();
+    const id = "anthropic-compatible-reserved";
+    await ctx.createProviderNode({ id: "openai-compatible-chat-shadow", prefix: id, type: "openai-compatible", name: "Shadow" });
+    await ctx.createProviderNode({ id, prefix: "tr", type: "anthropic-compatible", name: "Original" });
+    expect(await ctx.getModelInfo(id + "/vendor/model")).toEqual({ provider: id, model: "vendor/model" });
+  });
+
   it("still routes non-reserved compatible node prefixes", async () => {
     const ctx = await setupDb();
 

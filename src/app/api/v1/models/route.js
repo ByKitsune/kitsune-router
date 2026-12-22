@@ -8,6 +8,7 @@ import {
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getProviderNodes } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
@@ -283,12 +284,31 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
     }
   }
   const nodesByProvider = new Map(providerNodes.map((node) => [node.id, node]));
+  const ambiguous = new Set();
+  const prefixOwner = new Map();
+  const reserve = (id, prefix) => {
+    if (!prefix) return;
+    if (prefixOwner.has(prefix) && prefixOwner.get(prefix) !== id) ambiguous.add(prefix);
+    else prefixOwner.set(prefix, id);
+  };
+  for (const node of providerNodes) {
+    reserve(node.id, node.id);
+    reserve(node.id, node.prefix);
+  }
+  for (const [id, conn] of activeConnectionByProvider) {
+    if (!nodesByProvider.has(id)) reserve(id, conn?.providerSpecificData?.prefix);
+  }
   const providerByPrefix = new Map();
-  for (const conn of connections) {
-    const prefix = nodesByProvider.get(conn.provider)?.prefix || conn.providerSpecificData?.prefix;
-    if (typeof prefix === "string" && prefix && !Object.hasOwn(PROVIDER_IDENTITIES, prefix)) {
-      providerByPrefix.set(prefix, resolveProviderAlias(conn.provider));
-    }
+  const advertisedPrefix = new Map();
+  for (const [id, conn] of activeConnectionByProvider) {
+    const prefix = nodesByProvider.get(id)?.prefix || conn?.providerSpecificData?.prefix;
+    if (typeof prefix !== "string" || !prefix) continue;
+    // The built-in always wins routing. Advertise the stable node ID instead
+    // of sending a user of an old, conflicting prefix to the wrong provider.
+    const compatible = isOpenAICompatibleProvider(id) || isAnthropicCompatibleProvider(id) || isCustomEmbeddingProvider(id);
+    const label = compatible && (ambiguous.has(prefix) || prefix !== prefix.trim() || providerPrefixError(prefix)) ? id : prefix;
+    advertisedPrefix.set(id, label);
+    if (!Object.hasOwn(PROVIDER_IDENTITIES, label)) providerByPrefix.set(label, id);
   }
   const resolveComboProvider = (prefix) => Object.hasOwn(PROVIDER_IDENTITIES, prefix)
     ? resolveProviderAlias(prefix) : providerByPrefix.get(prefix) || resolveProviderAlias(prefix);
@@ -331,14 +351,19 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
     }
   }
   for (const [providerId, provider] of Object.entries(AI_PROVIDERS)) {
-    if (provider.noAuth && !activeConnectionByProvider.has(providerId)) activeConnectionByProvider.set(providerId, null);
+    // Search-only providers have no model rows to seed the static fallback.
+    // Once a connection exists, retain the normal account visibility rules.
+    const staticWeb = !hasConfiguredConnections &&
+      ((kindFilter.includes("webSearch") && (provider.searchConfig || provider.searchViaChat)) ||
+       (kindFilter.includes("webFetch") && provider.fetchConfig));
+    if ((provider.noAuth || staticWeb) && !activeConnectionByProvider.has(providerId)) activeConnectionByProvider.set(providerId, null);
   }
   for (const [providerId, conn] of activeConnectionByProvider.entries()) {
     if (!providerMatchesKinds(providerId, kindFilter) && !(kindFilter.includes("imageToText") && providerMatchesKinds(providerId, [LLM_KIND]))) continue;
 
     const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
     const outputAlias = (
-      nodesByProvider.get(providerId)?.prefix || conn?.providerSpecificData?.prefix
+      advertisedPrefix.get(providerId)
       || (!hasConfiguredConnections ? staticAlias : getProviderAlias(providerId))
       || staticAlias
     ).trim();

@@ -1,3 +1,4 @@
+import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { NextResponse } from "next/server";
 import { createProviderNode, getProviderNodes } from "@/models";
 import { OPENAI_COMPATIBLE_PREFIX, ANTHROPIC_COMPATIBLE_PREFIX, CUSTOM_EMBEDDING_PREFIX } from "@/shared/constants/providers";
@@ -29,13 +30,12 @@ export async function POST(request) {
     const body = await request.json();
     const { name, prefix, apiType, baseUrl, type } = body;
 
-    if (!name?.trim()) {
+    if (typeof name !== "string" || !name.trim()) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
     }
 
-    if (!prefix?.trim()) {
-      return NextResponse.json({ error: "Prefix is required" }, { status: 400 });
-    }
+    const issue = providerPrefixError(prefix);
+    if (issue) return NextResponse.json({ error: issue.error }, { status: issue.status });
 
     const nodeType = type || "openai-compatible";
     if (typeof nodeType !== "string" || !Object.hasOwn(NODE_TYPES, nodeType)) {
@@ -59,9 +59,12 @@ export async function POST(request) {
       ...(openAICompatible ? { apiType } : {}),
       baseUrl: normalizedBase,
       name: name.trim(),
-    });
+    }, { checkPrefix: true });
     return NextResponse.json({ node }, { status: 201 });
   } catch (error) {
+    if (error?.code === "PROVIDER_PREFIX_CONFLICT") {
+      return NextResponse.json({ error: "This prefix is already in use. Choose another prefix." }, { status: 409 });
+    }
     console.log("Error creating provider node:", error);
     return NextResponse.json({ error: "Failed to create provider node" }, { status: 500 });
   }

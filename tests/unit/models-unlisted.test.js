@@ -74,3 +74,25 @@ describe("unlisted custom models", () => {
     expect(combo?.context_length ?? listed.find((m) => m.id.includes("hidden-combo"))?.context_length).toBe(64000);
   });
 });
+
+describe("compatible node listing (#6224)", () => {
+  it("lists both legacy owners of the same prefix separately, even across provider types", async () => {
+    const nodes = ["openai-compatible-chat-sandbox", "anthropic-compatible-sandbox"].map(id => ({ id, prefix: "shared" }));
+    database.getProviderNodes.mockResolvedValue(nodes);
+    database.getProviderConnections.mockResolvedValue(nodes.map(({ id }) => ({ provider: id, isActive: true, providerSpecificData: { enabledModels: ["same"] } })));
+    database.getCustomModels.mockResolvedValue(nodes.map(({ id }) => ({ providerAlias: id, id: "same", type: "llm" })));
+    const ids = (await buildModelsList(["llm"])).map(model => model.id);
+    for (const { id } of nodes) expect(ids).toContain(id + "/same");
+    expect(ids).not.toContain("shared/same");
+  });
+
+  it.each(["tr", "tokenrouter", "hf"])("keeps a legacy node colliding with %s addressable by its stable ID", async prefix => {
+    const provider = "openai-compatible-chat-sandbox";
+    database.getProviderNodes.mockResolvedValue([{ id: provider, type: "openai-compatible", prefix }]);
+    database.getProviderConnections.mockResolvedValue([{ provider, isActive: true, providerSpecificData: { prefix, enabledModels: ["sandbox-model"] } }]);
+    database.getCustomModels.mockResolvedValue([{ providerAlias: provider, id: "sandbox-model", type: "llm" }]);
+    const ids = (await buildModelsList(["llm"])).map(model => model.id);
+    expect(ids).toContain(provider + "/sandbox-model");
+    expect(ids).not.toContain(prefix + "/sandbox-model");
+  });
+});

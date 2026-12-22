@@ -484,9 +484,11 @@ function ProviderDetailPage() {
         setProviderNode(data.node);
         await fetchConnections();
         setShowEditNodeModal(false);
+        return null;
       }
-    } catch (error) {
-      console.log("Error updating provider node:", error);
+      return data.error || "Failed to save";
+    } catch {
+      return "Network error";
     }
   };
 

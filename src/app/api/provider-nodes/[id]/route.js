@@ -1,3 +1,4 @@
+import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { NextResponse } from "next/server";
 import { deleteProviderNode, getProviderNodeById, updateProviderNode } from "@/models";
 import { invalidateDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
@@ -15,13 +16,12 @@ export async function PUT(request, { params }) {
       return NextResponse.json({ error: "Provider node not found" }, { status: 404 });
     }
 
-    if (!name?.trim()) {
+    if (typeof name !== "string" || !name.trim()) {
       return NextResponse.json({ error: "Name is required" }, { status: 400 });
     }
 
-    if (!prefix?.trim()) {
-      return NextResponse.json({ error: "Prefix is required" }, { status: 400 });
-    }
+    const issue = providerPrefixError(prefix);
+    if (issue) return NextResponse.json({ error: issue.error }, { status: issue.status });
 
     // Only validate apiType for OpenAI Compatible nodes
     if (node.type === "openai-compatible" && (!apiType || !["chat", "responses"].includes(apiType))) {
@@ -48,6 +48,9 @@ export async function PUT(request, { params }) {
 
     return NextResponse.json({ node: updated });
   } catch (error) {
+    if (error?.code === "PROVIDER_PREFIX_CONFLICT") {
+      return NextResponse.json({ error: "This prefix is already in use. Choose another prefix." }, { status: 409 });
+    }
     console.log("Error updating provider node:", error);
     return NextResponse.json({ error: "Failed to update provider node" }, { status: 500 });
   }

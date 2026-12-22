@@ -238,3 +238,45 @@ describe("provider-node endpoint changes remain atomic across the account pool",
     for (const account of accounts) expect(await api.getProviderConnectionById(account.id)).toMatchObject(account);
   });
 });
+
+describe("provider node routing prefixes (#6224)", () => {
+  function request(prefix, type = "openai-compatible", method = "POST") {
+    return new Request("http://localhost/api/provider-nodes", {
+      method, body: JSON.stringify({ name: "Local", prefix, type, apiType: "chat", baseUrl: "https://example.invalid/v1" }),
+    });
+  }
+
+  it("protects built-in IDs and aliases and requires a single usable path segment", async () => {
+    const { POST } = await import("@/app/api/provider-nodes/route.js");
+    for (const prefix of ["tokenrouter", " tr ", "hf", "el", "cc"]) {
+      expect((await POST(request(prefix))).status, prefix).toBe(409);
+    }
+    for (const prefix of [4, "foo/bar", "foo bar", "foo\nbar", "..", "constructor"]) {
+      expect((await POST(request(prefix))).status, prefix).toBe(400);
+    }
+    expect(await api.getProviderNodes()).toEqual([]);
+  });
+
+  it("reserves the prefix transactionally across node types and on concurrent submissions", async () => {
+    const { POST } = await import("@/app/api/provider-nodes/route.js");
+    const responses = await Promise.all(["openai-compatible", "anthropic-compatible", "custom-embedding"]
+      .map(type => POST(request(" beacons ", type))));
+    expect(responses.map(response => response.status).sort()).toEqual([201, 409, 409]);
+    const nodes = await api.getProviderNodes();
+    expect(nodes).toHaveLength(1);
+    expect((await POST(request(nodes[0].id))).status).toBe(409);
+  });
+
+  it("can repair a legacy collision but cannot reassign it or touch the other node", async () => {
+    const { PUT } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const legacy = await node("openai-compatible-chat-legacy", "tr");
+    await node("openai-compatible-chat-other", "fixtures");
+    const rename = prefix => PUT(request(prefix, legacy.type, "PUT"), { params: { id: legacy.id } });
+    expect((await rename("fixtures")).status).toBe(409);
+    expect((await rename("tokenrouter")).status).toBe(409);
+    expect((await api.getProviderNodeById(legacy.id)).prefix).toBe("tr");
+    expect((await rename("beacons")).status).toBe(200);
+    expect((await rename("beacons")).status).toBe(200);
+    expect((await api.getProviderNodeById(legacy.id)).prefix).toBe("beacons");
+  });
+});

@@ -58,14 +58,30 @@ export async function getProviderNodeById(id) {
     rowToNode(db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id])));
 }
 
-export async function createProviderNode(data) {
+function assertPrefixAvailable(db, prefix, id) {
+  // Check all three compatible types, including inactive nodes, under the
+  // same transaction as the write. A different node's ID is also routable.
+  for (const row of db.all("SELECT id, data FROM providerNodes WHERE id <> ?", [id])) {
+    if (row.id === prefix || parseJson(row.data, {}).prefix === prefix) {
+      throw Object.assign(new Error("Provider prefix conflict"), { code: "PROVIDER_PREFIX_CONFLICT" });
+    }
+  }
+}
+
+// Low-level imports may represent legacy colliding nodes. Management routes
+// validate the prefix against built-ins and require a unique reservation.
+export async function createProviderNode(data, { checkPrefix = false } = {}) {
   const db = await getAdapter();
   const now = new Date().toISOString();
   const node = {
     id: data.id || uuidv4(), type: data.type, name: data.name, prefix: data.prefix,
     apiType: data.apiType, baseUrl: data.baseUrl, createdAt: now, updatedAt: now,
   };
-  db.transaction(() => { upsert(db, node); bumpScopeRevisions(db, ["nodes"]); });
+  db.transaction(() => {
+    if (checkPrefix) assertPrefixAvailable(db, node.prefix, node.id);
+    upsert(db, node);
+    bumpScopeRevisions(db, ["nodes"]);
+  });
   invalidateNodeCache(db);
   return node;
 }
@@ -77,7 +93,9 @@ export async function updateProviderNode(id, data) {
   db.transaction(() => {
     const row = db.get(`SELECT * FROM providerNodes WHERE id = ?`, [id]);
     if (!row) return;
-    result = { ...rowToNode(row), ...data, id, updatedAt: new Date().toISOString() };
+    const current = rowToNode(row);
+    if (data?.prefix && data.prefix !== current.prefix) assertPrefixAvailable(db, data.prefix, id);
+    result = { ...current, ...data, id, updatedAt: new Date().toISOString() };
     upsert(db, result);
     scopes = ["nodes"];
     if (["name", "prefix", "apiType", "baseUrl", "type"].some(key => Object.hasOwn(data || {}, key))) {

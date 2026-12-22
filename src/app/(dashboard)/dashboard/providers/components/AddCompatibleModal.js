@@ -48,6 +48,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
   const [checkKey, setCheckKey] = useState("");
   const [checkModelId, setCheckModelId] = useState("");
   const [validating, setValidating] = useState(false);
+  const [saveError, setSaveError] = useState(null);
   const [validationResult, setValidationResult] = useState(null);
 
   // openai: reset baseUrl when apiType changes; anthropic: reset checks when opened
@@ -73,6 +74,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
 
   // Reset state and close
   const handleClose = () => {
+    setSaveError(null);
     setFormData(initialFormData());
     setCheckKey("");
     setCheckModelId("");
@@ -82,6 +84,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
 
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
+    setSaveError(null);
     setSubmitting(true);
     try {
       const res = await fetch("/api/provider-nodes", {
@@ -99,9 +102,11 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
       if (res.ok) {
         onCreated(data.node);
         handleClose();
+      } else {
+        setSaveError(data.error || "Failed to save");
       }
-    } catch (error) {
-      console.log(`Error creating ${config.errorLabel} node:`, error);
+    } catch {
+      setSaveError("Network error");
     } finally {
       setSubmitting(false);
     }
@@ -163,7 +168,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
         <Input
           label="Prefix"
           value={formData.prefix}
-          onChange={(e) => setFormData({ ...formData, prefix: e.target.value })}
+          onChange={(e) => { setSaveError(null); setFormData({ ...formData, prefix: e.target.value }); }}
           placeholder={config.prefixPlaceholder}
           hint="Required. Used as the provider prefix for model IDs."
         />
@@ -206,6 +211,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           </Button>
           {renderValidationResult()}
         </div>
+        {saveError && <p role="alert" className="text-sm text-red-500">{saveError}</p>}
         <div className="flex flex-col gap-2 sm:flex-row">
           <Button
             onClick={handleSubmit}

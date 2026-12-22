@@ -33,7 +33,7 @@ describe("compatible node bases", () => {
   it("preserves operator-controlled loopback and HTTP path prefixes on create/update", async () => {
     const response = await POST(nodeRequest("POST", "http://127.0.0.1:11434/prefix/v1/"));
     expect(response.status).toBe(201);
-    expect(nodes.create).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: "http://127.0.0.1:11434/prefix/v1" }));
+    expect(nodes.create).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: "http://127.0.0.1:11434/prefix/v1" }), { checkPrefix: true });
     const updated = await PUT(nodeRequest("PUT", "https://provider.example/prefix/v1/messages/"), { params: { id: nodeId } });
     expect(updated.status).toBe(200);
     expect(nodes.update).toHaveBeenCalledWith(nodeId, expect.objectContaining({ baseUrl: "https://provider.example/prefix/v1" }));

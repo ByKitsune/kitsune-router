@@ -15,6 +15,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
   const [checkKey, setCheckKey] = useState("");
   const [checkModelId, setCheckModelId] = useState("");
   const [validating, setValidating] = useState(false);
+  const [saveError, setSaveError] = useState(null);
   const [validationResult, setValidationResult] = useState(null);
 
   useEffect(() => {
@@ -22,6 +23,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
     let cancelled = false;
     (async () => {
       if (!cancelled) {
+        setSaveError(null);
         setFormData({
           name: node.name || "",
           prefix: node.prefix || "",
@@ -31,7 +33,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
       }
     })();
     return () => { cancelled = true; };
-  }, [node, isAnthropic]);
+  }, [node, isAnthropic, isOpen]);
 
   const apiTypeOptions = [
     { value: "chat", label: "Chat Completions" },
@@ -40,6 +42,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
 
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
+    setSaveError(null);
     setSaving(true);
     try {
       const payload = {
@@ -50,7 +53,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
       if (!isAnthropic) {
         payload.apiType = formData.apiType;
       }
-      await onSave(payload);
+      setSaveError(await onSave(payload));
     } finally {
       setSaving(false);
     }
@@ -93,7 +96,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
         <Input
           label="Prefix"
           value={formData.prefix}
-          onChange={(e) => setFormData({ ...formData, prefix: e.target.value })}
+          onChange={(e) => { setSaveError(null); setFormData({ ...formData, prefix: e.target.value }); }}
           placeholder={isAnthropic ? "ac-prod" : "oc-prod"}
           hint="Required. Used as the provider prefix for model IDs."
         />
@@ -138,6 +141,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
             {validationResult === "success" ? "Valid" : "Invalid"}
           </Badge>
         )}
+        {saveError && <p role="alert" className="text-sm text-red-500">{saveError}</p>}
         <div className="flex gap-2">
           <Button onClick={handleSubmit} fullWidth disabled={!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim() || saving}>
             {saving ? "Saving..." : "Save"}
