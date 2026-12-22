@@ -22,7 +22,7 @@ import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { getResponseServiceTier, getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
-import { canonicalizeUsage, mergeUsageSnapshot } from "../../utils/usageTracking.js";
+import { canonicalizeUsage, filterUsageForFormat, mergeUsageSnapshot } from "../../utils/usageTracking.js";
 import { toOpenAIUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createSSEParser, parseSSEEvent, streamEventPayload, consumeSSEStream, isValidStreamIndex, SSE_COMPLETION_GRACE_MS } from "../../utils/sse.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
@@ -86,7 +86,7 @@ export function responsesJsonToClaudeMessage(response) {
       ? "max_tokens" : response.status === "incomplete" && response.incomplete_details?.reason === "content_filter"
         ? "refusal" : content.some((item) => item.type === "tool_use") ? "tool_use" : "end_turn",
     stop_sequence: null,
-    usage: toClaudeUsage(response.usage, "responses"),
+    usage: filterUsageForFormat(toClaudeUsage(response.usage, "responses"), FORMATS.CLAUDE),
   };
 }
 

@@ -4,6 +4,7 @@ import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM, OPENAI_FINISH } from "
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { fromOpenAIFinish, geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
+import { filterUsageForFormat } from "../../utils/usageTracking.js";
 import { toGeminiUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -133,7 +134,8 @@ export function openAICompletionToClaudeMessage(responseBody) {
     content,
     stop_reason: fromOpenAIFinish(choice.finish_reason, FORMATS.CLAUDE),
     stop_sequence: null,
-    usage: toClaudeUsage(usage, usage.prompt_tokens == null && usage.input_tokens != null ? "responses" : "openai"),
+    usage: filterUsageForFormat(toClaudeUsage(usage,
+      usage.prompt_tokens == null && usage.input_tokens != null ? "responses" : "openai"), FORMATS.CLAUDE),
   };
 }
 
