@@ -73,6 +73,8 @@ export default {
     { id: "claude-opus-4-7", name: "Claude Opus 4.7" },
     { id: "claude-opus-4-6", name: "Claude Opus 4.6" },
     { id: "claude-haiku-4-5-20251001", name: "Claude 4.5 Haiku" },
+    { id: "claude-haiku-4-5", name: "Claude Haiku 4.5 (Alias)" },
+    { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", description: "Adaptive reasoning for high-volume tasks. Availability depends on plan and organization settings." },
     // Explicit selection only. Keep existing defaults and account restrictions.
     { id: "claude-opus-5-6", name: "Claude Opus 5.6", description: "Requires account eligibility and compatible data retention settings." },
     { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", description: "Available on supported accounts and deployments." },

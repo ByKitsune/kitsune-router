@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const manifestPath = fileURLToPath(new URL("../docs/audit/data/2026-12-12-primary-pricing-captures.json", import.meta.url));
+const latestManifest = fileURLToPath(new URL("../docs/audit/data/2026-12-22-primary-pricing-captures.json", import.meta.url));
+const previousManifest = fileURLToPath(new URL("../docs/audit/data/2026-12-12-primary-pricing-captures.json", import.meta.url));
 const chatKinds = ["llm", "imageToText"];
 const gatewayKinds = row => {
   const outputs = row.architecture?.output_modalities || [];
@@ -13,6 +14,7 @@ const gatewayKinds = row => {
 const vercelKinds = { language: chatKinds, embedding: ["embedding"], speech: ["tts"], transcription: ["stt"],
   realtime: ["audio"], image: ["image"], video: ["video"] };
 const specs = [
+  ["chutes", "chutes", () => chatKinds, row => row.pricing],
   ["openrouter", "openrouter", gatewayKinds, row => row.pricing],
   ["kilo-gateway", "kilo-gateway", gatewayKinds, row => row.pricing],
   ["vercel-ai-gateway", "vercel-ai-gateway", row => Object.hasOwn(vercelKinds, row.type) ? vercelKinds[row.type] : [], row => row.pricing],
@@ -28,9 +30,12 @@ const specs = [
 export function loadPublisherPricingReferences(directory, timestamp) {
   const prices = new Map();
   if (!directory) return prices;
-  const evidence = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const latest = JSON.parse(readFileSync(latestManifest, "utf8"));
+  const evidence = Date.parse(timestamp) >= Date.parse(latest.openrouter.verifiedAtUtc)
+    ? latest : JSON.parse(readFileSync(previousManifest, "utf8"));
   for (const [provider, key, kindsFor, pricingFor] of specs) {
     const source = evidence[key];
+    if (key === "chutes" && evidence !== latest) continue;
     const bytes = readFileSync(join(directory, source.file));
     const hash = createHash("sha256").update(bytes).digest("hex");
     if (hash !== source.sha256 || bytes.length !== source.bytes) throw new Error(`Publisher capture differs from the pinned bytes for ${key}`);

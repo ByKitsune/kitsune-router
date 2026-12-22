@@ -1,6 +1,8 @@
 import { canonicalizeProviderId, getProviderIdentityTokens, getDeclaredUpstreamModelId } from "./identity.js";
 import { REVIEWED_MODEL_METADATA, getReviewedModelMetadata, getReviewedPricing } from "./metadata/reviewed.js";
 import { FREE_MODEL_NAMESPACE_OWNERS, getModelsDevPricingEstimate } from "./metadata/modelsDevPricing.js";
+import { gatewayQuote } from "./metadata/gatewayQuote.js";
+import { gatewayTokenRates } from "./metadata/gatewayTokenRates.js";
 import { HOSTED_TARIFF_MODELS } from "./metadata/hostedModelTariffs.js";
 export { getModelsDevPricingReference } from "./metadata/modelsDevPricing.js";
 import * as openAIProcessingQuotes from "../config/processingSpeedPricing.js";
@@ -812,6 +814,8 @@ export function getPricingForModel(provider, model, options = {}) {
     if (gemini) return gemini;
     const vertex = owner === "vertex" ? getVertexGemini4Pricing(id, options) : null;
     if (vertex) return vertex;
+    const published = gatewayQuote(owner, id, options.timestamp);
+    if (published) return published;
     const reviewed = getReviewedModelMetadata(provider, id);
     const billing = reviewed?.billing;
     if (options.timestamp !== undefined && (billing?.effectiveFrom || billing?.effectiveUntil)) {
@@ -879,6 +883,13 @@ export function getDefaultPricing(options = {}) {
   const vertex = { ...PROVIDER_PRICING.vertex };
   for (const model of Object.keys(VERTEX_GEMINI_4)) vertex[model] = getVertexGemini4Pricing(model, options);
   const result = { ...PROVIDER_PRICING, openai, gemini, vertex };
+  for (const [provider, { models }] of Object.entries(gatewayTokenRates)) {
+    result[provider] = { ...result[provider] };
+    for (const model of Object.keys(models)) {
+      const quote = gatewayQuote(provider, model, options.timestamp);
+      if (quote) result[provider][model] = quote;
+    }
+  }
   if (options.timestamp !== undefined) {
     for (const [provider, ids] of Object.entries(HOSTED_TARIFF_MODELS)) {
       result[provider] = { ...result[provider] };
@@ -947,6 +958,14 @@ function resolveDeliveredTierPricing(tokens, pricing) {
   const requested = tokens?.requestedServiceTier;
   if ((requested != null && requested !== "default")
     || tokens?.serviceTierCostStatus === "unpriced" || tokens?.serviceTierCostStatus === "unconfirmed") return null;
+  // Old Codex rows can predate tier tracking. Use the registered speed alias
+  // only for an explicit comparison and only when no tier was recorded.
+  const provenance = pricing?.provenance;
+  const source = provenance?.kind === "operator-override" ? provenance.reference : provenance;
+  if (requested == null && source?.impliedServiceTier && source.provider === "codex"
+    && ["codex-api-equivalent", "codex-purchased-credits", "codex-enterprise-usd-reference"].includes(source.kind)) {
+    return pricing.service_tiers?.[source.impliedServiceTier] ?? null;
+  }
   return pricing;
 }
 

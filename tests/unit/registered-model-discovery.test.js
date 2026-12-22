@@ -8,6 +8,8 @@ describe("December publisher catalog additions", () => {
     ["openrouter", "openai/gpt-6.3-astra"],
     ["kilo-gateway", "openai/gpt-6.3-astra-fast"],
     ["vercel-ai-gateway", "meta/muse-ember-1.1"],
+    // On December 22 Vercel lists this classifier as type language with text output.
+    ["vercel-ai-gateway", "meta/llama-guard-4-12b"],
     ["venice", "openai-gpt-63-astra"],
   ])("keeps %s/%s an account-overridable Chat fallback", (provider, id) => {
     expect(getProviderModels(provider).find(row => row.id === id)).toMatchObject({
@@ -18,7 +20,7 @@ describe("December publisher catalog additions", () => {
   it("leaves unsupported or account-gated catalog records out of the new gateway seeds", () => {
     expect(getProviderModels("openrouter").map(({ id }) => id)).not.toContain("openai/gpt-6.3-astra:batch");
     expect(getProviderModels("kilo-gateway").map(({ id }) => id)).not.toContain("anthropic/claude-fable-5.2-fast");
-    expect(getProviderModels("vercel-ai-gateway").map(({ id }) => id)).not.toContain("meta/llama-guard-4-12b");
+    expect(getProviderModels("vercel-ai-gateway").map(({ id }) => id)).not.toContain("openai/text-embedding-3-large");
   });
 
   it("constructs the exact Gemini image generation payload without editing claims", () => {

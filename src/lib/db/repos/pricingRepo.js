@@ -5,6 +5,7 @@ import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { canonicalizeProviderId, getDeclaredUpstreamModelId, getProviderIdentityTokens } from "open-sse/providers/identity.js";
 import { getCustomPricingProvider, PRICING_RATE_FIELDS } from "open-sse/config/pricingConfig.js";
 import { getTimeOfUsePricing, parsePricingTimestamp } from "open-sse/config/timeOfUsePricing.js";
+import { gatewayQuote } from "open-sse/providers/metadata/gatewayQuote.js";
 import { hasModelsDevPricingEstimate, getModelsDevPricingStatus } from "open-sse/providers/metadata/modelsDevPricing.js";
 const pricingKv = makeKv("pricing");
 const CACHE_TTL_MS = 5000;
@@ -48,6 +49,11 @@ function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
       overriddenFields };
   } else if (recordOverrideProvenance && overriddenFields.length) {
     merged.provenance = { kind: "operator-override", overriddenFields };
+    if (["codex-api-equivalent", "claude-api-equivalent"].includes(defaults?.provenance?.kind)) {
+      // Preserve the source of inherited fields, including an implied speed
+      // tier on historical Codex routes with no recorded delivered tier.
+      merged.provenance.reference = defaults.provenance;
+    }
   }
   // Explicit null means unknown, not an omitted override.
   if (saved && Object.hasOwn(saved, "output") && !Object.hasOwn(saved, "reasoning")
@@ -132,16 +138,28 @@ function pricingInputs(db) {
 export async function getPricingForModel(provider, model, options = {}) {
   if (!model) return null;
   const db = await getAdapter();
+  const subscription = options?.recordProvenance && isSubscriptionProvider(provider);
   for (;;) {
+    const settingsRevision = subscription && readScopeRevision(db, ["settings"]);
     const { revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix } = await pricingInputs(db);
     let node;
     if (/^(?:openai|anthropic)-compatible-/.test(provider || "")) {
       const { getProviderNodeById } = await import("./nodesRepo.js");
       node = await getProviderNodeById(provider);
     }
+    let reference;
+    if (subscription) {
+      const { getSettings } = await import("./settingsRepo.js");
+      const enabled = (await getSettings()).subscriptionApiEstimates === true;
+      const references = await subscriptionReferences(enabled);
+      if (readScopeRevision(db, ["settings"]) !== settingsRevision) continue;
+      // A historical Claude Code catalog entry may carry the public API price.
+      // An absent preference must never opt an account into those USD estimates.
+      reference = apiReferenceResolver(references, provider, model, options.timestamp);
+    }
     if (readScopeRevision(db, ["pricing", "nodes"]) !== revision) continue;
     const quote = resolveModelPricing(userPricing, provider, model,
-      defaultResolver(resolveConst, node, options, getReviewedModelMetadata), stripThinkingSuffix,
+      reference ?? defaultResolver(resolveConst, node, options, getReviewedModelMetadata), stripThinkingSuffix,
       (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, node, options), options?.recordProvenance);
     // Distinguish today's built-in unknowns from pre-provenance snapshots
     // whose explicit null rates may reflect an operator choice.
@@ -151,7 +169,32 @@ export async function getPricingForModel(provider, model, options = {}) {
   }
 }
 
-export async function createHistoricalPricingResolver() {
+// A USD token equivalent is an opt-in comparison for a subscription route.
+// Keep its provenance separate from provider invoices and credit balances.
+function isSubscriptionProvider(provider) {
+  const canonical = canonicalizeProviderId(provider);
+  return canonical === "codex" || canonical === "claude";
+}
+
+let referencesPromise;
+function subscriptionReferences(include) {
+  if (!include) return null;
+  return referencesPromise ??= Promise.all([
+    import("open-sse/config/codexPricing.js"), import("open-sse/config/claudePricing.js"),
+  ]).then(([codex, claude]) => new Map([
+    ["codex", codex.getCodexReferencePricing], ["claude", claude.getClaudeReferencePricing],
+  ]));
+}
+
+function apiReferenceResolver(references, provider, model, timestamp) {
+  const id = canonicalizeProviderId(provider);
+  // The reference helpers validate decorations against the exact route.
+  // Preserve the full model even when the override lookup tries its base id.
+  return () => references?.get(id)(id, model, { timestamp }) ?? null;
+}
+
+export async function createHistoricalPricingResolver({ includeApiReferences = false } = {}) {
+  const references = await subscriptionReferences(includeApiReferences);
   const [{ getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
     import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"), import("open-sse/translator/concerns/thinkingUnified.js"),
   ]);
@@ -163,21 +206,37 @@ export async function createHistoricalPricingResolver() {
     // Today's saved override or custom-node URL cannot establish a historical
     // price. Only a dated source for the exact route can fill missing costs.
     return resolveModelPricing({}, provider, model, (product, id) => {
+      if (isSubscriptionProvider(product)) {
+        return apiReferenceResolver(references, product, model, timestamp.toISOString())();
+      }
       const quote = resolveDefaults(product, id);
       if (!quote) return null;
       if (["models-dev-catalog-estimate", "published-provider-tariff"].includes(quote.provenance?.kind)) return quote;
       const record = getReviewedModelMetadata(product, id);
       const billing = record?.billing;
-      const effectiveFrom = billing?.effectiveFrom || record?.limits?.documentedBillingRedirect?.effectiveFrom
+      if (billing?.currency !== "USD" || !record.sources?.length) return null;
+      let effectiveFrom = billing.effectiveFrom || record?.limits?.documentedBillingRedirect?.effectiveFrom
         || record?.provenance?.catalog?.verifiedAtUtc;
+      let effectiveUntil = billing.effectiveUntil;
       const start = parsePricingTimestamp(effectiveFrom);
-      const end = billing?.effectiveUntil && parsePricingTimestamp(billing.effectiveUntil);
-      if (!start || timestamp < start || (billing?.effectiveUntil && (!end || timestamp >= end))
-        || billing?.currency !== "USD" || !record.sources?.length) return null;
+      const end = effectiveUntil && parsePricingTimestamp(effectiveUntil);
+      if (!start || timestamp < start || (effectiveUntil && (!end || timestamp >= end))) {
+        // resolveConst can return an earlier tariff outside the current
+        // billing window. Require dated evidence for that exact quote too.
+        const prior = record.provenance?.tariffHistory?.find(period => {
+          const from = parsePricingTimestamp(period.from);
+          const until = parsePricingTimestamp(period.until);
+          return from && until && timestamp >= from && timestamp < until && period.pricing
+            && PRICING_RATE_FIELDS.every(field => !Object.hasOwn(period.pricing, field) || period.pricing[field] === quote[field]);
+        });
+        if (!prior) return null;
+        effectiveFrom = prior.from;
+        effectiveUntil = prior.until;
+      }
       return {
         ...quote,
         provenance: { kind: "published-provider-tariff", provider: canonicalizeProviderId(product), model: id,
-          effectiveFrom, ...(end ? { effectiveUntil: billing.effectiveUntil } : {}), sources: record.sources },
+          effectiveFrom, ...(effectiveUntil ? { effectiveUntil } : {}), sources: record.sources },
       };
     }, stripThinkingSuffix, (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, null, options));
   };
@@ -185,7 +244,8 @@ export async function createHistoricalPricingResolver() {
 
 // A current-rate comparison holds the same operator overrides throughout a
 // scan. Historical compatible node IDs cannot prove a current publisher URL.
-export async function createCurrentUsagePricingResolver(timestamp) {
+export async function createCurrentUsagePricingResolver(timestamp, { includeApiReferences = false, recordProvenance = false } = {}) {
+  const references = await subscriptionReferences(includeApiReferences);
   const [userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
     getSavedPricing(), import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"),
     import("open-sse/translator/concerns/thinkingUnified.js"),
@@ -195,7 +255,7 @@ export async function createCurrentUsagePricingResolver(timestamp) {
   function comparableQuote(provider, model) {
     if (/^(?:openai|anthropic)-compatible-/.test(provider)) return null;
     const quote = resolveDefaults(provider, model);
-    if (quote?.provenance?.kind === "models-dev-catalog-estimate") return quote;
+    if (["models-dev-catalog-estimate", "published-provider-tariff"].includes(quote?.provenance?.kind)) return quote;
     const billing = getReviewedModelMetadata(provider, model)?.billing;
     if (billing && (billing.kind === "catalog-metadata-only" || (billing.currency && billing.currency !== "USD")
       || /subscription|reference-only|^api-reference$|credit|^plan$/.test(billing.kind || "")
@@ -203,13 +263,22 @@ export async function createCurrentUsagePricingResolver(timestamp) {
     return quote;
   }
 
-  return (provider, model) => resolveModelPricing(userPricing, provider, model, comparableQuote, stripThinkingSuffix,
-    (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, null, options));
+  return (provider, model) => {
+    const defaults = isSubscriptionProvider(provider)
+      ? apiReferenceResolver(references, provider, model, timestamp)
+      : comparableQuote;
+    const quote = resolveModelPricing(userPricing, provider, model, defaults, stripThinkingSuffix,
+      (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, null, options), recordProvenance);
+    return recordProvenance && quote && !quote.provenance
+      ? { ...quote, provenance: { kind: "built-in-estimate" } }
+      : quote;
+  };
 }
 
 function hasLiteralQuote(providerPrices, provider, model, node, options = {}) {
   const reference = getCustomPricingProvider(node?.baseUrl) || provider;
   return getProviderIdentityTokens(reference).some(token => Object.hasOwn(providerPrices[token] || {}, model))
+    || !!gatewayQuote(canonicalizeProviderId(reference), model, options.timestamp)
     || hasModelsDevPricingEstimate(reference, model, options);
 }
 
@@ -222,6 +291,19 @@ function defaultResolver(resolveConst, node, options = {}, getReviewedModelMetad
     const timed = getTimeOfUsePricing(canonicalizeProviderId(product), getDeclaredUpstreamModelId(product, id), options?.timestamp);
     if (timed) return timed;
     const base = resolveReference(product, id);
+    // An exact, dated USD tariff has its own window. Do not mix it with
+    // promotions or subscription annotations from an older model record.
+    const source = base?.provenance;
+    if (source?.kind === "published-provider-tariff") {
+      if ((source.currency != null && source.currency !== "USD") || (base.currency != null && base.currency !== "USD")) return null;
+      if (options?.timestamp !== undefined) {
+        const at = parsePricingTimestamp(options.timestamp);
+        const start = parsePricingTimestamp(source.effectiveFrom);
+        const end = source.effectiveUntil && parsePricingTimestamp(source.effectiveUntil);
+        if (!at || !start || at < start || (source.effectiveUntil && (!end || at >= end))) return null;
+      }
+      return base;
+    }
     const reviewed = getReviewedModelMetadata?.(product, id);
     const next = reviewed?.billing?.nextRates || reviewed?.billing?.promotion?.nextRates;
     if (!base || !next?.from || options?.timestamp === undefined) return base;
@@ -322,6 +404,11 @@ export async function getConfiguredPricing(options = {}) {
     afterDate = days[days.length - 1].dateKey;
   }
   const timestamp = new Date().toISOString();
+  // Subscription comparisons are diagnostic-only. Keep them outside the
+  // writable quote, override resolution and effective coverage counts.
+  const [references, codex] = options.diagnostics ? await Promise.all([
+    subscriptionReferences(true), import("open-sse/config/codexPricing.js"),
+  ]) : [];
   const copiedProviders = new Set();
   for (const [provider, model] of rows.values()) {
     const quote = resolveModelPricing(userPricing, provider, model,
@@ -336,6 +423,15 @@ export async function getConfiguredPricing(options = {}) {
       const diagnostic = describeConfiguredQuote({ provider, model, quote, userPricing, stripThinkingSuffix,
         hasLiteral: (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, nodeById.get(product), { timestamp }),
         timestamp, getReviewedModelMetadata, referenceProvider: getCustomPricingProvider(nodeById.get(provider)?.baseUrl) || provider });
+      if (!nodeById.has(provider) && isSubscriptionProvider(provider)) {
+        const api = apiReferenceResolver(references, provider, model, timestamp)();
+        if (api) diagnostic.apiEquivalent = api;
+        if (canonicalizeProviderId(provider) === "codex") {
+          const credits = codex.getCodexCreditPricing(provider, model, { timestamp });
+          const speed = credits?.provenance.impliedServiceTier;
+          if (credits && (!speed || credits.service_tiers[speed])) diagnostic.purchasedCredits = credits;
+        }
+      }
       if (!diagnostics[provider]) diagnostics[provider] = Object.create(null);
       diagnostics[provider][model] = diagnostic;
       summary.models++;
@@ -364,10 +460,12 @@ function describeConfiguredQuote({ provider, model, quote, userPricing, stripThi
   if (catalogStatus?.status === "unmapped" && model !== base && !hasLiteral(provider, model)) {
     catalogStatus = getModelsDevPricingStatus(referenceProvider, base, { timestamp });
   }
-  const billing = getReviewedModelMetadata(provider, model)?.billing;
+  const published = quote?.provenance?.kind === "published-provider-tariff" ? quote.provenance : null;
+  const billing = published ? { kind: "metered", unit: published.unit, currency: published.currency }
+    : getReviewedModelMetadata(provider, model)?.billing;
   return {
     status,
-    source: overriddenFields.length ? "operator-override" : quote?.provenance?.kind === "models-dev-catalog-estimate" ? "catalog-estimate" : knownFields.length ? "built-in-estimate" : "unpriced",
+    source: overriddenFields.length ? "operator-override" : published ? "provider-tariff" : quote?.provenance?.kind === "models-dev-catalog-estimate" ? "catalog-estimate" : knownFields.length ? "built-in-estimate" : "unpriced",
     knownFields,
     missingFields: fields.filter(field => !knownFields.includes(field)),
     overriddenFields,

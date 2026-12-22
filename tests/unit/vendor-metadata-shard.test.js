@@ -42,10 +42,11 @@ describe("vendor factual metadata shard", () => {
     "publishes the dated Morph %s quote without stale unknown-field labels", (model, input, output, cached) => {
       const record = getReviewedModelMetadata("morph", model);
       const { effectiveFrom, unverifiedPriceFields, authenticatedRouteVerified } = record.billing;
-      expect(effectiveFrom).toBe("2026-12-03T15:45:39.483Z");
+      const original = "2026-12-03T15:45:39.483Z";
+      expect(effectiveFrom).toBe(model === "morph-ergo" ? "2026-12-22T16:52:07.036Z" : original);
       expect(authenticatedRouteVerified).toBe(false);
-      expect(getPricingForModel("morph", model, { timestamp: Date.parse(effectiveFrom) - 1 })).toMatchObject({ input: null, cached: null });
-      expect(getPricingForModel("morph", model, { timestamp: effectiveFrom })).toMatchObject({ input, output, cached, reasoning: output, cache_creation: 0 });
+      expect(getPricingForModel("morph", model, { timestamp: Date.parse(original) - 1 })).toMatchObject({ input: null, cached: null });
+      expect(getPricingForModel("morph", model, { timestamp: original })).toMatchObject({ input, output, cached, reasoning: output, cache_creation: 0 });
       expect(unverifiedPriceFields).toEqual(["cache_creation_1h", "cache_write_30m", "cache_write_12h"]);
     }
   );

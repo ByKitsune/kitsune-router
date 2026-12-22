@@ -71,15 +71,18 @@ describe("primary-evidence model product boundaries", () => {
     expect(getProviderModels("cx").some(row => row.id === model)).toBe(false);
   });
 
-  it.each(["claude-mythos-5-1", "claude-mythos-5"])("retains verification-only %s tariff facts without promising account eligibility in default suggestions", model => {
+  it.each(["claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5"])("retains verification-only %s tariff facts without promising account eligibility in default suggestions", model => {
     expect(getProviderModels("anthropic").some(row => row.id === model)).toBe(false);
     expect(getProviderModels("cc").some(row => row.id === model)).toBe(false);
   });
 
-  it("keeps native Haiku 5.5 facts separate from unverified Claude Code OAuth availability", () => {
-    expect(getProviderModels("cc").some(model => model.id === "claude-haiku-5-5")).toBe(false);
+  it("keeps Haiku 5.5 Claude Code defaults separate from native API pricing and eligibility", () => {
+    expect(getProviderModels("cc").some(model => model.id === "claude-haiku-5-5")).toBe(true);
     expect(getCapabilitiesForModel("anthropic", "claude-haiku-5-5")).toMatchObject({ contextWindow: 1000000, maxInput: null, maxOutput: 128000 });
-    expect(getReviewedModelMetadata("cc", "claude-haiku-5-5")).toBeNull();
+    expect(getReviewedModelMetadata("cc", "claude-haiku-5-5")).toMatchObject({
+      billing: { kind: "api-reference" }, capabilities: { thinkingCanDisable: false },
+      limits: { authenticatedRouteVerified: false, cliDefaultEffort: "medium" },
+    });
     expect(getProviderModels("cc").some(model => model.id === "claude-mythos-5-1")).toBe(false);
   });
 

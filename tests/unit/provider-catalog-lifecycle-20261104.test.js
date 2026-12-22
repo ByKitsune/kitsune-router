@@ -28,7 +28,7 @@ describe("publisher model lifecycle reaches advertisements without removing stor
     expect(ids.has("xai/grok-imagine-image")).toBe(true);
     expect(isValidModel("openai", "gpt-4-turbo")).toBe(true);
     expect(isValidModel("anthropic", "claude-opus-4-5")).toBe(true);
-    expect(getReviewedModelMetadata("anthropic", "claude-opus-4-5").limits).toMatchObject({ shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-5" });
+    expect(getReviewedModelMetadata("anthropic", "claude-opus-4-5").limits).toMatchObject({ shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-6", alternateReplacementModel: "claude-opus-5-5" });
     expect(ids.has("openai/gpt-image-2.6-sunburst")).toBe(true);
     expect(getModelUpstreamId("openai", "gpt-5.6")).toBe("gpt-5.6");
     expect(getModelUpstreamId("xiaomi-tokenplan", "mimo-v2.5-pro-claude")).toBe("mimo-v2.5-pro");

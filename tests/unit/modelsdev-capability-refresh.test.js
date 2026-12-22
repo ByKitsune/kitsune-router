@@ -34,7 +34,7 @@ describe("pinned exact-product capability refresh", () => {
     const caps = getCapabilitiesForModel(...key);
     expect(caps.pdf).toBe(false);
     expect(getPublicModelMetadata(...key, caps).capabilityCatalog).toMatchObject({
-      product: "perplexity-agent", model: "openai/gpt-5.4", asOf: "2026-12-16", authenticatedRouteVerified: false,
+      product: "perplexity-agent", model: "openai/gpt-5.4", asOf: "2026-12-22", authenticatedRouteVerified: false,
     });
   });
 
@@ -110,12 +110,12 @@ describe("pinned exact-product capability refresh", () => {
   it("publishes source scope and date without publishing raw capture identifiers", () => {
     const result = getPublicModelMetadata(...catalogModel, getCapabilitiesForModel(...catalogModel));
     expect(result.capabilityCatalog).toMatchObject({
-      source: "https://models.dev/api.json", asOf: "2026-12-16", product: "perplexity-agent",
+      source: "https://models.dev/api.json", asOf: "2026-12-22", product: "perplexity-agent",
       model: "google/gemini-3.8-flash", authenticatedRouteVerified: false,
     });
     expect(JSON.stringify(result.capabilityCatalog)).not.toMatch(/[a-f0-9]{40,64}/);
     expect(MODELS_DEV_CAPABILITY_SOURCE.retrieval).toBe("validated-https-response");
-    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("9df0967d6f2960cc6f97835014854aa4a6ecffd838d3f211d403c54e6b0d163c");
+    expect(MODELS_DEV_CAPABILITY_SOURCE.sha256).toBe("5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d");
   });
 
   it("stores one valid record per exact provider/model identity", () => {

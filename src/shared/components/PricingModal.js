@@ -20,6 +20,51 @@ async function loadPricingDiagnostics() {
   }
 }
 
+function renderReferenceRates(quote, label) {
+  if (!quote?.provenance) return null;
+  const { impliedServiceTier, model, url } = quote.provenance;
+  const rates = impliedServiceTier ? quote.service_tiers?.[impliedServiceTier] : quote;
+  if (!rates) return null;
+  const amounts = row => (
+    <dl className="mt-1 grid grid-cols-3 gap-1 tabular-nums">
+      {[["Input", row.input], ["Cached", row.cached], ["Output", row.output]].map(([name, value]) => (
+        <div key={name}>
+          <dt>{translate(name)}</dt>
+          <dd className="font-semibold text-text-main" data-i18n-skip="true">{value ?? "—"}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+  const tiers = row => row.tier && (
+    <div className="mt-2">
+      {row.tier.inclusive
+        ? translate("From {count} input tokens", { count: row.tier.threshold })
+        : translate("Above {count} input tokens", { count: row.tier.threshold })}
+      {amounts(row.tier)}
+    </div>
+  );
+  return (
+    <div className="mt-2 rounded-lg border border-border-subtle bg-bg-alt p-2">
+      <p className="font-semibold">{label}</p>
+      <p className="break-all" data-i18n-skip="true">{model} · {impliedServiceTier || "standard"}</p>
+      {amounts(rates)}
+      <details className="mt-1">
+        <summary className="cursor-pointer">{translate("Billing scope & sources")}</summary>
+        <p className="mt-1">{translate("Read-only comparison. Your plan and discounts can change the amount billed.")}</p>
+        {tiers(rates)}
+        {!impliedServiceTier && Object.entries(quote.service_tiers || {}).map(([name, row]) => row && (
+          <div key={name} className="mt-2 border-t border-border-subtle pt-1">
+            <span data-i18n-skip="true">{name}</span>
+            {amounts(row)}
+            {tiers(row)}
+          </div>
+        ))}
+        {url && <a href={url} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-primary underline">{translate("Source")}</a>}
+      </details>
+    </div>
+  );
+}
+
 export default function PricingModal({ isOpen, onClose, onSave }) {
   const [pricingData, setPricingData] = useState({});
   const [loading, setLoading] = useState(true);
@@ -282,20 +327,22 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                         <tbody className="divide-y divide-border">
                           {models.map(model => {
                             const reviewed = getReviewedModelMetadata(provider, model);
-                            const billing = reviewed?.billing;
                             const diagnostic = diagnostics?.providers?.[provider]?.[model];
+                            const published = diagnostic?.source === "provider-tariff";
+                            const billing = published ? diagnostic.billing : reviewed?.billing;
+                            const sources = published ? diagnostic.provenance.sources : reviewed?.sources;
                             const estimateStatus = getTokenEstimateStatus(pricingData[provider]?.[model]);
                             const catalog = diagnostic?.catalog?.reference;
                             const edited = Boolean(editedModels[JSON.stringify([provider, model])]);
-                            const sourceLabel = edited ? "Unsaved override" : diagnostic?.source === "operator-override" ? "Operator override" : diagnostic?.source === "catalog-estimate" ? "Catalog estimate" : diagnostic?.source === "built-in-estimate" ? "Built-in estimate" : diagnostic?.source === "unpriced" ? "No effective token tariff" : null;
+                            const sourceLabel = edited ? "Unsaved override" : diagnostic?.source === "operator-override" ? "Operator override" : published ? translate("Published provider rates") : diagnostic?.source === "catalog-estimate" ? "Catalog estimate" : diagnostic?.source === "built-in-estimate" ? "Built-in estimate" : diagnostic?.source === "unpriced" ? "No effective token tariff" : null;
                             return (
                               <tr key={model} className="hover:bg-surface-2/50">
                                 <td className="min-w-64 max-w-sm px-3 py-2 font-medium align-top">
                                   <span data-i18n-skip="true">{model}</span>
                                   <ModelLifecycleBadge provider={provider} model={model} kind={reviewed?.limits?.kind} />
                                   {sourceLabel && <p className="mt-1.5 inline-flex rounded-full border border-border-subtle bg-surface-2 px-2 py-1 text-[10px] font-semibold text-text-muted">{sourceLabel}</p>}
-                                  {diagnostic?.catalog?.status === "reference-only" && <p className="mt-1 text-xs font-normal text-text-muted">Catalog reference is not an eligible token tariff for this route.</p>}
-                                  {diagnostic?.catalog?.status === "expired" && <p className="mt-1 text-xs font-normal text-warning">Catalog estimate expired; add a verified override or refresh its source.</p>}
+                                  {!published && diagnostic?.catalog?.status === "reference-only" && <p className="mt-1 text-xs font-normal text-text-muted">Catalog reference is not an eligible token tariff for this route.</p>}
+                                  {!published && diagnostic?.catalog?.status === "expired" && <p className="mt-1 text-xs font-normal text-warning">Catalog estimate expired; add a verified override or refresh its source.</p>}
                                   {diagnostic?.catalog?.status === "unmapped" && diagnostic.status !== "priced" && <p className="mt-1 text-xs font-normal text-text-muted">No exact catalog rate is mapped to this provider and model.</p>}
                                   {estimateStatus === "partial" && <p className="mt-1 text-xs font-normal text-text-muted">Some token components remain unknown.</p>}
                                   {estimateStatus === "unknown" && !sourceLabel && <p className="mt-1 text-xs font-normal text-text-muted">No effective token tariff.</p>}
@@ -304,11 +351,11 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                                       <>
                                         <p>{translate("Billing: {kind} · {unit}{currency}", { kind: billing.kind ? translate(billing.kind.replaceAll("_", " ")) : translate("unverified"), unit: billing.unit ? translate(billing.unit.replaceAll("_", " ")) : translate("unit unknown"), currency: billing.currency ? ` (${billing.currency})` : "" })}</p>
                                         {billing.tokenPricingSupported === false && billing.unit && billing.unit !== "unverified" && <p>Provider rates for this billing unit require separate accounting.</p>}
-                                        {(billing.note || reviewed.sources?.length > 0) && (
+                                        {(billing.note || sources?.length > 0) && (
                                           <details className="mt-1">
                                             <summary className="cursor-pointer">Billing scope &amp; sources</summary>
                                             {billing.note && <p className="mt-1">{billing.note}</p>}
-                                            {reviewed.sources?.map((source, index) => (
+                                            {sources?.map((source, index) => (
                                               <a key={source} href={source} target="_blank" rel="noopener noreferrer" className="block text-primary underline break-all">
                                                 {translate("Source {index}", { index: index + 1 })}
                                               </a>
@@ -317,6 +364,8 @@ export default function PricingModal({ isOpen, onClose, onSave }) {
                                         )}
                                       </>
                                     ) : <p>Local estimate · billing scope unverified</p>}
+                                    {renderReferenceRates(diagnostic?.apiEquivalent, translate("API equivalent · USD per 1M tokens"))}
+                                    {renderReferenceRates(diagnostic?.purchasedCredits, translate("Purchased credits per 1M tokens"))}
                                     {catalog && (
                                       <details className="mt-1">
 <summary className="cursor-pointer">{translate("models.dev catalog reference · {date}", { date: catalog.snapshotDate })}</summary>

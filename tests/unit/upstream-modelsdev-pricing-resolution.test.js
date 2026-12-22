@@ -102,7 +102,10 @@ describe("models.dev exact-product pricing references", () => {
   });
 
   it("does not backdate or extrapolate the catalog estimate beyond its bounded reference window", () => {
-    expect(getPricingForModel("openrouter", model)).toBeNull();
+    expect(getModelsDevPricingEstimate("openrouter", model)).toBeNull();
+    expect(getPricingForModel("openrouter", model)).toMatchObject({
+      input: 0.075, output: 0.4, provenance: { kind: "published-provider-tariff", product: "openrouter" },
+    });
     expect(getPricingForModel("openrouter", model, { timestamp: "2026-10-28T18:11:32.421Z" })).toBeNull();
     expect(getPricingForModel("openrouter", model, { timestamp: "2026-10-28T18:11:32.422Z" })).toMatchObject({ input: 0.3 });
     expect(getPricingForModel("openrouter", model, { timestamp: "2026-10-29T18:11:32.421Z" })).toMatchObject({ input: 0.3 });

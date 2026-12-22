@@ -1,0 +1,16 @@
+{
+  "sourceUrl": "https://models.dev/api.json",
+  "repository": "https://github.com/anomalyco/models.dev",
+  "retrievedAtUtc": "2026-12-22T16:49:33.000Z",
+  "localCaptureDate": "2026-12-22 (Asia/Jakarta, UTC+7)",
+  "sha256": "5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d",
+  "bytes": 7414220,
+  "retrieval": "validated-https-response",
+  "products": 330,
+  "modelRows": 10743,
+  "previousCapture": {
+    "retrievedAtUtc": "2026-12-16T14:51:55.000Z",
+    "sha256": "9df0967d6f2960cc6f97835014854aa4a6ecffd838d3f211d403c54e6b0d163c",
+    "preservedAs": "open-sse/providers/metadata/modelsDevPricing20261216.js"
+  }
+}

@@ -29,6 +29,9 @@ export default {
     {id: "morph-dsv4flash-0731", name: "Morph: DeepSeek V4 Flash 0731", targetFormat: "openai", supportedFormats: ["openai"]},
     {id: "morph-kimik3-fast", name: "Morph: Kimi K3 Fast", targetFormat: "openai", supportedFormats: ["openai"]},
     { id: "morph-dsv41flash-1017", name: "DeepSeek V4.1 Flash 1017 (Morph)", targetFormat: "openai", supportedFormats: ["openai"] },
+    // New chat IDs from the publisher model list captured on 2026-12-22.
+    { id: "morph-dsv41flash-1214-fast", name: "Morph: DeepSeek V4.1 Flash 1214 Ultrafast", supportedFormats: ["openai"] },
+    { id: "morph-kimik31-fast", name: "Morph: Kimi K3.1 Pro Fast", supportedFormats: ["openai"] },
     { id: "morph-v3-fast", name: "Morph v3 Fast" },
     { id: "morph-qwen35-397b", name: "Qwen 3.5 397B (Morph)", contextLength: 262144 },
     { id: "morph-minimax27-230b", name: "MiniMax M2.7 (Morph)", contextLength: 200704 },

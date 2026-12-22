@@ -58,15 +58,19 @@ export default {
     // base upstream model and imply their service tier (priority/ultrafast).
     { id: "gpt-6-astra-fast", name: "GPT 6 Astra Fast", upstreamModelId: "gpt-6-astra" },
     { id: "gpt-6-astra-ultrafast", name: "GPT 6 Astra Ultrafast", upstreamModelId: "gpt-6-astra" },
+    // Review aliases mirror the live catalog and route to the same base model.
     // Listing the public Codex IDs does not establish a connected account's entitlement.
     { id: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
     { id: "gpt-6.3-astra-fast", name: "GPT-6.3 Astra Fast", upstreamModelId: "gpt-6.3-astra" },
+    { id: "gpt-6.3-astra-review", name: "GPT-6.3 Astra Review", upstreamModelId: "gpt-6.3-astra", quotaFamily: "review" },
     { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
     { id: "gpt-6.2-sol-fast", name: "GPT-6.2 Sol Fast", upstreamModelId: "gpt-6.2-sol" },
     { id: "gpt-6.2-sol-ultrafast", name: "GPT-6.2 Sol Ultrafast", upstreamModelId: "gpt-6.2-sol" },
+    { id: "gpt-6.2-sol-review", name: "GPT-6.2 Sol Review", upstreamModelId: "gpt-6.2-sol", quotaFamily: "review" },
     { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
     { id: "gpt-6.2-astra-fast", name: "GPT-6.2 Astra Fast", upstreamModelId: "gpt-6.2-astra" },
     { id: "gpt-6.2-astra-ultrafast", name: "GPT-6.2 Astra Ultrafast", upstreamModelId: "gpt-6.2-astra" },
+    { id: "gpt-6.2-astra-review", name: "GPT-6.2 Astra Review", upstreamModelId: "gpt-6.2-astra", quotaFamily: "review" },
     // Gateway review aliases: the model-list endpoint synthesizes these rows.
     // Successful gateway calls do not prove literal native "-review" wire IDs.
     { id: "gpt-6-astra-review", name: "GPT 6 Astra Review", upstreamModelId: "gpt-6-astra", quotaFamily: "review" },
@@ -77,6 +81,7 @@ export default {
     // Present in OpenAI's pinned Codex CLI catalog; account entitlement is separate.
     { id: "gpt-6.1-terra", name: "GPT 6.1 Terra" },
     { id: "gpt-6.1-terra-fast", name: "GPT 6.1 Terra Fast", upstreamModelId: "gpt-6.1-terra" },
+    { id: "gpt-6.1-terra-review", name: "GPT 6.1 Terra Review", upstreamModelId: "gpt-6.1-terra", quotaFamily: "review" },
     { id: "gpt-6-sol", name: "GPT 6 Sol" },
     { id: "gpt-6-sol-fast", name: "GPT 6 Sol Fast", upstreamModelId: "gpt-6-sol" },
     { id: "gpt-6-sol-review", name: "GPT 6 Sol Review", upstreamModelId: "gpt-6-sol", quotaFamily: "review" },

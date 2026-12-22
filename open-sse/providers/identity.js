@@ -401,11 +401,15 @@ export const DECLARED_UPSTREAM_MODEL_IDS = {
     "gpt-6.1-sol-review": "gpt-6.1-sol",
     "gpt-6.1-sol-ultrafast": "gpt-6.1-sol",
     "gpt-6.1-terra-fast": "gpt-6.1-terra",
+    "gpt-6.1-terra-review": "gpt-6.1-terra",
     "gpt-6.2-astra-fast": "gpt-6.2-astra",
+    "gpt-6.2-astra-review": "gpt-6.2-astra",
     "gpt-6.2-astra-ultrafast": "gpt-6.2-astra",
     "gpt-6.2-sol-fast": "gpt-6.2-sol",
+    "gpt-6.2-sol-review": "gpt-6.2-sol",
     "gpt-6.2-sol-ultrafast": "gpt-6.2-sol",
     "gpt-6.3-astra-fast": "gpt-6.3-astra",
+    "gpt-6.3-astra-review": "gpt-6.3-astra",
     "gpt-reserve-review": "gpt-reserve"
   },
   "deepseek": {

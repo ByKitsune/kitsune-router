@@ -2,6 +2,7 @@
 // capabilities and pricing are consumed by both the server and dashboard.
 import vendorModels from "./vendorModels.js";
 import coreModels from "./coreModels.js";
+import { gatewayQuote } from "./gatewayQuote.js";
 import gatewayModels from "./gatewayModels.js";
 import mediaModels from "./mediaModels.js";
 import antigravityModels from "./antigravityModels.js";
@@ -118,8 +119,16 @@ function openAIProcessingTiers(provider, model, record) {
 export function getPublicModelMetadata(provider, model, capabilities, declaredCapabilities, pricingCatalog) {
   const record = getReviewedModelMetadata(provider, model);
   const capabilityCatalog = getPublicCapabilityCatalogReference(provider, model);
-  if (!record && !capabilityCatalog && !capabilities && !pricingCatalog) return null;
+  const published = gatewayQuote(canonicalizeProviderId(provider), model);
+  if (!record && !capabilityCatalog && !capabilities && !pricingCatalog && !published) return null;
   const result = publicMetadataValue(record || {});
+  if (published) {
+    const { url, currency, unit, effectiveFrom } = published.provenance;
+    result.pricing = publicMetadataValue(published);
+    result.billing = { kind: "metered", currency, unit, effectiveFrom, reviewedAt: effectiveFrom.slice(0, 10),
+      invoiceVerified: false, ...(result.billing?.cacheWriteReference && { cacheWriteReference: result.billing.cacheWriteReference }) };
+    result.sources = [...new Set([url, ...(result.sources || [])])];
+  }
   if (canonicalizeProviderId(provider) === "openai" && OPENAI_HEALTHCARE_MODELS.includes(model)) {
     result.pricing = publicMetadataValue(getOpenAIPublishedTokenPricing(model));
   }

@@ -15,6 +15,7 @@ import {
   OPENAI_GPT_62_TOKEN_PRICING_SOURCE, OPENAI_GPT_63_TOKEN_PRICING_SOURCE,
   OPENAI_STANDARD_TOKEN_PRICING, OPENAI_HEALTHCARE_PROMOTION,
 } from "../../config/processingSpeedPricing.js";
+import { CODEX_CREDIT_SOURCE, getCodexStandardCreditRates } from "../../config/codexRateCard.js";
 import { applyOpenAIModelFacts } from "./openaiModelFacts.js";
 import { OPENAI_HEALTHCARE_MODELS } from "../../config/serviceTierConfig.js";
 
@@ -30,8 +31,8 @@ const gpt62Capabilities = {
   thinkingEffortSupported: true, thinkingEfforts: gpt62Efforts,
 };
 const gpt62Models = {
-  "gpt-6.2-sol": { knowledgeCutoff: "2026-06-01", cliDefaultContext: 500000, credits: { input: 50, cached: 2.5, output: 250 } },
-  "gpt-6.2-astra": { knowledgeCutoff: "2026-05-18", cliDefaultContext: 272000, credits: { input: 200, cached: 10, output: 1000 } },
+  "gpt-6.2-sol": { knowledgeCutoff: "2026-06-01", cliDefaultContext: 500000 },
+  "gpt-6.2-astra": { knowledgeCutoff: "2026-05-18", cliDefaultContext: 272000 },
 };
 const gpt62CodexCatalog = {
   url: "https://raw.githubusercontent.com/openai/codex/fcff6f6317b59220fa4a928b10c8f75cc706960d/codex-rs/models-manager/models.json",
@@ -1757,7 +1758,6 @@ const anthropic = {
     ],
     billing: {
       currency: "USD", unit: "1M tokens", kind: "api", reviewedAt: "2026-12-02",
-      effectiveFrom: "2026-11-10T00:00:00Z",
       cacheWriteTtl: "5m", cacheWrite1h: 16,
       note: "Published Claude API rates. Fast pricing applies to the delivered speed; account availability and invoices were not verified.",
     },
@@ -3260,8 +3260,8 @@ const primaryPricing = {
   },
   anthropic: {
     url: "https://platform.claude.com/docs/en/about-claude/pricing.md",
-    capturedAtUtc: "2026-10-21T10:47:37.742728Z",
-    sha256: "d0dc6009ff1bae0023eec432d7c21d4a3b71a71e542ac350dbfd13dc85a8b862",
+    capturedAtUtc: "2026-12-22T16:49:17Z",
+    sha256: "04f664dbf11c8bcafb8317f951666f3b4d736c542b754cb82b47c92933d7d5c2",
   },
   gemini: {
     url: "https://ai.google.dev/gemini-api/docs/pricing",
@@ -3361,7 +3361,7 @@ anthropic["claude-opus-4-5-20251101"] = {
   pricing: { input: 5, output: 25, cached: 0.5, cache_creation: 6.25, cache_creation_1h: 10 },
   sources: ["https://platform.claude.com/docs/en/models/opus-4-5/overview.md", "https://platform.claude.com/docs/en/about-claude/model-deprecations#2026-11-23-claude-opus-45-model", primaryPricing.anthropic.url, catalogCrosscheck.url],
   billing: { currency: "USD", unit: "1M tokens", kind: "api", cacheWriteTtl: "5m", cacheWrite1h: 10, note: "Native Standard API price; distinct 5m/1h writes. Not a Claude Code subscription invoice." },
-  limits: { scope: "public-api-specification", authenticatedRouteVerified: false, catalogProvider: "anthropic", catalogModelId: "claude-opus-4-5-20251101", lifecycleStatus: "deprecated", deprecationNoticeDate: "2026-11-23", shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-5", unverifiedCapabilityFields: ["maxInput"] },
+  limits: { scope: "public-api-specification", authenticatedRouteVerified: false, catalogProvider: "anthropic", catalogModelId: "claude-opus-4-5-20251101", lifecycleStatus: "deprecated", deprecationNoticeDate: "2026-11-23", shutdownDate: "2027-01-22", replacementModel: "claude-opus-5-6", alternateReplacementModel: "claude-opus-5-5", unverifiedCapabilityFields: ["maxInput"] },
 };
 for (const [alias, snapshot] of [["claude-opus-4-5", "claude-opus-4-5-20251101"], ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]]) {
   const entry = copy(anthropic[snapshot]);
@@ -3378,7 +3378,11 @@ for (const [id, fast, availability] of [
   entry.sources.push(claudeFastSource);
   entry.billing.fastMode = { availability, requestField: "speed", deliveryField: "usage.speed", source: claudeFastSource };
 }
-for (const [id, equivalent] of [["claude-mythos-5-1", "claude-fable-5-1"], ["claude-mythos-5", "claude-fable-5"]]) {
+for (const [id, equivalent] of [
+  ["claude-mythos-5-2", "claude-fable-5-2"],
+  ["claude-mythos-5-1", "claude-fable-5-1"],
+  ["claude-mythos-5", "claude-fable-5"],
+]) {
   const entry = copy(anthropic[equivalent]);
   entry.description = "Verification-required native Claude model with the same documented specifications and prices as " + equivalent + ".";
   entry.sources = [`https://platform.claude.com/docs/en/models/${id.slice(7)}/overview.md`, primaryPricing.anthropic.url];
@@ -3387,6 +3391,8 @@ for (const [id, equivalent] of [["claude-mythos-5-1", "claude-fable-5-1"], ["cla
   Object.assign(entry.limits, { accountEligibility: "verified-organization-required", availabilityScope: "native-anthropic-api", documentedEquivalentModel: equivalent, unverifiedCapabilityFields: ["maxInput"] });
   anthropic[id] = entry;
 }
+anthropic["claude-haiku-5-5"].capabilities.temperature = false;
+anthropic["claude-haiku-5-5"].limits.minimumCacheableTokens = 512;
 // Native Sonnet accepts between_tools, not thinking.type=disabled. Claude Code
 // also refuses to turn thinking off on Haiku 5.5; that is a separate contract.
 Object.assign(anthropic["claude-sonnet-5-5"].capabilities, { thinkingCanDisable: false, thinkingOffType: "between_tools", forcedToolChoice: false });
@@ -3510,6 +3516,68 @@ for (const [provider, models] of Object.entries({ openai, anthropic, gemini, xai
     }
   }
 }
+
+// Native availability and USD price windows. Release dates are the published
+// UTC calendar days on https://platform.claude.com/docs/en/models/<id>/overview.
+// An API tariff date is independent of an account's access to a model.
+const claudeReleaseDays = {
+  "claude-mythos-5-2": "2026-11-09",
+  "claude-mythos-5-1": "2026-09-01",
+  "claude-mythos-5": "2026-06-09",
+  "claude-opus-5-6": "2026-12-21",
+  "claude-sonnet-5-6": "2026-12-21",
+  "claude-fable-5-2": "2026-11-09",
+  "claude-haiku-5-5": "2026-10-07",
+  "claude-sonnet-5-5": "2026-09-28",
+  "claude-opus-5-5": "2026-09-22",
+  "claude-fable-5-1": "2026-09-01",
+  "claude-opus-5": "2026-07-24",
+  "claude-sonnet-5": "2026-06-30",
+  "claude-fable-5": "2026-06-09",
+  "claude-opus-4-8": "2026-05-28",
+  "claude-opus-4-7": "2026-04-16",
+  "claude-sonnet-4-6": "2026-02-17",
+  "claude-opus-4-6": "2026-02-05",
+  "claude-opus-4-5": "2025-11-24",
+  "claude-opus-4-5-20251101": "2025-11-24",
+  "claude-haiku-4-5": "2025-10-15",
+  "claude-haiku-4-5-20251001": "2025-10-15",
+};
+
+const claudeCatalogCrosscheck = {
+  url: catalogCrosscheck.url,
+  capturedAtUtc: "2026-12-22T16:49:33.000Z",
+  sha256: "5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d",
+  scope: "Public Anthropic API identifiers and standard token rates only. No subscription or account access evidence.",
+};
+for (const [id, day] of Object.entries(claudeReleaseDays)) {
+  const entry = anthropic[id];
+  entry.billing.effectiveFrom = day + "T00:00:00Z";
+  if (entry.limits.shutdownDate) entry.billing.effectiveUntil = entry.limits.shutdownDate + "T00:00:00Z";
+  entry.billing.reviewedAt = "2026-12-22";
+  entry.provenance = { reviewedAt: entry.billing.reviewedAt, primaryPricing: copy(primaryPricing.anthropic) };
+  if (!id.startsWith("claude-mythos-")) {
+    entry.provenance.catalogCrosscheck = copy(claudeCatalogCrosscheck);
+    if (!entry.sources.includes(claudeCatalogCrosscheck.url)) entry.sources.push(claudeCatalogCrosscheck.url);
+    if (entry.limits.catalogModelId) {
+      entry.limits.catalogAsOf = entry.billing.reviewedAt;
+      delete entry.limits.catalogCommit;
+    }
+  }
+  const overview = "https://platform.claude.com/docs/en/models/" + id.slice(7).replace(/-\d{8}$/, "") + "/overview.md";
+  if (!entry.sources.includes(overview)) entry.sources.push(overview);
+  if (entry.pricing.service_tiers?.fast && !entry.sources.includes(claudeFastSource)) entry.sources.push(claudeFastSource);
+}
+
+// Sonnet 5.5 launched with a higher cache read rate than its current tariff.
+const sonnet55 = anthropic["claude-sonnet-5-5"];
+const sonnet55Change = "2026-10-07T00:00:00Z";
+sonnet55.sources.push("https://platform.claude.com/docs/en/release-notes/overview.md#october-7-2026");
+sonnet55.provenance.tariffHistory = [{
+  from: sonnet55.billing.effectiveFrom, until: sonnet55Change,
+  pricing: { input: 2, output: 10, cached: 0.2, cache_creation: 2.5, cache_creation_1h: 4 },
+}];
+sonnet55.billing.effectiveFrom = sonnet55Change;
 
 // Terra was released after the 2026-10-21 review above. Keep its later
 // exact-model cross-check and current primary evidence separate from that bundle.
@@ -3652,15 +3720,11 @@ codex["gpt-6.3-astra"] = {
   modalities: gpt63ApiModel.modalities,
   capabilities: { ...gpt63ApiModel.capabilities, pdf: false },
   pricing: { input: null, output: null, cached: null, reasoning: null, cache_creation: null, cache_write_30m: null, cache_write_12h: null },
-  sources: [gpt63ModelCard, gpt62CodexModelGuide, gpt63CodexCatalog.url, gpt63CodexRateCard],
+  sources: [gpt63ModelCard, gpt62CodexModelGuide, gpt63CodexCatalog.url, gpt63CodexRateCard, CODEX_CREDIT_SOURCE],
   billing: {
     kind: "plan", currency: "unknown", unit: "subscription",
     note: "Account availability and monetary charges depend on the connected ChatGPT plan.",
-    planPricing: {
-      input: 200, cached: 10, output: 1000, currency: "credits", unit: "1M tokens", speed: "standard",
-      separateCacheWriteCharge: false, source: gpt63CodexRateCard,
-      note: "Published Standard credit rates for eligible ChatGPT sign-in plans. Fast normally uses 2× included usage and credits. Plan promotions and legacy Enterprise rates can differ.",
-    },
+    planPricing: getCodexStandardCreditRates("gpt-6.3-astra"),
   },
   limits: {
     scope: "public-model-specification-reference", authenticatedRouteVerified: false,
@@ -3678,7 +3742,7 @@ codex["gpt-6.3-astra"] = {
   provenance: { cliCatalog: gpt63CodexCatalog },
 };
 
-for (const [id, { knowledgeCutoff, cliDefaultContext, credits }] of Object.entries(gpt62Models)) {
+for (const [id, { knowledgeCutoff, cliDefaultContext }] of Object.entries(gpt62Models)) {
   const api = openai[id];
   const { contextWindow, maxInput, maxOutput } = api.capabilities;
   codex[id] = {
@@ -3690,17 +3754,13 @@ for (const [id, { knowledgeCutoff, cliDefaultContext, credits }] of Object.entri
       ...api.sources,
       gpt62CodexModelGuide,
       gpt62CodexCatalog.url,
-      gpt62CodexRateCard,
+      gpt62CodexRateCard, CODEX_CREDIT_SOURCE,
       gpt62ModelLimitCatalog.url,
     ],
     billing: {
       kind: "plan", currency: "unknown", unit: "subscription",
       note: "Account availability and charges depend on the connected ChatGPT plan.",
-      planPricing: {
-        ...credits, currency: "credits", unit: "1M tokens", speed: "standard", separateCacheWriteCharge: false,
-        source: gpt62CodexRateCard,
-        note: "Published Business, Enterprise and Edu credit rates for ChatGPT sign-in.",
-      },
+      planPricing: getCodexStandardCreditRates(id),
     },
     limits: {
       scope: "public-model-specification-reference", authenticatedRouteVerified: false,
@@ -3845,17 +3905,6 @@ const codexConfig = {
 // Live Luna requests on 2026-10-22 explicitly rejected Ultra with invalid_value;
 // the pinned CLI enum is not evidence that the account transport accepts it.
 
-const codexCredits = {
-  "gpt-6-astra": { input: 250, cached: 25, output: 1250 },
-  "gpt-6.1-sol": { input: 50, cached: 2.5, output: 250 },
-  "gpt-6-sol": { input: 50, cached: 5, output: 250 },
-  "gpt-6-luna": { input: 2.5, cached: 0.25, output: 12.5 },
-  "gpt-5.6-sol": { input: 100, cached: 10, output: 500 },
-  "gpt-5.6-terra": { input: 50, cached: 5, output: 300 },
-  "gpt-5.6-luna": { input: 5, cached: 0.5, output: 30 },
-  "gpt-daybreak-blue-latest": { input: 100, cached: 10, output: 500 },
-  "gpt-daybreak-red-latest": { input: 312.5, cached: 31.25, output: 1875 },
-};
 for (const [id, config] of Object.entries(codexConfig)) {
   const entry = reference(openai[id], "Codex OAuth account limits unverified.");
   // Report the API model maximum, not the Codex CLI configuration ceiling.
@@ -3888,16 +3937,18 @@ for (const [id, config] of Object.entries(codexConfig)) {
   entry.capabilities.thinkingCanDisable = routeEfforts.includes("none");
   entry.capabilities.thinkingEffortSupported = true;
   entry.sources.push(...codexSources);
-  entry.sources.push("https://developers.openai.com/codex/pricing.md");
+  entry.sources.push(CODEX_CREDIT_SOURCE);
   entry.limits.cliBundle = {
     tag: "rust-v0.163.0", capturedAtUtc: "2026-10-21T10:47:37.158315Z",
     sha256: "943ca7fe1d19ed019054158303f0dbbd80b3bef43b3aa425a71aa7cb3fb52c2b",
   };
-  if (codexCredits[id]) entry.billing.planPricing = {
-    ...codexCredits[id], currency: "credits", unit: "1M tokens", speed: "standard",
-    separateCacheWriteCharge: false,
-    source: "https://developers.openai.com/codex/pricing.md",
-    note: "Credit rates are not USD, included subscription usage multipliers, or a verified account invoice. Legacy Enterprise agreements may differ; credit purchase prices depend on the plan.",
+  const plan = getCodexStandardCreditRates(id);
+  if (plan) entry.billing.planPricing = plan;
+  // Access-gated Daybreak rows remain metadata only.
+  if (id === "gpt-daybreak-blue-latest") entry.billing.planPricing = getCodexStandardCreditRates("gpt-5.6-sol");
+  if (id === "gpt-daybreak-red-latest") entry.billing.planPricing = {
+    input: 312.5, cached: 31.25, output: 1875, currency: "credits", unit: "1M tokens", speed: "standard",
+    separateCacheWriteCharge: false, source: CODEX_CREDIT_SOURCE,
   };
   Object.assign(entry.limits, config, {
     scope: "public-api-specification",
@@ -3939,8 +3990,9 @@ codex["gpt-6.1-terra"] = {
     thinkingEffortSupported: true, thinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
   },
   pricing: { input: null, output: null, cached: null, reasoning: null, cache_creation: null, cache_write_30m: null, cache_write_12h: null },
-  sources: ["https://raw.githubusercontent.com/openai/codex/126a0ee92ed2c5e73cd8a8f7e37563e8527552d7/codex-rs/models-manager/models.json"],
+  sources: [CODEX_CREDIT_SOURCE, "https://raw.githubusercontent.com/openai/codex/126a0ee92ed2c5e73cd8a8f7e37563e8527552d7/codex-rs/models-manager/models.json"],
   billing: {
+    planPricing: getCodexStandardCreditRates("gpt-6.1-terra"),
     kind: "plan", currency: "unknown", unit: "subscription",
     unverifiedPriceFields: ["input", "output", "cached", "cache_creation", "cache_write_30m", "cache_write_12h"],
     note: "Codex CLI catalog presence does not establish an account invoice or subscription debit. Native API prices are separate.",
@@ -4041,6 +4093,13 @@ for (const id of ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gp
   Object.assign(entry.limits, { idKind: "gateway-review-alias", upstreamModelId: id, quotaFamily: "review" });
   codex[`${id}-review`] = entry;
 }
+// Keep the static catalog in sync with parseCodexModels' synthetic aliases.
+// Only the base model has a native wire ID and a documented price reference.
+for (const id of ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"]) {
+  const entry = copy(codex[id]);
+  Object.assign(entry.limits, { idKind: "gateway-review-alias", upstreamModelId: id, quotaFamily: "review", nativeReviewWireIdVerified: false });
+  codex[`${id}-review`] = entry;
+}
 // The gateway provider-model endpoint appends synthetic review aliases. Its
 // response is not a raw native catalog and cannot establish "-review" wire IDs.
 const codexGatewayObservation = {
@@ -4082,9 +4141,8 @@ for (const entry of Object.values(codex)) {
 }
 const claude = {};
 for (const [id, api] of Object.entries(anthropic)) {
-  // Claude Code model configuration also describes API-key backends. Its
-  // public API model pages do not establish this OAuth route's model entitlement.
-  if (id.startsWith("claude-mythos-") || id === "claude-haiku-5-5") continue;
+  // Mythos is verification-only and has no documented Claude Code equivalent.
+  if (id.startsWith("claude-mythos-")) continue;
   const entry = reference(api, "Claude Code compaction/configuration does not change the public API model specification.");
   delete entry.pricing.service_tiers;
   delete entry.billing.fastMode;
@@ -4099,6 +4157,14 @@ for (const [id, api] of Object.entries(anthropic)) {
     entry.sources.push("https://github.com/anthropics/claude-code/blob/efbf289785ba5cb8c5fbfd199d41d5cab0948f4a/CHANGELOG.md#L7-L21");
     entry.limits.cliDefaultEffort = "medium";
     entry.limits.cliContextNote = "Requires explicit selection in this router. Access and context settings depend on the organization and deployment.";
+  }
+  if (id === "claude-haiku-5-5") {
+    entry.limits.cliDefaultEffort = "medium";
+    entry.limits.authenticatedRouteVerified = false;
+    entry.limits.cliContextNote = "Claude Code uses adaptive thinking. Availability and actual context depend on organization settings and the deployment.";
+    entry.capabilities.thinkingCanDisable = false;
+    entry.sources.push("https://code.claude.com/docs/en/model-config.md#where-you-cant-turn-thinking-off");
+    entry.sources.push("https://github.com/anthropics/claude-code/blob/efbf289785ba5cb8c5fbfd199d41d5cab0948f4a/CHANGELOG.md#L5622-L5624");
   }
   if (id === "claude-sonnet-5-5") {
     entry.limits.cliDefaultEffort = "medium";

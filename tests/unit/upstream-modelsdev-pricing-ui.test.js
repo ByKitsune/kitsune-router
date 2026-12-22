@@ -70,15 +70,19 @@ function row(tree, id) { return nodes(tree).find(node => node.type === "tr" && t
 
 describe("models.dev reference attribution in the pricing editor", () => {
   it("shows a labeled reference alongside deliberately unknown enterprise rates", async () => {
-    const modal = fixture({ groq: { "llama-3.3-70b-versatile": { input: null, output: null } } });
+    // The 22 December snapshot no longer lists this route. Render the last
+    // bundled observation that still carries the advisory enterprise rate.
+    const referenceFor = (provider, id) => getModelsDevPricingReference(provider, id, { timestamp: "2026-12-18T00:00:00Z" });
+    const reference = referenceFor("groq", "llama-3.3-70b-versatile");
+    const modal = fixture({ groq: { "llama-3.3-70b-versatile": { input: null, output: null } } }, {}, referenceFor);
     const target = row(await modal.mount(), "llama-3.3-70b-versatile");
     const inputs = nodes(target).filter(node => node.type === "input");
     expect(inputs[0].props.value).toBe("");
     expect(inputs[1].props.placeholder).toBe("Not specified");
-    expect(text(target)).toContain(`models.dev catalog reference · ${currentObservation.source.snapshotDate}`);
+    expect(text(target)).toContain(`models.dev catalog reference · ${reference.snapshotDate}`);
     expect(text(target)).toContain("Reference only, not an invoice");
     expect(text(target)).toContain('"input":0.59');
-    expect(text(target)).toContain(currentObservation.source.sha256);
+    expect(text(target)).toContain(reference.sha256);
     await modal.save();
     expect(modal.fetch.mock.calls.some(([, options]) => options?.method === "PATCH")).toBe(false);
   });

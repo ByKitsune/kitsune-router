@@ -145,3 +145,56 @@ describe("first-party OpenCode catalogs", () => {
     expect(result).toEqual({ valid: true, error: null });
   });
 });
+
+describe("December 22 OpenCode catalog additions", () => {
+  const routes = {
+    openai: "openai/v1/chat/completions",
+    "openai-responses": "openai/v1/responses",
+    claude: "anthropic/v1/messages",
+    gemini: "google/v1beta/models",
+  };
+
+  it.each([
+    ["deepseek-v4.1-flash-fast", "openai", 0.6, 2.4, 0.012, null],
+    ["gemini-helium", "gemini", 1.5, 7.5, 0.075, null],
+    ["muse-ember-1.1", "openai-responses", 0.07, 0.35, 0.002, null],
+    ["glm-5.3-fast", "openai", 2.8, 8.8, 0.52, null],
+    ["kimi-k3.1-pro-fast", "openai", 4, 20, 0.4, 4],
+    ["minimax-m3.1-flash", "openai", 0.15, 0.6, 0.015, 0.15],
+    ["hy4", "openai", 0.834, 2.501, 0.042, null],
+    ["nemotron-3.5-super-vl", "openai", 0.15, 0.5, 0.02, null],
+    ["claude-opus-5-6", "claude", 4, 20, 0.2, 5],
+    ["claude-sonnet-5-6", "claude", 2, 10, 0.1, 2.5],
+  ])("routes %s to Zen and prices it from the first observation", (id, format, input, output, cached, cache_creation) => {
+    const provider = "opencode-zen";
+    const firstSeen = Date.parse("2026-12-22T16:52:29.302Z");
+    expect(getModelTargetFormat(provider, id)).toBe(format);
+    expect(resolveTransport(provider, format, id).baseUrl).toBe(`https://opencode.ai/inference/${routes[format]}`);
+    expect(getPricingForModel(provider, id, { timestamp: firstSeen - 1 }).input).toBeNull();
+    expect(getPricingForModel(provider, id, { timestamp: firstSeen })).toMatchObject({ input, output, cached, cache_creation });
+  });
+
+  it.each([
+    ["muse-ember-1.1", 0.07, 0.35, 0.002, null],
+    ["glm-5.3-fast", 2.8, 8.8, 0.52, null],
+    ["kimi-k3.1-pro-fast", 4, 20, 0.4, 4],
+    ["kimi-k3.2-flash", 0.3, 1.2, 0.006, 0.3],
+  ])("keeps Go %s allowance values separate from cash", (id, input, output, cached, cache_creation) => {
+    expect(getReviewedModelMetadata("ocg", id).billing).toMatchObject({
+      kind: "subscription-reference", invoiceVerified: false,
+      catalogReferencePricing: { input, output, cached, cache_creation },
+    });
+    expect(getPricingForModel("ocg", id)).toMatchObject({ input: null, output: null, cached: null });
+  });
+
+  it("retains the previous evidence for removed IDs and keeps the old tariff start for unchanged rates", () => {
+    for (const id of ["muse-spark-1.2-contributor", "muse-spark-1.3-contributor", "muse-ember-1.1-free"]) {
+      expect(getReviewedModelMetadata("ocg", id).provenance.catalog.verifiedAtUtc).toBe("2026-12-12T06:41:44.096Z");
+      expect(getModelTargetFormat("opencode-go", id)).toBe("openai-responses");
+    }
+    expect(getReviewedModelMetadata("oc", "seaglass-alpha-free").provenance.catalog.verifiedAtUtc).toBe("2026-12-12T06:41:44.141Z");
+    const earlier = { timestamp: "2026-12-13T00:00:00Z" };
+    expect(getPricingForModel("oc", "seaglass-alpha-free", earlier)).toMatchObject({ input: 0, output: 0 });
+    expect(getPricingForModel("opencode-zen", "deepseek-v4.1-flash", earlier)).toMatchObject({ input: 0.12, output: 0.48 });
+  });
+});

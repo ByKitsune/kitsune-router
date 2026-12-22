@@ -4,6 +4,7 @@ import {
   OPENAI_ULTRAFAST_REGIONS, OPENAI_FAST_UNSUPPORTED_REGIONS, SERVICE_TIER_MODES, SERVICE_TIER_WIRE_VALUES,
 } from "../config/serviceTierConfig.js";
 import { isGpt62Model, usesOpenAIModernPromptCache } from "../config/models.js";
+import { canonicalizeProviderId } from "./identity.js";
 import openai from "./registry/openai.js";
 
 // Browser-safe: no auth, persistence, fetch or process-level capability cache.
@@ -207,11 +208,18 @@ export function getGeminiServiceTierSelection(requested, headers) {
   };
 }
 
+// These gateways publish model-specific rates and can report service_tier.
+// Only capture delivery evidence. Do not enable request rewriting, account
+// defaults or OpenAI speed controls on their transports.
+const accountingOnly = new Set(["perplexity-agent", "vercel-ai-gateway", "morph"]);
+
 /** Preserve raw actual spelling: a requested Fast may have run at Standard. */
 export function getServiceTierAccounting(provider, selection = null, response = null) {
-  if (provider !== "gemini" && provider !== "anthropic" && !supportsServiceTiers(provider)) return null;
+  const gateway = accountingOnly.has(canonicalizeProviderId(provider));
+  if (!gateway && provider !== "gemini" && provider !== "anthropic" && !supportsServiceTiers(provider)) return null;
   const requestedServiceTier = selection?.requestedServiceTier ?? null;
   const actualServiceTier = (provider === "gemini" ? null : getResponseServiceTier(response, undefined, provider)) ?? selection?.actualServiceTier ?? null;
+  if (gateway && actualServiceTier == null && requestedServiceTier == null && !selection?.serviceTierCostStatus) return null;
   const wire = selection?.wireServiceTier ?? requestedServiceTier;
   // The pricing layer requires an explicit tariff for confirmed premium tiers.
   // Auto is a policy echo, not proof of Standard or paid-tier delivery.

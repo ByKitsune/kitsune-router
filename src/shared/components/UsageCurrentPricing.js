@@ -3,13 +3,31 @@
 import { useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import UsageCost from "./UsageCost";
+import UsageRepricing from "./UsageRepricing";
 import { fmt } from "@/shared/utils/format";
 import { translate } from "@/i18n/runtime";
 
 const REFRESH_INTERVAL_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 
+function Comparison({ item, credits = false }) {
+  if (!item) return "—";
+  const value = item.subtotal;
+  return (
+    <div className="tabular-nums">
+      {credits ? (value === null ? "—" : new Intl.NumberFormat(undefined, { maximumSignificantDigits: 7 }).format(value))
+        : <UsageCost value={value} />}
+      <div className="text-[11px] font-normal text-text-muted">
+        {translate("{priced} of {total} priced", { priced: fmt(item.priced), total: fmt(item.requests) })}
+      </div>
+    </div>
+  );
+}
+Comparison.propTypes = { item: PropTypes.object, credits: PropTypes.bool };
+
 function ModelCosts({ models, recordedModels }) {
+  const api = models.some(entry => entry.apiEquivalent);
+  const credits = models.some(entry => entry.purchasedCredits);
   return (
     <div className="mt-2 max-h-80 overflow-auto rounded-lg border border-border-subtle">
       <table className="w-full min-w-[28rem] text-left text-xs">
@@ -19,6 +37,8 @@ function ModelCosts({ models, recordedModels }) {
             <th scope="col" className="px-3 py-2 text-right">Stored requests</th>
             <th scope="col" className="px-3 py-2 text-right">Recorded estimate</th>
             <th scope="col" className="px-3 py-2 text-right">Estimate at current rates</th>
+            {api && <th scope="col" className="px-3 py-2 text-right">API equivalent</th>}
+            {credits && <th scope="col" className="px-3 py-2 text-right">Codex credits</th>}
           </tr>
         </thead>
         <tbody className="divide-y divide-border-subtle">
@@ -34,6 +54,8 @@ function ModelCosts({ models, recordedModels }) {
                 <td className="px-3 py-2 text-right tabular-nums">{fmt(entry.totalRequests)}</td>
                 <td className="px-3 py-2 text-right tabular-nums"><UsageCost value={recorded?.totalCost === undefined ? recorded?.cost : recorded.totalCost} coverage={recorded?.costCoverage?.totalCost} /></td>
                 <td className="px-3 py-2 text-right tabular-nums"><UsageCost value={entry.totalCost} coverage={entry.costCoverage?.totalCost} /></td>
+                {api && <td className="px-3 py-2 text-right"><Comparison item={entry.apiEquivalent} /></td>}
+                {credits && <td className="px-3 py-2 text-right"><Comparison item={entry.purchasedCredits} credits /></td>}
               </tr>
             );
           })}
@@ -43,7 +65,7 @@ function ModelCosts({ models, recordedModels }) {
   );
 }
 
-export default function UsageCurrentPricing({ period, recordedUsage }) {
+export default function UsageCurrentPricing({ period, recordedUsage, onRepriced }) {
   const [snapshot, setSnapshot] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [showModels, setShowModels] = useState(false);
@@ -125,6 +147,17 @@ export default function UsageCurrentPricing({ period, recordedUsage }) {
             {translate("Rates as of {time}", { time: new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" }).format(new Date(data.pricedAt)) })}
             {" · "}{translate("{count} stored requests", { count: fmt(data.totalRequests) })}
           </p>
+          {data.apiEquivalent && (
+            <div className="mt-3 rounded-lg bg-surface-2 p-3 text-xs">
+              <dl className="grid gap-3 sm:grid-cols-2">
+                <div><dt>Codex and Claude Code · API equivalent</dt>
+                  <dd className="mt-1 text-base font-semibold"><Comparison item={data.apiEquivalent} /></dd></div>
+                {data.purchasedCredits && <div><dt>Codex · estimated purchased credits</dt>
+                  <dd className="mt-1 text-base font-semibold"><Comparison item={data.purchasedCredits} credits /></dd></div>}
+              </dl>
+              <p className="mt-2 text-text-muted">These subtotals cover priced requests only. Credits are separate from USD.</p>
+            </div>
+          )}
           {models.length > 0 && (
             <details className="mt-3 text-xs text-text-muted" open={showModels} onToggle={(event) => setShowModels(event.currentTarget.open)}>
               <summary className="cursor-pointer font-semibold text-text-main">Compare estimates by model</summary>
@@ -133,9 +166,19 @@ export default function UsageCurrentPricing({ period, recordedUsage }) {
           )}
         </>
       ))}
+      {typeof data?.subscriptionApiEstimates === "boolean" && (
+        <UsageRepricing key={period} period={period} enabled={data.subscriptionApiEstimates}
+          onChange={enabled => {
+            if (typeof enabled === "boolean") {
+              setSnapshot(previous => previous?.period === period && previous.data
+                ? { ...previous, data: { ...previous.data, subscriptionApiEstimates: enabled } } : previous);
+            } else onRepriced?.();
+            setAttempt(value => value + 1);
+          }} />
+      )}
     </section>
   );
 }
 
 ModelCosts.propTypes = { models: PropTypes.arrayOf(PropTypes.object).isRequired, recordedModels: PropTypes.object };
-UsageCurrentPricing.propTypes = { period: PropTypes.string.isRequired, recordedUsage: PropTypes.object };
+UsageCurrentPricing.propTypes = { period: PropTypes.string.isRequired, recordedUsage: PropTypes.object, onRepriced: PropTypes.func };

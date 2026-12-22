@@ -77,14 +77,18 @@ const geminiImage = () => ({ inlineData: { mimeType: "image/png", data: IMAGE_DA
 const imageBody = () => ({ messages: [{ role: "user", content: [{ type: "text", text: "Read the screenshot." }, openAIImage()] }] });
 const wire = (value) => JSON.parse(JSON.stringify(value));
 
-async function dispatch(body, { provider = PROVIDER, model = "opaque", modelStr, sourceFormat = FORMATS.OPENAI, headers = {} } = {}) {
+async function requestCore(body, { provider = PROVIDER, model = "opaque", modelStr, sourceFormat = FORMATS.OPENAI, headers = {} } = {}) {
   const modelInfo = modelStr ? await getModelInfo(modelStr) : { provider, model };
-  const result = await handleChatCore({
+  return handleChatCore({
     body: { stream: false, ...body }, modelInfo, sourceFormatOverride: sourceFormat,
     credentials: { apiKey: "offline-vision-fixture", providerSpecificData: { baseUrl: "https://gateway.example.invalid/v1" } },
     clientRawRequest: { endpoint: "/v1/chat/completions", body, headers },
     connectionId: "vision-routing-fixture", log,
   });
+}
+
+async function dispatch(body, route) {
+  const result = await requestCore(body, route);
   expect(result.success).toBe(true);
   return { result, ...fixture.sent.at(-1) };
 }
@@ -130,7 +134,7 @@ afterEach(() => {
 });
 
 describe("vision capability resolution at the serialized upstream boundary", () => {
-  it("forwards the original audio bytes only for the enabled compatible route (#6244, #6247)", async () => {
+  it("preserves native Chat audio unless the compatible route explicitly disables it (#6244, #6247)", async () => {
     const model = "vendor/fixture-opaque";
     const other = "openai-compatible-other-fixture";
     fixture.rows = [
@@ -143,15 +147,26 @@ describe("vision capability resolution at the serialized upstream boundary", () 
     ] }] });
     const enabled = await dispatch(request(), { model });
     expect(enabled.body.messages[0].content).toEqual(request().messages[0].content);
-    for (const route of [{ provider: other, model }, { model: "vendor/different" }]) {
-      const disabled = await dispatch(request(), route);
-      expect(JSON.stringify(disabled.body)).not.toContain(audio.input_audio.data);
-    }
+    const expectDisabled = async route => {
+      const calls = fixture.sent.length;
+      const result = await requestCore(request(), route);
+      expect(result.success).toBe(false);
+      expect(result.response.status).toBe(400);
+      const error = await result.response.text();
+      expect(error).toContain("Audio input is disabled");
+      expect(error).not.toContain(audio.input_audio.data);
+      expect(fixture.sent).toHaveLength(calls);
+    };
+    await expectDisabled({ provider: other, model });
+    const unlisted = await dispatch(request(), { model: "vendor/different" });
+    expect(unlisted.body.messages[0].content).toContainEqual(audio);
+
     fixture.rows[1].caps.audioInput = false;
     invalidateDeclaredModelCaps();
-    const disabled = await dispatch(request(), { model });
-    expect(JSON.stringify(disabled.body)).not.toContain(audio.input_audio.data);
-    expect(disabled.body.messages[0].content).toContainEqual(openAIImage());
+    await expectDisabled({ model });
+    const imageOnly = await dispatch(imageBody(), { model });
+    expect(imageOnly.body.messages[0].content).toContainEqual(openAIImage());
+    expect(JSON.stringify(imageOnly.body)).not.toContain(audio.input_audio.data);
   });
 
   it.each([undefined, { reasoning: true }])("honors custom imageToText kind without requiring a duplicate vision checkbox (%j)", async (caps) => {

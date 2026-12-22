@@ -66,3 +66,62 @@ test("partial recorded costs stay legible and link to pricing without changing s
   await expect(page).toHaveURL(/\/dashboard\/settings\/pricing$/);
   await expect(page.getByRole("button", { name: "Edit Pricing", exact: true })).toBeEnabled();
 });
+
+test("Codex credits remain separate from USD and history requires a fresh explicit preview", async ({ page }) => {
+  const response = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(response.status()).toBe(200);
+  const pricedAt = "2026-12-22T17:04:00.000Z";
+  const summary = {
+    totalRequests: 1, totalCost: null, costCoverage: { totalCost: { knownCost: null, unknownRequests: 1 } },
+    apiEquivalent: { requests: 1, priced: 1, subtotal: 0.02724 },
+    purchasedCredits: { requests: 1, priced: 1, subtotal: 0.681 },
+  };
+  const operations = [];
+  let enabled = false;
+  await page.route("**/api/usage/current-pricing*", async route => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: {
+        ...summary, pricedAt, subscriptionApiEstimates: enabled,
+        models: [{ ...summary, provider: "codex", model: "gpt-6.3-astra" }],
+      } });
+    }
+    const body = request.postDataJSON();
+    operations.push(body);
+    if (request.method() === "PATCH") {
+      enabled = body.subscriptionApiEstimates;
+      return route.fulfill({ json: body });
+    }
+    return route.fulfill({ json: {
+      ...body, pricedAt, eligible: 1, checked: 1, skipped: 0, updated: body.dryRun ? 0 : 1,
+      previousKnownCost: 0, estimatedCost: 0.02724, recovered: 1, refreshed: 0, apiReferences: 1,
+    } });
+  });
+  await page.goto("/dashboard/usage");
+  const box = page.getByRole("region", { name: "Usage at current rates" });
+  await expect(box).toContainText("0.681");
+  await expect(box).not.toContainText("$0.681");
+  await box.getByText("Compare estimates by model").click();
+  await expect(box.getByRole("row", { name: /gpt-6.3-astra/ })).toContainText("0.681");
+  await box.getByText("Update usage estimates", { exact: true }).click();
+  const include = box.getByRole("checkbox", { name: /Include Codex/ });
+  await expect(include).not.toBeChecked();
+  await include.check();
+  const preview = box.getByRole("button", { name: "Preview changes" });
+  const apply = box.getByRole("button", { name: "Apply changes (1)" });
+  expect(operations).toHaveLength(0);
+  await preview.click();
+  await expect(apply).toBeVisible();
+  expect(operations[0]).toMatchObject({ mode: "missing", includeApiReferences: true, dryRun: true });
+  await box.getByRole("combobox").selectOption("refresh");
+  await expect(apply).toHaveCount(0);
+  await preview.click();
+  await apply.click();
+  await expect(box).toContainText("1 updated");
+  expect(operations[2]).toEqual({ ...operations[1], mode: "refresh", dryRun: false, confirm: true, pricedAt });
+  const future = box.getByRole("checkbox", { name: /Record API equivalents/ });
+  await expect(future).not.toBeChecked();
+  await future.click();
+  await expect(future).toBeChecked();
+  expect(operations[3]).toEqual({ subscriptionApiEstimates: true });
+});

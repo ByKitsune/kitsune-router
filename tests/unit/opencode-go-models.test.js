@@ -37,7 +37,9 @@ describe("OpenCode Go model catalog", () => {
       // First-party Go catalog rows not already covered by a legacy declaration.
       "minimax-m3.1-flash", "iceman-contributor-free", "gemini-4-argon", "hy4", "qwen4-max",
       "longcat-2.5", "step-5", "hy4-flash", "beam-contributor", "glm-5.4", "minimax-m4", "subq-savant-1.4-free",
-      "muse-ember-1.1-free", "deepseek-v4.1-flash-fast",
+      "muse-ember-1.1", "deepseek-v4.1-flash-fast", "glm-5.3-fast", "kimi-k3.1-pro-fast", "kimi-k3.2-flash",
+      // Retain earlier public IDs for saved routes, including the separate free SKU.
+      "muse-ember-1.1-free",
       "step-5-preview", "beam-free", "longcat-2.5-free", "hy4-flash-free",
     ]);
   });
@@ -46,6 +48,10 @@ describe("OpenCode Go model catalog", () => {
 describe("OpenCode Go per-model supportedFormats", () => {
   it.each([
     ["muse-ember-1.1-free", "openai-responses", "responses"],
+    ["muse-ember-1.1", "openai-responses", "responses"],
+    ["glm-5.3-fast", "openai", "chat/completions"],
+    ["kimi-k3.1-pro-fast", "openai", "chat/completions"],
+    ["kimi-k3.2-flash", "openai", "chat/completions"],
     ["deepseek-v4.1-flash-fast", "openai", "chat/completions"],
   ])("binds %s to its published Go transport", (model, format, path) => {
     expect(getModelSupportedFormats("opencode-go", model)).toEqual([format]);

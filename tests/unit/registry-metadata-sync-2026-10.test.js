@@ -45,7 +45,8 @@ describe("October registry metadata reaches effective consumers", () => {
       metadata: { limits: { maxOutputScope: "Synchronous Messages API", batchMaxOutput: 300000 } },
     });
     expect(model).not.toHaveProperty("max_input_tokens");
-    expect(PROVIDER_MODELS.cc.some(m => m.id === "claude-haiku-5-5")).toBe(false);
+    expect(PROVIDER_MODELS.cc.some(m => m.id === "claude-haiku-5-5")).toBe(true);
+    expect(getCapabilitiesForModel("cc", "claude-haiku-5-5").thinkingCanDisable).toBe(false);
   });
 
   it("keeps GPT-6.1 Sol context, input and output separate while surfacing sourced description", async () => {

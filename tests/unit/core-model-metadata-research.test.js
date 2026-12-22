@@ -67,7 +67,7 @@ describe("provider-scoped primary-evidence core metadata shard", () => {
     expect(core.claude?.["claude-opus-5-5-20260922"]?.limits.nativeIdVerified).toBe(false);
     expect(core.gemini?.["gemini-4-argon"]?.capabilities).toMatchObject({ contextWindow: 1048576, maxOutput: 32768 });
     expect(core["gemini-cli"]?.["gemini-4-argon"]).toBeUndefined();
-    expect(core.claude?.["claude-haiku-5-5"]).toBeUndefined();
+    expect(core.claude?.["claude-haiku-5-5"]?.billing.kind).toBe("api-reference");
     expect(core.xai?.["grok-4.7-fast"]).toBeUndefined();
     expect(core.antigravity).toBeUndefined();
   });
@@ -97,6 +97,10 @@ describe("provider-scoped primary-evidence core metadata shard", () => {
               sha256: "93d302a9b7a384877533bc3ab5bb48eebf4b56bd6add0f194095054b2a13f952",
             });
             expect(record.limits).toMatchObject({ catalogProvider: "openai", catalogModelId: model, catalogAsOf: "2026-10-29" });
+          } else if (provider === "anthropic" || provider === "claude") {
+            expect(record.provenance.catalogCrosscheck.sha256).toBe("5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d");
+            expect(record.provenance.primaryPricing.sha256).toBe("04f664dbf11c8bcafb8317f951666f3b4d736c542b754cb82b47c92933d7d5c2");
+            if (record.limits.catalogModelId) expect(record.limits.catalogAsOf).toBe("2026-12-22");
           } else if (provider === "openai" && model.endsWith("-healthcare")) {
             expect(record.provenance.catalogCrosscheck.sha256).toBe("a1758ad5eaca52d9b1af6d048ee296f31fdf48a40bdb60ff3c22d5ab105bba5a");
             expect(record.provenance.primaryPricing.sha256).toBe("ce428a9782c1cfb18aa269b49e918199863fb4d398687b49854666b33beac903");

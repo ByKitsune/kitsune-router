@@ -18,7 +18,7 @@ The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to ro
 
 The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
 
-The source branch includes the December 12 publisher release review, updated models.dev pricing and capability references, and separate Codex and OpenAI API routes for GPT-6.3 Astra. [Client releases](docs/audit/2026-12-12-client-releases.md) · [Model inventory](docs/audit/2026-12-12-modelsdev-refresh.md)
+The [December 22 model inventory](docs/audit/2026-12-22-model-pricing.md) includes pricing by provider, model and service. Open **Usage → Update usage estimates** to [preview a history update](docs/audit/2026-12-22-price-history.md). Public API equivalents for Codex and Claude Code are optional. Purchased Codex credits are shown separately. [Client releases](docs/audit/2026-12-12-client-releases.md)
 
 Version 1.1.1 lets Cloudflare, Deno and Vercel relays follow the built-in provider endpoint catalog. Leave additional origins empty for built-in endpoints or add an exact HTTPS origin for a custom host. To enable automatic routing on an existing installation, deploy a new relay and move its provider connections. [Release notes](releases/RELEASE_NOTES_v1.1.1.md) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
 

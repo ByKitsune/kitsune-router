@@ -31,6 +31,12 @@ export default {
     { id: "openai/gpt-6.2-astra", name: "GPT-6.2 Astra" },
     { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", targetFormat: "openai-responses" },
     { id: "anthropic/claude-fable-5-2", name: "Claude Fable 5.2 (requires non-ZDR access)" },
+    // Perplexity Agent API catalog, 2026-12-22. Keep each hosted namespace on the wire.
+    { id: "anthropic/claude-opus-5-6", name: "Claude Opus 5.6 (requires non-ZDR access)", targetFormat: "openai-responses" },
+    { id: "anthropic/claude-sonnet-5-6", name: "Claude Sonnet 5.6", targetFormat: "openai-responses" },
+    { id: "openai/gpt-6.1-terra", name: "GPT-6.1 Terra", targetFormat: "openai-responses" },
+    { id: "google/gemini-helium", name: "Gemini Helium", targetFormat: "openai-responses" },
+    { id: "perplexity/hydra-1-flash", name: "Hydra 1 Flash", targetFormat: "openai-responses" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "anthropic/claude-haiku-5-5", name: "Claude Haiku 5 5"},
     {id: "openai/gpt-6-astra", name: "Gpt 6 Astra"},

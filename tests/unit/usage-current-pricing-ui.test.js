@@ -52,6 +52,7 @@ function fixture() {
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "@/i18n/runtime") return { translate };
       if (id === "@/shared/utils/format") return { fmt };
+      if (id === "./UsageRepricing") return { __esModule: true, default: "UsageRepricing" };
       if (id === "./UsageCost") return { __esModule: true, default: "UsageCost" };
       throw new Error(`Unexpected import: ${id}`);
     },

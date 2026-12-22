@@ -4,7 +4,7 @@ const isSupportedTokenService = kind => ["llm", "imageToText", "embedding"].incl
 
 export function classifyModelPricing({ serviceKind, reviewed, price, catalogStatus, scheduled, publisher }) {
   const billingKind = reviewed?.billing?.kind || "";
-  const sources = [...new Set([reviewed?.provenance?.catalog?.url, ...(reviewed?.sources || [])]
+  const sources = [...new Set([price?.provenance?.url, reviewed?.provenance?.catalog?.url, ...(reviewed?.sources || [])]
     .filter(source => typeof source === "string" && source.startsWith("https://")))];
   const reference = catalogStatus?.reference;
   const priceFields = serviceKind === "embedding" ? ["input"] : isSupportedTokenService(serviceKind) ? ["input", "output"] : [];
@@ -21,6 +21,8 @@ export function classifyModelPricing({ serviceKind, reviewed, price, catalogStat
   if (/(?:production-quote|required|enterprise-quote|account-specific|operator-managed)/.test(billingKind)) {
     return result("unknown", "operator-or-provider-quote-required");
   }
+  if (price?.provenance?.kind === "published-provider-tariff" && price.provenance.currency === "USD"
+    && hasPrimarySource && known.length === priceFields.length) return result("complete-verified", "publisher-token-quote");
   if (price?.provenance?.kind === "models-dev-catalog-estimate") {
     return result("reference-only", "dated-exact-product-catalog-estimate");
   }

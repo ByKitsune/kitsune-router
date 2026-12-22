@@ -9,6 +9,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
+- Register [132 additional routes and aliases](docs/audit/2026-12-22-model-pricing.md) and refresh provider-specific prices, cache rates and context tiers. Preserve older quotes by observation time.
+- Add [preview and confirmation for usage repricing](docs/audit/2026-12-22-price-history.md), optional Codex and Claude Code API comparisons, and a separate Codex purchased-credit subtotal.
 - Keep the JS gateway on master and the [Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway) on rust. Add a [Bun CLI](docs/audit/2026-12-22-js-router.md) for JSON profiles, route inspection, planning and native usage ledgers. Install from committed Bun lockfiles.
 - [Distribute concurrent requests](docs/LOAD-BALANCING.md) across eligible accounts through stream completion and cancellation. Page large account lists and [batch SQLite usage projection](docs/audit/2026-12-22-usage-throughput.md).
 - Update [client references](open-sse/config/clientReleases.json), including Claude Code 2.1.355 and Codex 0.179.0. Correct [provider schemas and streaming usage](docs/audit/2026-12-22-upstream-transport.md), preserve audio on custom Chat routes and honor quota deadlines. Require explicit server consent for [Google OAuth risk](docs/audit/2026-12-22-js-router.md#google-oauth-risk).

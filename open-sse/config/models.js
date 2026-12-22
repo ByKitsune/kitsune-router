@@ -13,7 +13,7 @@ export function getModelInfo(modelId) {
 }
 
 export function isGemini4Model(model) {
-  return /(?:^|\/)gemini-4(?:$|[-.])/i.test(String(model || ""));
+  return /(?:^|\/)gemini-(?:4(?:$|[-.])|helium$)/i.test(String(model || ""));
 }
 
 export function isGpt62Model(model) {

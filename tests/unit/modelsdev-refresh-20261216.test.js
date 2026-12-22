@@ -61,7 +61,7 @@ describe("models.dev refresh 2026-12-16 registrations", () => {
     expect(caps).toMatchObject({ contextWindow: 1050000, maxInput: 922000, maxOutput: 128000, pdf: false });
     const pub = getPublicModelMetadata("codex", "gpt-6.3-astra", caps);
     expect(pub.capabilityCatalog).toMatchObject({
-      product: "openai", model: "gpt-6.3-astra", asOf: "2026-12-16", authenticatedRouteVerified: false,
+      product: "openai", model: "gpt-6.3-astra", asOf: "2026-12-22", authenticatedRouteVerified: false,
     });
     // The Codex route restriction is recorded in reviewed facts, not only forced later.
     expect(getReviewedModelMetadata("codex", "gpt-6-astra")?.capabilities?.pdf).toBe(false);

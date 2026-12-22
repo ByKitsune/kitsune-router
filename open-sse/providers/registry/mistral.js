@@ -27,6 +27,10 @@ export default {
   },
   models: [
     { id: "zai-glm-5-3", name: "Z.ai GLM 5.3" },
+    { id: "mistral-5-flash", name: "Mistral 5 Flash (Preview)" },
+    { id: "mistral-5-0-flash", name: "Mistral 5 Flash (Preview)" },
+    { id: "mistral-5-nano", name: "Mistral 5 Nano (Preview)" },
+    { id: "mistral-5-0-nano", name: "Mistral 5 Nano (Preview)" },
     { id: "zai-glm-5-4", name: "Z.ai GLM 5.4" },
     // Exact provider-hosted catalog IDs reviewed 2026-11-04; account entitlement may differ.
     {id: "mistral-large-4-0", name: "Mistral Large 4 (26.10)"},

@@ -147,6 +147,32 @@ describe("PricingModal reviewed billing behavior", () => {
     expect(modal.payload()).toEqual({ fixture: { "known-model": { input: 2 } } });
   });
 
+  it("shows exact reference rates without populating USD inputs or sending them in edits", async () => {
+    const model = "gpt-6.3-astra-fast";
+    const provenance = { model: "gpt-6.3-astra", impliedServiceTier: "fast", url: "https://learn.chatgpt.com/docs/pricing.md" };
+    const diagnostic = {
+      status: "unknown", source: "unpriced",
+      apiEquivalent: { input: 8, service_tiers: { fast: { input: 16, cached: 0.8, output: 80,
+        tier: { threshold: 272000, inclusive: false, input: 32, cached: 1.6, output: 120 } } }, provenance },
+      purchasedCredits: { input: 200, service_tiers: { fast: { input: 400, cached: 20, output: 2000 } }, provenance },
+    };
+    const diagnostics = { summary: { priced: 0, partial: 0, unknown: 1, operatorOverrides: 0 }, providers: { codex: { [model]: diagnostic } } };
+    const modal = fixture({ codex: { [model]: {} } }, {}, { diagnostics });
+    const tree = await modal.mount();
+    expect(text(tree)).toContain("API equivalent · USD per 1M tokens");
+    expect(text(tree)).toContain("Purchased credits per 1M tokens");
+    expect(text(tree)).toContain("Above 272000 input tokens");
+    expect(text(tree)).toContain("gpt-6.3-astra · fast");
+    expect(nodes(tree).filter(node => node.type === "dd" && node.props.className.includes("font-semibold")).map(text))
+      .toEqual(expect.arrayContaining(["16", "0.8", "80", "32", "1.6", "120", "400", "20", "2000"]));
+    const controls = fields(tree, model);
+    expect(controls).toHaveLength(pricingConfig.PRICING_RATE_FIELDS.length);
+    expect(controls.every(field => field.props.value === "")).toBe(true);
+    controls[0].props.onChange({ target: { value: "4" } });
+    await modal.save();
+    expect(modal.payload()).toEqual({ codex: { [model]: { input: 4 } } });
+  });
+
   it("shows reset failures without discarding the current edits", async () => {
     const modal = fixture(sample(), {}, { failReset: true });
     const tree = await modal.mount();

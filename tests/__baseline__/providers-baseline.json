@@ -872,7 +872,10 @@
           "beam-contributor",
           "glm-5.4",
           "minimax-m4",
-          "deepseek-v4.1-flash-fast"
+          "deepseek-v4.1-flash-fast",
+          "glm-5.3-fast",
+          "kimi-k3.1-pro-fast",
+          "kimi-k3.2-flash"
         ]
       },
       {
@@ -888,6 +891,7 @@
         },
         "modelIds": [
           "subq-savant-1.4-free",
+          "muse-ember-1.1",
           "muse-ember-1.1-free"
         ]
       },

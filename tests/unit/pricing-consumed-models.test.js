@@ -44,6 +44,39 @@ function consume(provider = "bykitsune", id = model) {
 }
 
 describe("pricing editor includes actually consumed dynamic model identities", () => {
+  it("limits the subscription reference cards to diagnostics, preserving operator edits", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-22T18:00:00Z"));
+    try {
+      const alias = "gpt-6.3-astra-fast";
+      consume("cx", "gpt-6.3-astra(xhigh)");
+      consume("custom", alias);
+      await repo.updatePricing({ codex: { [alias]: { input: 88 } } });
+      const { providers } = await repo.getConfiguredPricing({ diagnostics: true });
+      expect(providers.codex[alias]).toMatchObject({
+        source: "operator-override", overriddenFields: ["input"],
+        apiEquivalent: { service_tiers: { fast: { input: 16 } }, provenance: { impliedServiceTier: "fast", currency: "USD" } },
+        purchasedCredits: { service_tiers: { fast: { input: 400 } }, provenance: { impliedServiceTier: "fast", currency: "credits" } },
+      });
+      expect(providers.codex["gpt-6.3-astra"]).toMatchObject({ status: "unknown", knownFields: [], apiEquivalent: { input: 8 } });
+      expect(providers.cx["gpt-6.3-astra(xhigh)"].purchasedCredits.input).toBe(200);
+      expect(providers.codex["gpt-5.6-sol-fast"]).not.toHaveProperty("purchasedCredits");
+      expect(providers.codex["gpt-reserve"]).not.toHaveProperty("apiEquivalent");
+      expect(providers.claude["claude-opus-4-8"].apiEquivalent).toMatchObject({ input: 5, output: 25 });
+      for (const row of [providers.custom[alias], providers.openai["gpt-6.3-astra"]]) {
+        expect(row).not.toHaveProperty("apiEquivalent");
+        expect(row).not.toHaveProperty("purchasedCredits");
+      }
+      const effective = (await repo.getConfiguredPricing()).codex[alias];
+      expect(effective.input).toBe(88);
+      expect(effective).not.toHaveProperty("apiEquivalent");
+      expect(effective).not.toHaveProperty("purchasedCredits");
+      expect(await repo.getSavedPricing()).toEqual({ codex: { [alias]: { input: 88 } } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("exposes a used ByKitsune model without requiring a static registry row or saving guessed rates", async () => {
     consume();
     consume();

@@ -7,6 +7,10 @@ import {
 const docs = "https://aistudio.google.com/docs";
 
 const gemini4 = {
+  "gemini-helium": {
+    description: "Multimodal reasoning with a shared input and output context window and implicit caching.",
+    output: 65536, defaultEffort: "high", efforts: ["minimal", "low", "medium", "high", "xhigh"],
+  },
   "gemini-4-neon": {
     description: "Gemini 4 reasoning model for complex software engineering, knowledge work, and multimodal workflows.",
     output: 65536, defaultEffort: "high", efforts: ["low", "medium", "high", "xhigh"],
@@ -57,13 +61,13 @@ export function applyGeminiDeveloperCatalog(metadata) {
     record.sources = [...new Set(sources)];
     record.pricing = schedule.initial || record.pricing;
     record.billing = {
-      ...billing, kind: "api", currency: "USD", unit: "1M tokens", reviewedAt: id === "gemini-4-neon" ? "2026-12-02" : "2026-11-17", invoiceVerified: false,
+      ...billing, kind: "api", currency: "USD", unit: "1M tokens", reviewedAt: id === "gemini-helium" ? "2026-12-22" : id === "gemini-4-neon" ? "2026-12-02" : "2026-11-17", invoiceVerified: false,
       ...(schedule.effectiveFrom && { effectiveFrom: schedule.effectiveFrom }),
       ...(schedule.through && { validThrough: schedule.through }),
       ...(schedule.next && { publishedNextRates: { from: schedule.nextOn, ...schedule.next } }),
       ...(schedule.storage && { cacheStorage: getGeminiApiCacheStorage(id, { timestamp: schedule.effectiveFrom }) }),
       ...(schedule.nextStorage && { nextCacheStorage: { from: schedule.nextOn, currency: "USD", unit: "1M token-hours", price: schedule.nextStorage.default, service_tiers: schedule.nextStorage } }),
-      ...(id.startsWith("gemini-4-") && { note: "Published paid Gemini Developer API rates. Context caching is implicit only. Output pricing includes thinking." }),
+      ...((id.startsWith("gemini-4-") || id === "gemini-helium") && { note: "Published paid Gemini Developer API rates. Context caching is implicit only. Output pricing includes thinking." }),
     };
     if (schedule.redirectTo) {
       record.limits = {

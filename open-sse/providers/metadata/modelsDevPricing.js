@@ -9,6 +9,7 @@ import { MODELS_DEV_REGISTRY_PRICING_REFERENCES } from "./modelsDevPricingRegist
 import currentObservation from "./modelsDevPricingCurrent.js";
 import december6Observation from "./modelsDevPricing20261206.js";
 import december12Observation from "./modelsDevPricing20261212.js";
+import december16Observation from "./modelsDevPricing20261216.js";
 import december13Observation from "./modelsDevPricing20261213.js";
 import december3Observation from "./modelsDevPricing20261203.js";
 import december2Observation from "./modelsDevPricing20261202.js";
@@ -210,7 +211,7 @@ export const BUNDLED_MODELS_DEV_PRICING_OBSERVATIONS = Object.freeze([
   validatePricingObservation(november17Observation), validatePricingObservation(december2Observation),
   validatePricingObservation(december3Observation), validatePricingObservation(december6Observation),
   validatePricingObservation(december12Observation), validatePricingObservation(december13Observation),
-  validatePricingObservation(currentObservation),
+  validatePricingObservation(december16Observation), validatePricingObservation(currentObservation),
 ]);
 // Next bundles pricing into instrumentation and API chunks independently. Use
 // one process-wide reader, and read it on every lookup so clearing it also

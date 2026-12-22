@@ -13,6 +13,7 @@ import {
 import current from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
 import december6 from "../../open-sse/providers/metadata/modelsDevPricing20261206.js";
 import december12 from "../../open-sse/providers/metadata/modelsDevPricing20261212.js";
+import december16 from "../../open-sse/providers/metadata/modelsDevPricing20261216.js";
 import december13 from "../../open-sse/providers/metadata/modelsDevPricing20261213.js";
 import december3 from "../../open-sse/providers/metadata/modelsDevPricing20261203.js";
 import december2 from "../../open-sse/providers/metadata/modelsDevPricing20261202.js";
@@ -47,8 +48,11 @@ describe("versioned models.dev pricing observations", () => {
       sha256: "d8efcc4d8abe4748b0739826df309d7af8de15f3026d71cac6db8dc459f66b9c", repositoryCommit: "971a07c53cdb688185015776b76151d514b7bde5",
     });
     expect(getModelsDevPricingReference("openrouter", model, october30At).retrieval).toMatch(/not an HTTP API (?:response )?capture/);
-    expect(getModelsDevPricingReference("openrouter", model)).toMatchObject({
+    expect(getModelsDevPricingReference("openrouter", model, { timestamp: december16.source.verifiedAtUtc })).toMatchObject({
       retrieval: "validated-https-response", sha256: "9df0967d6f2960cc6f97835014854aa4a6ecffd838d3f211d403c54e6b0d163c",
+    });
+    expect(getModelsDevPricingReference("openrouter", model)).toMatchObject({
+      retrieval: "validated-https-response", sha256: "5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d",
     });
     expect(getModelsDevPricingReference("openrouter", model, { timestamp: december6.source.verifiedAtUtc })).toMatchObject({
       retrieval: "validated-https-response", sha256: "afc3b2fba9ee5025ad6f7e5646f786e8194ae8d102d97fe2b0c39dbb5bf576d6",
@@ -77,8 +81,10 @@ describe("versioned models.dev pricing observations", () => {
     expect(Object.values(december6.estimates).flat()).toHaveLength(442);
     expect(Object.values(december13.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2253);
     expect(Object.values(december13.estimates).flat()).toHaveLength(442);
-    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2279);
-    expect(Object.values(current.estimates).flat()).toHaveLength(441);
+    expect(Object.values(december16.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2279);
+    expect(Object.values(december16.estimates).flat()).toHaveLength(441);
+    expect(Object.values(current.references).reduce((sum, rows) => sum + Object.keys(rows).length, 0)).toBe(2328);
+    expect(Object.values(current.estimates).flat()).toHaveLength(434);
     expect(getPricingForModel("mistral", "devstral-2512", after)).toMatchObject({ input: 0.4, output: 2 });
     expect(getPricingForModel("unknown-host", "devstral-2512", after)).toBeNull();
     expect(getPricingForModel("openrouter", model, after).input).toBe(0.3);
@@ -88,7 +94,7 @@ describe("versioned models.dev pricing observations", () => {
 
   it("uses the latest exact gateway quote and leaves other products separate", () => {
     expect(getPricingForModel("kilo-gateway", "aion-labs/aion-2.0", currentAt)).toMatchObject({
-      input: 0.8, output: 1.6, cached: 0.2, provenance: { product: "kilo", sha256: current.source.sha256 },
+      input: 0.8, output: 1.6, cached: 0.2, provenance: { product: "kilo-gateway", kind: "published-provider-tariff", url: "https://api.kilo.ai/api/gateway/models" },
     });
     expect(getPricingForModel("kilocode", "aion-labs/aion-2.0", currentAt)).toBeNull();
     expect(getModelsDevPricingStatus("opencode-go", "gpt-6-luna", currentAt).status).toBe("reference-only");
@@ -111,10 +117,17 @@ describe("versioned models.dev pricing observations", () => {
     expect(getPricingForModel("openrouter", id, earlier)).toMatchObject({
       input: 0.14, output: 0.8, cached: 0.05, provenance: { sha256: december6.source.sha256 },
     });
+    const previous = { timestamp: december16.source.verifiedAtUtc };
+    expect(getPricingForModel("openrouter", id, previous)).toMatchObject({
+      input: 0.09, output: 0.55, cached: null, provenance: { sha256: december16.source.sha256 },
+    });
     expect(getPricingForModel("openrouter", id, currentTime)).toMatchObject({
-      input: 0.09, output: 0.55, cached: null, provenance: { sha256: current.source.sha256 },
+      input: 0.14, output: 0.8, cached: 0.05, provenance: { sha256: current.source.sha256 },
     });
     expect(getModelsDevPricingReference("kilo-gateway", id, currentTime)).toMatchObject({
+      product: "kilo", cost: { input: 0.14, output: 0.8, cache_read: 0.05 },
+    });
+    expect(getModelsDevPricingReference("kilo-gateway", id, previous)).toMatchObject({
       product: "kilo", cost: { input: 0.072, output: 0.44 },
     });
   });

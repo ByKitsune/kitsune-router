@@ -1,5 +1,7 @@
 # Kitsune Router — historical audit & knowledge map
 
+The December 22 [model and price inventory](2026-12-22-model-pricing.md) covers [Claude](2026-12-22-claude-models.md), [Codex](2026-12-22-codex-pricing.md), [OpenCode](2026-12-22-opencode-models.md) and hosted gateways. The [usage guide](2026-12-22-price-history.md) describes updating saved estimates.
+
 The December 12 reviews cover the npm dependency update, publisher release and source history, models.dev pricing, and the GPT-6.3 Astra route contracts. [Dependencies](2026-12-12-dependency-refresh.md) · [Publisher releases](2026-12-12-client-releases.md) · [Catalog and pricing](2026-12-12-modelsdev-refresh.md) · [GPT-6.3 Astra](2026-12-12-gpt-6.3-astra.md) · [Token Saver](2026-12-12-token-saver-components.md)
 
 The December 12 catalog follow-up inventories each registered model and service, checks route-specific tariffs and adds enforcement for published retirement dates. [Registered models](2026-12-12-registered-model-discovery.md) · [Pricing coverage](2026-12-12-registered-pricing-coverage.md) · [Retirement enforcement](2026-12-12-model-retirement-enforcement.md)

@@ -1,0 +1,115 @@
+{
+  "text": {
+    "file": "venice.json",
+    "url": "https://api.venice.ai/api/v1/models?type=text",
+    "verifiedAtUtc": "2026-12-22T16:52:06.095Z",
+    "bytes": 189189,
+    "sha256": "69fb9b76222ec3eea59d77b733e0492f24ca6b40fc7bd4c89230045febcb4f05",
+    "rows": 148
+  },
+  "embedding": {
+    "file": "venice-embedding.json",
+    "url": "https://api.venice.ai/api/v1/models?type=embedding",
+    "verifiedAtUtc": "2026-12-22T16:54:40.939Z",
+    "bytes": 6043,
+    "sha256": "1e8e2e1bc2281fab68ab035c1f3a564439d4ef215714b95fafef800b2067dacc",
+    "rows": 9
+  },
+  "kilo-gateway": {
+    "file": "kilo-gateway.json",
+    "url": "https://api.kilo.ai/api/gateway/models",
+    "verifiedAtUtc": "2026-12-22T16:52:07.171Z",
+    "bytes": 642513,
+    "sha256": "c68f04b9d04702d67f130dcf64fcb0d6a9e776e4b024b7e354813aa4935511b8",
+    "rows": 479
+  },
+  "vercel-ai-gateway": {
+    "file": "vercel-ai-gateway.json",
+    "url": "https://ai-gateway.vercel.sh/v1/models",
+    "verifiedAtUtc": "2026-12-22T16:52:06.878Z",
+    "bytes": 678467,
+    "sha256": "f1c7ff44aaa8d181e104ecad1ed00817bcbbef7d523715b4e9e1dd5aed1411dd",
+    "rows": 568
+  },
+  "openrouter": {
+    "file": "openrouter.json",
+    "url": "https://openrouter.ai/api/v1/models",
+    "verifiedAtUtc": "2026-12-22T16:52:05.598Z",
+    "bytes": 982026,
+    "sha256": "43995a4b83f4028184c1e52281287f53d53bc6384f1f063e800ccc1d7a28f539",
+    "rows": 487
+  },
+  "nebius": {
+    "file": "nebius.capture",
+    "url": "https://tokenfactory.nebius.com/api/public/models_info",
+    "verifiedAtUtc": "2026-12-22T16:52:06.123Z",
+    "bytes": 24727,
+    "sha256": "9fc753271da2e1b4791c7315e9bfb510be1060812fcde9e2b07d81451a16edbf",
+    "rows": 17
+  },
+  "chutes": {
+    "file": "chutes.json",
+    "url": "https://llm.chutes.ai/v1/models",
+    "verifiedAtUtc": "2026-12-22T16:52:06.830Z",
+    "bytes": 25684,
+    "sha256": "b6900a74b06fb9da08c9c49153772c4bc57828564cdc760ecd7ffcc761d01eab",
+    "rows": 25
+  },
+  "documentation": {
+    "gemini": {
+      "url": "https://ai.google.dev/gemini-api/docs/pricing.md",
+      "sha256": "7891643b0be922474a262954e1d09eea1a5877abe03d2c0a234c77f482255de3",
+      "verifiedAtUtc": "2026-12-22T16:52:12.470Z"
+    },
+    "kilo-doc": {
+      "url": "https://kilo.ai/docs/gateway/usage-and-billing",
+      "sha256": "f5e13fedd281026b8b159ffb157c75497628782fd16e77f9eb8826e51d4c5ea3",
+      "verifiedAtUtc": "2026-12-22T16:52:09.655Z"
+    },
+    "openrouter-plan": {
+      "url": "https://openrouter.ai/docs/guides/overview/models",
+      "sha256": "c79595272ea7b750f86a0f68f0b559fe3609f4812a9c6f701e4dfefcfe6528c7",
+      "verifiedAtUtc": "2026-12-22T16:52:08.791Z"
+    },
+    "vercel-doc": {
+      "url": "https://vercel.com/docs/ai-gateway/models-and-providers",
+      "sha256": "6f7697045b825ee23adc311b2b8a460a90a96d6d27007ee1859b61d6cf2170b9",
+      "verifiedAtUtc": "2026-12-22T16:52:09.908Z"
+    },
+    "venice-doc": {
+      "url": "https://docs.venice.ai/pricing.md",
+      "sha256": "5a52c0edd5d3254ef1cd160df1110620ffa6f7d3dc5f4538cb2cc6beecc8b3eb",
+      "verifiedAtUtc": "2026-12-22T16:52:07.405Z"
+    },
+    "perplexity-doc": {
+      "url": "https://docs.perplexity.ai/docs/agent-api/models.md",
+      "sha256": "827ada6bc982283a4a4edee47508db912f933ec827665680217090b7bb227e75",
+      "verifiedAtUtc": "2026-12-22T16:52:08.623Z"
+    },
+    "copilot": {
+      "url": "https://docs.github.com/en/copilot/reference/ai-models/supported-models",
+      "sha256": "4c9a2a94e61ecee304a8e49333a51202ac7572fd84e18d66f5e070e936478419",
+      "verifiedAtUtc": "2026-12-22T16:52:08.008Z"
+    },
+    "nano": {
+      "url": "https://docs.mistral.ai/llms/models/mistral-5-nano/llms.txt",
+      "sha256": "457a8b0cd9dd8fc6dc2676e59b2bf399f0379a69781fd34638d3af91faeb4f3f",
+      "verifiedAtUtc": "2026-12-22T16:52:58.565Z"
+    },
+    "flash": {
+      "url": "https://docs.mistral.ai/llms/models/mistral-5-flash/llms.txt",
+      "sha256": "da3ca93ca7582eec2637bed4d426fa10a451c3259b3649d7334ed0043b45ef27",
+      "verifiedAtUtc": "2026-12-22T16:52:58.359Z"
+    },
+    "helium": {
+      "url": "https://ai.google.dev/gemini-api/docs/models/gemini-helium.md",
+      "sha256": "c06109707b5ccd3b556a6a8fb660c8afd6259cb9e96c37b5df78c4cdc91393b1",
+      "verifiedAtUtc": "2026-12-22T16:53:02.787Z"
+    },
+    "gemthink": {
+      "url": "https://ai.google.dev/gemini-api/docs/thinking.md",
+      "sha256": "87ef0341b014dd7ab808cee3cad89daf6c34850ad08c8ff79e23b8ec132df745",
+      "verifiedAtUtc": "2026-12-22T16:53:02.839Z"
+    }
+  }
+}

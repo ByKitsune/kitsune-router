@@ -46,7 +46,7 @@ describe("hosted model price changes by observation time", () => {
     });
     expect(getPricingForModel("chutes", model, { timestamp: at })).toMatchObject({ input: 1.5, output: 4.5, cached: 0.075 });
     expect(getPublicModelMetadata("chutes", model).billing).toMatchObject({
-      currency: "USD", effectiveFrom: at, invoiceVerified: false,
+      currency: "USD", effectiveFrom: "2026-12-22T16:52:06.830Z", invoiceVerified: false,
     });
   });
 
@@ -70,7 +70,10 @@ describe("hosted model price changes by observation time", () => {
       expect(getPricingForModel("kilo-gateway", model, { timestamp })).toMatchObject({ input: null, output: null });
     }
     expect(getPublicModelMetadata("kilo-gateway", model).billing.cacheWriteReference).toEqual({ rate: 1.25, lifetime: null });
-    expect(getPricingForModel("kilo-gateway", "google/gemini-4-argon").reasoning).toBe(10);
+    expect(getPricingForModel("kilo-gateway", "google/gemini-4-argon", { timestamp: "2026-12-16T18:00:00Z" }).reasoning).toBe(10);
+    expect(getPricingForModel("kilo-gateway", "google/gemini-4-argon")).toMatchObject({
+      reasoning: 20, provenance: { product: "kilo-gateway", kind: "published-provider-tariff" },
+    });
     expect(getPricingForModel("perplexity-agent", "google/gemini-4-argon").reasoning).toBe(20);
     expect(getPricingForModel("morph", "morph-ergo", { timestamp: "2026-12-02T00:00:00Z" })).toMatchObject({ input: null, output: null });
   });

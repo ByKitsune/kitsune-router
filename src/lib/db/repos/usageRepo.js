@@ -11,6 +11,7 @@ import { canonicalizeUsage } from "../../../../open-sse/utils/usageTracking.js";
 import { PRICING_RATE_FIELDS } from "../../../../open-sse/config/pricingConfig.js";
 import { canonicalUsageTimestamp, isValidCivilUsageTimestamp, CANONICAL_USAGE_TIMESTAMP_SQL } from "../helpers/usageTimestamp.js";
 import { USAGE_PERIODS, usagePeriodStart } from "../helpers/usagePeriod.js";
+import { dailyPricingBatch, hasReportedAmount, isUsd, measuredPricingTokens, revalueCandidate } from "../helpers/usageRepricing.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -89,7 +90,10 @@ const requestFailureCounts = global._requestFailureCounts;
 export const statsEmitter = global._statsEmitter;
 
 function committedUsageCount(db) {
-  return db.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'")?.value ?? "0";
+  // A cost-only change leaves request counts unchanged. Watch its revision
+  // too, including when another process shares the database.
+  return db.get(`SELECT COALESCE((SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'), '0')
+    || ':' || COALESCE((SELECT value FROM _meta WHERE key = 'usagePricingRevision'), '0') AS revision`)?.revision ?? "0:0";
 }
 
 function scheduleStatsEvent(event, delayMs = 150, db) {
@@ -207,6 +211,19 @@ function reportedCachedTokens(tokens) {
   return validCachedTokenCount(legacyCachedTokens(tokens) ?? nestedCachedTokens(tokens)) ?? 0;
 }
 
+function dailyUsageKeys(entry) {
+  const provider = entry.provider || "unknown";
+  const apiKey = typeof entry.apiKey === "string" && entry.apiKey || "local-no-key";
+  const keys = {
+    byModel: entry.provider ? `${entry.model}|${entry.provider}` : entry.model,
+    byApiKey: `${apiKey}|${entry.model}|${provider}`,
+    byEndpoint: `${entry.endpoint || "Unknown"}|${entry.model}|${provider}`,
+  };
+  if (entry.provider) keys.byProvider = entry.provider;
+  if (entry.connectionId) keys.byAccount = accountUsageKey(entry.connectionId, entry.model, entry.provider);
+  return keys;
+}
+
 function aggregateEntryToDay(day, entry, cachedTokens = reportedCachedTokens(entry.tokens)) {
   const promptTokens = entry.tokens?.prompt_tokens ?? entry.tokens?.input_tokens ?? 0;
   const completionTokens = entry.tokens?.completion_tokens ?? entry.tokens?.output_tokens ?? 0;
@@ -227,22 +244,19 @@ function aggregateEntryToDay(day, entry, cachedTokens = reportedCachedTokens(ent
   day.byApiKey ||= {};
   day.byEndpoint ||= {};
 
-  if (entry.provider) addToCounter(day.byProvider, entry.provider, vals);
+  const keys = dailyUsageKeys(entry);
+  if (entry.provider) addToCounter(day.byProvider, keys.byProvider, vals);
 
-  const modelKey = entry.provider ? `${entry.model}|${entry.provider}` : entry.model;
-  addToCounter(day.byModel, modelKey, { ...vals, meta: { rawModel: entry.model, provider: entry.provider } });
+  addToCounter(day.byModel, keys.byModel, { ...vals, meta: { rawModel: entry.model, provider: entry.provider } });
 
   if (entry.connectionId) {
-    addToCounter(day.byAccount, accountUsageKey(entry.connectionId, entry.model, entry.provider), { ...vals, meta: { connectionId: entry.connectionId, rawModel: entry.model, provider: entry.provider } });
+    addToCounter(day.byAccount, keys.byAccount, { ...vals, meta: { connectionId: entry.connectionId, rawModel: entry.model, provider: entry.provider } });
   }
 
-  const apiKeyVal = entry.apiKey && typeof entry.apiKey === "string" ? entry.apiKey : "local-no-key";
-  const akModelKey = `${apiKeyVal}|${entry.model}|${entry.provider || "unknown"}`;
-  addToCounter(day.byApiKey, akModelKey, { ...vals, meta: { rawModel: entry.model, provider: entry.provider, apiKey: entry.apiKey || null } });
+  addToCounter(day.byApiKey, keys.byApiKey, { ...vals, meta: { rawModel: entry.model, provider: entry.provider, apiKey: entry.apiKey || null } });
 
   const endpoint = entry.endpoint || "Unknown";
-  const epKey = `${endpoint}|${entry.model}|${entry.provider || "unknown"}`;
-  addToCounter(day.byEndpoint, epKey, { ...vals, meta: { endpoint, rawModel: entry.model, provider: entry.provider } });
+  addToCounter(day.byEndpoint, keys.byEndpoint, { ...vals, meta: { endpoint, rawModel: entry.model, provider: entry.provider } });
 }
 
 export function invalidateUsageConnectionCache() {
@@ -479,19 +493,9 @@ function agreesWithRecordedCosts(recorded, next) {
   });
 }
 
-function applyRecoveredCoverage(bucket, before, after) {
-  if (!bucket || !Number.isSafeInteger(bucket.requests) || bucket.requests <= 0) return false;
-  for (const [field, next] of Object.entries(after)) {
-    const prior = before[field];
-    if (prior.knownCost === next.knownCost && prior.unknownRequests === next.unknownRequests) continue;
-    const current = bucket.costCoverage?.[field];
-    if (!Number.isFinite(current?.knownCost) || !Number.isSafeInteger(current.unknownRequests)
-      || prior.unknownRequests !== 1 || current.unknownRequests < 1) return false;
-    current.knownCost += next.knownCost;
-    current.unknownRequests--;
-    bucket[field === "totalCost" ? "cost" : field] = current.unknownRequests === 0 ? current.knownCost : null;
-  }
-  return true;
+function bumpUsagePricingRevision(db) {
+  db.run(`INSERT INTO _meta(key, value) VALUES('usagePricingRevision', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`);
 }
 
 function hasUnknownRate(quote) {
@@ -509,21 +513,18 @@ function protectsRecordedTariff(quote) {
     || Object.values(quote.service_tiers || {}).some(tier => tier === null || hasUnknownRate(tier));
 }
 
-function recoverUsageRow(db, row, resolveTariff, calculateBreakdown) {
+function recoverUsageRow(db, row, days, resolveTariff, calculateBreakdown) {
   const timestamp = canonicalUsageTimestamp(row.timestamp);
   if (!timestamp || (row.sourceTimestamp && canonicalUsageTimestamp(row.sourceTimestamp) !== timestamp)) return false;
-  const meta = parseJson(row.meta, {}) || {};
-  if (protectsRecordedTariff(meta.quote?.pricing)) return false;
+  const meta = row.meta == null ? {} : parseJson(row.meta);
+  if (!meta || typeof meta !== "object" || Array.isArray(meta) || !isUsd(meta) || !isUsd(meta.quote)
+    || !isUsd(meta.quote?.pricing) || protectsRecordedTariff(meta.quote?.pricing)) return false;
   const pricing = resolveTariff(row.provider, row.model, timestamp);
-  if (!pricing) return false;
+  if (!pricing || !isUsd(pricing)) return false;
   const rawTokens = parseJson(row.tokens, null);
-  const tokens = canonicalizeUsage(rawTokens);
-  if (tokens?.token_counts_partial === true) return false;
-  if (!(tokens?.total_tokens > 0) || (rawTokens?.total_tokens > 0 && rawTokens.total_tokens !== tokens.total_tokens
-    && !Object.hasOwn(rawTokens, "cache_read_input_tokens") && !Object.hasOwn(rawTokens, "cache_creation_input_tokens"))) return false;
-  tokens.actualServiceTier = rawTokens.actualServiceTier;
-  tokens.requestedServiceTier = rawTokens.requestedServiceTier;
-  tokens.serviceTierCostStatus = rawTokens.serviceTierCostStatus;
+  if (hasReportedAmount(rawTokens) || !isUsd(rawTokens)) return false;
+  const tokens = measuredPricingTokens(rawTokens);
+  if (!(tokens?.total_tokens > 0)) return false;
   const breakdown = calculateBreakdown(tokens, pricing);
   if (!Number.isFinite(breakdown.totalCost) || !agreesWithRecordedCosts(meta.quote?.breakdown, breakdown)) return false;
   const components = {
@@ -533,37 +534,13 @@ function recoverUsageRow(db, row, resolveTariff, calculateBreakdown) {
   };
   if (!agreesWithRecordedCosts(meta, components)) return false;
 
-  // The recording timezone may differ from the current worker's timezone.
-  // Use its saved local-day key. Without it, a legacy aggregate may already
-  // contain this request and cannot be adjusted safely.
-  const dateKey = meta.dateKey;
-  if (typeof dateKey === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
-    const daily = db.get("SELECT data FROM usageDaily WHERE dateKey = ?", [dateKey]);
-    if (daily) {
-      const day = parseJson(daily.data, null);
-      const original = { ...row, ...readCostComponents(row.meta), tokens: rawTokens };
-      const before = requestCostCoverage(original);
-      const after = requestCostCoverage({ cost: breakdown.totalCost, ...components });
-      if (!applyRecoveredCoverage(day, before, after)) return false;
-      const single = {};
-      aggregateEntryToDay(single, original);
-      for (const axis of ["byProvider", "byModel", "byAccount", "byApiKey", "byEndpoint"]) {
-        for (const key of Object.keys(single[axis])) {
-          if (!applyRecoveredCoverage(day[axis]?.[key], before, after)) return false;
-        }
-      }
-      db.run("UPDATE usageDaily SET data = ? WHERE dateKey = ?", [stringifyJson(day), dateKey]);
-    }
-  } else {
-    const at = Date.parse(timestamp);
-    const from = new Date(at - 86400000).toISOString().slice(0, 10);
-    const through = new Date(at + 86400000).toISOString().slice(0, 10);
-    if (db.get("SELECT 1 FROM usageDaily WHERE dateKey BETWEEN ? AND ? LIMIT 1", [from, through])) return false;
-  }
+  const before = { cost: row.cost, ...readCostComponents(row.meta) };
+  if (!days.patch(row, meta.dateKey, before, { cost: breakdown.totalCost, ...components }, dailyUsageKeys)) return false;
 
   const recoveredQuote = { timestamp, pricing, breakdown };
-  db.run("UPDATE usageHistory SET cost = ?, meta = ? WHERE id = ? AND cost IS NULL",
+  const update = db.run("UPDATE usageHistory SET cost = ?, meta = ? WHERE id = ? AND cost IS NULL",
     [breakdown.totalCost, stringifyJson({ ...meta, ...components, recoveredQuote }), row.id]);
+  if (update.changes !== 1) throw new Error("Usage history changed during recovery");
   return true;
 }
 
@@ -585,7 +562,10 @@ async function recoverUsagePricing(db, signal) {
         const rows = db.all(`SELECT id, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, cost, tokens, meta
           FROM usageHistory WHERE id > ? AND id <= ? AND cost IS NULL ORDER BY id LIMIT ?`,
         [afterId, maximum, PRICING_RECOVERY_BATCH_SIZE]);
-        const changes = rows.filter(row => recoverUsageRow(db, row, resolveTariff, calculateCostBreakdown)).length;
+        const days = dailyPricingBatch(db);
+        const changes = rows.filter(row => recoverUsageRow(db, row, days, resolveTariff, calculateCostBreakdown)).length;
+        days.flush();
+        if (changes) bumpUsagePricingRevision(db);
         return { checked: rows.length, recovered: changes, lastId: rows.at(-1)?.id };
       });
       checked += result.checked;
@@ -600,19 +580,117 @@ async function recoverUsagePricing(db, signal) {
   }
 }
 
-export async function recoverUnpricedUsage(signal) {
+export function recoverUnpricedUsage(signal) {
+  return queueUsagePricing(signal, db => recoverUsagePricing(db, signal));
+}
+
+async function queueUsagePricing(signal, run) {
   signal?.throwIfAborted();
   const db = await getAdapter();
   const previous = pricingRecoveries.get(db);
   // A sync can publish newer evidence while deploy recovery is scanning old
   // rows. Queue its pass so those rows are checked against the new evidence.
-  const pending = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => recoverUsagePricing(db, signal));
+  const pending = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => run(db));
   pricingRecoveries.set(db, pending);
   try {
     return await pending;
   } finally {
     if (pricingRecoveries.get(db) === pending) pricingRecoveries.delete(db);
   }
+}
+
+// Explicit current-rate valuation. Automatic recovery above only uses dated
+// evidence applicable at request time and never replaces an existing amount.
+export async function repriceUsage({
+  period = "all", mode = "missing", dryRun = true, includeApiReferences = false, signal, now = new Date(),
+} = {}) {
+  if (!["missing", "refresh"].includes(mode) || typeof dryRun !== "boolean" || typeof includeApiReferences !== "boolean") {
+    throw new TypeError("Invalid usage repricing options");
+  }
+  const from = usagePeriodStart(period, now) ?? "";
+  const pricedAt = now.toISOString();
+  return queueUsagePricing(signal, async db => {
+    signal?.throwIfAborted();
+    const revision = readScopeRevision(db, ["pricing", "connectionImport"]);
+    const [resolveQuote, { calculateCostBreakdown }] = await Promise.all([
+      import("./pricingRepo.js").then(module => module.createCurrentUsagePricingResolver(pricedAt, {
+        includeApiReferences, recordProvenance: true,
+      })),
+      import("open-sse/providers/pricing.js"),
+    ]);
+    const result = {
+      period, mode, dryRun, includeApiReferences, pricedAt, currency: "USD",
+      checked: 0, eligible: 0, updated: 0, recovered: 0, refreshed: 0, skipped: 0, apiReferences: 0,
+      previousKnownCost: 0, estimatedCost: 0,
+      skippedByReason: { protected: 0, invalidUsage: 0, unavailable: 0, unchanged: 0, unsafeAggregate: 0 },
+    };
+    const maxId = db.get("SELECT MAX(id) AS id FROM usageHistory")?.id ?? 0;
+    const query = `SELECT id, timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, cost, tokens, meta
+      FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND id <= ? AND (timestamp, id) > (?, ?)
+      AND ${CANONICAL_USAGE_TIMESTAMP_SQL} ${mode === "missing" ? "AND cost IS NULL" : ""}
+      ORDER BY timestamp, id LIMIT ?`;
+    const transaction = dryRun ? db.readTransaction.bind(db) : db.transaction.bind(db);
+    const quotes = new Map();
+    const resolve = (provider, model) => {
+      const key = JSON.stringify([provider, model]);
+      if (!quotes.has(key)) {
+        if (quotes.size >= 1024) quotes.clear();
+        quotes.set(key, resolveQuote(provider, model));
+      }
+      return quotes.get(key);
+    };
+    let afterTimestamp = from;
+    let afterId = 0;
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const page = transaction(() => {
+          // Never cross an operator tariff edit or database import while
+          // yielding the SQLite writer lock between batches.
+          if (readScopeRevision(db, ["pricing", "connectionImport"]) !== revision) {
+            throw new Error("Pricing or database changed during repricing. Rerun with a fresh preview.");
+          }
+          const rows = db.all(query, [afterTimestamp, pricedAt, maxId, afterTimestamp, afterId, PRICING_RECOVERY_BATCH_SIZE]);
+          const days = dailyPricingBatch(db);
+          let changes = 0;
+          for (const row of rows) {
+            const candidate = revalueCandidate(row, resolve, calculateCostBreakdown, pricedAt);
+            result.checked++;
+            const { cost, before, after, meta, dateKey } = candidate;
+            if (candidate.reason || !days.patch(row, dateKey, before, after, dailyUsageKeys)) {
+              result.skipped++;
+              result.skippedByReason[candidate.reason || "unsafeAggregate"]++;
+              continue;
+            }
+            result.eligible++;
+            if (row.cost === null) result.recovered++;
+            else result.refreshed++;
+            if (candidate.apiReference) result.apiReferences++;
+            result.previousKnownCost += row.cost ?? 0;
+            result.estimatedCost += cost;
+            if (!dryRun) {
+              const update = db.run("UPDATE usageHistory SET cost = ?, meta = ? WHERE id = ? AND cost IS ?", [cost, meta, row.id, row.cost]);
+              if (update.changes !== 1) throw new Error("Usage history changed during repricing");
+              changes++;
+            }
+          }
+          if (changes) {
+            days.flush();
+            bumpUsagePricingRevision(db);
+          }
+          return { changes, count: rows.length, last: rows.at(-1) };
+        });
+        result.updated += page.changes;
+        if (page.count < PRICING_RECOVERY_BATCH_SIZE) break;
+        afterTimestamp = page.last.timestamp;
+        afterId = page.last.id;
+        await yieldToEventLoop(undefined, { signal });
+      }
+      return result;
+    } finally {
+      if (result.updated) scheduleStatsEvent("update", 150, db);
+    }
+  });
 }
 
 export async function enqueueRequestUsage(entry) {

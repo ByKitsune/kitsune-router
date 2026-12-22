@@ -1,7 +1,7 @@
 const opus45Lifecycle = {
   deprecated: true,
   deprecationDate: "2027-01-22",
-  deprecationNotice: "Anthropic will retire Claude Opus 4.5 on January 22, 2027. Migrate to Claude Opus 5.5.",
+  deprecationNotice: "Anthropic will retire Claude Opus 4.5 on January 22, 2027. Migrate to Claude Opus 5.6, or 5.5 if your account cannot meet the data retention requirement.",
 };
 
 export default {
@@ -38,7 +38,8 @@ export default {
     },
   },
   models: [
-    // Native API lineup reviewed 2026-12-02.
+    // Native API lineup reviewed 2026-12-22. Mythos is available through
+    // authenticated discovery or explicit selection for verified organizations.
     { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
     { id: "claude-fable-5-2", name: "Claude Fable 5.2" },
     { id: "claude-opus-5", name: "Claude Opus 5" },

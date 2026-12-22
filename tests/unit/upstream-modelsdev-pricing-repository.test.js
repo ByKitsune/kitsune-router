@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import liveObservation from "../../open-sse/providers/metadata/modelsDevPricingCurrent.js";
+import { gatewayTokenRates } from "../../open-sse/providers/metadata/gatewayTokenRates.js";
+import { getModelsDevPricingReference as catalogReference } from "../../open-sse/providers/metadata/modelsDevPricing.js";
 import october30Observation from "../../open-sse/providers/metadata/modelsDevPricing20261030.js";
 
 const model = "nvidia/nemotron-3-super-120b-a12b";
@@ -74,15 +75,24 @@ describe("models.dev reference at the persistence and editor boundary", () => {
     expect(patch.status).toBe(200);
   }, 20000);
 
-  it("uses the live capture for configured dynamic gateway pricing", async () => {
+  it("switches a configured dynamic gateway from the catalog to the dated provider capture", async () => {
     const provider = "kilo-gateway";
     const id = "aion-labs/aion-2.0";
-    const timestamp = new Date(Date.parse(liveObservation.source.verifiedAtUtc) + 3600000).toISOString();
+    const timestamp = "2026-12-22T16:50:00Z";
+    const catalog = catalogReference(provider, id, { timestamp });
+    const publisher = gatewayTokenRates[provider].source;
     vi.setSystemTime(new Date(timestamp));
     await custom.addCustomModel({ providerAlias: provider, id, type: "llm" });
     const quote = await repo.getPricingForModel(provider, id, { timestamp });
-    expect(quote).toMatchObject({ input: 0.8, output: 1.6, cached: 0.2, provenance: { product: "kilo", sha256: liveObservation.source.sha256 } });
+    expect(quote).toMatchObject({ input: 0.8, output: 1.6, cached: 0.2, provenance: { product: "kilo", kind: "models-dev-catalog-estimate", sha256: catalog.sha256 } });
     expect((await repo.getConfiguredPricing())[provider][id]).toEqual(rateFields(quote));
+    vi.setSystemTime(new Date(publisher.verifiedAtUtc));
+    const native = await repo.getPricingForModel(provider, id, { timestamp: publisher.verifiedAtUtc });
+    expect(native).toMatchObject({
+      input: 0.8, output: 1.6, cached: 0.2,
+      provenance: { product: provider, kind: "published-provider-tariff", sha256: publisher.sha256 },
+    });
+    expect((await repo.getConfiguredPricing())[provider][id]).toEqual(rateFields(native));
     expect(await repo.getSavedPricing()).toEqual({});
   });
 

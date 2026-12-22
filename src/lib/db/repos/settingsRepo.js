@@ -18,6 +18,7 @@ const DASHBOARD_AUTH_SETTINGS = new Set([
 // the DB layer whitelist is the full set of legitimate keys so that trusted
 // internal callers can still update protected fields via verified flows.
 const ALLOWED_SETTINGS_KEYS = new Set([
+  "subscriptionApiEstimates",
   // Defaults (includes protected fields — allowed at DB layer, blocked at route layer)
   "cloudEnabled",
   "tunnelEnabled",

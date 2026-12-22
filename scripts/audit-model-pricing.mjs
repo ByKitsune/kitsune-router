@@ -4,6 +4,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import registry from "../open-sse/providers/registry/index.js";
+import { getClaudeReferencePricing } from "../open-sse/config/claudePricing.js";
+import { getCodexCreditPricing, getCodexReferencePricing } from "../open-sse/config/codexPricing.js";
 import { getPricingForModel } from "../open-sse/providers/pricing.js";
 import { getReviewedModelMetadata } from "../open-sse/providers/metadata/reviewed.js";
 import { getModelsDevPricingStatus } from "../open-sse/providers/metadata/modelsDevPricing.js";
@@ -36,6 +38,10 @@ const rows = [];
 for (const provider of registry) for (const { model, kind: serviceKind, sources, role } of providerEntries(provider)) {
   const upstreamModel = getDeclaredUpstreamModelId(provider.id, model.id);
   const price = getPricingForModel(provider.id, model.id, { timestamp });
+  const apiEquivalent = getClaudeReferencePricing(provider.id, model.id, { timestamp })
+    || getCodexReferencePricing(provider.id, model.id, { timestamp });
+  const purchasedCredits = getCodexCreditPricing(provider.id, model.id, { timestamp });
+  const published = price?.provenance?.kind === "published-provider-tariff" ? price.provenance : null;
   const reviewed = getReviewedModelMetadata(provider.id, model.id);
   const scheduled = getTimeOfUsePricing(provider.id, upstreamModel, timestamp);
   const catalogStatus = getModelsDevPricingStatus(provider.id, model.id, { timestamp });
@@ -43,10 +49,10 @@ for (const provider of registry) for (const { model, kind: serviceKind, sources,
   const knownFields = fields.filter(field => Number.isFinite(price?.[field]));
   const complete = Number.isFinite(price?.input) && Number.isFinite(price?.output);
   const status = complete ? "known-token-reference" : knownFields.length ? "partial-token-reference" : "unknown-token-reference";
-  const kind = reviewed?.billing?.kind || null;
+  const kind = published ? "metered" : reviewed?.billing?.kind || null;
   const nativeRateAt = reviewed?.billing?.rateObservedAt;
   const nativeRates = !nativeRateAt || auditedAt.getTime() >= Date.parse(nativeRateAt) ? reviewed?.billing?.rates : null;
-  let reason = price?.provenance?.kind === "models-dev-catalog-estimate" ? "dated-exact-product-catalog-estimate"
+  const reason = published ? "publisher-token-quote" : price?.provenance?.kind === "models-dev-catalog-estimate" ? "dated-exact-product-catalog-estimate"
     : knownFields.length ? "provider-or-reviewed-reference"
       : /subscription|credits|plan|point/.test(kind || "") ? "subscription-or-credit-product"
         : /enterprise|quote|vault/.test(kind || "") ? "quote-required"
@@ -60,7 +66,7 @@ for (const provider of registry) for (const { model, kind: serviceKind, sources,
       const delta = Math.abs(sourceModel.cost[key] - price[field]);
       const noise = Number.EPSILON * Math.max(1, Math.abs(sourceModel.cost[key]), Math.abs(price[field])) * 8;
       const status = delta <= noise ? "numeric-representation-only"
-        : scheduled ? "time-of-use-schedule"
+        : published ? "direct-publisher-quote" : scheduled ? "time-of-use-schedule"
           : reviewed?.billing?.kind === "neuron-derived-token-quote" ? "native-unit-conversion"
             : reviewed ? "unverified-current-source-conflict" : "review-provider-quote";
       differences.push({ field, reference: sourceModel.cost[key], effective: price[field], status });
@@ -68,8 +74,8 @@ for (const provider of registry) for (const { model, kind: serviceKind, sources,
   }
   rows.push({ provider: provider.id, model: model.id, upstreamModel, kind: serviceKind, role, registrySources: sources, status, reason,
     ...classifyModelPricing({ serviceKind, reviewed, price, catalogStatus, scheduled, publisher }),
-    billingKind: kind, billingUnit: reviewed?.billing?.unit || null,
-    billingCurrency: reviewed?.billing?.currency || (knownFields.length ? "USD" : null),
+    billingKind: kind, billingUnit: published?.unit || reviewed?.billing?.unit || null,
+    billingCurrency: published?.currency || reviewed?.billing?.currency || (knownFields.length ? "USD" : null),
     ...(nativeRates ? { nativeRates, ...(nativeRateAt && { nativeRateAt }) } : {}),
     billingReviewedAt: reviewed?.billing?.reviewedAt || null,
     reviewedSources: reviewed?.sources || [],
@@ -77,6 +83,7 @@ for (const provider of registry) for (const { model, kind: serviceKind, sources,
     catalogStatus: catalogStatus.status, catalogProduct: catalogStatus.reference?.product || null, catalogModel: catalogStatus.reference?.model || null,
     ...(catalogStatus.reference ? { catalogCost: catalogStatus.reference.cost } : {}),
     ...(publisher ? { publisher } : {}),
+    ...(apiEquivalent && { apiEquivalent }), ...(purchasedCredits && { purchasedCredits }),
     ...(price ? { effectivePrice: price } : {}), ...(differences.length ? { differences } : {}),
   });
 }
@@ -88,13 +95,16 @@ const report = { source: current.source, auditedAt: timestamp,
     uniquePairs: new Set(rows.map(row => JSON.stringify([row.provider, row.model]))).size,
     coverage: counts("coverage"), coverageReasons: counts("coverageReason"),
     referenceRows: rows.filter(row => row.catalogProduct).length, publisherRows: rows.filter(row => row.publisher).length,
+    apiEquivalents: rows.filter(row => row.apiEquivalent).length,
+    codexCreditCards: rows.filter(row => row.purchasedCredits).length,
     statuses: counts("status"), reasons: counts("reason"), catalogStatuses: counts("catalogStatus"),
     differingRows: rows.filter(row => row.differences?.length).length }, rows };
 if (values["--json"]) writeFileSync(values["--json"], `${JSON.stringify(report, null, 2)}\n`);
 if (values["--csv"]) {
   const columns = ["provider", "model", "upstream_model", "kind", "entry_role", "registry_sources", "coverage", "reason", "billing_kind", "billing_unit", "billing_currency",
     ...fields.map(field => `${field}_quote_per_million`), "native_rates", "native_rate_at", "required_rates", "source_urls", "models_dev_product", "models_dev_model",
-    "models_dev_price", "publisher_observed_at", "publisher_price_variants"];
+    "models_dev_price", "publisher_observed_at", "publisher_price_variants",
+    "api_equivalent_usd_per_million", "codex_purchased_credits_per_million"];
   const csvCell = value => {
     const raw = value == null ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
     const safe = typeof value === "string" && /^[\s]*[=+\-@\t\r\n]/.test(raw) ? `'${raw}` : raw;
@@ -103,7 +113,7 @@ if (values["--csv"]) {
   const lines = rows.map(row => [row.provider, row.model, row.upstreamModel, row.kind, row.role, row.registrySources.join(" "), row.coverage,
     row.coverageReason, row.billingKind, row.billingUnit, row.billingCurrency, ...fields.map(field => row.effectivePrice?.[field]),
     row.nativeRates, row.nativeRateAt, row.requiredRates.join(" "),
-    row.evidence.join(" "), row.catalogProduct, row.catalogModel, row.catalogCost, row.publisher?.observedAt, row.publisher?.variants]);
+    row.evidence.join(" "), row.catalogProduct, row.catalogModel, row.catalogCost, row.publisher?.observedAt, row.publisher?.variants, row.apiEquivalent, row.purchasedCredits]);
   writeFileSync(values["--csv"], `${[columns, ...lines].map(line => line.map(csvCell).join(",")).join("\n")}\n`);
 }
 console.log(JSON.stringify(report.summary, null, 2));

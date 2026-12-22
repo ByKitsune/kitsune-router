@@ -1,0 +1,44 @@
+{
+  "sources": {
+    "modelsdev": {
+      "url": "https://models.dev/api.json",
+      "retrievedAtUtc": "2026-12-22T16:49:33.000Z",
+      "sha256": "5509bd16af0353f1d5e9b9a7d366093fac92a5c0752d9b15284da53ee580329d"
+    },
+    "openrouter": {
+      "url": "https://openrouter.ai/api/v1/models",
+      "retrievedAtUtc": "2026-12-22T16:52:05.598Z",
+      "sha256": "43995a4b83f4028184c1e52281287f53d53bc6384f1f063e800ccc1d7a28f539"
+    },
+    "kilo-gateway": {
+      "url": "https://api.kilo.ai/api/gateway/models",
+      "retrievedAtUtc": "2026-12-22T16:52:07.171Z",
+      "sha256": "c68f04b9d04702d67f130dcf64fcb0d6a9e776e4b024b7e354813aa4935511b8"
+    },
+    "vercel-ai-gateway": {
+      "url": "https://ai-gateway.vercel.sh/v1/models",
+      "retrievedAtUtc": "2026-12-22T16:52:06.878Z",
+      "sha256": "f1c7ff44aaa8d181e104ecad1ed00817bcbbef7d523715b4e9e1dd5aed1411dd"
+    },
+    "chutes": {
+      "url": "https://llm.chutes.ai/v1/models",
+      "retrievedAtUtc": "2026-12-22T16:52:06.830Z",
+      "sha256": "b6900a74b06fb9da08c9c49153772c4bc57828564cdc760ecd7ffcc761d01eab"
+    },
+    "venice": {
+      "url": "https://api.venice.ai/api/v1/models?type=text",
+      "retrievedAtUtc": "2026-12-22T16:52:06.095Z",
+      "sha256": "69fb9b76222ec3eea59d77b733e0492f24ca6b40fc7bd4c89230045febcb4f05"
+    },
+    "ollama": {
+      "url": "https://ollama.com/api/tags",
+      "retrievedAtUtc": "2026-12-22T16:52:06.761Z",
+      "sha256": "9564cac2a48aa800d771ea00f9dfc02f392fa641986cbf9f83d1c5a3d658f92f"
+    },
+    "morph": {
+      "url": "https://www.morphllm.com/api/models/json",
+      "retrievedAtUtc": "2026-12-22T16:52:07.036Z",
+      "sha256": "837ebae72b82b748dfe6760a36b9c9d1fcb5fe7762316a82498e10f67e8a7524"
+    }
+  }
+}

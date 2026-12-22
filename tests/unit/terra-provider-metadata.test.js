@@ -14,7 +14,10 @@ describe("GPT-6.1 Terra provider-specific facts", () => {
   it("registers the exact model on OpenAI and the pinned Codex catalog", () => {
     expect(getModelsByProviderId("openai").some(model => model.id === id)).toBe(true);
     expect(getModelsByProviderId("codex").some(model => model.id === id)).toBe(true);
-    expect(getModelsByProviderId("codex").some(model => model.id === `${id}-review`)).toBe(false);
+    expect(getModelsByProviderId("codex").find(model => model.id === `${id}-review`)).toMatchObject({
+      upstreamModelId: id, quotaFamily: "review",
+    });
+    expect(getModelsByProviderId("openai").some(model => model.id === `${id}-review`)).toBe(false);
   });
 
   it("publishes separate API input, output and context ceilings, formats and reasoning choices", () => {

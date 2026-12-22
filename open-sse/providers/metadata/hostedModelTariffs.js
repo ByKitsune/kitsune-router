@@ -1,7 +1,10 @@
 // Exact model tariff observations from the provider's own hosted product.
 // These records are independent of subscription quotas and upstream vendor rates.
 import { PRICING_RATE_FIELDS } from "../../config/pricingConfig.js";
+import { additionalHostedTariffs } from "./hostedTariffs20261222.js";
+import { perplexityAgentTariffs } from "./perplexityAgentTariffs.js";
 import { siliconFlowTariffs } from "./siliconFlowTariffs.js";
+import { VENICE_TOKEN_PRICING_CAPTURES as priorVenice } from "./veniceTokenPricing20261212.js";
 import { VENICE_PRICING_DOCUMENTATION, VENICE_TOKEN_PRICING_CAPTURES } from "./veniceTokenPricing.js";
 
 const unknownTokenRates = Object.fromEntries(PRICING_RATE_FIELDS.map(field => [field, null]));
@@ -390,7 +393,35 @@ const captures = [
     note: "The ordinary serverless chat endpoint uses the standard published list. US-only inference and dedicated deployments have separate pricing.",
     models: { "zai-org/GLM-5.3": { input: 1.26, output: 3.96, cached: 0.234 } },
   },
-  ...VENICE_TOKEN_PRICING_CAPTURES.map(({ kind, ...capture }) => ({
+  {
+    provider: "mistral",
+    source: {"url": "https://docs.mistral.ai/llms/models/mistral-5-flash/llms.txt", "sha256": "da3ca93ca7582eec2637bed4d426fa10a451c3259b3649d7334ed0043b45ef27", "verifiedAtUtc": "2026-12-22T16:52:58.359Z"},
+    documentation: "https://docs.mistral.ai/llms/models/mistral-5-flash/llms.txt",
+    note: "Mistral public preview. Standard text rates in USD per million tokens.",
+    capabilities: {
+      contextWindow: 1048576, maxOutput: 256000, vision: true, structuredOutput: true,
+      tools: true, reasoning: true, thinkingEffortSupported: true, thinkingEfforts: ["low", "high", "max"],
+    },
+    models: {
+      "mistral-5-flash": {"input": 0.21, "output": 0.6, "cached": 0.025},
+      "mistral-5-0-flash": {"input": 0.21, "output": 0.6, "cached": 0.025},
+    },
+  },
+  {
+    provider: "mistral",
+    source: {"url": "https://docs.mistral.ai/llms/models/mistral-5-nano/llms.txt", "sha256": "457a8b0cd9dd8fc6dc2676e59b2bf399f0379a69781fd34638d3af91faeb4f3f", "verifiedAtUtc": "2026-12-22T16:52:58.565Z"},
+    documentation: "https://docs.mistral.ai/llms/models/mistral-5-nano/llms.txt",
+    note: "Mistral public preview. Standard text rates in USD per million tokens.",
+    capabilities: {
+      contextWindow: 1048576, maxOutput: 256000, vision: true, structuredOutput: true,
+      tools: true, reasoning: true, thinkingEffortSupported: true, thinkingEfforts: ["low", "high", "max"],
+    },
+    models: {
+      "mistral-5-nano": {"input": 0.105, "output": 0.3, "cached": 0.0125},
+      "mistral-5-0-nano": {"input": 0.105, "output": 0.3, "cached": 0.0125},
+    },
+  },
+  ...[...priorVenice, ...VENICE_TOKEN_PRICING_CAPTURES].map(({ kind, ...capture }) => ({
     ...capture,
     provider: "venice", retainPrevious: true, preserveCatalogHistory: true,
     documentation: VENICE_PRICING_DOCUMENTATION,
@@ -431,6 +462,8 @@ const captures = [
     cacheWriteReferences: { "openai/gpt-6.3-astra": { rate: 10, tier: { threshold: 272000, rate: 20 } } },
     models: { "openai/gpt-6.3-astra": agentGptRate(8, 40, 60, 0.05) },
   },
+  ...additionalHostedTariffs,
+  ...perplexityAgentTariffs(agentGptRate),
 ];
 
 export function applyHostedModelTariffs(metadata) {
