@@ -1,72 +1,73 @@
-// Codex-specific tool JSON Schema compatibility.
-//
-// The Codex backend rejects a small set of otherwise valid JSON Schema
-// constraints. Keep this sanitizer scoped to Codex dispatch; other providers
-// must receive the caller's schema unchanged.
-//
-// Unicode property escapes in `pattern` and `uniqueItems` are both rejected by
-// current Codex validators. A rejected keyword makes the complete tool schema
-// fail with HTTP 400, so remove only those unsupported constraints.
-
-// `\p{...}` / `\P{...}` with an odd number of preceding backslashes — an even
-// count means the backslash itself is escaped, so `\\p{Cc}` is a literal "p".
-const UNICODE_PROPERTY_ESCAPE = /(^|[^\\])(\\\\)*\\[pP]\{/;
-
+// Codex rejects these JSON Schema constraints even for tools that are never
+// selected. The caller still owns argument validation against its full schema.
+// Treat values as data: do not compile expressions supplied by clients.
 export function hasUnicodePropertyEscape(pattern) {
-  return typeof pattern === "string" && UNICODE_PROPERTY_ESCAPE.test(pattern);
+  if (typeof pattern !== "string") return false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] !== "\\") continue;
+    const escaped = pattern[++i];
+    if ((escaped === "p" || escaped === "P") && pattern[i + 1] === "{") return true;
+  }
+  return false;
 }
 
-// Copy-on-write walk: returns the original reference when nothing changed, so
-// untouched schemas keep object identity and callers can cheaply detect a no-op.
-// `properties` is special-cased because its keys are arbitrary property *names*
-// (which may themselves be "pattern" or "properties") and must never be read as
-// schema keywords; every other key recurses as an ordinary schema node.
-function stripNode(node, stats) {
-  if (Array.isArray(node)) {
-    let changed = false;
-    const next = node.map((item) => {
-      const cleaned = stripNode(item, stats);
-      if (cleaned !== item) changed = true;
-      return cleaned;
-    });
-    return changed ? next : node;
+// Regex lookaround is unsupported by the Codex backend (#6040). A literal
+// parenthesis, an escaped backslash or a bracket expression has different
+// semantics. Keep named capture and noncapturing groups intact.
+function hasLookaround(pattern) {
+  if (typeof pattern !== "string") return false;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") {
+      i++;
+    } else if (inClass) {
+      if (c === "]") inClass = false;
+    } else if (c === "[") {
+      inClass = true;
+    } else if (c === "(" && pattern[i + 1] === "?") {
+      const op = pattern[i + 2] === "<" ? pattern[i + 3] : pattern[i + 2];
+      if (op === "=" || op === "!") return true;
+    }
   }
-  if (!node || typeof node !== "object") return node;
+  return false;
+}
 
-  let changed = false;
-  const next = {};
+// Walk schema positions only. Arbitrary data in default, const, enum, examples
+// and extension fields may itself have properties named pattern or uniqueItems.
+const SCHEMA_MAPS = new Set([
+  "properties", "$defs", "definitions", "dependentSchemas", "dependencies", "patternProperties",
+]);
+const SUBSCHEMAS = new Set([
+  "additionalItems", "additionalProperties", "allOf", "anyOf", "contains", "contentSchema",
+  "else", "if", "items", "not", "oneOf", "prefixItems", "propertyNames", "then",
+  "unevaluatedItems", "unevaluatedProperties",
+]);
+
+// A schema map has arbitrary keys (including "__proto__"). Clone with spread
+// only when a descendant changes, so even those keys remain own data fields.
+function stripNode(node, stats, isMap = false) {
+  if (!node || typeof node !== "object") return node;
+  const collection = isMap || Array.isArray(node);
+  let next = node;
   for (const [key, value] of Object.entries(node)) {
-    if (key === "pattern" && hasUnicodePropertyEscape(value)) {
+    if (!collection && (key === "uniqueItems" ||
+      (key === "pattern" && (hasUnicodePropertyEscape(value) || hasLookaround(value))))) {
+      if (next === node) next = { ...node };
+      delete next[key];
       stats.removed++;
-      changed = true;
       continue;
     }
-    if (key === "uniqueItems") {
-      stats.removed++;
-      changed = true;
-      continue;
-    }
-    if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
-      let propsChanged = false;
-      const props = {};
-      for (const [propName, propSchema] of Object.entries(value)) {
-        const cleaned = stripNode(propSchema, stats);
-        if (cleaned !== propSchema) propsChanged = true;
-        props[propName] = cleaned;
-      }
-      if (propsChanged) changed = true;
-      next[key] = propsChanged ? props : value;
-      continue;
-    }
-    const cleaned = stripNode(value, stats);
-    if (cleaned !== value) changed = true;
+    const nestedMap = !collection && SCHEMA_MAPS.has(key);
+    if (!collection && !nestedMap && !SUBSCHEMAS.has(key)) continue;
+    const cleaned = stripNode(value, stats, nestedMap);
+    if (cleaned === value) continue;
+    if (next === node) next = Array.isArray(node) ? node.slice() : { ...node };
     next[key] = cleaned;
   }
-  return changed ? next : node;
+  return next;
 }
 
-// Remove only constraints Codex's validator rejects.
-// Returns the same reference when the schema is already compatible.
 export function stripCodexUnsupportedPatterns(schema, stats = { removed: 0 }) {
   return stripNode(schema, stats);
 }

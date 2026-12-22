@@ -84,7 +84,9 @@ export function retryAfterDateMs(value, now = Date.now()) {
   if (/^\d+(?:\.\d+)?$/.test(text)) {
     const seconds = Number(text);
     const ms = now + seconds * 1000;
-    return seconds > 0 && Number.isFinite(ms) ? ms : null;
+    // A finite number can still be outside the ECMAScript Date range.
+    // Reject it before a caller turns it into an ISO deadline.
+    return seconds > 0 && ms > now && ms <= 8.64e15 ? ms : null;
   }
   const ms = /[A-Za-z]{3},?\s+\d|^\d{4}-\d{2}-\d{2}T/.test(text) ? Date.parse(text) : NaN;
   return Number.isFinite(ms) && ms > now ? ms : null;
@@ -142,8 +144,9 @@ export function extractResetsAtMs(response, message) {
   for (const match of duration[1].matchAll(/(\d+(?:\.\d+)?)\s*(h(?:ours?)?|m(?:in(?:utes?)?|ins?)?|s(?:ec(?:onds?)?|ecs?)?)/gi)) {
     seconds += Number(match[1]) * (match[2][0].toLowerCase() === "h" ? 3600 : match[2][0].toLowerCase() === "m" ? 60 : 1);
   }
-  const ms = Date.now() + seconds * 1000;
-  return seconds > 0 && Number.isFinite(ms) ? ms : null;
+  const now = Date.now();
+  const ms = now + seconds * 1000;
+  return seconds > 0 && ms > now && ms <= 8.64e15 ? ms : null;
 }
 
 /**

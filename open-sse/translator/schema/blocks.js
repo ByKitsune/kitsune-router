@@ -50,6 +50,7 @@ export const RESPONSES_ITEM = {
   CUSTOM_TOOL_CALL: "custom_tool_call",
   CUSTOM_TOOL_CALL_OUTPUT: "custom_tool_call_output",
   ADDITIONAL_TOOLS: "additional_tools",
+  TOOL_SEARCH_OUTPUT: "tool_search_output",
   REASONING: "reasoning",
   OUTPUT_TEXT: "output_text",
   REFUSAL: "refusal",

@@ -140,8 +140,18 @@ export class DefaultExecutor extends BaseExecutor {
 
     if (transformed && typeof transformed === "object") {
       // quirk: some openai-compatible providers reject Anthropic's client_metadata field
-      if (this.config.quirks?.dropClientMetadata) {
+      const quirks = this.config.quirks;
+      if (quirks?.dropClientMetadata && transformed.client_metadata !== undefined) {
+        if (transformed === body) transformed = { ...body };
         delete transformed.client_metadata;
+      }
+      // NIM Lightning can return reasoning without visible content. Respect
+      // caller overrides and keep template options local to this attempt.
+      const template = transformed.chat_template_kwargs;
+      if (quirks?.forceNonEmptyContentModels?.includes(transformed.model || model)
+          && (template == null || (typeof template === "object" && !Array.isArray(template)))
+          && template?.force_nonempty_content === undefined) {
+        transformed = { ...transformed, chat_template_kwargs: { ...template, force_nonempty_content: true } };
       }
       // Ask the upstream for usage on SSE. Without include_usage OpenAI-compatible
       // gateways (Alibaba MaaS etc.) omit the final usage chunk, and the stream
@@ -153,8 +163,12 @@ export class DefaultExecutor extends BaseExecutor {
       // only the OpenAI-compatible chat path is touched.
       if (stream === true && this.provider?.startsWith?.("openai-compatible-")
         && resolveOpenAICompatibleApiType(this.provider, credentials) === "chat"
-        && Array.isArray(transformed.messages) && !transformed.stream_options) {
-        transformed.stream_options = { include_usage: true };
+        && Array.isArray(transformed.messages)) {
+        const options = transformed.stream_options;
+        if (options == null || (typeof options === "object" && !Array.isArray(options)
+            && options.include_usage === undefined)) {
+          transformed = { ...transformed, stream_options: { ...options, include_usage: true } };
+        }
       }
     }
 

@@ -20,6 +20,7 @@ export default {
   transport: {
     baseUrl: "https://integrate.api.nvidia.com/v1/chat/completions",
     validateUrl: "https://integrate.api.nvidia.com/v1/models",
+    quirks: { forceNonEmptyContentModels: ["nvidia/nemotron-3.5-lightning-30b-a3b"] },
   },
   models: [
     { id: "minimaxai/minimax-m2.7", name: "MiniMax M2.7" },

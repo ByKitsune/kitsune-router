@@ -6,7 +6,8 @@ import { GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PRE
 import { collapseTextParts } from "../concerns/message.js";
 import { isGemini4Model } from "../../config/models.js";
 
-// Unsupported JSON Schema constraints that should be removed for Antigravity
+// Representative unsupported constraints retained for public imports.
+// Legacy requests are checked against LEGACY_SCHEMA_FIELDS after flattening.
 export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [
   // Basic constraints (not supported by Gemini API)
   "minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum",
@@ -350,36 +351,6 @@ export function generateSessionId() {
   return crypto.randomUUID() + Date.now().toString();
 }
 
-// Helper: Remove unsupported keywords recursively from object/array
-// Also strips all vendor extension fields (x- prefixed) not supported by Gemini.
-// isSchema tracks whether obj is a schema node vs a property-name map (#2884).
-function removeUnsupportedKeywords(obj, keywords, isSchema = true) {
-  if (!obj || typeof obj !== "object") return;
-
-  if (Array.isArray(obj)) {
-    for (const item of obj) {
-      removeUnsupportedKeywords(item, keywords, isSchema);
-    }
-    return;
-  }
-
-  for (const key of Object.keys(obj)) {
-    if (isSchema && (keywords.includes(key) || key.startsWith("x-"))) {
-      delete obj[key];
-      continue;
-    }
-
-    const value = obj[key];
-    if (value && typeof value === "object") {
-      removeUnsupportedKeywords(
-        value,
-        keywords,
-        isSchema ? key !== "properties" : true
-      );
-    }
-  }
-}
-
 // Keys whose value is a MAP of schemas (name -> schema), not a schema itself.
 // A tool may legitimately declare a property named "properties" or "items", so a
 // blind `Object.values()` walk would treat the map as a schema node and mutate it.
@@ -389,11 +360,14 @@ const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", 
 function forEachChildSchema(obj, fn) {
   for (const [key, value] of Object.entries(obj)) {
     if (!value || typeof value !== "object") continue;
-    if (SCHEMA_MAPS.includes(key)) {
-      for (const sub of Object.values(value)) if (sub && typeof sub === "object") fn(sub);
-    } else if (Array.isArray(value)) {
+    if (SCHEMA_MAPS.includes(key) || key === "dependencies") {
+      for (const sub of Object.values(value)) {
+        if (sub && typeof sub === "object" && !Array.isArray(sub)) fn(sub);
+      }
+    } else if (["allOf", "anyOf", "oneOf", "prefixItems"].includes(key) && Array.isArray(value)) {
       for (const item of value) if (item && typeof item === "object") fn(item);
-    } else {
+    } else if ((SCHEMA_SLOTS.includes(key) || key === "additionalProperties" || key === "unevaluatedProperties") &&
+      !Array.isArray(value)) {
       fn(value);
     }
   }
@@ -412,8 +386,8 @@ function convertConstToEnum(obj) {
 }
 
 // Google's legacy tool Schema only carries nonblank string enum members.
-// This compatibility path is already lossy: numeric/boolean literals become
-// strings and explicit types are retained. Omit null/undefined/blank members
+// Normalize primitive values here for union merging. finalizeLegacySchema
+// projects them onto the final type. Omit null/undefined/blank members
 // rather than inventing literals ("null", "undefined"); never trim valid values.
 // Filtering narrows a mixed enum; omitting an exhausted/invalid enum broadens it
 // (including const:""/null after conversion). This is NOT strict JSON Schema
@@ -423,7 +397,7 @@ function convertEnumValuesToStrings(obj) {
 
   if (obj.enum !== undefined) {
     const values = Array.isArray(obj.enum)
-      ? obj.enum.filter(v => v !== null && v !== undefined).map(v => String(v)).filter(v => v.trim().length > 0)
+      ? obj.enum.filter(v => ["string", "number", "boolean"].includes(typeof v)).map(String).filter(v => v.trim().length > 0)
       : [];
     if (values.length > 0) obj.enum = values;
     else delete obj.enum;
@@ -442,8 +416,9 @@ function mergeAllOf(obj) {
     const requiredSeen = new Set();
 
     for (const item of obj.allOf) {
-      if (item.properties) {
-        if (!merged.properties) merged.properties = {};
+      if (!item || typeof item !== "object") continue;
+      if (item.properties && typeof item.properties === "object" && !Array.isArray(item.properties)) {
+        if (!merged.properties) merged.properties = Object.create(null);
         Object.assign(merged.properties, item.properties);
       }
       if (item.required && Array.isArray(item.required)) {
@@ -459,7 +434,7 @@ function mergeAllOf(obj) {
 
     delete obj.allOf;
     if (merged.properties) obj.properties = { ...obj.properties, ...merged.properties };
-    if (merged.required) obj.required = [...(obj.required || []), ...merged.required];
+    if (merged.required) obj.required = [...(Array.isArray(obj.required) ? obj.required : []), ...merged.required];
   }
 
   forEachChildSchema(obj, mergeAllOf);
@@ -635,24 +610,7 @@ function normalizeTupleItems(obj) {
       delete obj.additionalItems;
     } else obj.prefixItems = tuple;
   }
-  // Validate actual subschemas only, not annotation/literal or extension data.
-  // Keep the compatibility passes' general-purpose traversal unchanged.
-  for (const [key, value] of Object.entries(obj)) {
-    if (!value || typeof value !== "object") continue;
-    if (SCHEMA_MAPS.includes(key) || key === "dependencies") {
-      if (!Array.isArray(value)) {
-        for (const sub of Object.values(value)) {
-          // Legacy property-dependency arrays are names, not schemas.
-          if (sub && typeof sub === "object" && !Array.isArray(sub)) normalizeTupleItems(sub);
-        }
-      }
-    } else if (["allOf", "anyOf", "oneOf", "prefixItems"].includes(key) && Array.isArray(value)) {
-      for (const sub of value) normalizeTupleItems(sub);
-    } else if ((SCHEMA_SLOTS.includes(key) || key === "additionalProperties" || key === "unevaluatedProperties") &&
-      !Array.isArray(value)) {
-      normalizeTupleItems(value);
-    }
-  }
+  forEachChildSchema(obj, normalizeTupleItems);
 }
 
 // Convert prefixItems (tuple validation) to items — Gemini cannot express tuples,
@@ -673,35 +631,78 @@ function convertPrefixItems(obj) {
   forEachChildSchema(obj, convertPrefixItems);
 }
 
-// Gemini requires items on every type:"array" schema — fill a permissive placeholder
-function ensureArrayItems(obj) {
-  if (!obj || typeof obj !== "object") return;
-  if (obj.type === "array" && !obj.items) {
-    obj.items = { type: "string" };
+// Legacy FunctionDeclaration.parameters is a protobuf Schema with a closed
+// field set. Unknown MCP metadata can invalidate the whole tool list (#5915).
+// parametersJsonSchema on the Developer API bypasses this projection.
+const LEGACY_SCHEMA_FIELDS = new Set([
+  "type", "description", "nullable", "enum", "minimum", "maximum", "pattern",
+  "properties", "required", "propertyOrdering", "items",
+]);
+const LEGACY_SCHEMA_TYPES = new Set(["string", "integer", "number", "boolean", "array", "object"]);
+const isSchemaObject = value => value && typeof value === "object" && !Array.isArray(value);
+
+function finalizeLegacySchema(schema) {
+  if (!isSchemaObject(schema)) return;
+  for (const key of Object.keys(schema)) {
+    if (!LEGACY_SCHEMA_FIELDS.has(key)) delete schema[key];
   }
-  forEachChildSchema(obj, ensureArrayItems);
-}
+  if (typeof schema.description !== "string") delete schema.description;
+  if (typeof schema.nullable !== "boolean") delete schema.nullable;
+  const type = typeof schema.type === "string" ? schema.type.toLowerCase() : null;
+  schema.type = LEGACY_SCHEMA_TYPES.has(type) ? type
+    : schema.properties || !Object.keys(schema).length ? "object" : schema.items ? "array" : "string";
 
-// Gemini's Schema proto only permits items on arrays and properties/required
-// on objects. Walk schema nodes rather than property-name maps: a tool may
-// itself declare properties called "items", "properties" or "required".
-function enforceSchemaTypePredicates(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
-
-  if (obj.type === "array") {
-    if (!obj.items || typeof obj.items !== "object" || Array.isArray(obj.items)) {
-      obj.items = { type: "string" };
-    } else if (!obj.items.type) {
-      obj.items.type = obj.items.properties ? "object" : obj.items.items ? "array" : "string";
+  if (schema.type === "integer" || schema.type === "number") {
+    if (!Number.isFinite(schema.minimum)) delete schema.minimum;
+    if (!Number.isFinite(schema.maximum)) delete schema.maximum;
+    // Schema.enum only supports STRING. A single numeric choice is exactly
+    // representable by equal bounds. Never send strings for typed numbers.
+    if (schema.enum?.length === 1) {
+      const n = Number(schema.enum[0]);
+      if (Number.isFinite(n) && (schema.type !== "integer" || Number.isSafeInteger(n)) &&
+          n >= (schema.minimum ?? n) && n <= (schema.maximum ?? n)) {
+        schema.minimum = schema.maximum = n;
+      }
     }
-  } else delete obj.items;
+  } else {
+    delete schema.minimum;
+    delete schema.maximum;
+  }
+  if (schema.type !== "string") delete schema.enum;
+  if (schema.type !== "string" || typeof schema.pattern !== "string") delete schema.pattern;
 
-  if (obj.type !== "object") {
-    delete obj.properties;
-    delete obj.required;
+  if (schema.type === "array") {
+    if (isSchemaObject(schema.items)) finalizeLegacySchema(schema.items);
+    else schema.items = { type: "string" };
+  } else delete schema.items;
+
+  if (schema.type !== "object") {
+    delete schema.properties;
+    delete schema.required;
+    delete schema.propertyOrdering;
+    return;
   }
 
-  forEachChildSchema(obj, enforceSchemaTypePredicates);
+  const fields = schema.properties;
+  if (!isSchemaObject(fields) || !Object.keys(fields).length) {
+    schema.properties = {
+      reason: { type: "string", description: "Brief explanation of why you are calling this tool" },
+    };
+    schema.required = ["reason"];
+    delete schema.propertyOrdering;
+    return;
+  }
+  // User property names can coincide with schema fields and must survive.
+  for (const [key, child] of Object.entries(fields)) {
+    if (isSchemaObject(child)) finalizeLegacySchema(child);
+    else fields[key] = { type: "string" };
+  }
+  for (const key of ["required", "propertyOrdering"]) {
+    const names = Array.isArray(schema[key]) ? schema[key].filter(name => Object.hasOwn(fields, name)) : [];
+    const valid = key === "required" ? names : [...new Set(names.filter(name => typeof name === "string"))];
+    if (valid.length) schema[key] = valid;
+    else delete schema[key];
+  }
 }
 
 // Expand shorthand string schemas into real Schema objects.
@@ -771,69 +772,9 @@ export function cleanJSONSchemaForAntigravity(schema) {
 
   // Phase 2.5: Infer missing type=object when properties exist (Gemini requirement)
   ensureObjectType(cleaned);
-  ensureArrayItems(cleaned);
 
-  // Phase 3: Remove all unsupported keywords at ALL levels (including inside arrays)
-  removeUnsupportedKeywords(cleaned, UNSUPPORTED_SCHEMA_CONSTRAINTS);
-
-  // Phase 4: Cleanup required fields recursively
-  function cleanupRequired(obj) {
-    if (!obj || typeof obj !== "object") return;
-
-    if (obj.required && Array.isArray(obj.required) && obj.properties) {
-      const validRequired = obj.required.filter(field =>
-        Object.prototype.hasOwnProperty.call(obj.properties, field)
-      );
-      if (validRequired.length === 0) {
-        delete obj.required;
-      } else {
-        obj.required = validRequired;
-      }
-    }
-
-    // Recurse into nested objects
-    forEachChildSchema(obj, cleanupRequired);
-  }
-
-  cleanupRequired(cleaned);
-
-  // Phase 5: Add placeholder for empty object schemas (Antigravity requirement)
-  function addPlaceholders(obj) {
-    if (!obj || typeof obj !== "object") return;
-
-    // Empty schema {} (no type, no properties) after $ref removal — treat as object with placeholder
-    if (Object.keys(obj).length === 0) {
-      obj.type = "object";
-      obj.properties = {
-        reason: {
-          type: "string",
-          description: "Brief explanation of why you are calling this tool"
-        }
-      };
-      obj.required = ["reason"];
-      return;
-    }
-
-    if (obj.type === "object") {
-      if (!obj.properties || typeof obj.properties !== "object" || Array.isArray(obj.properties) || Object.keys(obj.properties).length === 0) {
-        obj.properties = {
-          reason: {
-            type: "string",
-            description: "Brief explanation of why you are calling this tool"
-          }
-        };
-        obj.required = ["reason"];
-      }
-    }
-
-    // Recurse into nested objects
-    forEachChildSchema(obj, addPlaceholders);
-  }
-
-  addPlaceholders(cleaned);
-
-  // Phase 6: remove protobuf fields whose predicate conflicts with the type.
-  enforceSchemaTypePredicates(cleaned);
+  // Phase 3: Project onto the closed legacy protobuf schema once.
+  finalizeLegacySchema(cleaned);
 
   return cleaned;
 }

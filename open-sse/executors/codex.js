@@ -12,7 +12,7 @@ import { FORMATS } from "../translator/formats.js";
 import { applyThinking, captureThinking, validateThinkingParams } from "../translator/concerns/thinkingUnified.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { normalizeMediaPart } from "../translator/concerns/multimodal.js";
-import { OPENAI_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
+import { OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../translator/schema/index.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { getThinkingContext, setThinkingContext } from "../translator/concerns/thinking.js";
@@ -114,25 +114,37 @@ function stripStoredItemReferences(body) {
   });
 }
 
+// Native Responses can introduce tools inside the prefix or through a
+// discovery result even when there is no top-level tools list. Only inspect
+// real declarations. A function result containing JSON is caller data.
+function cleanCodexDeclaration(tool, stats, validNames) {
+  if (tool?.type === RESPONSES_TOOL.NAMESPACE && Array.isArray(tool.tools)) {
+    return { ...tool, tools: tool.tools.map(child => cleanCodexDeclaration(child, stats, validNames)) };
+  }
+  const name = typeof tool?.name === "string" ? tool.name.trim().slice(0, 128) : "";
+  if (name) validNames.add(name);
+  if (tool?.type !== RESPONSES_TOOL.FUNCTION || !tool.parameters) return tool;
+  const parameters = stripCodexUnsupportedPatterns(tool.parameters, stats);
+  return parameters === tool.parameters ? tool : { ...tool, parameters };
+}
+
 // Flatten Chat-Completions tool shape into Responses flat format + filter unsupported tools
 function normalizeCodexTools(body, modelId) {
-  if (!Array.isArray(body.tools)) return;
   const validNames = new Set();
-  // Codex's schema validator has no Unicode property escapes; a `pattern`
-  // carrying `\p{...}` 400s the whole request on every account (#3922).
   const patternStats = { removed: 0 };
+  for (const item of Array.isArray(body.input) ? body.input : []) {
+    if ((item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS || item?.type === RESPONSES_ITEM.TOOL_SEARCH_OUTPUT)
+        && Array.isArray(item.tools)) {
+      item.tools = item.tools.map(tool => cleanCodexDeclaration(tool, patternStats, validNames));
+    }
+  }
+  if (!Array.isArray(body.tools)) return;
   body.tools = body.tools.filter((tool) => {
     if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
     const type = typeof tool.type === "string" ? tool.type : "";
-    if (type === "namespace") {
+    if (type === RESPONSES_TOOL.NAMESPACE) {
       if (Array.isArray(tool.tools)) {
-        for (const st of tool.tools) {
-          const n = typeof st?.name === "string" ? st.name.trim().slice(0, 128) : "";
-          if (n) validNames.add(n);
-          if (st?.parameters && typeof st.parameters === "object") {
-            st.parameters = stripCodexUnsupportedPatterns(st.parameters, patternStats);
-          }
-        }
+        tool.tools = tool.tools.map(child => cleanCodexDeclaration(child, patternStats, validNames));
       }
       return true;
     }
@@ -158,6 +170,7 @@ function normalizeCodexTools(body, modelId) {
     // declaration without it silently lost both false and true (9router #4543,
     // fixes #4542 — losing strict:false let upstream defaults change
     // optional-argument behavior).
+    const deferLoading = tool.defer_loading;
     const strict = typeof tool.strict === "boolean" ? tool.strict : fn?.strict;
     for (const k of Object.keys(tool)) delete tool[k];
     tool.type = "function";
@@ -165,11 +178,12 @@ function normalizeCodexTools(body, modelId) {
     if (description) tool.description = description;
     tool.parameters = stripCodexUnsupportedPatterns(parameters, patternStats);
     if (typeof strict === "boolean") tool.strict = strict;
+    if (typeof deferLoading === "boolean") tool.defer_loading = deferLoading;
     validNames.add(name);
     return true;
   });
   if (patternStats.removed > 0) {
-    dbg("CODEX", `stripped ${patternStats.removed} unsupported tool schema pattern(s)`);
+    dbg("CODEX", `stripped ${patternStats.removed} unsupported tool schema constraint(s)`);
   }
   // Drop tool_choice if it references an unknown function name
   if (body.tool_choice && typeof body.tool_choice === "object" && !Array.isArray(body.tool_choice)) {

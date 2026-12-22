@@ -170,3 +170,28 @@ describe("combo terminal response preservation", () => {
     expect(handleSingleModel).toHaveBeenCalledOnce();
   });
 });
+
+describe("combo cooldown hints (#6085)", () => {
+  it.each(["header", "body"])("skips the transient wait for a locked model with a %s deadline", async (source) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const deadline = new Date(Date.now() + 60000).toISOString();
+      const attempt = vi.fn().mockResolvedValueOnce(Response.json(
+        { error: { message: "Currently locked" }, ...(source === "body" ? { retryAfter: deadline } : {}) },
+        { status: 503, headers: source === "header" ? { "Retry-After": "60" } : {} },
+      )).mockResolvedValueOnce(Response.json({ ok: true }));
+      const pending = run(attempt);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempt).toHaveBeenCalledTimes(2);
+      expect((await pending).status).toBe(200);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not convert an oversized Retry-After into an invalid Date", async () => {
+    const attempt = vi.fn(async () => Response.json({ error: { message: "quota exhausted" } },
+      { status: 429, headers: { "Retry-After": "99999999999999999" } }));
+    const response = await run(attempt);
+    expect(response.status).toBe(429);
+    expect(attempt).toHaveBeenCalledTimes(2);
+  });
+});

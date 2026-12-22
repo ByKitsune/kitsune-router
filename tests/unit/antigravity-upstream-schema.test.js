@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { cleanJSONSchemaForAntigravity } from "../../open-sse/translator/formats/gemini.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
 import { openaiToAntigravityRequest } from "../../open-sse/translator/request/openai-to-gemini.js";
+import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
 // Only I/O is replaced. Core, translator registration, the executor and all
@@ -477,6 +478,44 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     },
   );
 
+  it("filters unknown MCP fields only at schema positions and keeps typed non-string enums off the legacy wire (#5915, #6225)", () => {
+    const schema = {
+      type: "object", vendorMetadata: { type: "string" }, propertyOrdering: ["required", "missing", "required", "newField"],
+      properties: {
+        required: { type: "integer", enum: [12], vendorMetadata: 2, pattern: "^a" },
+        newField: { type: "array", items: { type: "number", enum: [1, 2], minimum: 0, maximum: 5, note: "ignored" } },
+        vendorMetadata: { type: "boolean", enum: [false], description: "keep me" },
+        properties: { type: "object", properties: { propertyOrdering: { type: "STRING", pattern: "^okay$", maximum: 3 } },
+          propertyOrdering: ["missing", "propertyOrdering"] },
+        items: { type: "string", required: ["required"], unrecognized: "ignore" },
+      },
+      required: ["required", "missing", "vendorMetadata", "properties"],
+    };
+    const expected = {
+      type: "object", propertyOrdering: ["required", "newField"],
+      properties: {
+        required: { type: "integer", minimum: 12, maximum: 12 },
+        newField: { type: "array", items: { type: "number", minimum: 0, maximum: 5 } },
+        vendorMetadata: { type: "boolean", description: "keep me" },
+        properties: { type: "object", properties: { propertyOrdering: { type: "string", pattern: "^okay$" } },
+          propertyOrdering: ["propertyOrdering"] },
+        items: { type: "string" },
+      },
+      required: ["required", "vendorMetadata", "properties"],
+    };
+    const original = structuredClone(schema);
+    expect(clean(schema)).toEqual(expected);
+    expect(clean(expected)).toEqual(expected);
+    expect(nativeParameters(nativeRequest(schema))).toEqual(expected);
+    const body = {
+      messages: [{ role: "user", content: "Inspect fields" }],
+      tools: [{ type: "function", function: { name: "inspect", parameters: schema } }],
+    };
+    const wire = translateRequest(FORMATS.OPENAI, FORMATS.GEMINI, model, body, false, null, "gemini");
+    expect(wire.tools[0].functionDeclarations[0].parametersJsonSchema).toEqual(original);
+    expect(schema).toEqual(original);
+  });
+
   it("retains explicit zero/false types and cleans nested anyOf/allOf schemas", () => {
     const schema = {
       type: "object",
@@ -501,8 +540,8 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     };
     const original = structuredClone(schema);
     const out = clean(schema);
-    expect(out.properties.zero).toEqual({ type: "integer", enum: ["0"] });
-    expect(out.properties.disabled).toEqual({ type: "boolean", enum: ["false"] });
+    expect(out.properties.zero).toEqual({ type: "integer", minimum: 0, maximum: 0 });
+    expect(out.properties.disabled).toEqual({ type: "boolean" });
     expect(out.properties.composed).toEqual({
       type: "object",
       properties: { const: { type: "string" }, items: { type: "array", items: { type: "string", enum: ["keep"] } } },
@@ -599,8 +638,8 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
       { name: "default", schema: { ...base, default: { items: [1, 2] } }, expected: base },
       { name: "examples", schema: { ...base, examples: [{ prefixItems: [1, 2] }] }, expected: base },
       { name: "example", schema: { ...base, example: literal }, expected: base },
-      { name: "object enum", schema: { ...base, enum: [literal] }, expected: { ...base, enum: ["[object Object]"] } },
-      { name: "object const", schema: { ...base, const: literal }, expected: { ...base, enum: ["[object Object]"] } },
+      { name: "object enum", schema: { ...base, enum: [literal] }, expected: base },
+      { name: "object const", schema: { ...base, const: literal }, expected: base },
       { name: "vendor extension", schema: { ...base, "x-custom": { nested: [literal] } }, expected: base },
       { name: "property dependencies", schema: { ...base, dependencies: { items: ["items", "prefixItems"] } }, expected: base },
     ];
