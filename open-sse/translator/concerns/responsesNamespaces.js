@@ -23,11 +23,25 @@ export function lowerResponsesNamespaces(body) {
       for (const tool of item.tools) entries.push(tool);
     }
   }
+  const choice = body.tool_choice;
+  const allowed = choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+    ? choice.allowed_tools ?? choice : null;
+  const selectors = Array.isArray(allowed?.tools) ? allowed.tools : [choice];
   if (!entries.some(t => t?.type === RESPONSES_TOOL.NAMESPACE || t?.namespace != null)
-      && !history.some(item => item?.namespace != null) && body.tool_choice?.namespace == null) return null;
+      && !history.some(item => item?.namespace != null) && choice?.namespace == null
+      && !selectors.some(tool => tool?.namespace != null || tool?.function?.namespace != null)) return null;
 
-  const reserved = new Set(entries.map(tool => tool?.function?.name || tool?.name));
-  for (const item of history) if (item?.name) reserved.add(item.name);
+  // Reserve global names in the alias alphabet too. E.g. a provider
+  // sanitizing a slash to "_" must not turn a global into a scoped call.
+  const aliasSpelling = name => name.replace(/[^A-Za-z0-9_-]/g, "_");
+  const reserved = new Set();
+  const reserve = name => { if (valid(name)) reserved.add(aliasSpelling(name)); };
+  for (const tool of entries) reserve(tool?.function?.name ?? tool?.name);
+  for (const item of history) reserve(item?.name);
+  // An undeclared global selector must never capture a generated wire name.
+  for (const tool of selectors) {
+    if (tool?.namespace == null) reserve(tool?.function?.name ?? tool?.name);
+  }
   const aliases = new Map();
   const byWireName = new Map();
   const declared = new Map();
@@ -36,7 +50,7 @@ export function lowerResponsesNamespaces(body) {
     if (!valid(ns) || !valid(name) || !named.has(type)) unsupported(param);
     const key = identity(ns, type, name);
     if (aliases.has(key)) return aliases.get(key);
-    const prefix = ("ns_" + ns + "_" + name).replace(/[^A-Za-z0-9_-]/g, "_");
+    const prefix = aliasSpelling("ns_" + ns + "_" + name);
     const digest = createHash("sha256").update(key).digest("hex").slice(0, 14);
     let index = 0;
     let wire;
@@ -93,13 +107,34 @@ export function lowerResponsesNamespaces(body) {
     delete copy.namespace;
     return copy;
   });
-  const choice = body.tool_choice;
-  if (choice?.namespace != null) {
-    const wire = aliases.get(identity(choice.namespace, choice.type, choice.name));
+  function resolveSelector(tool) {
+    const name = tool?.function?.name ?? tool?.name;
+    if (tool?.function?.namespace != null || (tool?.name != null && tool.name !== name)) unsupported("tool_choice");
+    if (tool?.namespace == null) return tool;
+    if (!named.has(tool.type) || !valid(tool.namespace) || !valid(name) ||
+        (tool.function != null && (tool.type !== RESPONSES_TOOL.FUNCTION || !valid(tool.function.name)))) unsupported("tool_choice");
+    const wire = aliases.get(identity(tool.namespace, tool.type, name));
     if (!wire || !byWireName.has(wire)) unsupported("tool_choice");
-    body.tool_choice = { type: RESPONSES_TOOL.FUNCTION, name: wire };
-  } else if (choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
-    // A partially flattened allowlist can silently broaden permissions.
+    return { type: tool.type, name: wire };
+  }
+
+  if (allowed) {
+    if (choice.namespace != null || allowed.namespace != null || !Array.isArray(allowed.tools)) unsupported("tool_choice");
+    // Leave mode/shape and declaration validation to the target's existing
+    // allowlist policy. Keep the original type until the Chat pivot.
+    const tools = allowed.tools.map(resolveSelector);
+    const subset = { ...allowed, tools };
+    body.tool_choice = allowed === choice ? subset : { ...choice, allowed_tools: subset };
+    const selected = new Set(tools.map(tool => tool?.function?.name ?? tool?.name));
+    for (const name of byWireName.keys()) if (!selected.has(name)) byWireName.delete(name);
+    for (const name of custom) if (!selected.has(name)) custom.delete(name);
+  } else if (named.has(choice?.type)) {
+    const selected = resolveSelector(choice);
+    const name = selected.function?.name ?? selected.name;
+    if (choice.namespace == null && !entries.some(tool =>
+      tool?.type === choice.type && (tool.function?.name ?? tool.name) === name)) unsupported("tool_choice");
+    body.tool_choice = selected;
+  } else if (choice?.namespace != null) {
     unsupported("tool_choice");
   }
   return { byWireName, custom };

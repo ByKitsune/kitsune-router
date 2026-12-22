@@ -138,3 +138,29 @@ it("restores a split custom-tool name in the public Responses event stream", asy
   expect(events.filter(event => event.type === "response.output_item.done")).toMatchObject([{item:{...identity,input:"inspect"}}]);
   expect(events.filter(event => event.type === "response.completed")).toMatchObject([{response:{output:[{...identity,input:"inspect"}]}}]);
 });
+
+it("uses the exact custom alias on the wire and restores it when a JSON caller gets upstream SSE", async () => {
+  io.execute.mockImplementationOnce(async ({ body }) => {
+    const name = body.tools[1].function.name;
+    expect(body.tool_choice).toEqual({ type: "allowed_tools", allowed_tools: {
+      mode: "required", tools: [{ type: "function", function: { name } }],
+    } });
+    expect(body._customToolNames).toBeUndefined();
+    expect(body._toolNameMap).toBeUndefined();
+    const choices = [
+      { delta: { tool_calls: [{ index: 0, id: "call_sse", type: "function", function: { name: name.slice(0, 3), arguments: "" } }] } },
+      { delta: { tool_calls: [{ index: 0, function: { name: name.slice(3), arguments: '{"input":"hello"}' } }] } },
+      { delta: {}, finish_reason: "stop" },
+    ];
+    const payload = choices.map(choice => "data: " + JSON.stringify({ id: "chatcmpl-sse", choices: [choice] }) + "\n\n").join("") + "data: [DONE]\n\n";
+    return { response: new Response(payload, { headers: { "content-type": "text/event-stream" } }),
+      url: "https://upstream.invalid/chat/completions", headers: {}, transformedBody: body };
+  });
+  const tool_choice = { type: "allowed_tools", mode: "required", tools: [{ type: "custom", namespace: "functions", name: "exec" }] };
+  const response = await handleChat(request({ ...source("custom"), tool_choice, model: "openrouter/openai/gpt-4o" }));
+  expect(response.status).toBe(200);
+  expect((await response.json()).output).toMatchObject([
+    { type: "custom_tool_call", name: "exec", namespace: "functions", input: "hello", call_id: "call_sse" },
+  ]);
+  expect(io.execute).toHaveBeenCalledOnce();
+});

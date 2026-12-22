@@ -410,9 +410,12 @@ function emitToolCall(state, emit, tc) {
     if (tc.id) state.funcCallIds[idx] = tc.id;
   }
   const args = tc.function?.arguments;
-  const name = state.toolNameMap?.get(state.funcNames[idx]) || state.funcNames[idx];
-  if (args || isCompleteToolName(name, state.customToolNames) || isCompleteToolName(name, state.declaredToolNames) || (state.targetFormat && state.targetFormat !== FORMATS.OPENAI)) {
-    startToolCall(state, emit, idx);
+  if (!state.funcItemAdded[idx]) {
+    const name = state.toolNameMap?.get(state.funcNames[idx]) || state.funcNames[idx];
+    if (args || (state.targetFormat && state.targetFormat !== FORMATS.OPENAI) ||
+        isCompleteToolName(name, state.customToolNames, state.declaredToolNames, state.toolNameMap)) {
+      startToolCall(state, emit, idx);
+    }
   }
   state.funcArgsBuf[idx] ??= [];
   if (args) {

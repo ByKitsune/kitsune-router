@@ -3,7 +3,8 @@ import { FORMATS } from "../formats.js";
 import { readOutputTokenCap } from "../formats/maxTokens.js";
 import { parseDataUri } from "../concerns/image.js";
 import { safeParseJSON } from "../concerns/json.js";
-import { ROLE, OPENAI_BLOCK, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
+import { ROLE, OPENAI_BLOCK, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { splitToolResultContent } from "../concerns/multimodal.js";
 
@@ -47,14 +48,21 @@ export function openaiToOllamaRequest(model, body, stream) {
     result.options.top_p = body.top_p;
   }
 
-  // Tools (Ollama supports tools in OpenAI format)
-  if (body.tools && Array.isArray(body.tools)) {
-    result.tools = body.tools;
-  }
-
-  // Tool choice
-  if (body.tool_choice) {
-    result.tool_choice = body.tool_choice;
+  // Some native Ollama servers ignore tool_choice. Restrict declarations
+  // too, without deleting past calls or tool results from the conversation.
+  const forced = body.tool_choice?.type === RESPONSES_TOOL.FUNCTION;
+  const selector = forced
+    ? { type: RESPONSES_TOOL.ALLOWED_TOOLS, mode: "required", tools: [body.tool_choice] } : body.tool_choice;
+  const choice = selector?.type === RESPONSES_TOOL.ALLOWED_TOOLS
+    ? translateOpenAIToolChoice(selector, body.tools, FORMATS.OPENAI) : selector;
+  if (choice) result.tool_choice = forced ? choice.allowed_tools.tools[0] : choice;
+  if (Array.isArray(body.tools) && choice !== "none" && choice?.type !== "none") {
+    if (choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
+      const names = new Set(choice.allowed_tools.tools.map(tool => tool.function.name));
+      result.tools = body.tools.filter(tool => names.has(tool?.function?.name ?? tool?.name));
+    } else {
+      result.tools = body.tools;
+    }
   }
 
   return result;

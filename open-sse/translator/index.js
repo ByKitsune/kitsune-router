@@ -125,8 +125,6 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   const preserveCallerCache = requestContext?.preserveCallerCache ?? usesCallerClaudeCache(sourceFormat, targetFormat, provider, body);
   validateSupportedParams(provider, model, body, targetFormat, null, { sourceFormat });
   rejectUnsupportedTranslationMedia(body, sourceFormat, targetFormat);
-  const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
-    ? narrowClaudeToolAllowlist(body, sourceFormat, provider) : null;
   const responsesSource = sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.CODEX;
   const responsesTarget = targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.CODEX;
   if (responsesSource && !responsesTarget) {
@@ -156,9 +154,14 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       throw error;
     }
   }
-  const scoped = sourceFormat === FORMATS.OPENAI_RESPONSES &&
-    (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE || isGoogleFormat(targetFormat))
-    ? lowerResponsesNamespaces(body) : null;
+  // Resolve aliases before Claude restricts declarations, while selectors
+  // and incremental tools still carry their original function/custom kinds.
+  const responsesBridge = sourceFormat === FORMATS.OPENAI_RESPONSES &&
+    (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE ||
+      targetFormat === FORMATS.OLLAMA || isGoogleFormat(targetFormat));
+  const scoped = responsesBridge ? lowerResponsesNamespaces(body) : null;
+  const claudeAllowlist = hasClaudeToolAllowlist(sourceFormat, targetFormat, body)
+    ? narrowClaudeToolAllowlist(body, sourceFormat, provider) : null;
   const clientLastRole = detectClientLastRole(body);
   let result = provider === "kimi" && targetFormat === FORMATS.CLAUDE
     ? lowerKimiDeferredTools(body, { ownership: "owned" }) : body;
@@ -237,10 +240,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       if (targetFormat !== FORMATS.OPENAI) {
         const fromOpenAI = requestRegistry.get(`${FORMATS.OPENAI}:${targetFormat}`);
         if (fromOpenAI) {
-          // Claude and Google build new envelopes. Retain the request-local
-          // custom names for the reverse translation after replacing the body.
-          const customNames = sourceFormat === FORMATS.OPENAI_RESPONSES &&
-            (targetFormat === FORMATS.CLAUDE || isGoogleFormat(targetFormat)) && result._customToolNames;
+          // The next converter builds a new envelope. Keep the freeform
+          // declarations local for both JSON and streaming responses.
+          const customNames = responsesBridge && result._customToolNames;
           result = fromOpenAI(model, result, stream, credentials, provider);
           if (customNames) result._customToolNames = customNames;
         }

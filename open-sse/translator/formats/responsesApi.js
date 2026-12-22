@@ -1,4 +1,4 @@
-import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { generateToolCallId } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { FORMATS } from "../formats.js";
@@ -298,7 +298,17 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
       })
       .filter(Boolean);
   }
-  if (customToolNames.size > 0) result._customToolNames = [...customToolNames];
+  if (customToolNames.size > 0) {
+    // Chat returns just a name. A function and a freeform tool with the
+    // same wire name cannot be distinguished, even across additional_tools.
+    if (responseTools.some(tool => tool.type !== RESPONSES_TOOL.CUSTOM &&
+        customToolNames.has(tool.function?.name ?? tool.name))) {
+      throw Object.assign(new Error("A function and a custom tool share a name. Use distinct names or separate namespaces."), {
+        code: "unsupported_parameter", param: "tools",
+      });
+    }
+    result._customToolNames = [...customToolNames];
+  }
 
   // Cleanup Responses API specific fields
   const cap = readOutputTokenCap(result, ["max_output_tokens", "max_completion_tokens", "max_tokens"]);

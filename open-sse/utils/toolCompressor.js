@@ -237,6 +237,22 @@ export function compressToolNames(sourceFormat, body) {
   return { body: newBody, toolNameMap: shortToOriginal };
 }
 
+// Chat choices and native Ollama messages share this tool-call envelope.
+// Copy only changed records and leave any argument payload untouched.
+function restoreMessageTools(message, names) {
+  if (!Array.isArray(message?.tool_calls)) return message;
+  let calls;
+  for (const [index, call] of message.tool_calls.entries()) {
+    const fn = call?.function;
+    if (!fn?.name || !names.has(fn.name)) continue;
+    const name = names.get(fn.name);
+    if (name === fn.name) continue;
+    calls ??= message.tool_calls.slice();
+    calls[index] = { ...call, function: { ...fn, name } };
+  }
+  return calls ? { ...message, tool_calls: calls } : message;
+}
+
 /**
  * Decloak / restore compressed tool names on an OpenAI SSE chunk or JSON response.
  */
@@ -255,7 +271,8 @@ export function decloakOpenAIChunk(chunk, toolNameMap) {
       if (!RESPONSE_NAMED_ITEMS.has(item?.type) || belongsToNamespace(item, scopedCalls) || !toolNameMap.has(item.name)) return item;
       return { ...item, name: toolNameMap.get(item.name) };
     };
-    let result = chunk;
+    const message = restoreMessageTools(chunk.message, toolNameMap);
+    let result = message === chunk.message ? chunk : { ...chunk, message };
     if (chunk.item) {
       const item = restoreItem(chunk.item);
       if (item !== chunk.item) result = { ...result, item };
@@ -289,38 +306,12 @@ export function decloakOpenAIChunk(chunk, toolNameMap) {
   const newChoices = chunk.choices.map((choice) => {
     if (!choice || typeof choice !== "object") return choice;
 
-    // Streaming delta
-    if (Array.isArray(choice.delta?.tool_calls)) {
-      let deltaCallsChanged = false;
-      const newCalls = choice.delta.tool_calls.map((tc) => {
-        if (tc?.function?.name && toolNameMap.has(tc.function.name)) {
-          deltaCallsChanged = true;
-          changed = true;
-          return { ...tc, function: { ...tc.function, name: toolNameMap.get(tc.function.name) } };
-        }
-        return tc;
-      });
-      if (deltaCallsChanged) {
-        return { ...choice, delta: { ...choice.delta, tool_calls: newCalls } };
-      }
+    const delta = restoreMessageTools(choice.delta, toolNameMap);
+    const message = restoreMessageTools(choice.message, toolNameMap);
+    if (delta !== choice.delta || message !== choice.message) {
+      changed = true;
+      return { ...choice, ...(delta !== choice.delta && { delta }), ...(message !== choice.message && { message }) };
     }
-
-    // Non-streaming message
-    if (Array.isArray(choice.message?.tool_calls)) {
-      let msgCallsChanged = false;
-      const newCalls = choice.message.tool_calls.map((tc) => {
-        if (tc?.function?.name && toolNameMap.has(tc.function.name)) {
-          msgCallsChanged = true;
-          changed = true;
-          return { ...tc, function: { ...tc.function, name: toolNameMap.get(tc.function.name) } };
-        }
-        return tc;
-      });
-      if (msgCallsChanged) {
-        return { ...choice, message: { ...choice.message, tool_calls: newCalls } };
-      }
-    }
-
     return choice;
   });
 
@@ -328,10 +319,15 @@ export function decloakOpenAIChunk(chunk, toolNameMap) {
   return { ...chunk, choices: newChoices };
 }
 
-export function isCompleteToolName(name, declarations) {
-  if (!name || !declarations?.has(name)) return false;
-  for (const candidate of declarations) {
-    if (candidate.length > name.length && candidate.startsWith(name)) return false;
+// A name complete in one set can be a fragment of a longer tool in
+// another. Both Sets and wire-name Maps expose the relevant names as keys.
+export function isCompleteToolName(name, ...collections) {
+  if (!name || !collections.some(names => names?.has(name))) return false;
+  for (const names of collections) {
+    if (!names) continue;
+    for (const candidate of names.keys()) {
+      if (candidate?.length > name.length && candidate.startsWith(name)) return false;
+    }
   }
   return true;
 }
