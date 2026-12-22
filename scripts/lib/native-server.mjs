@@ -3,18 +3,36 @@
 import { timingSafeEqual } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { lookup, routeTable } from "./route-table.mjs";
 import { API_CORS_HEADERS } from "../../src/shared/utils/cors.js";
 
-async function dashboard(port) {
-  const entry = fileURLToPath(new URL("../../.next/standalone/custom-server.js", import.meta.url));
+async function dashboard(port, worker, interpreter) {
+  if (worker !== undefined && (!isAbsolute(process.env.DATA_DIR ?? "") || basename(worker) !== "custom-server.js")) {
+    throw new Error("Use an absolute private DATA_DIR and a built custom-server.js for --worker");
+  }
+  const entry = worker ? resolve(worker) : fileURLToPath(new URL("../../.next/standalone/custom-server.js", import.meta.url));
   if (!await Bun.file(entry).exists()) throw new Error("Run bun run build before starting the dashboard");
-  const child = Bun.spawn([process.execPath, "--no-env-file", entry], {
+  const cwd = dirname(entry);
+  const preload = join(cwd, "cli/hooks/containerEntrypoint.js");
+  if (!await Bun.file(preload).exists() || !await Bun.file(join(cwd, "server.js")).exists()) {
+    throw new Error("Incomplete standalone build. Run bun run build");
+  }
+  const command = interpreter ?? process.env.KITSUNE_BUN ?? process.execPath;
+  const executable = Bun.which(command);
+  if (!executable) throw new Error("Bun executable not found");
+  if (executable !== process.execPath) {
+    const check = Bun.spawnSync([executable, "--no-env-file", "-e",
+      'import { Database } from "bun:sqlite"; new Database(":memory:").close(); process.exit(Bun.semver.satisfies(Bun.version, ">=1.4.4") ? 0 : 1)'],
+    { timeout: 5000, stdout: "ignore", stderr: "ignore" });
+    if (check.exitCode !== 0) throw new Error("Bun >=1.4.4 with bun:sqlite is required");
+  }
+  const child = Bun.spawn([executable, "--no-env-file", "--preload", preload, entry], {
+    cwd,
     stdio: ["inherit", "inherit", "inherit"],
-    env: { ...process.env, PORT: String(port), HOSTNAME: "127.0.0.1" },
+    env: { ...process.env, ...(worker ? { KITSUNE_ROUTER_MIGRATION: "skip" } : {}), PORT: String(port), HOSTNAME: "127.0.0.1" },
   });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => child.kill(signal));
   process.exitCode = await child.exited;
@@ -124,17 +142,23 @@ async function native(port, profile, usageDb) {
 export async function serve(args) {
   const { values } = parseArgs({
     args, strict: true, options: {
+      backend: { type: "string" }, worker: { type: "string" }, bun: { type: "string" },
       listen: { type: "string", default: "127.0.0.1:20128" }, native: { type: "string" }, "usage-db": { type: "string" },
     },
   });
   const port = Number(/^127\.0\.0\.1:(\d{1,5})$/.exec(values.listen)?.[1]);
-  if (!Number.isInteger(port) || port > 65535 || (!values.native && !port)) {
+  if (!Number.isInteger(port) || port > 65535 || (!values.native && !values.backend && !port)) {
     throw new Error("Expected --listen 127.0.0.1:PORT");
   }
   if (values["usage-db"] !== undefined && (!values.native || !values["usage-db"])) {
     throw new Error("--usage-db FILE requires --native PROFILE.json");
   }
-  if (values.native === undefined) return dashboard(port);
+  if ([values.native, values.worker, values.backend].filter(value => value !== undefined).length > 1
+      || (values.bun !== undefined && (values.native !== undefined || values.backend !== undefined))) {
+    throw new Error("Select one server mode. --bun only applies to dashboard workers.");
+  }
+  if (values.backend !== undefined) return (await import("./backend.mjs")).serveBackend(port, values.backend);
+  if (values.native === undefined) return dashboard(port, values.worker, values.bun);
   if (!values.native) throw new Error("Missing native profile file");
   await native(port, values.native, values["usage-db"]);
 }

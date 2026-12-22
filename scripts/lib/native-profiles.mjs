@@ -71,7 +71,7 @@ function endpoint(raw, suffix) {
   return base;
 }
 
-const fallback = ["fill-first", "round-robin", "least-loaded", "session-sticky"];
+const fallback = ["auto", "fill-first", "round-robin", "least-loaded", "session-sticky"];
 const combo = ["fallback", "round-robin", "fusion"];
 function strategy(input, choices) {
   requireValid(choices.includes(input), "Unsupported routing strategy");

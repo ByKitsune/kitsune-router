@@ -14,6 +14,12 @@ process.env.KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED ??= "";
 
 const managedShutdown = require.main === module;
 if (managedShutdown) {
+  const consent = process.env.KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED.split(",").map(value => value.trim());
+  const profiles = ["antigravity", "gemini-cli"].filter(profile => consent.includes(profile));
+  if (profiles.length) {
+    console.warn("[Google OAuth] Third-party access enabled for all saved and new " + profiles.join(", ") +
+      " accounts. Google may suspend access or permanently ban accounts. See the provider dashboard.");
+  }
   process.env.KITSUNE_ROUTER_MANAGED_SHUTDOWN = "1";
   process.env.NEXT_MANUAL_SIG_HANDLE = "1";
   const dbLifecycle = globalThis[Symbol.for("kitsunerouter.db.lifecycle")] ??= { managed: true, releases: new Set() };

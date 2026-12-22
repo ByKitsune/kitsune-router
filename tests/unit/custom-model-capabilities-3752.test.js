@@ -165,6 +165,30 @@ describe("Custom Model Capabilities & Upsert (#3752)", () => {
     expect(await getDeclaredModelCaps(b, id)).toEqual(second);
   });
 
+  it("rejects explicitly disabled input audio before contacting a compatible Chat endpoint (#6244)", async () => {
+    const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+    const { getExecutor } = await import("../../open-sse/executors/index.js");
+    const provider = "openai-compatible-chat-operator";
+    const model = "team-voice-01";
+    const { createProviderNode } = await import("@/lib/db/repos/nodesRepo.js");
+    await createProviderNode({ id: provider, name: provider, prefix: provider, type: "openai-compatible",
+      apiType: "chat", baseUrl: "http://127.0.0.1:1/v1" });
+    await postCustomModel({ json: async () => ({ providerAlias: provider, id: model, type: "llm", caps: { audioInput: false } }) });
+    const execute = vi.spyOn(getExecutor(provider), "execute").mockRejectedValue(new Error("Unexpected provider call"));
+    try {
+      const result = await handleChatCore({
+        sourceFormatOverride: "openai", modelInfo: { provider, model },
+        credentials: { apiKey: "fixture", providerSpecificData: { apiType: "chat", baseUrl: "http://127.0.0.1:1/v1" } },
+        body: { model, messages: [{ role: "user", content: [
+          { type: "text", text: "fixture" }, { type: "input_audio", input_audio: { data: "UklGRg==", format: "wav" } },
+        ] }] },
+      });
+      expect(result.response.status).toBe(400);
+      expect(await result.response.text()).toContain("Audio input is disabled");
+      expect(execute).not.toHaveBeenCalled();
+    } finally { execute.mockRestore(); }
+  });
+
   it("GET /api/models includes custom models with their custom caps", async () => {
     await addCustomModel({
       providerAlias,

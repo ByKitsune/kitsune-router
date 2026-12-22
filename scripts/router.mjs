@@ -7,7 +7,9 @@ const help = `Kitsune Router • Bun source CLI
   bun run router plan [--database FILE] [INPUT.json|-] | retry [INPUT.json|-]
   bun run router inspect FILE | copy-snapshot FILE TARGET | project-usage FILE [--limit N]
   bun run router agent antigravity|gemini-cli
-  bun run router serve [--listen 127.0.0.1:20128] [--native PROFILE.json [--usage-db FILE]]
+  bun run router serve [--listen 127.0.0.1:20128] [--worker PATH/custom-server.js] [--bun PATH]
+  bun run router serve [--listen 127.0.0.1:20128] --native PROFILE.json [--usage-db FILE]
+  bun run router serve [--listen 127.0.0.1:20128] --backend 127.0.0.1:PORT
 
 Serve runs the built dashboard and API. --native selects the isolated Bun API
 with a disposable private database. Use a stopped database for offline tools.
