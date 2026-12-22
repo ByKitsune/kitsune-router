@@ -44,6 +44,16 @@ function build(directory, dist = ".next", custom = true) {
 }
 
 describe("source and packaged CLI production runtime resolution", () => {
+  it("enforces the minimum version even if started directly in Bun", () => {
+    const result = spawnSync(process.execPath, ["--eval", `
+      Object.defineProperty(process.versions, "bun", { configurable: true, value: "1.4.3" });
+      const { resolveServerInterpreter } = require(${JSON.stringify(runtimeHook)});
+      resolveServerInterpreter();
+    `], { encoding: "utf8", timeout: 5000 });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(">=1.4.4");
+  });
+
   it("requires Bun: without a Bun binary on PATH it fails instead of falling back to Node", () => {
     const result = spawnSync(process.execPath, ["--eval", `
       Object.defineProperty(process.versions, "bun", { configurable: true, value: undefined });

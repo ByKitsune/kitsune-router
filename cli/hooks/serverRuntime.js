@@ -20,8 +20,17 @@ function bunRequiredError() {
   return new Error("Kitsune Router requires the Bun runtime (>=1.4.4) with built-in bun:sqlite. Install Bun (https://bun.sh/install) or run the CLI with Bun (for example: env bun cli.js).");
 }
 
+function requireSupportedBun(version) {
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) throw bunRequiredError();
+  const [major, minor, patch] = version.split(".").map(Number);
+  if (major < 1 || (major === 1 && (minor < 4 || (minor === 4 && patch < 4)))) throw bunRequiredError();
+}
+
 function resolveServerInterpreter(env = process.env) {
-  if (process.versions.bun) return { command: process.execPath, bun: true, bunSqlite: probeBuiltinBunSqlite() };
+  if (process.versions.bun) {
+    requireSupportedBun(process.versions.bun);
+    return { command: process.execPath, bun: true, bunSqlite: probeBuiltinBunSqlite() };
+  }
 
   const executable = process.platform === "win32" ? "bun.exe" : "bun";
   const probe = spawnSync(executable, ["--no-env-file", "-e", `
@@ -36,11 +45,8 @@ function resolveServerInterpreter(env = process.env) {
     parsed = JSON.parse(probe.stdout);
   } catch { throw bunRequiredError(); }
   const { version, command, bunSqlite } = parsed;
-  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version) || typeof command !== "string" || !path.isAbsolute(command)) {
-    throw bunRequiredError();
-  }
-  const [major, minor, patch] = version.split(".").map(Number);
-  if (major < 1 || (major === 1 && (minor < 4 || (minor === 4 && patch < 4)))) throw bunRequiredError();
+  requireSupportedBun(version);
+  if (typeof command !== "string" || !path.isAbsolute(command)) throw bunRequiredError();
   return { command, bun: true, bunSqlite: bunSqlite === true };
 }
 

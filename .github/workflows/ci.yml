@@ -41,7 +41,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('package-lock.json', 'tests/package-lock.json') }}
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock', 'tests/bun.lock') }}
           restore-keys: |
             ${{ runner.os }}-bun-
       - name: Isolate application state

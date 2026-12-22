@@ -7,7 +7,7 @@ FROM base AS builder
 
 RUN apk --no-cache upgrade
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
   bun install --frozen-lockfile
 

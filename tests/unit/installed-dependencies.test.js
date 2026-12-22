@@ -133,7 +133,7 @@ describe("installed dependency/lockfile boundary", () => {
       expect.fail("stale dependencies passed verification");
     } catch (error) {
       expect(error.status).toBe(1);
-      expect(String(error.stderr)).toContain("Run npm ci");
+      expect(String(error.stderr)).toContain("Run bun install --frozen-lockfile");
     }
   });
 });

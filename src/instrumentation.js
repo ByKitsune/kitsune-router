@@ -15,5 +15,12 @@ export async function register() {
     startModelCatalogSync();
     const { startBackgroundTokenRefresh } = await import("@/sse/services/backgroundTokenRefresh.js");
     startBackgroundTokenRefresh();
+
+    // API-only deployments may never render the root layout (#5814).
+    // bootstrap.js is process-scoped and defers its heavy startup work.
+    if (!["phase-production-build", "phase-export", "phase-static"].includes(process.env.NEXT_PHASE)) {
+      await import("@/lib/network/initOutboundProxy");
+      await import("@/shared/services/bootstrap.js");
+    }
   }
 }
