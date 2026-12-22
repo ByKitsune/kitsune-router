@@ -154,7 +154,7 @@ function permanentDenialEvidence(status, responseBody, diagnostics) {
   return isPermanentAuthDenial(status, unquoted);
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking, providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking, providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -553,20 +553,25 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
+  let closeAccountStream;
   let removeClientAbort = () => {};
+  const finishAttempt = () => {
+    removeClientAbort();
+    closeAccountStream?.();
+  };
   const streamController = createStreamController({
     onDisconnect: (reason) => {
-      removeClientAbort();
+      finishAttempt();
       trackPendingRequest(model, provider, connectionId, false);
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => { removeClientAbort(); trackPendingRequest(model, provider, connectionId, false); },
+    onError: () => { finishAttempt(); trackPendingRequest(model, provider, connectionId, false); },
     log, provider, model, reqTag
   });
   const complete = streamController.handleComplete;
-  streamController.handleComplete = () => { removeClientAbort(); complete(); };
+  streamController.handleComplete = () => { finishAttempt(); complete(); };
   const handleError = streamController.handleError;
-  streamController.handleError = error => { removeClientAbort(); handleError(error); };
+  streamController.handleError = error => { finishAttempt(); handleError(error); };
 
   if (clientSignal) {
     const abort = () => streamController.handleDisconnect("client_aborted");
@@ -894,7 +899,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Streaming response
   const { onStreamComplete, onStreamAborted, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, onStreamFailed });
-  return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
+  const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
+  // Transfer ownership only for a live body. Setup errors and a stream
+  // which already ended are released by the caller's normal finally path.
+  if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();
+  return result;
 }
 
 export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {

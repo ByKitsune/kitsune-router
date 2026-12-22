@@ -70,9 +70,10 @@ function imageStreamError(response, error) {
   return Object.assign(new Error(message), { ...diagnostic, message });
 }
 
-function createImageReader(response, { log, clientSignal, onUsage }) {
+function createImageReader(response, { log, clientSignal, onUsage, onImageStream, streamToClient }) {
   if (!response.body) throw new Error("Codex did not return a completed image.");
   const reader = response.body.getReader();
+  if (streamToClient) onImageStream?.(reader.closed);
   const parser = createSSEParser();
   let pending = null;
   let eof = false;

@@ -370,6 +370,30 @@ describe("Provider processing speed UI", () => {
     expect(tests(page).at(-1).body.service_tier).toBe("ultrafast");
   });
 
+  it("bounds large connection lists and keeps the original priority indexes (#6100)", async () => {
+    const accounts = Array.from({ length: 401 }, (_, i) => ({
+      id: "pool-" + i, provider: "openai", name: "Account " + i, isActive: true, priority: i + 1,
+    }));
+    const page = fixture({ provider: "openai", accounts });
+    let tree = await page.mount();
+    const rows = () => nodes(tree).filter(n => n.type === "ConnectionRow");
+    const turn = dir => nodes(tree).find(n => n.props?.["aria-label"] === dir + " page");
+    expect(rows()).toHaveLength(40);
+    expect(turn("Previous").props.disabled).toBe(true);
+    for (let i = 1; i <= 10; i++) {
+      turn("Next").props.onClick();
+      tree = await page.flush();
+      expect(rows()[0].props.index).toBe(40 * i);
+      expect(rows()[0].props.isFirst).toBe(false);
+    }
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].props.isLast).toBe(true);
+    expect(turn("Next").props.disabled).toBe(true);
+    turn("Previous").props.onClick();
+    tree = await page.flush();
+    expect(rows()[0].props.index).toBe(360);
+  });
+
   it("does not reuse the previous account's speed catalog while the next account is loading", async () => {
     let resolveCatalog;
     const nextCatalog = new Promise((resolve) => { resolveCatalog = resolve; });

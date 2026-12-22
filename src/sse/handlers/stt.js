@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
   getProviderCredentials, markAccountUnavailable,
@@ -46,7 +47,7 @@ export async function handleStt(request) {
     if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
 
-  return withInferenceLimit(request, apiKey, async () => {
+  return withInferenceLimit(request, apiKey, withAccountLoad(async (accountLoad) => {
     if (request.signal?.aborted) return cancelledResponse();
     let formData;
     try { formData = await readAudioForm(request); }
@@ -88,7 +89,7 @@ export async function handleStt(request) {
 
     while (true) {
       if (request.signal?.aborted) return cancelledResponse();
-      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal: request.signal });
+      const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, signal: request.signal });
       if (request.signal?.aborted) return cancelledResponse();
 
       if (!credentials || credentials.allRateLimited) {
@@ -119,5 +120,5 @@ export async function handleStt(request) {
       }
       return result.response || errorResponse(result.status, result.error);
     }
-  });
+  }));
 }

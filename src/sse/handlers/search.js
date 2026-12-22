@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
   getProviderCredentials,
@@ -110,7 +111,7 @@ export async function handleSearch(request) {
   }));
 }
 
-async function handleSingleProviderSearch(body, providerInput, request, apiKey, settings) {
+const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, providerInput, request, apiKey, settings) => {
   const query = body.query;
   if (typeof providerInput !== "string" || !providerInput.trim()) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid search provider/model selector");
@@ -223,13 +224,13 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     // Provider that actually owns the connection in use — differs from
     // providerId once we fall back, and error locks must be attributed to it.
     let credentialProviderId = providerId;
-    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey, { signal: request.signal });
+    let credentials = await getProviderCredentials(providerId, excludeConnectionIds, searchLockKey, { accountLoad, signal: request.signal });
 
     // Fall back to the related chat provider's credentials when this search
     // provider has none of its own (one key, chat + search).
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials && fallbackProviderId) {
-      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey, { signal: request.signal });
+      credentials = await getProviderCredentials(fallbackProviderId, excludeConnectionIds, searchLockKey, { accountLoad, signal: request.signal });
       if (credentials) {
         credentialProviderId = fallbackProviderId;
         log.info("AUTH", `\x1b[32m${providerId} reusing ${fallbackProviderId} credentials\x1b[0m`);
@@ -340,4 +341,4 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
 
     return result.response;
   }
-}
+});

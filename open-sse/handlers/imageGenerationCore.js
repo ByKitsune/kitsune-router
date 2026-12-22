@@ -20,7 +20,7 @@ function serializeRequestBody(requestBody) {
  */
 export async function handleImageGenerationCore({
   body, modelInfo, credentials, log, streamToClient = false, binaryOutput = false,
-  onCredentialsRefreshed, onRequestSuccess, onUsage, clientSignal, proxyOptions = null, googleAccess,
+  onCredentialsRefreshed, onRequestSuccess, onUsage, onImageStream, clientSignal, proxyOptions = null, googleAccess,
 }) {
   const { provider, model } = modelInfo;
   const cancelled = () => createErrorResult(499, "Client closed request");
@@ -233,7 +233,7 @@ export async function handleImageGenerationCore({
     if (adapter.parseResponse) {
       parsed = await adapter.parseResponse(providerResponse, {
         headers, log, streamToClient: streamToClient && !binaryOutput, deferUsage: !streamToClient || binaryOutput, onRequestSuccess,
-        onUsage: acceptUsage, observeUsage, clientSignal, url, requestBody, model, body, transport,
+        onUsage: acceptUsage, observeUsage, onImageStream, clientSignal, url, requestBody, model, body, transport,
       });
       if (parsed?.sseResponse) return { success: true, response: parsed.sseResponse };
     } else parsed = await readImageProviderJson(providerResponse, clientSignal);

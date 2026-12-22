@@ -1,3 +1,4 @@
+import { withAccountLoad } from "@/sse/services/accountLoad.js";
 import { handleChat } from "@/sse/handlers/chat.js";
 import {
   clearAccountError,
@@ -365,8 +366,9 @@ function createGeminiNativeJsonObserver(recorder) {
   };
 }
 
-function observeGeminiNativeBody(response, recorder, request, attemptController, isSse, onSuccess) {
+function observeGeminiNativeBody(response, recorder, request, attemptController, isSse, accountLoad, onSuccess) {
   const reader = response.body.getReader();
+  accountLoad.until(reader.closed);
   const decoder = new TextDecoder();
   const observeJson = createGeminiNativeJsonObserver(recorder);
   let prefix = "";
@@ -449,7 +451,7 @@ function observeGeminiNativeBody(response, recorder, request, attemptController,
   });
 }
 
-async function forwardAdmittedGeminiNativeRequest(request, body, model, action) {
+const forwardAdmittedGeminiNativeRequest = withAccountLoad(async (accountLoad, request, body, model, action) => {
   const modelId = normalizeGeminiNativeModel(model);
   if (!GEMINI_NATIVE_MODEL_PATTERN.test(modelId)) {
     return Response.json({ error: { message: "Invalid model" } }, { status: 400 });
@@ -468,7 +470,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
-    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, { signal: request.signal, healthFence: true });
+    const credentials = await getProviderCredentials("gemini", excludeConnectionIds, modelId, { accountLoad, signal: request.signal, healthFence: true });
     if (request.signal?.aborted) {
       return Response.json({ error: { message: "Client closed request" } }, { status: 499 });
     }
@@ -571,7 +573,7 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
       // Accounting observes bounded metadata only; it must not retain/reassemble
       // the audio body or delay response headers until upstream EOF.
       const responseBody = upstreamResponse.body
-        ? observeGeminiNativeBody(upstreamResponse, usageRecorder, request, attemptController, isSse, async () => {
+        ? observeGeminiNativeBody(upstreamResponse, usageRecorder, request, attemptController, isSse, accountLoad, async () => {
           try { await clearAccountError(credentials.connectionId, credentials, modelId, null, { preserveNewerHealth: true }); }
           catch { console.warn("[GEMINI_NATIVE] Could not update account health after completion"); }
         })
@@ -653,4 +655,4 @@ async function forwardAdmittedGeminiNativeRequest(request, body, model, action) 
       headers,
     });
   }
-}
+});

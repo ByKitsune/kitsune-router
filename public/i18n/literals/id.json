@@ -1,4 +1,13 @@
 {
+  "Account selection": "Pemilihan akun",
+  "Always use the first eligible account in priority and quota order, even while it is busy.": "Selalu gunakan akun pertama yang memenuhi syarat menurut urutan prioritas dan kuota, meski akun tersebut sedang sibuk.",
+  "Automatic": "Otomatis",
+  "Choose the account with the fewest active requests. Rotate equally busy accounts, including idle ones.": "Pilih akun dengan permintaan aktif paling sedikit. Gunakan akun dengan beban yang sama secara bergiliran, termasuk saat semua akun senggang.",
+  "Fill First": "Utamakan akun pertama",
+  "Least busy": "Beban terendah",
+  "Rotate among the least busy accounts. Switch early when another account has fewer active requests.": "Gunakan akun dengan beban terendah secara bergiliran. Beralih lebih awal jika akun lain memiliki lebih sedikit permintaan aktif.",
+  "Use global strategy": "Gunakan strategi global",
+  "Use priority and quota order when idle. During bursts, prefer accounts with fewer active requests.": "Gunakan urutan prioritas dan kuota saat semua akun senggang. Saat permintaan menumpuk, utamakan akun dengan lebih sedikit permintaan aktif.",
   "Accept risk and sign in": "Terima risiko dan masuk",
   "Checking the server’s OAuth configuration…": "Memeriksa konfigurasi OAuth di server…",
   "Google’s terms": "Ketentuan Google",

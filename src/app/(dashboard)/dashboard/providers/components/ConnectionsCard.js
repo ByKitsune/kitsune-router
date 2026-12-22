@@ -1,5 +1,7 @@
 "use client";
 
+import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
+
 import { memo, useState, useEffect, useCallback, useRef } from "react";
 import { getStatusLabel, getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
@@ -351,14 +353,9 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   const saveStrategy = async (strategy, stickyLimit) => {
     try {
       const res = await fetch("/api/settings", { cache: "no-store" });
-      const data = res.ok ? await res.json() : {};
-      const current = data.providerStrategies || {};
-      const override = {};
-      if (strategy) override.fallbackStrategy = strategy;
-      if (strategy === "round-robin" && stickyLimit !== "") override.stickyRoundRobinLimit = Number(stickyLimit) || 3;
-      const updated = { ...current };
-      if (Object.keys(override).length === 0) delete updated[providerId];
-      else updated[providerId] = override;
+      if (!res.ok) return;
+      const data = await res.json();
+      const updated = updateAccountStrategy(data.providerStrategies, providerId, strategy, stickyLimit);
       await fetch("/api/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerStrategies: updated }) });
     } catch (e) { console.log("saveStrategy error:", e); }
   };
@@ -430,11 +427,14 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
         <div className="provider-detail-toolbar mb-5">
           <h2 className="text-lg font-semibold">Connections</h2>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-text-muted font-medium">Round Robin</span>
-            <Toggle
-              checked={providerStrategy === "round-robin"}
-              onChange={(enabled) => {
-                const strategy = enabled ? "round-robin" : null;
+            <Select
+              aria-label="Account selection"
+              options={PROVIDER_ACCOUNT_STRATEGIES}
+              value={providerStrategy || "inherit"}
+              selectClassName="min-h-9 sm:text-xs"
+              onChange={(event) => {
+                const strategy = event.target.value === "inherit" ? null : event.target.value;
+                const enabled = strategy === "round-robin";
                 setProviderStrategy(strategy);
                 if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
                 saveStrategy(strategy, enabled ? (providerStickyLimit || "1") : providerStickyLimit);

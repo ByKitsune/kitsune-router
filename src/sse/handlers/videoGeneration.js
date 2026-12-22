@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -133,7 +134,7 @@ async function handleVideoCreateInner(request, action) {
   return withInferenceLimit(request, extractApiKey(request), () => handleVideoCreateAuthorized(request, action));
 }
 
-async function handleVideoCreateAuthorized(request, action) {
+const handleVideoCreateAuthorized = withAccountLoad(async (accountLoad, request, action) => {
   if (request.signal.aborted) return cancelledResponse();
   let bodyInfo;
   try { bodyInfo = await readForwardableBody(request); }
@@ -171,7 +172,7 @@ async function handleVideoCreateAuthorized(request, action) {
 
   while (true) {
     if (request.signal.aborted) return cancelledResponse();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, signal: request.signal });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, preferredConnectionId, signal: request.signal });
     if (request.signal.aborted) return cancelledResponse();
 
     if (!credentials || credentials.allRateLimited) {
@@ -241,7 +242,7 @@ async function handleVideoCreateAuthorized(request, action) {
 
     return result.response;
   }
-}
+});
 
 /**
  * GET /v1/videos/{request_id} — poll job status.
@@ -259,14 +260,14 @@ export async function handleVideoGet(request, requestId) {
   return withInferenceLimit(request, extractApiKey(request), () => handleVideoGetAuthorized(request, requestId));
 }
 
-async function handleVideoGetAuthorized(request, requestId) {
+const handleVideoGetAuthorized = withAccountLoad(async (accountLoad, request, requestId) => {
   if (request.signal.aborted) return cancelledResponse();
   if (!requestId) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing video request id");
 
   const provider = DEFAULT_VIDEO_PROVIDER;
   const preferredConnectionId = request.headers.get("x-connection-id") || null;
 
-  const credentials = await getProviderCredentials(provider, null, null, { preferredConnectionId, signal: request.signal });
+  const credentials = await getProviderCredentials(provider, null, null, { accountLoad, preferredConnectionId, signal: request.signal });
   if (request.signal.aborted) return cancelledResponse();
   if (!credentials || credentials.allRateLimited) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, publicMessage("no_credentials"));
@@ -322,4 +323,4 @@ async function handleVideoGetAuthorized(request, requestId) {
     );
   }
   return result.response;
-}
+});

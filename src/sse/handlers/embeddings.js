@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -66,7 +67,7 @@ export async function handleEmbeddings(request) {
   return withInferenceLimit(request, apiKey, () => withInferenceJsonBody(request, body => handleAdmittedEmbeddings(request, body, apiKey)));
 }
 
-async function handleAdmittedEmbeddings(request, body, apiKey) {
+const handleAdmittedEmbeddings = withAccountLoad(async (accountLoad, request, body, apiKey) => {
   const cancelled = () => errorResponse(499, "Client closed request");
   const url = new URL(request.url);
   const modelStr = body.model;
@@ -105,7 +106,7 @@ async function handleAdmittedEmbeddings(request, body, apiKey) {
 
   while (true) {
     if (request.signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal: request.signal });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, signal: request.signal });
     if (request.signal?.aborted) return cancelled();
 
     // All accounts unavailable
@@ -191,4 +192,4 @@ async function handleAdmittedEmbeddings(request, body, apiKey) {
 
     return result.response;
   }
-}
+});

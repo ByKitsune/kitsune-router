@@ -95,7 +95,7 @@ describe("web fetch account state", () => {
       "jina-reader",
       expect.any(Set),
       "webfetch:jina-reader",
-      { signal: request.signal },
+      { signal: request.signal, accountLoad: expect.objectContaining({ reserve: expect.any(Function) }) },
     );
     expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
   });

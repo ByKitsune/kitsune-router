@@ -6,7 +6,8 @@ import "./operations.css";
 
 import { useState, useEffect, useRef, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { Card, Button, Toggle, Input } from "@/shared/components";
+import { ACCOUNT_STRATEGIES } from "@/shared/components/accountStrategies.js";
+import { Card, Button, Toggle, Input, Select } from "@/shared/components";
 import Modal, { ConfirmModal } from "@/shared/components/Modal";
 import LanguageSwitcher from "@/shared/components/LanguageSwitcher";
 import { useTheme } from "@/shared/hooks/useTheme";
@@ -24,7 +25,7 @@ function ProfilePage() {
   const [langOpen, setLangOpen] = useState(false);
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [isShuttingDown, setIsShuttingDown] = useState(false);
-  const [settings, setSettings] = useState({ fallbackStrategy: "fill-first" });
+  const [settings, setSettings] = useState({ fallbackStrategy: "auto" });
   const currentAuth = resolveDashboardAuthMode(settings);
   const [loading, setLoading] = useState(true);
   const [observabilitySaving, setObservabilitySaving] = useState(false);
@@ -1450,33 +1451,14 @@ function ProfilePage() {
             <h3 className="text-base sm:text-lg font-semibold">Routing Strategy</h3>
           </div>
           <div className="flex flex-col gap-4">
-            <div className="flex items-start sm:items-center justify-between gap-4">
-              <div className="flex-1 min-w-0">
-                <p className="font-medium text-sm sm:text-base">Round Robin</p>
-                <p className="text-xs sm:text-sm text-text-muted">
-                  Cycle through accounts to distribute load
-                </p>
-              </div>
-              <Toggle
-                checked={settings.fallbackStrategy === "round-robin"}
-                onChange={() => updateFallbackStrategy(settings.fallbackStrategy === "round-robin" ? "fill-first" : "round-robin")}
-                disabled={loading}
-              />
-            </div>
-
-            <div className="flex items-start sm:items-center justify-between gap-4">
-              <div className="flex-1 min-w-0">
-                <p className="font-medium text-sm sm:text-base">Session Sticky</p>
-                <p className="text-xs sm:text-sm text-text-muted">
-                  Pin each conversation to one account to preserve prompt caches
-                </p>
-              </div>
-              <Toggle
-                checked={settings.fallbackStrategy === "session-sticky"}
-                onChange={() => updateFallbackStrategy(settings.fallbackStrategy === "session-sticky" ? "fill-first" : "session-sticky")}
-                disabled={loading}
-              />
-            </div>
+            <Select
+              label="Account selection"
+              value={settings.fallbackStrategy || "auto"}
+              onChange={(event) => updateFallbackStrategy(event.target.value)}
+              options={ACCOUNT_STRATEGIES}
+              hint={ACCOUNT_STRATEGIES.find(option => option.value === (settings.fallbackStrategy || "auto"))?.description}
+              disabled={loading}
+            />
 
             {/* Sticky Round Robin Limit */}
             {settings.fallbackStrategy === "round-robin" && (
@@ -1536,9 +1518,6 @@ function ProfilePage() {
             )}
 
             <p className="text-xs text-text-muted italic pt-2 border-t border-border/50">
-              {settings.fallbackStrategy === "round-robin"
-                ? `Currently distributing requests across all available accounts with ${settings.stickyRoundRobinLimit || 3} calls per account.`
-                : "Currently using accounts in priority order (Fill First)."}
               {settings.comboStrategy === "round-robin"
                 ? ` Combos rotate after ${settings.comboStickyRoundRobinLimit || 1} call${(settings.comboStickyRoundRobinLimit || 1) === 1 ? "" : "s"} per model.`
                 : " Combos always start with their first model."}

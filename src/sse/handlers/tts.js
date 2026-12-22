@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
   getProviderCredentials, markAccountUnavailable, clearAccountError,
@@ -84,7 +85,7 @@ export async function handleTts(request) {
   }));
 }
 
-async function handleSingleModelTts(body, modelStr, responseFormat, language, style, signal) {
+const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr, responseFormat, language, style, signal) => {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (signal?.aborted) return cancelled();
   const modelInfo = await getModelInfo(modelStr);
@@ -121,7 +122,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
 
   while (true) {
     if (signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { signal, healthFence: true });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, signal, healthFence: true });
     if (signal?.aborted) return cancelled();
 
     if (!credentials || credentials.allRateLimited) {
@@ -155,8 +156,10 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
           log.warn("TTS", "Failed to update account health after successful synthesis");
         }
       };
-      if (result.audioCompleted) void result.audioCompleted.then(complete => complete && clearHealth());
-      else await clearHealth();
+      if (result.audioCompleted) {
+        accountLoad.until(result.audioCompleted);
+        void result.audioCompleted.then(complete => complete && clearHealth());
+      } else await clearHealth();
       if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
       return result.response;
     }
@@ -171,4 +174,4 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
     }
     return result.response || errorResponse(result.status, result.error);
   }
-}
+});

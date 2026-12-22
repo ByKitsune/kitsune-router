@@ -1,3 +1,4 @@
+import { leastBusyAccounts } from "./accountLoad.js";
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
@@ -35,7 +36,7 @@ export { captureCodexEntitlementContext } from "./codexEntitlementScope.js";
 // when Claude + Codex + OpenAI requests arrived concurrently.
 // Keep live tails until their final queued owner releases. Cache eviction would
 // permit a second selection for the same provider while its first one runs.
-const providerMutexes = new Map(); // providerId -> Promise
+const providerMutexes = globalThis[Symbol.for("kitsunerouter.providerSelectors.v1")] ??= new Map(); // providerId -> Promise
 function queueProviderSelection(providerId) {
   const previous = providerMutexes.get(providerId);
   let complete;
@@ -303,6 +304,8 @@ export function describeProviderError(errorText) {
  * @param {object} options - Set surfaceClaudeAccessFailure to receive a typed denial instead of null
  */
 export function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  // A fallback must release its previous account before joining the queue.
+  options?.accountLoad?.release();
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
@@ -583,7 +586,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
 
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
-    const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
+    const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "auto";
 
     let connection = retryConnection;
     // Pin to preferred connection if specified and available
@@ -592,6 +595,11 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${redactAccountName(connection.name, connection.id)})`);
       }
+    }
+    // An unset strategy keeps serial priority/quota order. During a burst,
+    // prefer fewer active calls before applying any round-robin stickiness.
+    if (!connection && ["auto", "least-loaded", "round-robin"].includes(strategy)) {
+      selectable = leastBusyAccounts(providerId, selectable, strategy === "least-loaded");
     }
     // Session-sticky (9router #4297): stable-hash the conversation session to
     // one account so multi-turn prompt caches survive. No session key (or a
@@ -694,6 +702,9 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     };
     if (codexScope) Object.defineProperty(selected, "_codexEntitlementScope", { value: codexScope });
     if (healthDb) Object.defineProperty(selected, "_healthWriteFence", { value: { importRevision: healthRevision, connection } });
+    if (options?.signal?.aborted) return null;
+    // Reserve inside the provider lock, before the next waiter can select.
+    options?.accountLoad?.reserve(providerId, connection.id, options.signal, strategy === "least-loaded");
     return selected;
   } finally {
     mutex?.release();

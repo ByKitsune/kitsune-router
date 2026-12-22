@@ -1,4 +1,13 @@
 {
+  "Account selection": "Account selection",
+  "Always use the first eligible account in priority and quota order, even while it is busy.": "Always use the first eligible account in priority and quota order, even while it is busy.",
+  "Automatic": "Automatic",
+  "Choose the account with the fewest active requests. Rotate equally busy accounts, including idle ones.": "Choose the account with the fewest active requests. Rotate equally busy accounts, including idle ones.",
+  "Fill First": "Fill First",
+  "Least busy": "Least busy",
+  "Rotate among the least busy accounts. Switch early when another account has fewer active requests.": "Rotate among the least busy accounts. Switch early when another account has fewer active requests.",
+  "Use global strategy": "Use global strategy",
+  "Use priority and quota order when idle. During bursts, prefer accounts with fewer active requests.": "Use priority and quota order when idle. During bursts, prefer accounts with fewer active requests.",
   "Accept risk and sign in": "Accept risk and sign in",
   "Checking the server’s OAuth configuration…": "Checking the server’s OAuth configuration…",
   "Google prohibits third-party use of {provider} OAuth. Connecting this account may lead to suspension or a permanent ban. Continue only if you accept this risk.": "Google prohibits third-party use of {provider} OAuth. Connecting this account may lead to suspension or a permanent ban. Continue only if you accept this risk.",

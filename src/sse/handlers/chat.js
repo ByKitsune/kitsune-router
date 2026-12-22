@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import "open-sse/index.js";
 
@@ -451,7 +452,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null, ancestors = []) {
+const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null, ancestors = []) => {
   const settings = requestContext?.settings || await getSettings();
   const sourceFormat = requestContext?.sourceFormat || (request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null);
   // Optional account pinning, same opt-in header as the image/video endpoints:
@@ -620,7 +621,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     let credentials;
     try {
       credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
-        sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
+        accountLoad, sessionKey, preferredConnectionId, retryConnectionId: retry?.connectionId, signal: request?.signal,
         surfaceClaudeAccessFailure: true,
       });
     } finally { selectionDone(); }
@@ -751,6 +752,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
     const result = await handleChatCore({
+      onStreamOpen: accountLoad.detach,
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model, ...(verifiedGoogleModel ? { verifiedGoogleModel } : {}) },
       credentials: refreshedCredentials,
@@ -958,4 +960,4 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     return withRateLimitHeaders(result.response, rateLimit);
   }
-}
+});

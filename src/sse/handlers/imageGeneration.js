@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
   getProviderCredentials,
@@ -137,7 +138,7 @@ async function handleImageGenerationInner(request) {
   }));
 }
 
-async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, onUsageAcceptanceFailure, clientSignal, googlePolicy } = {}) {
+const handleSingleModelImage = withAccountLoad(async (accountLoad, body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, onUsageAcceptanceFailure, clientSignal, googlePolicy } = {}) => {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (clientSignal?.aborted) return cancelled();
   const modelInfo = await getModelInfo(modelStr);
@@ -171,7 +172,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId, signal: clientSignal });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, preferredConnectionId, signal: clientSignal });
     if (clientSignal?.aborted) return cancelled();
 
     if (!credentials || credentials.allRateLimited) {
@@ -223,6 +224,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
         }, { expected: refreshedCredentials._writeFence });
         if (committed === false) throw Object.assign(new Error("Credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
       },
+      onImageStream: accountLoad.until,
       onUsage: recorder.onUsage,
       onRequestSuccess: async () => {
         await recorder.complete();
@@ -263,4 +265,4 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
     result.response.headers.set("x-should-retry", "false");
     return result.response;
   }
-}
+});

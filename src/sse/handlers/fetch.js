@@ -1,3 +1,4 @@
+import { withAccountLoad } from "../services/accountLoad.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -134,7 +135,7 @@ export async function handleFetch(request) {
   }));
 }
 
-async function handleSingleProviderFetch(body, providerInput, request, apiKey, settings) {
+const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, providerInput, request, apiKey, settings) => {
   const targetUrl = body.url;
   const format = body.format;
   const maxCharacters = body.max_characters;
@@ -204,7 +205,7 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
 
   while (true) {
     if (request.signal.aborted) return cancelledResponse();
-    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey, { signal: request.signal });
+    const credentials = await getProviderCredentials(providerId, excludeConnectionIds, fetchLockKey, { accountLoad, signal: request.signal });
 
     if (request.signal.aborted) return cancelledResponse();
     if (!credentials || credentials.allRateLimited) {
@@ -286,4 +287,4 @@ async function handleSingleProviderFetch(body, providerInput, request, apiKey, s
 
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "Fetch failed");
   }
-}
+});

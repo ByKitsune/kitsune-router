@@ -1,5 +1,7 @@
 "use client";
 
+import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
+
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -9,7 +11,7 @@ import Link from "next/link";
 import { ProviderLoadingState } from "../components/ProviderWorkspace";
 import Image from "next/image";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
-import { Card, Button, Badge, Input, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Toggle, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
+import { Card, Button, Badge, Input, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import { getModelsByProviderId, getModelKind, filterAdvertisedModels } from "@/shared/constants/models";
 import ModelLifecycleBadge from "@/shared/components/ModelLifecycleBadge";
@@ -74,6 +76,8 @@ function ProviderDetailPage() {
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [editingModelCaps, setEditingModelCaps] = useState(null);
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
+  const selectedIds = useMemo(() => new Set(selectedConnectionIds), [selectedConnectionIds]);
+  const [connectionPage, setConnectionPage] = useState(null);
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
@@ -489,22 +493,9 @@ function ProviderDetailPage() {
   const saveProviderStrategy = async (strategy, stickyLimit) => {
     try {
       const settingsRes = await fetch("/api/settings", { cache: "no-store" });
-      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
-      const current = settingsData.providerStrategies || {};
-
-      // Build override: null strategy means remove override, use global
-      const override = {};
-      if (strategy) override.fallbackStrategy = strategy;
-      if (strategy === "round-robin" && stickyLimit !== "") {
-        override.stickyRoundRobinLimit = Number(stickyLimit) || 3;
-      }
-
-      const updated = { ...current };
-      if (Object.keys(override).length === 0) {
-        delete updated[providerId];
-      } else {
-        updated[providerId] = override;
-      }
+      if (!settingsRes.ok) return;
+      const settingsData = await settingsRes.json();
+      const updated = updateAccountStrategy(settingsData.providerStrategies, providerId, strategy, stickyLimit);
 
       await fetch("/api/settings", {
         method: "PATCH",
@@ -516,8 +507,9 @@ function ProviderDetailPage() {
     }
   };
 
-  const handleRoundRobinToggle = (enabled) => {
-    const strategy = enabled ? "round-robin" : null;
+  const handleStrategyChange = (event) => {
+    const strategy = event.target.value === "inherit" ? null : event.target.value;
+    const enabled = strategy === "round-robin";
     const sticky = enabled ? (providerStickyLimit || "1") : providerStickyLimit;
     if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
     setProviderStrategy(strategy);
@@ -1058,8 +1050,8 @@ function ProviderDetailPage() {
     }
   }, [connections, fetchConnections]);
 
-  const selectedConnections = connections.filter((conn) => selectedConnectionIds.includes(conn.id));
-  const allSelected = connections.length > 0 && selectedConnectionIds.length === connections.length;
+  const selectedConnections = connections.filter((conn) => selectedIds.has(conn.id));
+  const allSelected = connections.length > 0 && selectedConnections.length === connections.length;
 
   const toggleSelectConnection = (connectionId) => {
     setSelectedConnectionIds((prev) => (
@@ -1158,7 +1150,14 @@ function ProviderDetailPage() {
   };
 
 
-  const isSelected = (connectionId) => selectedConnectionIds.includes(connectionId);
+  // Keep the expensive connection controls bounded. Selection, bulk actions,
+  // testing and the move buttons still operate on the full ordered list.
+  const perPage = 40;
+  const pageCount = Math.max(1, Math.ceil(connections.length / perPage));
+  const pageIndex = connectionPage?.scope === providerScope
+    ? Math.min(connectionPage.index, pageCount - 1) : 0;
+  const pageStart = pageIndex * perPage;
+  const goToPage = (index) => setConnectionPage({ scope: providerScope, index });
 
   // Stable row callbacks: memoized ConnectionRow instances re-render only
   // when their own connection/props change (decolua/9router#6100).
@@ -1185,14 +1184,30 @@ function ProviderDetailPage() {
   }, []);
 
   const connectionsList = (
-    <div className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {connections
-        .map((conn, index) => (
+    <>
+    {pageCount > 1 && (
+      <div className="flex items-center justify-end gap-3 pb-2">
+        <span className="text-xs tabular-nums text-text-muted" aria-live="polite">
+          {pageStart + 1}–{Math.min(pageStart + perPage, connections.length)} / {connections.length}
+        </span>
+        <button type="button" aria-label="Previous page" disabled={!pageIndex}
+          className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex - 1)}>
+          <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_left</span>
+        </button>
+        <button type="button" aria-label="Next page" disabled={pageIndex + 1 >= pageCount}
+          className="rounded p-1 hover:bg-black/5 disabled:opacity-35" onClick={() => goToPage(pageIndex + 1)}>
+          <span aria-hidden="true" className="material-symbols-outlined text-[18px]">chevron_right</span>
+        </button>
+      </div>
+    )}
+    <div key={pageIndex} className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
+      {connections.slice(pageStart, pageStart + perPage)
+        .map((conn, offset) => (
           <div key={conn.id} className="flex min-w-0 items-stretch">
             <div className="flex shrink-0 items-center pl-1 sm:pl-2">
               <input
                 type="checkbox"
-                checked={isSelected(conn.id)}
+                checked={selectedIds.has(conn.id)}
                 onChange={() => toggleSelectConnection(conn.id)}
                 className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
               />
@@ -1202,9 +1217,9 @@ function ProviderDetailPage() {
                 connection={conn}
                 proxyPools={proxyPools}
                 isOAuth={isOAuth}
-                isFirst={index === 0}
-                isLast={index === connections.length - 1}
-                index={index}
+                isFirst={pageStart + offset === 0}
+                isLast={pageStart + offset === connections.length - 1}
+                index={pageStart + offset}
                 onMoveUp={handleMoveUp}
                 onMoveDown={handleMoveDown}
                 onToggleActive={handleUpdateConnectionStatus}
@@ -1220,6 +1235,7 @@ function ProviderDetailPage() {
           </div>
         ))}
     </div>
+    </>
   );
 
   const activePools = proxyPools.filter((p) => p.isActive === true);
@@ -1832,12 +1848,13 @@ function ProviderDetailPage() {
                   )}
                 </>
               )}
-              {/* Round Robin toggle */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-text-muted font-medium">Round Robin</span>
-                <Toggle
-                  checked={providerStrategy === "round-robin"}
-                  onChange={handleRoundRobinToggle}
+                <Select
+                  aria-label="Account selection"
+                  options={PROVIDER_ACCOUNT_STRATEGIES}
+                  value={providerStrategy || "inherit"}
+                  onChange={handleStrategyChange}
+                  selectClassName="min-h-9 sm:text-xs"
                 />
                 {providerStrategy === "round-robin" && (
                   <div className="flex items-center gap-1.5">
