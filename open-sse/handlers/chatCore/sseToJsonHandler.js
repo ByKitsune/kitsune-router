@@ -15,7 +15,7 @@ import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
 import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
-import { geminiFinishReason } from "../../translator/concerns/finishReason.js";
+import { geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
 import { geminiUsageMetadata } from "../../translator/concerns/usage.js";
 import { decloakOpenAIChunk } from "../../utils/toolCompressor.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
@@ -470,9 +470,11 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
       return emptyError;
     }
-    await persist(usage, "ok", ctx.serviceTier);
-    if (onRequestSuccess) await onRequestSuccess();
-    appendLog({ tokens: usage, status: "200 OK" });
+    const schemaFailure = sourceFormat === FORMATS.OPENAI_RESPONSES &&
+      responsesSchemaError(parsed.choices?.[0]?.finish_reason);
+    await persist(usage, schemaFailure ? "error" : "ok", ctx.serviceTier);
+    if (!schemaFailure && onRequestSuccess) await onRequestSuccess();
+    appendLog({ tokens: usage, status: schemaFailure ? "FAILED schema_enforcement_failed" : "200 OK" });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
     const totalLatency = Date.now() - requestStartTime;
@@ -485,7 +487,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         thinking: parsed.choices?.[0]?.message?.reasoning_content || null,
         finish_reason: parsed.choices?.[0]?.finish_reason || "unknown"
       },
-      status: "success"
+      status: schemaFailure ? "failed" : "success"
     }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
 
     // Re-attach usage explicitly. This handler already HAS the correct usage — it is

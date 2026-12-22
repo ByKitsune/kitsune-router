@@ -10,6 +10,14 @@ export function geminiFinishReason(candidate) {
   return terminalGeminiReason(candidate?.finishReason) ?? terminalGeminiReason(candidate?.finish_reason);
 }
 
+// A schema failure is a terminal generation outcome. Keep usage and the
+// response ID, but never present the invalid text as a completed answer.
+export function responsesSchemaError(reason) {
+  return reason === CLAUDE_STOP.SCHEMA_FAILED
+    ? { code: reason, message: "The model could not produce output matching the requested schema." }
+    : null;
+}
+
 // upstream finish/stop reason → OpenAI finish_reason
 export function toOpenAIFinish(reason, format) {
   switch (format) {

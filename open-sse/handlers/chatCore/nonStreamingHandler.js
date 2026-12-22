@@ -21,7 +21,7 @@ import { claimGeminiToolCallId, geminiFunctionCall, reserveGeminiToolCallIds } f
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeMediaPart } from "../../translator/concerns/multimodal.js";
-import { geminiFinishReason, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { geminiFinishReason, responsesSchemaError, toOpenAIFinish } from "../../translator/concerns/finishReason.js";
 import { extractResponseError } from "../../translator/concerns/responseError.js";
 import { getServiceTierAccounting } from "../../providers/serviceTiers.js";
 
@@ -286,10 +286,12 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     return persist("error", emptyError);
   }
 
-  const accountingError = await persist("ok");
+  const schemaFailure = sourceFormat === FORMATS.OPENAI_RESPONSES &&
+    responsesSchemaError(rawChoice?.finish_reason ?? responseBody.stop_reason);
+  const accountingError = await persist(schemaFailure ? "error" : "ok");
   if (accountingError) return accountingError;
 
-  if (onRequestSuccess) {
+  if (!schemaFailure && onRequestSuccess) {
     Promise.resolve()
       .then(onRequestSuccess)
       .catch(err => {
@@ -306,7 +308,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     if (reasoning) choice.message.reasoning_content = reasoning;
   }
 
-  appendLog({ tokens: usage, status: "200 OK" });
+  appendLog({ tokens: usage, status: schemaFailure ? "FAILED schema_enforcement_failed" : "200 OK" });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   let translatedResponse = needsTranslation(targetFormat, sourceFormat) || Array.isArray(responseBody?.choices)
@@ -364,7 +366,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
     },
     pxpipe,
-    status: "success"
+    status: schemaFailure ? "failed" : "success"
   }, { endpoint: clientRawRequest?.endpoint || null })).catch(err => {
     console.error("[RequestDetail] Failed to save:", err.message);
   });

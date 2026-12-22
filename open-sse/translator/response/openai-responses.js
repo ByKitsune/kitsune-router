@@ -9,6 +9,7 @@ import { buildChunk } from "../concerns/chunk.js";
 import { getOpenAICacheWriteUsage, toOpenAIUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { reasoningDelta, extractReasoningText, extractResponsesReasoningText, captureResponsesReasoning } from "../concerns/reasoning.js";
+import { responsesSchemaError } from "../concerns/finishReason.js";
 import { captureResponsesText } from "../concerns/responsesText.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
 import { isCompleteToolName } from "../../utils/toolCompressor.js";
@@ -192,9 +193,12 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
   // Handle finish_reason
   if (choice.finish_reason) {
     state.responsesFinishReason = choice.finish_reason;
-    for (const i in state.msgItemAdded) closeMessage(state, emit, i);
-    closeReasoning(state, emit);
-    for (const i in state.funcCallIds) closeToolCall(state, emit, i);
+    state.responsesSchemaError = responsesSchemaError(choice.finish_reason);
+    if (!state.responsesSchemaError) {
+      for (const i in state.msgItemAdded) closeMessage(state, emit, i);
+      closeReasoning(state, emit);
+      for (const i in state.funcCallIds) closeToolCall(state, emit, i);
+    }
     // Every leg receives EOF, so pivots can wait for a separate usage trailer too.
     if (responseUsage) sendCompleted(state, emit);
     else state.completionPending = true;
@@ -508,18 +512,19 @@ function sendCompleted(state, emit) {
   if (!state.completedSent) {
     state.completedSent = true;
     const incomplete = state.responsesFinishReason === OPENAI_FINISH.LENGTH;
-    const event = incomplete ? "response.incomplete" : "response.completed";
+    const error = state.responsesSchemaError ?? null;
+    const event = error ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
     emit(event, {
       type: event,
       response: {
         id: state.responseId,
         object: "response",
         created_at: state.created,
-        status: incomplete ? "incomplete" : "completed",
+        status: error ? "failed" : incomplete ? "incomplete" : "completed",
         ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
         background: false,
-        error: null,
-        output: collectCompletedOutputItems(state),
+        error,
+        output: error ? [] : collectCompletedOutputItems(state),
         ...(state.serviceTier ? { service_tier: state.serviceTier } : {}),
         ...(state.responsesUsage ? { usage: state.responsesUsage } : {})
       }
@@ -537,9 +542,11 @@ function flushEvents(state) {
     events.push({ event: eventType, data });
   };
 
-  for (const i in state.msgItemAdded) closeMessage(state, emit, i);
-  closeReasoning(state, emit);
-  for (const i in state.funcCallIds) closeToolCall(state, emit, i);
+  if (!state.responsesSchemaError) {
+    for (const i in state.msgItemAdded) closeMessage(state, emit, i);
+    closeReasoning(state, emit);
+    for (const i in state.funcCallIds) closeToolCall(state, emit, i);
+  }
   sendCompleted(state, emit);
   
   return events;
