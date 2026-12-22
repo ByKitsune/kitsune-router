@@ -78,7 +78,12 @@ describe("exact provider catalog facts at the live capability reader", () => {
     });
     expect(metadata.pricingCatalog.cost.cache_read).toBeGreaterThan(0);
     expect(metadata.pricingCatalog.cost).not.toHaveProperty("cache_write");
-    expect(metadata).not.toHaveProperty("pricing");
+    // OpenRouter now publishes its own literal text tariff. The catalog
+    // remains a separate advisory field and neither exposes an account price.
+    expect(metadata.pricing).toEqual({ input: 0.025, output: 0.1, cached: 0.005 });
+    expect(metadata.billing).toMatchObject({ kind: "metered", currency: "USD", invoiceVerified: false });
+    expect(metadata.sources).toContain("https://openrouter.ai/api/v1/models");
+    expect(getPublicModelMetadata("unrelated-private-route", model)?.pricing).toBeUndefined();
     expect(getPublicModelMetadata("unrelated-private-route", model)?.pricingCatalog).toBeUndefined();
   });
 

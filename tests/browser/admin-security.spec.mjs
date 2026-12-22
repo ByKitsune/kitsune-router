@@ -2,6 +2,10 @@ import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import { UI_TEST_PASSWORD } from "./test-settings.mjs";
 
+// Both cases use the same disposable database. A concurrent restore revokes
+// the export session and can race with deletion of the export fixture key.
+test.describe.configure({ mode: "default" });
+
 test("downloads a database backup after the operator supplies both credentials", async ({ page }) => {
   const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(login.ok()).toBe(true);
