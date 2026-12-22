@@ -1,0 +1,19 @@
+{
+  "gateway_key_env": "KITSUNE_GATEWAY_KEY",
+  "connections": [
+    { "id": "ds-1", "provider": "deepseek", "key_env": "DEEPSEEK_API_KEY" },
+    { "id": "openai-1", "provider": "openai", "key_env": "OPENAI_API_KEY" },
+    { "id": "anthropic-1", "provider": "anthropic", "key_env": "ANTHROPIC_API_KEY" },
+    { "id": "gemini-1", "provider": "gemini", "key_env": "GEMINI_API_KEY" },
+    { "id": "compat-local", "provider": "custom-local", "prefix": "lab", "url": "http://127.0.0.1:8080/v1/chat/completions", "format": "openai", "models": ["local-model"] }
+  ],
+  "aliases": {
+    "local": "lab/local-model",
+    "opus": "anthropic/claude-opus-5-6",
+    "sonnet": "anthropic/claude-sonnet-5-6"
+  },
+  "combos": [
+    { "name": "claude-options", "models": ["sonnet", "opus"] }
+  ],
+  "settings": { "comboStrategy": "fallback" }
+}

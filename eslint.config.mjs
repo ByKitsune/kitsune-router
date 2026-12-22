@@ -76,6 +76,7 @@ const eslintConfig = defineConfig([
   },
   // Match nested workspaces too; generated output is not source policy input.
   globalIgnores([
+    "gateway/target/**",
     "**/.next/**",
     "**/.next-cli-build/**",
     "**/out/**",

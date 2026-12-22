@@ -1,0 +1,1321 @@
+{
+  "routes": [
+    {
+      "path": "/api/auth/change-password",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/login",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/logout",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/oidc/callback",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/auth/oidc/start",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/auth/oidc/test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/reset-password",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/saml/acs",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/saml/metadata",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/auth/saml/start",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/auth/saml/test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/auth/status",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/cli-tools/all-statuses",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/cli-tools/antigravity-mitm/alias",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "allow": "GET, PUT"
+    },
+    {
+      "path": "/api/cli-tools/antigravity-mitm",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE",
+        "PATCH"
+      ],
+      "allow": "GET, POST, DELETE, PATCH"
+    },
+    {
+      "path": "/api/cli-tools/claude-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/cline-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/codex-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/copilot-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/cowork-mcp-registry",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/cli-tools/cowork-mcp-tools",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/cli-tools/cowork-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/deepseek-tui-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/devin-settings",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/cli-tools/droid-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/grok-build-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/hermes-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/jcode-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/kilo-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/openclaw-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/cli-tools/opencode-settings",
+      "methods": [
+        "GET",
+        "POST",
+        "PATCH",
+        "DELETE"
+      ],
+      "allow": "GET, POST, PATCH, DELETE"
+    },
+    {
+      "path": "/api/combos/[id]",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "GET, PUT, DELETE"
+    },
+    {
+      "path": "/api/combos",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/headroom/extras",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/headroom/proxy/[...path]",
+      "methods": [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "HEAD",
+        "OPTIONS"
+      ],
+      "allow": "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
+    },
+    {
+      "path": "/api/headroom/restart",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/headroom/start",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/headroom/status",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/headroom/stop",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/health",
+      "methods": [
+        "GET",
+        "OPTIONS"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/init",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/keys/[id]",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "GET, PUT, DELETE"
+    },
+    {
+      "path": "/api/keys",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/locale",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/mcp/[plugin]/message",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/mcp/[plugin]/sse",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/media-providers/tts/deepgram/voices",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/media-providers/tts/elevenlabs/voices",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/media-providers/tts/inworld/voices",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/media-providers/tts/minimax/voices",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/media-providers/tts/voices",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/metrics",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/models/alias",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "GET, PUT, DELETE"
+    },
+    {
+      "path": "/api/models/availability",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/models/catalog-sync",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/models/custom",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/models/disabled",
+      "methods": [
+        "GET",
+        "POST",
+        "DELETE"
+      ],
+      "allow": "GET, POST, DELETE"
+    },
+    {
+      "path": "/api/models",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "allow": "GET, PUT"
+    },
+    {
+      "path": "/api/models/test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/[provider]/[action]",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/oauth/codex/bulk-import",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/codex/import-token",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/cursor/auto-import",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/oauth/cursor/import",
+      "methods": [
+        "POST",
+        "GET"
+      ],
+      "allow": "POST, GET"
+    },
+    {
+      "path": "/api/oauth/gitlab/pat",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/grok-cli/bulk-import",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/iflow/cookie",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/kiro/api-key",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/kiro/auto-import",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/oauth/kiro/import-cli-proxy",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/kiro/import",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/kiro/social-authorize",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/oauth/kiro/social-exchange",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/oauth/zed/auto-import",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/oauth/zed/import",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/pricing",
+      "methods": [
+        "GET",
+        "PATCH",
+        "DELETE"
+      ],
+      "allow": "GET, PATCH, DELETE"
+    },
+    {
+      "path": "/api/provider-nodes/[id]",
+      "methods": [
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "PUT, DELETE"
+    },
+    {
+      "path": "/api/provider-nodes",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/provider-nodes/validate",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/providers/[id]/models",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/providers/[id]",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "GET, PUT, DELETE"
+    },
+    {
+      "path": "/api/providers/[id]/test-models",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/providers/[id]/test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/providers/client",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/providers/kilo/free-models",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/providers",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/providers/suggested-models",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/providers/test-batch",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/providers/validate",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/proxy-pools/[id]",
+      "methods": [
+        "GET",
+        "PUT",
+        "DELETE"
+      ],
+      "allow": "GET, PUT, DELETE"
+    },
+    {
+      "path": "/api/proxy-pools/[id]/test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/proxy-pools/cloudflare-deploy",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/proxy-pools/deno-deploy",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/proxy-pools",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/proxy-pools/vercel-deploy",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/pxpipe/health",
+      "methods": [
+        "POST",
+        "GET"
+      ],
+      "allow": "POST, GET"
+    },
+    {
+      "path": "/api/pxpipe/install",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/pxpipe/logs",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/pxpipe/restart",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/pxpipe/start",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/pxpipe/stats",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/pxpipe/status",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/pxpipe/stop",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/settings/database/export",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/settings/database",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/settings/observability",
+      "methods": [
+        "PATCH"
+      ],
+      "allow": "PATCH"
+    },
+    {
+      "path": "/api/settings/proxy-test",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/settings/require-login",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/settings",
+      "methods": [
+        "GET",
+        "PATCH"
+      ],
+      "allow": "GET, PATCH"
+    },
+    {
+      "path": "/api/settings/security",
+      "methods": [
+        "PATCH"
+      ],
+      "allow": "PATCH"
+    },
+    {
+      "path": "/api/settings/sso",
+      "methods": [
+        "PATCH"
+      ],
+      "allow": "PATCH"
+    },
+    {
+      "path": "/api/shutdown",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tags",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/translator/console-logs",
+      "methods": [
+        "GET",
+        "DELETE"
+      ],
+      "allow": "GET, DELETE"
+    },
+    {
+      "path": "/api/translator/console-logs/stream",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/translator/load",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/translator/save",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/translator/send",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/translator/translate",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tunnel/disable",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tunnel/enable",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tunnel/status",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/tunnel/tailscale-check",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/tunnel/tailscale-disable",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tunnel/tailscale-enable",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/tunnel/tailscale-install",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/usage/[connectionId]/codex-reset-credits",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST"
+    },
+    {
+      "path": "/api/usage/[connectionId]",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/chart",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/current-pricing",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/history",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/keys",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/logs",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/providers",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/request-details",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/request-logs",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/stats",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/usage/stream",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/v1/api/chat",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/audio/speech",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/audio/transcriptions",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/audio/voices",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/chat/completions",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/embeddings",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/images/generations",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/messages/count_tokens",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/messages",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/models/[...model]",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/models/info",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/models",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/responses/compact",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/responses",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1",
+      "methods": [
+        "GET",
+        "OPTIONS"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/search",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/videos/[id]",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/v1/videos/edits",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/videos/extensions",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/videos/generations",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1/web/fetch",
+      "methods": [
+        "OPTIONS",
+        "POST"
+      ],
+      "allow": "POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1beta/models/[...path]",
+      "methods": [
+        "OPTIONS",
+        "GET",
+        "POST"
+      ],
+      "allow": "GET, POST, OPTIONS"
+    },
+    {
+      "path": "/api/v1beta/models",
+      "methods": [
+        "OPTIONS",
+        "GET"
+      ],
+      "allow": "GET, OPTIONS"
+    },
+    {
+      "path": "/api/version",
+      "methods": [
+        "GET"
+      ],
+      "allow": "GET"
+    },
+    {
+      "path": "/api/version/shutdown",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    },
+    {
+      "path": "/api/version/update",
+      "methods": [
+        "POST"
+      ],
+      "allow": "POST"
+    }
+  ],
+  "cors": {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, X-API-Key, X-Connection-Id, Idempotency-Key, Anthropic-Beta, Anthropic-Version, OpenAI-Beta, X-Stainless-Lang, X-Stainless-Package-Version, X-Stainless-Os, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout",
+    "Access-Control-Max-Age": "86400",
+    "Access-Control-Expose-Headers": "x-request-id, x-should-retry, Retry-After"
+  },
+  "ollama": {
+    "models": [
+      {
+        "name": "llama3.2",
+        "modified_at": "2025-12-26T00:00:00Z",
+        "size": 2000000000,
+        "digest": "abc123def456",
+        "details": {
+          "format": "gguf",
+          "family": "llama",
+          "parameter_size": "3B",
+          "quantization_level": "Q4_K_M"
+        }
+      },
+      {
+        "name": "qwen2.5",
+        "modified_at": "2025-12-26T00:00:00Z",
+        "size": 4000000000,
+        "digest": "def456abc123",
+        "details": {
+          "format": "gguf",
+          "family": "qwen",
+          "parameter_size": "7B",
+          "quantization_level": "Q4_K_M"
+        }
+      }
+    ]
+  },
+  "locales": [
+    "en",
+    "vi",
+    "zh-CN",
+    "zh-TW",
+    "ja",
+    "pt-BR",
+    "pt-PT",
+    "ko",
+    "es",
+    "de",
+    "fr",
+    "he",
+    "ar",
+    "ru",
+    "pl",
+    "cs",
+    "nl",
+    "tr",
+    "uk",
+    "tl",
+    "id",
+    "km",
+    "th",
+    "hi",
+    "bn",
+    "ur",
+    "ro",
+    "sv",
+    "it",
+    "el",
+    "hu",
+    "fi",
+    "da",
+    "no",
+    "fa"
+  ]
+}

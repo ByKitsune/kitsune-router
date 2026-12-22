@@ -29,6 +29,7 @@
   },
   "ignorePatterns": [
     "**/node_modules/**",
+    "gateway/target/**",
     "**/.next/**",
     "**/.next-cli-build/**",
     "**/out/**",

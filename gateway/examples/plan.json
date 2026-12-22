@@ -1,0 +1,10 @@
+{
+  "model": "my-pool",
+  "body": { "messages": [{ "role": "user", "content": "Hello" }] },
+  "aliases": { "writer": "anthropic/claude-sonnet-5-6" },
+  "combos": [{ "name": "my-pool", "models": ["writer", "openai/gpt-5.4"] }],
+  "connections": [
+    { "id": "a", "provider": "anthropic", "isActive": true },
+    { "id": "b", "provider": "openai", "isActive": true }
+  ]
+}

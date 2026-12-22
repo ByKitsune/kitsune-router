@@ -60,3 +60,6 @@ cli/.build-home/
 .data/
 verification/
 .verification/
+
+# Keep the Rust workspace out of the legacy npm distribution
+/gateway/
