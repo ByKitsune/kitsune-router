@@ -44,6 +44,8 @@ function loadDirectoryEnvironment(directory, env) {
     const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
     if (!match) continue;
     const [, key, raw] = match;
+    // A copied state directory cannot consent to third-party OAuth access.
+    if (key === "KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED" || key === "KITSUNE_OFFICIAL_AGENT_ONLY") continue;
     const suffix = key.match(INTERNAL_ENV)?.[1];
     if (key === "NEXT_MANUAL_SIG_HANDLE" || PROCESS_ONLY_ENV.has(suffix) || ["MIGRATE_FROM", "MIGRATION"].includes(suffix)) continue;
     // The already resolved directory must not change under subsequent imports.

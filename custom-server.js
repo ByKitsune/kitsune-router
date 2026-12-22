@@ -9,6 +9,8 @@ const { migrateLegacyEnvironment } = require("./cli/hooks/dataDirectory.js");
 // Pure startup option aliases only. Peer proofs remain boot-generated below.
 migrateLegacyEnvironment(process.env);
 process.env.KITSUNE_OFFICIAL_AGENT_ONLY = "1";
+// Pin the operator’s explicit choice before automatic dotenv discovery.
+process.env.KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED ??= "";
 
 const managedShutdown = require.main === module;
 if (managedShutdown) {
