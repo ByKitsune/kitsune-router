@@ -96,6 +96,9 @@ export async function POST(request) {
   }
   try {
     const body = await request.json();
+    if (Object.hasOwn(body, "quotaCaps")) {
+      return NextResponse.json({ error: "Set quota caps on an existing Claude or Codex OAuth account" }, { status: 400 });
+    }
     const provider = normalizeProviderId(body.provider);
     const { apiKey, name, displayName, priority, globalPriority, defaultModel, testStatus } = body;
     const proxyConfig = normalizeProxyConfig(body);

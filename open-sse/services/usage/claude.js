@@ -33,6 +33,9 @@ const USAGE_CACHE_TTL_MS = 300000;
 const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
+  // A strict selector has its own scoped in-flight cache. Never share
+  // malformed-window sentinels or a stale dashboard observation with it.
+  if (options?.strict) return fetchClaudeUsageRaw(accessToken, proxyOptions, options.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS), true);
   const force = options?.force === true;
   const cacheKey = accessToken ? JSON.stringify([accessToken, getRefreshProxyKey(proxyOptions)]) : null;
 
@@ -74,12 +77,12 @@ export async function getClaudeUsage(accessToken, proxyOptions = null, options =
   return promise;
 }
 
-async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
+async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = false) {
   try {
     // Skip OAuth usage call while this token is cooling down from a recent 429
     const cooldownUntil = oauthCooldown.get(accessToken);
     if (cooldownUntil && Date.now() < cooldownUntil) {
-      return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+      return strict ? {} : await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
     }
     // Expired cooldown: sweep so a rotated token cannot leave a permanent entry.
     if (cooldownUntil) sweepExpired(oauthCooldown, (until) => until);
@@ -106,28 +109,30 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
 
       const createQuotaObject = (window) => {
         const used = window.utilization;
+        const resetAt = parseResetTime(window.resets_at);
+        if (strict && (!Number.isFinite(used) || used < 0 || used > 100 || (window.resets_at != null && !resetAt))) return null;
         const remaining = Math.max(0, 100 - used);
         return {
           used,
           total: 100,
           remaining,
           remainingPercentage: remaining,
-          resetAt: parseResetTime(window.resets_at),
+          resetAt,
           unlimited: false,
         };
       };
 
-      if (hasUtilization(data.five_hour)) {
+      if (hasUtilization(data.five_hour) || (strict && data.five_hour != null)) {
         quotas["session (5h)"] = createQuotaObject(data.five_hour);
       }
 
-      if (hasUtilization(data.seven_day)) {
+      if (hasUtilization(data.seven_day) || (strict && data.seven_day != null)) {
         quotas["weekly (7d)"] = createQuotaObject(data.seven_day);
       }
 
       // Parse model-specific weekly windows (e.g. seven_day_sonnet, seven_day_opus)
       for (const [key, value] of Object.entries(data)) {
-        if (key.startsWith("seven_day_") && key !== "seven_day" && hasUtilization(value)) {
+        if (key.startsWith("seven_day_") && key !== "seven_day" && (hasUtilization(value) || (strict && value != null))) {
           const modelName = key.replace("seven_day_", "");
           quotas[`weekly ${modelName} (7d)`] = createQuotaObject(value);
         }
@@ -141,9 +146,10 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
         for (const limit of data.limits) {
           if (limit?.kind !== "weekly_scoped") continue;
           const modelName = String(limit?.scope?.model?.display_name || "").trim().toLowerCase();
-          if (!modelName || typeof limit.percent !== "number") continue;
-          quotas[`weekly ${modelName} (7d)`] = createQuotaObject({
-            utilization: Math.max(0, Math.min(100, limit.percent)),
+          if (!modelName || (!strict && typeof limit.percent !== "number")) continue;
+          const key = `weekly ${modelName} (7d)`;
+          quotas[key] = strict && Object.hasOwn(quotas, key) ? null : createQuotaObject({
+            utilization: strict ? limit.percent : Math.max(0, Math.min(100, limit.percent)),
             resets_at: limit.resets_at,
           });
         }
@@ -171,7 +177,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal) {
 
     // Fallback: legacy settings + org usage endpoint
     console.warn(`[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`);
-    return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+    return strict ? {} : await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
   } catch (error) {
     if (signal.aborted) throw error;
     return { message: "Unable to load Claude usage." };

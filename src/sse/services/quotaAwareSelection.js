@@ -1,3 +1,4 @@
+import { validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { getModelQuotaFamily, getModelUpstreamId, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { CODEX_REVIEW_SUFFIX } from "open-sse/providers/models/helpers.js";
 import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
@@ -80,6 +81,39 @@ function applicableQuotas(provider, quotas, model) {
     return tokens.length > 0 && modelTokens.some((_, index) =>
       tokens.every((token, offset) => modelTokens[index + offset] === token));
   }), sessionKey };
+}
+
+// Unknown, expired or incomplete measurements are not headroom. Only
+// windows applicable to the resolved model count toward the configured caps.
+export function evaluateQuotaCaps(provider, caps, usage, model, now) {
+  const unknown = { blocked: true, unknown: true };
+  if (!usage?.quotas || !validQuotaCaps(caps)) return unknown;
+  const { entries } = applicableQuotas(provider, usage.quotas, model);
+  let reset = 0;
+  let blocked = false;
+  let missingReset = false;
+  for (const [window, limit] of Object.entries(caps)) {
+    let found = false;
+    for (const [name, quota] of entries) {
+      const matches = provider === "codex"
+        ? name === window || name === "review_" + window || name === "spark_" + window
+        : window === "session" ? name === "session (5h)" : /^weekly(?: .+)? \(7d\)$/.test(name);
+      if (!matches) continue;
+      found = true;
+      const used = quota?.used;
+      const total = quota?.total;
+      const resetMs = Date.parse(quota?.resetAt);
+      if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0 || used < 0 || used > total
+        || (quota.resetAt != null && (!Number.isFinite(resetMs) || resetMs <= now))) return unknown;
+      if (used * 100 >= limit * total) {
+        blocked = true;
+        if (!Number.isFinite(resetMs)) missingReset = true;
+        else reset = Math.max(reset, resetMs);
+      }
+    }
+    if (!found) return unknown;
+  }
+  return { blocked, resetAt: reset && !missingReset ? new Date(reset).toISOString() : null };
 }
 
 function fractionFromQuota(quota) {

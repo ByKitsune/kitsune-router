@@ -1,3 +1,4 @@
+import { supportsQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { NextResponse } from "next/server";
 import { getProviderConnectionById } from "@/lib/localDb";
 import { getProviderModels, PROVIDER_ID_TO_ALIAS, filterAdvertisedModels } from "open-sse/config/providerModels.js";
@@ -19,6 +20,11 @@ export async function POST(request, { params }) {
     }
 
     const providerId = connection.provider;
+    // The model pinger targets a provider pool, not a specific credential.
+    // Do not redirect a capped account's diagnostic to another account.
+    if (supportsQuotaCaps(providerId) && connection.quotaCaps != null) {
+      return NextResponse.json({ error: "Model probes are disabled for connections with quota caps." }, { status: 409 });
+    }
     const isCompatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
     const alias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
 

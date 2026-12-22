@@ -56,3 +56,20 @@ describe("Claude quota failures recover without force or process restart", () =>
     expect(network.fetch).toHaveBeenCalledTimes(1);
   });
 });
+
+it("isolates malformed and duplicate scoped windows from dashboard usage", async () => {
+  const scoped = { kind: "weekly_scoped", scope: { model: { display_name: "Opus" } }, percent: 1 };
+  for (const entry of [
+    { seven_day_opus: { utilization: -1 } },
+    { seven_day_opus: { utilization: "unknown" } },
+    { seven_day_opus: { utilization: 4 }, limits: [scoped] },
+    { limits: [{ ...scoped, percent: -1 }] },
+  ]) {
+    network.fetch.mockResolvedValueOnce(Response.json({ seven_day: { utilization: 10 }, ...entry }));
+    const result = await getClaudeUsage("limited", null, { strict: true });
+    expect(result.quotas["weekly opus (7d)"]).toBeNull();
+    expect(result.quotas["weekly (7d)"].used).toBe(10);
+  }
+  network.fetch.mockResolvedValueOnce(quota(25));
+  expect((await getClaudeUsage("limited")).quotas["session (5h)"].used).toBe(25);
+});

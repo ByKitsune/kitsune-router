@@ -277,3 +277,61 @@ describe("Claude remaining-first routing", () => {
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("cl-next", expect.objectContaining({ consecutiveUseCount: 1 }));
   });
 });
+
+describe("strict per-connection quota caps (#6243)", () => {
+  const account = { id: "reserved", provider: "codex", accessToken: "reserved-token", isActive: true,
+    providerSpecificData: { workspaceId: "workspace" }, quotaCaps: { session: 50, weekly: 70 } };
+  const sessionReset = new Date(Date.now() + 600000).toISOString();
+  const weekReset = new Date(Date.now() + 7200000).toISOString();
+  const usage = (used, weekly) => ({ quotas: {
+    session: { used, total: 100, resetAt: sessionReset }, weekly: { used: weekly, total: 100, resetAt: weekReset },
+  } });
+  beforeEach(() => {
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: false, fallbackStrategy: "fill-first" });
+    mocks.getProviderConnections.mockResolvedValue([account]);
+  });
+
+  it("blocks either limit even when advisory selection is disabled, then rechecks before readmission", async () => {
+    mocks.getCodexUsage.mockResolvedValueOnce(usage(50, 69)).mockResolvedValueOnce(usage(50, 70))
+      .mockResolvedValueOnce(usage(49, 71)).mockResolvedValueOnce(usage(1, 0));
+    for (const retryAfter of [sessionReset, weekReset, weekReset]) {
+      expect(await getProviderCredentials("codex")).toMatchObject({ allRateLimited: true, lastErrorCode: 429, retryAfter });
+    }
+    expect((await getProviderCredentials("codex")).connectionId).toBe(account.id);
+    expect(mocks.getCodexUsage).toHaveBeenCalledTimes(4);
+    expect(mocks.getCodexUsage.mock.calls[0][2]).toMatchObject({ force: true, accountId: "workspace" });
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+  it("does not borrow cached headroom after an error or an incomplete probe", async () => {
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: true });
+    mocks.getCodexUsage.mockResolvedValueOnce(usage(2, 3)).mockRejectedValueOnce(Error("offline"))
+      .mockResolvedValueOnce({ quotas: { session: { used: 0, total: 100 } } })
+      .mockResolvedValueOnce(usage(-1, 3))
+      .mockResolvedValueOnce({ quotas: { ...usage(1, 3).quotas, session: { used: 10, total: 100, resetAt: "2020-01-01" } } });
+    expect((await getProviderCredentials("codex")).connectionId).toBe(account.id);
+    for (let i = 0; i < 4; i++) {
+      expect(await getProviderCredentials("codex")).toMatchObject({ allRateLimited: true, lastErrorCode: 503 });
+    }
+  });
+  it("never revives a capped account through a pin or forced retry and leaves uncapped rows alone", async () => {
+    mocks.getProviderConnections.mockResolvedValue([account, { ...account, id: "other", quotaCaps: null }]);
+    mocks.getCodexUsage.mockResolvedValue(usage(3, 70));
+    expect((await getProviderCredentials("codex", null, null, { preferredConnectionId: account.id })).connectionId).toBe("other");
+    const retry = await getProviderCredentials("codex", null, null, { retryConnectionId: account.id });
+    expect(retry?.connectionId).not.toBe(account.id);
+    expect(mocks.getCodexUsage).toHaveBeenCalledTimes(2);
+  });
+  it("filters only applicable Claude windows and shares an in-flight probe", async () => {
+    mocks.getProviderConnections.mockResolvedValue([{ ...account, provider: "claude", quotaCaps: { weekly: 50 } }]);
+    mocks.getClaudeUsage.mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return { quotas: { "weekly (7d)": { used: 1, total: 100 }, "weekly opus (7d)": { used: 50, total: 100 } } };
+    });
+    const [opus, sonnet] = await Promise.all(["claude-opus-4-6", "claude-sonnet-4-6"].map(model =>
+      getProviderCredentials("claude", null, model)));
+    expect(opus).toMatchObject({ allRateLimited: true, lastErrorCode: 429 });
+    expect(sonnet.connectionId).toBe(account.id);
+    expect(mocks.getClaudeUsage).toHaveBeenCalledOnce();
+    expect(mocks.getClaudeUsage.mock.calls[0][2].force).toBe(true);
+  });
+});

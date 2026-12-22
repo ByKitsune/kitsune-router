@@ -8,7 +8,7 @@ import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from
 const RUNTIME_FIELDS = new Set(["lastUsedAt", "consecutiveUseCount"]);
 
 const OPTIONAL_FIELDS = [
-  "displayName", "email", "globalPriority", "defaultModel",
+  "displayName", "email", "globalPriority", "defaultModel", "quotaCaps",
   "accessToken", "refreshToken", "expiresAt", "tokenType",
   "scope", "projectId", "apiKey", "testStatus",
   "lastTested", "lastError", "lastErrorAt", "rateLimitedUntil", "expiresIn", "errorCode",
@@ -455,7 +455,7 @@ export async function reorderProviderConnections(providerId) {
 export async function cleanupProviderConnections() {
   const db = await getAdapter();
   const fieldsToCheck = [
-    "displayName", "email", "globalPriority", "defaultModel",
+    "displayName", "email", "globalPriority", "defaultModel", "quotaCaps",
     "accessToken", "refreshToken", "expiresAt", "tokenType",
     "scope", "projectId", "apiKey", "testStatus",
     "lastTested", "lastError", "lastErrorAt", "rateLimitedUntil", "expiresIn",

@@ -33,18 +33,22 @@ function getCodexRateLimitBody(snapshot) {
     : snapshot;
 }
 
-function formatCodexWindow(window) {
-  const used = Math.max(0, Math.min(100, toFiniteNumber(window?.used_percent ?? window?.percent_used, 0)));
+function formatCodexWindow(window, strict) {
+  const percent = toFiniteNumber(window?.used_percent ?? window?.percent_used, null);
+  const reset = window?.reset_at ?? window?.resets_at ?? window?.resetAt ?? null;
+  const resetAt = parseResetTime(reset);
+  if (strict && (percent == null || percent < 0 || percent > 100 || (reset != null && !resetAt))) return null;
+  const used = Math.max(0, Math.min(100, percent ?? 0));
   return {
     used,
     total: 100,
     remaining: Math.max(0, 100 - used),
-    resetAt: parseResetTime(window?.reset_at ?? window?.resets_at ?? window?.resetAt ?? null),
+    resetAt,
     unlimited: false,
   };
 }
 
-function appendCodexQuotaWindows(quotas, prefix, snapshot) {
+function appendCodexQuotaWindows(quotas, prefix, snapshot, strict) {
   const rateLimit = getCodexRateLimitBody(snapshot);
   if (!rateLimit) return false;
 
@@ -52,12 +56,14 @@ function appendCodexQuotaWindows(quotas, prefix, snapshot) {
   const secondary = rateLimit.secondary_window || rateLimit.secondary || snapshot.secondary_window || snapshot.secondary;
   let added = false;
 
-  if (primary) {
-    quotas[prefix ? `${prefix}_session` : "session"] = formatCodexWindow(primary);
-    added = true;
-  }
-  if (secondary) {
-    quotas[prefix ? `${prefix}_weekly` : "weekly"] = formatCodexWindow(secondary);
+  for (const [window, fallback] of [[primary, "session"], [secondary, "weekly"]]) {
+    if (!window) continue;
+    // A weekly-only plan can report its seven-day limit as primary.
+    const seconds = window.limit_window_seconds;
+    const kind = seconds === 604800 ? "weekly" : seconds === 18000 ? "session" : fallback;
+    const key = prefix ? `${prefix}_${kind}` : kind;
+    const ambiguous = seconds != null && ![604800, 18000].includes(seconds);
+    quotas[key] = strict && (ambiguous || Object.hasOwn(quotas, key)) ? null : formatCodexWindow(window, strict);
     added = true;
   }
 
@@ -127,15 +133,18 @@ function codexQuotaRecoveryEvidence(data, accountId, now = Date.now()) {
 export async function getCodexUsage(accessToken, proxyOptions = null, options = {}) {
   const signal = options?.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
   const recoveryAccountId = options?.recoveryAccountId;
+  const strict = options?.force === true;
+  const accountId = recoveryAccountId || (strict && options.accountId);
+  if (accountId && (typeof accountId !== "string" || !/^[\w-]{1,256}$/.test(accountId))) return {};
   try {
     const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
       method: "GET",
       signal,
-      ...(recoveryAccountId ? { redirect: "error" } : {}),
+      ...(recoveryAccountId || strict ? { redirect: "error" } : {}),
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
-        ...(recoveryAccountId ? { "ChatGPT-Account-ID": recoveryAccountId } : {}),
+        ...(accountId ? { "ChatGPT-Account-ID": accountId } : {}),
       },
     }, proxyOptions);
 
@@ -146,15 +155,16 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
 
     const data = await response.json();
     signal.throwIfAborted();
+    if (strict && accountId && [data.account_id, data.chatgpt_account_id].some(id => id != null && id !== accountId)) return {};
     const normalRateLimit = data.rate_limit || data.rate_limits || data.rate_limits_by_limit_id?.codex || {};
     const reviewRateLimit = getCodexReviewRateLimit(data);
     const sparkRateLimit = getCodexSparkRateLimit(data);
     const availableResetCredits = Math.max(0, toFiniteNumber(data.rate_limit_reset_credits?.available_count, 0));
     const quotas = {};
 
-    appendCodexQuotaWindows(quotas, "", normalRateLimit);
-    appendCodexQuotaWindows(quotas, "review", reviewRateLimit);
-    appendCodexQuotaWindows(quotas, "spark", sparkRateLimit);
+    appendCodexQuotaWindows(quotas, "", normalRateLimit, strict);
+    appendCodexQuotaWindows(quotas, "review", reviewRateLimit, strict);
+    appendCodexQuotaWindows(quotas, "spark", sparkRateLimit, strict);
 
     return {
       plan: data.plan_type || data.summary?.plan || "unknown",

@@ -1,8 +1,10 @@
+import { supportsQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
+import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { parseUpstreamError } from "open-sse/utils/error.js";
@@ -688,6 +690,8 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
         const valid = res.status !== 401 && res.status !== 403;
         return { valid, error: valid ? null : "Invalid API key" };
       }
+      case "tokenrouter":
+        return await validateTokenRouterKey(connection.apiKey, (url, options) => fetchWithConnectionProxy(url, options, effectiveProxy));
       case "bykitsune": {
         const res = await fetchWithConnectionProxy(PROVIDERS.bykitsune.validateUrl, {
           headers: { Authorization: `Bearer ${connection.apiKey}` },
@@ -908,6 +912,27 @@ case "llm7": {
   }
 }
 
+// Codex normally tests by posting to the inference endpoint. Capped
+// accounts get only a passive, account-scoped usage check. A transient
+// reporting failure must not change health, reset cooldowns or trigger a POST.
+async function testCappedCodex(connection, effectiveProxy) {
+  const start = Date.now();
+  let valid = false;
+  try {
+    const { getCodexUsage } = await import("open-sse/services/usage/codex.js");
+    const data = connection.providerSpecificData;
+    const accountId = data?.workspaceId || data?.chatgptAccountId || data?.accountId;
+    if (connection.accessToken) {
+      const usage = await getCodexUsage(connection.accessToken, effectiveProxy, { force: true, accountId });
+      valid = Object.values(usage?.quotas || {}).some(window => window != null);
+    }
+  } catch {
+    // Proxy and provider exceptions may include sensitive connection details.
+  }
+  return { valid, error: valid ? null : "Unable to verify capped Codex usage.",
+    latencyMs: Date.now() - start, testedAt: new Date().toISOString() };
+}
+
 /**
  * Test a single connection by ID, update DB, and return result.
  */
@@ -924,6 +949,15 @@ export async function testSingleConnection(id) {
   if (restriction) return { valid: false, error: claudeAccessDetails(restriction).message, latencyMs: 0, testedAt: new Date().toISOString() };
 
   const effectiveProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+
+  if (supportsQuotaCaps(connection.provider) && connection.quotaCaps != null) {
+    if (connection.provider === "codex") return testCappedCodex(connection, effectiveProxy);
+    // Claude OAuth already uses a local expiry check with optional refresh.
+    if (connection.authType === "apikey" || connection.authType === "cookie") {
+      return { valid: false, error: "Synthetic probes are disabled for connections with quota caps.",
+        latencyMs: 0, testedAt: new Date().toISOString() };
+    }
+  }
 
   if (effectiveProxy.connectionProxyEnabled && effectiveProxy.connectionProxyUrl && !effectiveProxy.vercelRelayUrl) {
     const proxyResult = await testProxyUrl({ proxyUrl: effectiveProxy.connectionProxyUrl });

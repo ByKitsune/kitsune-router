@@ -194,7 +194,9 @@ function shouldSkipAfterFailure(state, key, nowMs = Date.now()) {
 }
 
 async function pingConnection(conn, provider, providerConfig, handler, deps, state, canContinue) {
-  if (!canContinue()) return;
+  // Auto-pings execute outside the normal selector and consume quota.
+  // A configured cap takes precedence over an earlier opt-in to warm-ups.
+  if (!canContinue() || conn.quotaCaps != null) return;
   const key = cacheKey(provider, conn.id);
 
   // resetAt is stable for time-based windows; Codex polls every tick because inactive windows slide forward.
@@ -213,6 +215,7 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
     const r = await deps.refreshAndUpdateCredentials(connection, false, proxyOptions);
     if (!canContinue()) return;
     connection = r.connection;
+    if (connection.quotaCaps != null || connection.id !== conn.id || connection.provider !== provider) return;
   } catch (e) {
     state.failureCache[key] = Date.now();
     console.warn(`[AutoPing] ${provider}:${conn.id}: refresh failed: ${e.message}`);
@@ -250,6 +253,13 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
   if (!shouldPingForReset(providerConfig, cachedReset, resetAt, now)) return;
   if (wasPingedRecently(connection, providerConfig.minPingIntervalMs, now)) return;
   if (lastPingedResetKey === resetKey) return;
+
+  // Quota polling can outlive an operator edit. Never warm a replacement
+  // account or use stale proxy settings after the original read.
+  const current = (await deps.getProviderConnections({ provider, isActive: true })).find(row => row.id === conn.id);
+  if (!canContinue() || !current || current.quotaCaps != null || current.authType !== "oauth"
+      || current.accessToken !== connection.accessToken
+      || JSON.stringify(current.providerSpecificData) !== JSON.stringify(conn.providerSpecificData)) return;
 
   const catchingUpReset = resetAt !== quota.resetAt;
   if (catchingUpReset) state.resetCache[key] = resetAt;

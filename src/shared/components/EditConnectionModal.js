@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import { supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -42,6 +43,8 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         setFormData({
           name: connection.name || "",
           priority: connection.priority || 1,
+          session: connection.quotaCaps?.session ?? "",
+          weekly: connection.quotaCaps?.weekly ?? "",
           apiKey: "",
         });
       }
@@ -182,14 +185,25 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     await validateCredentials();
   };
 
+  const showCaps = supportsQuotaCaps(connection?.provider);
+  const caps = {};
+  for (const window of ["session", "weekly"]) {
+    if (formData[window] != null && formData[window] !== "") caps[window] = Number(formData[window]);
+  }
+  const quotaCaps = Object.keys(caps).length ? caps : null;
+  const invalidCaps = showCaps && !validQuotaCaps(quotaCaps);
+
   const handleSubmit = async () => {
-    if (!connection || saving || validating) return;
+    if (!connection || saving || validating || invalidCaps) return;
     setSaving(true);
     try {
       const updates = {
         name: formData.name,
         priority: formData.priority,
       };
+      if (showCaps && ["session", "weekly"].some(window => quotaCaps?.[window] !== connection.quotaCaps?.[window])) {
+        updates.quotaCaps = quotaCaps;
+      }
       if (isAzure || isCloudflareAi || providerRegions || connectionBaseUrl) {
         updates.providerSpecificData = providerSpecificData;
         if (JSON.stringify(providerSpecificData || {}) !== JSON.stringify(connection.providerSpecificData || {})) {
@@ -240,6 +254,21 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           value={formData.priority}
           onChange={(e) => setFormData({ ...formData, priority: Number.parseInt(e.target.value, 10) || 1 })}
         />
+        {showCaps && (
+          <fieldset className="min-w-0 space-y-2 rounded-xl border border-border p-3">
+            <legend className="px-1 text-sm font-semibold">Account usage limits</legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Input type="number" min="0" max="100" step="any" label="5-hour usage cap (%)"
+                disabled={saving} value={formData.session ?? ""} placeholder="Unlimited"
+                onChange={e => setFormData({ ...formData, session: e.target.value })} />
+              <Input type="number" min="0" max="100" step="any" label="Weekly usage cap (%)"
+                disabled={saving} value={formData.weekly ?? ""} placeholder="Unlimited"
+                onChange={e => setFormData({ ...formData, weekly: e.target.value })} />
+            </div>
+            <p className="text-xs text-text-muted">Leave blank for no limit. Routing skips this account if either limit is reached or usage cannot be verified.</p>
+            {invalidCaps && <p role="alert" className="text-xs text-red-500">Enter a percentage above 0 and up to 100.</p>}
+          </fieldset>
+        )}
         {connectionBaseUrl && (
           <Input
             label={connectionBaseUrl.label || "Base URL"}
@@ -342,7 +371,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         )}
 
         <div className="flex gap-2">
-          <Button onClick={handleSubmit} fullWidth disabled={saving || validating}>{saving ? "Saving..." : "Save"}</Button>
+          <Button onClick={handleSubmit} fullWidth disabled={saving || validating || invalidCaps}>{saving ? "Saving..." : "Save"}</Button>
           <Button onClick={handleClose} variant="ghost" fullWidth>Cancel</Button>
         </div>
       </div>
@@ -357,6 +386,7 @@ EditConnectionModal.propTypes = {
     name: PropTypes.string,
     email: PropTypes.string,
     priority: PropTypes.number,
+    quotaCaps: PropTypes.shape({ session: PropTypes.number, weekly: PropTypes.number }),
     authType: PropTypes.string,
     provider: PropTypes.string,
     proxyPoolId: PropTypes.string,

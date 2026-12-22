@@ -81,6 +81,31 @@ describe("quota auto-ping", () => {
     vi.setSystemTime(new Date("2026-01-01T12:00:00.000Z"));
   });
 
+  it.each(["claude", "codex"])("skips opted-in %s accounts with quota caps before any network access", async provider => {
+    deps.getSettings.mockResolvedValue({ [provider + "AutoPing"]: { connections: { one: true } } });
+    deps.getProviderConnections.mockResolvedValue([
+      { id: "one", provider, authType: "oauth", accessToken: "token", quotaCaps: { weekly: 70 } },
+      { id: "peer", provider, authType: "oauth", accessToken: "other" },
+    ]);
+    await runQuotaAutoPingTick(deps, state);
+    for (const call of [deps.resolveConnectionProxyConfig, deps.refreshAndUpdateCredentials, getClaudeUsage, getCodexUsage,
+      deps.proxyAwareFetch, deps.getExecutor, deps.updateProviderConnection]) expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each(["refresh", "usage"])("does not ping if caps were added during %s", async phase => {
+    const row = { id: "one", provider: "codex", authType: "oauth", accessToken: "token" };
+    const capped = { ...row, quotaCaps: { session: 10 } };
+    deps.getSettings.mockResolvedValue({ codexAutoPing: { connections: { one: true } } });
+    deps.getProviderConnections.mockResolvedValueOnce([row]).mockResolvedValue([capped]);
+    if (phase === "refresh") deps.refreshAndUpdateCredentials.mockResolvedValueOnce({ connection: capped });
+    state.resetCache["codex:one"] = "2026-01-01T17:00:00.000Z";
+    getCodexUsage.mockResolvedValue({ quotas: { session: { used: 11, total: 100, resetAt: "2026-01-01T17:01:00.000Z" } } });
+    await runQuotaAutoPingTick(deps, state);
+    expect(getCodexUsage).toHaveBeenCalledTimes(phase === "refresh" ? 0 : 1);
+    expect(deps.getExecutor).not.toHaveBeenCalled();
+    expect(deps.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
   it("does not ping Codex when setting is absent", async () => {
     deps.getSettings.mockResolvedValue({});
 

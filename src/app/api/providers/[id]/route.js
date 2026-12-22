@@ -1,3 +1,4 @@
+import { supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { NextResponse } from "next/server";
 import {
   getProviderConnectionById,
@@ -121,6 +122,12 @@ export async function PUT(request, { params }) {
 
     const updateData = {};
     if (name !== undefined) updateData.name = name;
+    if (Object.hasOwn(body, "quotaCaps")) {
+      if (!supportsQuotaCaps(existing.provider) || !validQuotaCaps(body.quotaCaps)) {
+        return NextResponse.json({ error: "Invalid quota caps" }, { status: 400 });
+      }
+      updateData.quotaCaps = body.quotaCaps;
+    }
     if (priority !== undefined) updateData.priority = priority;
     if (globalPriority !== undefined) updateData.globalPriority = globalPriority;
     if (defaultModel !== undefined) updateData.defaultModel = defaultModel;
