@@ -36,7 +36,7 @@ describe("connection row memoization contract", () => {
     expect(page).toContain('const handleMoveUp = useCallback((index) => handleSwapPriority(index, index - 1), [handleSwapPriority])');
     expect(page).toContain("onMoveUp={handleMoveUp}");
     expect(page).toContain("onToggleActive={handleUpdateConnectionStatus}");
-    expect(page).toContain("index={index}");
+    expect(page).toContain("index={pageStart + offset}");
     expect(card).toContain("const handleMoveUp = useCallback((index) => handleSwapPriority(index, index - 1), [handleSwapPriority])");
     expect(card).toContain("onMoveUp={handleMoveUp}");
   });

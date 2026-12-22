@@ -42,14 +42,14 @@ function compile(filename) {
     if (id.endsWith(".css")) return {};
     if (id === "react") return { ...React, useState(value) {
       const original = React.useState(value);
-      if (value?.fallbackStrategy === "fill-first") return [initialSettings, () => {}];
+      if (value?.fallbackStrategy === "auto") return [initialSettings, () => {}];
       if (value === true) return [false, () => {}];
       return original;
     } };
     if (id === "@/shared/components") return {
       Card: ({ children, id }) => React.createElement("section", { id }, children),
       Button: ({ children }) => React.createElement("button", {}, children),
-      Toggle: compile(togglePath).default, Input: hidden,
+      Toggle: compile(togglePath).default, Input: hidden, Select: hidden,
     };
     if (id === "@/shared/components/Modal") return { __esModule: true, default: hidden, ConfirmModal: hidden };
     if (id === "@/shared/components/LanguageSwitcher" || id === "@/shared/components/LocaleBadge") return { __esModule: true, default: hidden };
