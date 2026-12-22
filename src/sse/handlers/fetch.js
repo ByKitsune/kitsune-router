@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   getProviderCredentials,
@@ -171,6 +172,7 @@ const handleSingleProviderFetch = withAccountLoad(async (accountLoad, body, prov
 
   // No-auth fetch path (kept for parity though no current fetch provider sets noAuth)
   if (resolvedProvider.noAuth) {
+    if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
     log.info("AUTH", `\x1b[32m${providerId} no-auth mode\x1b[0m`);
     const result = await handleFetchCore({
       url: targetUrl,

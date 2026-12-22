@@ -617,6 +617,9 @@ export async function recoverUnpricedUsage(signal) {
 
 export async function enqueueRequestUsage(entry) {
   if (!entry || typeof entry !== "object") throw new TypeError("Usage entry is required");
+  // Only the isolated Bun profile launcher may install a dedicated usage
+  // ledger. Capture it before the first await, including during shutdown.
+  const ledger = globalThis[Symbol.for("kitsunerouter.nativeUsageLedger.v1")];
   const submitted = structuredClone({
     eventId: entry.eventId, timestamp: entry.timestamp || new Date().toISOString(), provider: entry.provider || null, model: entry.model || null,
     connectionId: entry.connectionId || null, apiKey: entry.apiKey || null, endpoint: entry.endpoint || null,
@@ -657,7 +660,7 @@ export async function enqueueRequestUsage(entry) {
   // retry quote) while it waits. Only the active pricing group can expand it.
   const bytes = Buffer.byteLength(JSON.stringify(snapshot));
   const operation = admitUsage(state, eventId, bytes, async () => {
-    if (hasAcceptedUsage(db, eventId)) { state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
+    if (!ledger && hasAcceptedUsage(db, eventId)) { state.duplicates++; return { eventId, accepted: true, duplicate: true }; }
     if (!Object.hasOwn(snapshot, "quote")) {
       const { cost, breakdown, pricing } = await calculateCost(snapshot.provider, snapshot.model, snapshot.tokens, snapshot.timestamp);
       snapshot.cost = cost;
@@ -666,6 +669,9 @@ export async function enqueueRequestUsage(entry) {
       snapshot.outputCost = addNullableCost(breakdown.outputCost, breakdown.reasoningCost);
       snapshot.quote = { provider: snapshot.provider, model: snapshot.model, timestamp: snapshot[acceptedQuoteTimestamp] ?? snapshot.timestamp, pricing: pricing ?? null, breakdown };
     }
+    // The native ledger commits a sanitized history row and its aggregate
+    // together. Never queue a second copy in the temporary profile database.
+    if (ledger) return ledger(snapshot);
     return queueOutboxAcceptance(db, snapshot);
   });
   // Preserve a frozen quote if a write fails and this caller retries. Once
@@ -727,6 +733,7 @@ function backfillUsageEndpoint(db, eventId, endpoint) {
 
 export async function saveRequestUsage(entry) {
   const accepted = await enqueueRequestUsage(entry);
+  if (accepted.projected) return accepted;
   const db = await getAdapter();
   const deadline = Date.now() + 35_000;
   let row;

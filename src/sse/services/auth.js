@@ -1,3 +1,4 @@
+import { nativeProfilesOnly, nativeProfileAllows } from "open-sse/services/nativeProfileGuard.js";
 import { leastBusyAccounts } from "./accountLoad.js";
 import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { createHash } from "node:crypto";
@@ -326,6 +327,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
 
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
+      if (nativeProfilesOnly()) return null;
       let plans = noAuthProxyPlans.get(excludeSet);
       if (!plans) {
         plans = new Map();
@@ -403,6 +405,9 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         healthRevision = healthDb ? readScopeRevision(healthDb, ["connectionImport"]) : null;
         rows = await getProviderConnections({ provider: providerId, isActive: true });
       } while (healthDb && readScopeRevision(healthDb, ["connectionImport"]) !== healthRevision && !options?.signal?.aborted);
+      if (nativeProfilesOnly()) {
+        rows = rows.filter(row => nativeProfileAllows(providerId, row.id, model, options?.service));
+      }
       if (providerId === "claude") return rows.filter(connection => !savedClaudeAccessRestriction(connection));
       return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
     };

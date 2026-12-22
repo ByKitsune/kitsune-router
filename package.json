@@ -15,6 +15,7 @@
     "dev:bun": "bun run dev",
     "build:bun": "bun run build",
     "start:bun": "bun --no-env-file ./.next/standalone/custom-server.js",
+    "router": "bun --no-env-file scripts/router.mjs",
     "cli:pack": "cd cli && bun run pack:cli",
     "cli:publish": "cd cli && bun run publish:cli",
     "pretest": "bun scripts/check-installed-dependencies.mjs . tests",

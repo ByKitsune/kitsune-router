@@ -106,7 +106,7 @@ const handleAdmittedEmbeddings = withAccountLoad(async (accountLoad, request, bo
 
   while (true) {
     if (request.signal?.aborted) return cancelled();
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { accountLoad, signal: request.signal });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { service: "embedding", accountLoad, signal: request.signal });
     if (request.signal?.aborted) return cancelled();
 
     // All accounts unavailable

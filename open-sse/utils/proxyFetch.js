@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "../services/nativeProfileGuard.js";
 import { Readable } from "node:stream";
 import tls from "node:tls";
 import { MEMORY_CONFIG, UPSTREAM_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
@@ -293,6 +294,14 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   if (options.signal === undefined && url?.signal) options = { ...options, signal: url.signal };
   throwIfCancelled(options.signal);
   const targetUrl = typeof url === "string" ? url : url.url ?? url.toString();
+  const isolated = nativeProfilesOnly();
+  if (isolated) {
+    // JSON profiles opt into explicit endpoints only. Never follow a
+    // redirect with upstream credentials or emit a synthetic bearer token.
+    const headers = new Headers(options.headers ?? url?.headers);
+    if (/^Bearer (undefined|null)$/.test(headers.get("authorization"))) headers.delete("authorization");
+    options = { ...options, headers, redirect: options.redirect === "manual" ? "manual" : "error" };
+  }
   // Next installs its own fetch wrapper after instrumentation has installed
   // ours. That wrapper delegates back to our patch: calling it from here would
   // recurse Next -> Kitsune Router -> Next for chat AND background OAuth/catalog
@@ -311,7 +320,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     (hasConfiguredProxy && shouldBypassByNoProxy(targetUrl, noProxy));
   const relayUrl = excluded ? "" : configuredRelayUrl;
   const connectionProxyUrl = excluded ? null : resolveConnectionProxyUrl(targetUrl, proxyOptions);
-  const envProxyUrl = hasConfiguredProxy || excluded ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
+  const envProxyUrl = isolated || hasConfiguredProxy || excluded ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
   const proxyUrl = connectionProxyUrl || envProxyUrl;
 
   if (proxyOptions?.strictProxy === true && !proxyUrl && !relayUrl) {

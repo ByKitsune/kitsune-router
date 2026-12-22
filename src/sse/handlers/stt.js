@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
@@ -76,6 +77,7 @@ export async function handleStt(request) {
 
     // noAuth providers
     if (!CREDENTIALED_PROVIDERS.has(provider)) {
+      if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
       const result = await handleSttCore({ provider, model, formData, sttConfig: AI_PROVIDERS[provider]?.sttConfig, signal: request.signal });
       if (request.signal?.aborted || result.status === 499) return cancelledResponse();
       if (result.success) return result.response;

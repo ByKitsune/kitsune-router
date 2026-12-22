@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
@@ -187,6 +188,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
 
   // No-auth providers (e.g. searxng) bypass credential lookup
   if (resolvedProvider.noAuth) {
+    if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
     log.info("AUTH", `\x1b[32m${providerId} no-auth mode\x1b[0m`);
     const result = await handleSearchCore({
       body: coreBody,
@@ -211,7 +213,7 @@ const handleSingleProviderSearch = withAccountLoad(async (accountLoad, body, pro
   // chat provider (e.g. ollama-search reuses the `ollama` chat key, zai-search
   // reuses the `glm` chat key). When the search provider has no own connection,
   // fall back to the linked provider's credentials.
-  const fallbackProviderId = resolvedProvider.credentialFallback;
+  const fallbackProviderId = nativeProfilesOnly() ? null : resolvedProvider.credentialFallback;
 
   // Lock scope for this handler. Without it markAccountUnavailable would write
   // an account-wide `__all` lock, which on the credentialFallback path takes

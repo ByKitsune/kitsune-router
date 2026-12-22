@@ -1,0 +1,7 @@
+{
+  "gateway_key_env": "KITSUNE_GATEWAY_KEY",
+  "connections": [
+    { "id": "ollama-on-this-machine", "provider": "ollama-local", "models": ["llama3.2"] }
+  ],
+  "aliases": { "local": "ollama-local/llama3.2" }
+}

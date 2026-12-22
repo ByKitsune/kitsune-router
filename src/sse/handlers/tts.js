@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import {
   extractApiKey, isValidApiKey,
@@ -109,6 +110,7 @@ const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr,
 
   // noAuth providers — no credential needed
   if (!CREDENTIALED_PROVIDERS.has(provider)) {
+    if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
     const result = await handleTtsCore({ provider, model, input: body.input, responseFormat: format, language, style, signal, voice });
     if (signal?.aborted) { discardTtsBody(result.response); return cancelled(); }
     if (result.success) return result.response;

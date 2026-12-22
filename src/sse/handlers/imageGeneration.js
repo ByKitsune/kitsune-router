@@ -1,3 +1,4 @@
+import { nativeProfilesOnly } from "open-sse/services/nativeProfileGuard.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
@@ -152,6 +153,7 @@ const handleSingleModelImage = withAccountLoad(async (accountLoad, body, modelSt
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
+    if (nativeProfilesOnly()) return errorResponse(HTTP_STATUS.BAD_REQUEST, "A configured profile is required");
     const recorder = imageUsageRecorder({ provider, model, apiKey, endpoint, clientSignal });
     const result = await handleImageGenerationCore({
       body, modelInfo: { provider, model }, credentials: null, binaryOutput, clientSignal,
