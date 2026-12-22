@@ -1,3 +1,4 @@
+import { AttemptWindowExpired, checkAttemptWindow } from "../services/attemptBudget.js";
 import { OPENAI_BLOCK } from "../translator/schema/index.js";
 import { detectFormat, getTargetFormat, resolveTransport, isOpenAICompatible } from "../services/provider.js";
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
@@ -61,6 +62,12 @@ function routingFailureMessage(error) {
   return error?.code === UPSTREAM_DELIVERY_UNCONFIRMED
     ? "The upstream may have accepted this request. Delivery could not be confirmed."
     : "Account routing configuration failed";
+}
+
+function attemptWindowFailure() {
+  return { ...createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "Account attempt budget exhausted", null, {
+    code: "attempt_budget_exhausted",
+  }), localRoutingFailure: true };
 }
 
 export function createChatRoutingFailure(error) {
@@ -155,7 +162,7 @@ function permanentDenialEvidence(status, responseBody, diagnostics) {
   return isPermanentAuthDenial(status, unquoted);
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking, providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null }) {
+export async function handleChatCore({ attemptBudget, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onStreamOpen, onStreamFailed, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, sourceBody, providerThinking, providerServiceTier, clientSignal, proxyOptions: selectedProxyOptions = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -609,14 +616,17 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
+  let skipAccountRetry = false;
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
   const upstreamHeadersDone = startRequestPhase("upstream_headers");
   try {
-    const result = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+    checkAttemptWindow(attemptBudget, streamController.signal);
+    const result = await executor.execute({ attemptBudget, model, body: translatedBody, stream, sourceFormat, clientWantsStream,
       credentials, signal: streamController.signal, log, proxyOptions });
     providerResponse = result.response;
+    skipAccountRetry = result.skipAccountRetry === true;
     providerUrl = result.url;
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
@@ -626,6 +636,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   } catch (error) {
     const invalidRequest = requestParameterError(error);
     const cancelled = clientSignal?.aborted || streamController.signal?.aborted || error.name === "AbortError";
+    if (!cancelled && error instanceof AttemptWindowExpired) {
+      streamController.handleComplete();
+      return attemptWindowFailure();
+    }
     const routingFailure = isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED";
     const status = cancelled ? 499 : invalidRequest ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.BAD_GATEWAY;
     pendingAttempt?.finish(true);
@@ -719,7 +733,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           credentials.refreshToken = result.refreshToken;
         }
         return result;
-      }, provider === "claude" ? 1 : 3, log, streamController.signal);
+      }, provider === "claude" ? 1 : 3, log, streamController.signal, attemptBudget);
       if (provider === "claude" && newCredentials?.claudeAccessFailure) {
         claudeRefreshFailure = newCredentials.claudeAccessFailure;
       } else if (newCredentials?.accessToken || newCredentials?.copilotToken) {
@@ -739,9 +753,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         try {
           usageEventId = crypto.randomUUID();
           usageTimestamp = new Date().toISOString();
-          const retryResult = await executor.execute({ model, body: translatedBody, stream, sourceFormat, clientWantsStream,
+          checkAttemptWindow(attemptBudget, streamController.signal);
+          const retryResult = await executor.execute({ attemptBudget, model, body: translatedBody, stream, sourceFormat, clientWantsStream,
             credentials, signal: streamController.signal, log, proxyOptions });
           providerResponse = retryResult.response;
+          skipAccountRetry = retryResult.skipAccountRetry === true;
           providerErrorDiagnostics = null;
           incurredUsage = null;
           errorServiceTier = serviceTier;
@@ -752,7 +768,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
           providerResponseFormat = retryResult.responseFormat || targetFormat;
         } catch (error) {
           if (clientSignal?.aborted || streamController.signal?.aborted || error?.name === "AbortError"
-            || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
+            || error instanceof AttemptWindowExpired || isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
           log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
         }
       } else {
@@ -763,6 +779,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         discardAccountResponse(providerResponse);
         streamController.handleComplete();
         return createErrorResult(499, "Client closed request");
+      }
+      if (e instanceof AttemptWindowExpired) {
+        discardAccountResponse(providerResponse);
+        streamController.handleComplete();
+        return attemptWindowFailure();
       }
       if (isAccountRoutingFailure(e) || e?.code === "ACCOUNT_REDIRECT_REFUSED") {
         discardAccountResponse(providerResponse);
@@ -845,6 +866,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     streamController.handleComplete();
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
+    if (skipAccountRetry) result.skipAccountRetry = true;
     if (["antigravity", "gemini-cli", "gemini"].includes(provider) &&
         [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.status)) {
       result.response.headers.set("x-should-retry", "false");

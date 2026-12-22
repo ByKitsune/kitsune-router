@@ -396,12 +396,16 @@ export class CodexExecutor extends BaseExecutor {
         });
         return result;
       }
+      // The startup classifier already chose account fallback or used its
+      // own bounded retry. The outer generic 5xx retry must not replay it.
+      result.skipAccountRetry = true;
       if (peek.accountFallback || nativeResponsesStream || retryAfterDateMs(retryAfter)) {
         args.log?.warn?.("RETRY", `CODEX | SSE account fallback "${peek.message}"`);
         result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || CODEX_MODEL_CAPACITY_MESSAGE, { retryAfter });
         return result;
       }
-      if (attempt >= attempts) {
+      const budget = args.attemptBudget;
+      if (attempt >= attempts || (budget && (!budget.canRetry(503) || budget.expired(delayMs)))) {
         args.log?.warn?.("RETRY", `CODEX | SSE overloaded "${peek.matched}" — retries exhausted (${attempt}/${attempts})`);
         result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
         return result;
@@ -410,6 +414,10 @@ export class CodexExecutor extends BaseExecutor {
       args.log?.debug?.("RETRY", `CODEX | SSE "${peek.matched}" retry ${attempt}/${attempts} after ${delayMs / 1000}s`);
       dbg("CODEX", `SSE overloaded "${peek.matched}" → retry ${attempt}/${attempts} in ${delayMs}ms`);
       await waitForCodexRetry(delayMs, args.signal);
+      if (budget?.expired()) {
+        result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message || peek.matched);
+        return result;
+      }
     }
   }
 

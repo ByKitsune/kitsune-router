@@ -134,3 +134,30 @@ describe("BaseExecutor.execute — computeRetryDelay hook veto", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("per-request retry overrides (#6203)", () => {
+  it.each([
+    { retry: false }, { retry: { 503: { attempts: 0 } } }, { maxWindowMs: 900 },
+  ])("returns the original response before retry delays or URL fallback for %j", async policy => {
+    const { getAttemptBudget } = await import("../../open-sse/services/attemptBudget.js");
+    const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { test: policy } } }, "test", "m");
+    const ex = makeExec({ baseUrls: ["https://first", "https://next"] });
+    const response = new Response("original", { status: 503 });
+    fetchMock.mockResolvedValueOnce(response).mockResolvedValueOnce(res(200));
+    const out = await ex.execute({ model: "m", body: {}, credentials: creds, attemptBudget });
+    expect(out.skipAccountRetry).toBe(true);
+    expect(await out.response.text()).toBe("original");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not leak a disabled retry setting into a shared executor", async () => {
+    const { getAttemptBudget } = await import("../../open-sse/services/attemptBudget.js");
+    const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { test: { retry: false } } } }, "test", "m");
+    const ex = makeExec({ baseUrl: "https://first", retry: { 502: { attempts: 1, delayMs: 0 } } });
+    fetchMock.mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce(res(502)).mockResolvedValueOnce(res(200));
+    const args = { model: "m", body: {}, credentials: creds };
+    await expect(ex.execute({ ...args, attemptBudget })).rejects.toThrow("offline");
+    expect((await ex.execute(args)).response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});

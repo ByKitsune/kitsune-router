@@ -282,3 +282,63 @@ test("observability switch persists the server-confirmed preference across a rel
     expect(restored.status()).toBe(200);
   }
 });
+
+test("routing settings preserve other rules and remove a per-provider attempt limit", async ({ page }) => {
+  const settings = { providerAttemptBudget: { codex: { maxAttempts: 1 } } };
+  await page.route("**/api/settings", async route => {
+    if (route.request().method() === "PATCH") Object.assign(settings, route.request().postDataJSON());
+    await route.fulfill({ json: settings });
+  });
+  await page.goto("/dashboard/profile");
+  await page.getByText("Chat attempt limits", { exact: true }).click();
+  await page.getByLabel("Provider ID", { exact: true }).fill("openai");
+  const count = page.getByLabel("Maximum accounts per model");
+  await count.fill("0");
+  const save = page.getByRole("button", { name: "Save limit", exact: true });
+  await expect(save).toBeDisabled();
+  await count.fill("2");
+  await page.getByLabel("Attempt window (ms)").fill("2500");
+  await page.getByRole("switch", { name: "Skip transient retries on the same account" }).click();
+  await save.click();
+  await expect(page.getByText("Limit saved", { exact: true })).toBeVisible();
+  expect(settings.providerAttemptBudget).toEqual({ codex: { maxAttempts: 1 }, openai: { maxAttempts: 2, maxWindowMs: 2500, retry: false } });
+  await page.getByRole("button", { name: "Remove limit", exact: true }).click();
+  await expect(page.getByText("Limit removed", { exact: true })).toBeVisible();
+  expect(settings.providerAttemptBudget).toEqual({ codex: { maxAttempts: 1 } });
+  await expectNoPageOverflow(page);
+});
+
+test("connection editor saves and clears strict usage caps without including credentials", async ({ page }) => {
+  const account = { provider: "codex", id: "cap-fixture", authType: "oauth", name: "Quota fixture", isActive: true, priority: 1,
+    quotaCaps: { weekly: 50 }, testStatus: "active" };
+  const edits = [];
+  await page.route("**/api/providers", route => route.fulfill({ json: { connections: [account] } }));
+  await page.route("**/api/providers/cap-fixture/**", route => route.fulfill({ json: { models: [] } }));
+  await page.route("**/api/providers/cap-fixture", route => {
+    const changes = route.request().postDataJSON();
+    edits.push(changes);
+    Object.assign(account, changes);
+    return route.fulfill({ json: { connection: account } });
+  });
+  await page.goto("/dashboard/providers/codex");
+  const edit = page.getByRole("button", { name: /^edit\s+Edit$/ });
+  await edit.click();
+  const dialog = page.getByRole("dialog", { name: "Edit Connection", exact: true });
+  const weekly = dialog.getByLabel("Weekly usage cap (%)");
+  const session = dialog.getByLabel("5-hour usage cap (%)");
+  await expect(weekly).toHaveValue("50");
+  const save = dialog.getByRole("button", { name: "Save", exact: true });
+  await session.fill("101");
+  await expect(save).toBeDisabled();
+  await session.fill("40");
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(edits[0]).toEqual({ name: account.name, priority: 1, quotaCaps: { session: 40, weekly: 50 } });
+  await edit.click();
+  await expect(session).toHaveValue("40");
+  await session.fill("");
+  await weekly.fill("");
+  await save.click();
+  await expect(dialog).toBeHidden();
+  expect(edits[1].quotaCaps).toBeNull();
+});

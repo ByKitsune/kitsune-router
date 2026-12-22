@@ -343,6 +343,18 @@ describe("Codex preheader SSE inspection", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([{ retry: false }, { maxWindowMs: 900 }])("applies %j to SSE overload before admission", async policy => {
+    const { getAttemptBudget } = await import("../../open-sse/services/attemptBudget.js");
+    const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { codex: policy } } }, "codex", "m");
+    const source = upstream(frame("error", { error: { code: "server_is_overloaded", message: "Busy" } }));
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const result = await execute(new CodexExecutor(), undefined, { attemptBudget });
+    expect(result.response.status).toBe(503);
+    expect(result.skipAccountRetry).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("retains the existing finite transient retry limit", async () => {
     const sources = [upstream(frame("error", { error: { code: "server_is_overloaded", message: "Busy" } })),
       upstream(frame("error", { error: { code: "server_is_overloaded", message: "Still busy" } }))];

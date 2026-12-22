@@ -246,6 +246,17 @@ describe("CommandCode actual outbound requests", () => {
     await result.response.text();
   });
 
+  it.each([{ retry: false }, { maxWindowMs: 900 }])("bounds NDJSON retries with %j", async policy => {
+    const { getAttemptBudget } = await import("../../open-sse/services/attemptBudget.js");
+    const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { commandcode: policy } } }, "commandcode", MODEL);
+    proxyAwareFetch.mockImplementationOnce(async () => failureEvent());
+    const result = await new CommandCodeExecutor().execute({ model: MODEL, body: { params: { model: MODEL, messages: [] } },
+      stream: true, credentials: { apiKey: "fixture-key" }, attemptBudget });
+    expect(result.response.status).toBe(503);
+    expect(result.skipAccountRetry).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
   it("keeps the same ID and headers when an NDJSON error frame triggers an executor retry", async () => {
     proxyAwareFetch.mockImplementationOnce(async () => failureEvent());
     const body = { params: { model: MODEL, messages: [] } };

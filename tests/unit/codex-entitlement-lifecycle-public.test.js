@@ -172,7 +172,16 @@ beforeEach(async () => {
       if (fixture.stream?.token === token) {
         const frame = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
         const completion = answer(body.model);
+        if (fixture.stream.httpBusy) {
+          response.writeHead(503, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: { message: "Busy" } }));
+          return;
+        }
         response.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (fixture.stream.overloaded) {
+          response.end(frame("error", { error: { code: "server_is_overloaded", message: "Busy" } }));
+          return;
+        }
         response.write(frame("response.created", { response: { ...completion, status: "in_progress", output: [], usage: null } }));
         if (fixture.stream.error) {
           response.end(frame("response.failed", { response: { id: completion.id, status: "failed", error: fixture.stream.error } }));
@@ -217,6 +226,34 @@ beforeEach(async () => {
   auth.clearCodexEntitlementDenials();
   ({ handleChat } = await import("@/sse/handlers/chat.js"));
   writeSpy = vi.spyOn(await driver.getAdapter(), "run");
+});
+
+describe("Codex routing limits on loopback", () => {
+  it("applies the weekly cap before contacting inference, and readmits on fresh evidence", async () => {
+    fixture.denied.clear();
+    fixture.exhausted.add(A_OLD);
+    await db.updateProviderConnection("account-a", { quotaCaps: { weekly: 50 } });
+    await db.updateProviderConnection("account-b", { isActive: false });
+    resetRecordedTraffic();
+    const blocked = await call();
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(3000);
+    expect(fixture.requests).toEqual([]);
+    fixture.exhausted.clear();
+    expect((await call()).status).toBe(200);
+    expect(fixture.usageAccounts).toEqual(["account-a", "account-a"]);
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD]);
+    expectNoAccountWrites();
+  });
+
+  it.each(["overloaded", "httpBusy"])("does not replay a Codex pre-admission %s through the outer 5xx loop", async failure => {
+    fixture.denied.clear();
+    fixture.stream = { token: A_OLD, [failure]: true };
+    await db.updateSettings({ providerAttemptBudget: { codex: { maxWindowMs: 1800 } } });
+    expect((await call()).status).toBe(200);
+    expect(fixture.requests.map(row => row.token)).toEqual([A_OLD, B]);
+    errorSpy.mockClear();
+  });
 });
 
 describe("Codex quota reset recovery (#5914)", () => {

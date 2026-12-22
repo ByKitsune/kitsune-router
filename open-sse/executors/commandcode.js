@@ -81,19 +81,25 @@ export class CommandCodeExecutor extends BaseExecutor {
       opts.signal?.throwIfAborted();
       if (!wrappedResponse.ok && attempt < maxRetries) {
         const isRetryableStatus = wrappedResponse.status === 502 || wrappedResponse.status === 503 || wrappedResponse.status === 504;
-        if (isRetryableStatus) {
+        const waitMs = 1000 * (attempt + 1);
+        const budget = opts.attemptBudget;
+        if (isRetryableStatus && (!budget || (budget.canRetry(wrappedResponse.status) && !budget.expired(waitMs)))) {
           opts.log?.debug?.("RETRY", `CommandCode upstream returned status ${wrappedResponse.status}, retrying ${attempt + 1}/${maxRetries}...`);
-          if (wrappedResponse.body && !wrappedResponse.body.locked) await wrappedResponse.body.cancel().catch(() => {});
+          const discard = () => wrappedResponse.body?.cancel().catch(() => {});
           try {
-            await delay(1000 * (attempt + 1), undefined, { signal: opts.signal });
+            await delay(waitMs, undefined, { signal: opts.signal });
           } catch (error) {
+            await discard();
             opts.signal?.throwIfAborted();
             throw error;
           }
+          if (budget?.expired()) return { ...result, response: wrappedResponse, skipAccountRetry: true };
+          await discard();
           continue;
         }
       }
 
+      if ([502, 503, 504].includes(wrappedResponse.status)) result.skipAccountRetry = true;
       result.response = wrappedResponse;
       // inspectAndWrapCommandCodeResponse() has ALREADY decoded the upstream
       // NDJSON into OpenAI chat.completion.chunk SSE and appended the

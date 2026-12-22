@@ -39,6 +39,15 @@ describe("reactive credential refresh transport", () => {
     expect(attempts).toBe(0);
   });
 
+  it("does not schedule a refresh delay outside the current model window", async () => {
+    const { getAttemptBudget, AttemptWindowExpired } = await import("../../open-sse/services/attemptBudget.js");
+    const budget = getAttemptBudget({ settings: { providerAttemptBudget: { codex: { maxWindowMs: 900 } } } }, "codex", "m");
+    let attempts = 0;
+    const pending = refreshWithRetry(async () => { attempts++; return null; }, 3, null, null, budget);
+    await expect(pending).rejects.toBeInstanceOf(AttemptWindowExpired);
+    expect(attempts).toBe(1);
+  });
+
   it("interrupts refresh backoff without making another attempt", async () => {
     const caller = new AbortController();
     const reason = new Error("caller left during backoff");

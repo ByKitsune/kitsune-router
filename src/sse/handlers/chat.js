@@ -1,3 +1,4 @@
+import { getAttemptBudget } from "open-sse/services/attemptBudget.js";
 import { withAccountLoad } from "../services/accountLoad.js";
 import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import "open-sse/index.js";
@@ -564,6 +565,11 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
   let lastServiceTierDenial = null;
   let consecutiveSameErrors = 0;
   const MAX_CONSECUTIVE_SAME_ERRORS = 3;
+  const attemptBudget = getAttemptBudget(requestContext ?? { settings }, provider, model, comboScope.ancestors);
+  const exhausted = () => {
+    log.warn("FALLBACK", "Account attempt budget exhausted", { provider, reason: attemptBudget.expired() ? "window" : "attempts" });
+    return withRateLimitHeaders(errorResponse(503, "Account attempt budget exhausted", { code: "attempt_budget_exhausted" }), rateLimit);
+  };
 
   while (true) {
     if (request?.signal?.aborted) {
@@ -585,6 +591,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       return withRateLimitHeaders(response, rateLimit);
     }
 
+    if (attemptBudget && (attemptBudget.expired() || (!pendingRetry && attemptBudget.atLimit()))) return exhausted();
     const selectionDone = startRequestPhase("provider_selection");
     const retry = pendingRetry;
     pendingRetry = null;
@@ -645,6 +652,15 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       );
     }
 
+    if (attemptBudget) {
+      // Another parallel combo seat may have claimed the last slot while
+      // selection was awaiting I/O. Only a real same-account retry is free.
+      if (attemptBudget.expired()) return exhausted();
+      if (!retry || retry.connectionId !== credentials.connectionId) {
+        if (attemptBudget.atLimit()) return exhausted();
+        attemptBudget.admit();
+      }
+    }
     // Account selection shown in the unified "▶" line (acc:...)
     const proxyOptions = getAccountRoutingPolicy(credentials);
     let entitlementContext = captureCodexEntitlementContext(provider, credentials, request?.signal);
@@ -721,7 +737,10 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     const chatSettings = settings;
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
+    if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+    if (attemptBudget?.expired()) return exhausted();
     const result = await handleChatCore({
+      attemptBudget,
       onStreamOpen: accountLoad.detach,
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model, ...(verifiedGoogleModel ? { verifiedGoogleModel } : {}) },
@@ -872,7 +891,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     const retryable5xx = [500, 502, 503, 504].includes(Number(result.status))
       && !availability.kind && !result.resetsAtMs && !result.response?.headers?.get("retry-after")
       && !(credentials.id === "noauth" && credentials.providerSpecificData?.connectionProxyPoolId);
-    if (retryable5xx && !retriedConnectionIds.has(credentials.connectionId) && !request?.signal?.aborted) {
+    if (retryable5xx && !result.skipAccountRetry && (!attemptBudget || attemptBudget.canRetry(result.status)) && !retriedConnectionIds.has(credentials.connectionId) && !request?.signal?.aborted) {
       retriedConnectionIds.add(credentials.connectionId);
       pendingRetry = { connectionId: credentials.connectionId, response: result.response };
       log.warn("RETRY", `transient ${result.status} on ACC:${redactAccountName(credentials.connectionName, credentials.connectionId)} — one immediate retry before fallback`);

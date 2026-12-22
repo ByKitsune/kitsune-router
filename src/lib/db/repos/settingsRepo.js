@@ -28,6 +28,8 @@ const ALLOWED_SETTINGS_KEYS = new Set([
   "tailscaleUrl",
   "stickyRoundRobinLimit",
   "providerStrategies",
+  "providerAttemptBudget",
+  "comboAttemptBudget",
   "providerThinking",
   "providerServiceTier",
   "quotaAwareSelection",

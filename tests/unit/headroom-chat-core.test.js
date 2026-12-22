@@ -57,6 +57,19 @@ describe("handleChatCore Headroom diagnostics", () => {
     });
   });
 
+  it("does not start a new generation after the attempt window closes during preparation", async () => {
+    const result = await handleChatCore({
+      body: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "hello" }] },
+      modelInfo: { provider: "openai", model: "gpt-4o" },
+      credentials: { apiKey: "test-key", providerSpecificData: {} },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      attemptBudget: { expired: () => true },
+    });
+    expect(result).toMatchObject({ status: 503, localRoutingFailure: true });
+    expect(result.response.headers.get("x-should-retry")).not.toBe("false");
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
   it("logs why Headroom was skipped on chat completions", async () => {
     const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
 

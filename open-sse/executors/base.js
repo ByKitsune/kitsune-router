@@ -1,3 +1,4 @@
+import { checkAttemptWindow } from "../services/attemptBudget.js";
 import { HTTP_STATUS, RETRY_CONFIG, DEFAULT_RETRY_CONFIG, resolveRetryEntry, FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { OPENCODE_QUOTA_PROVIDERS } from "../config/errorConfig.js";
@@ -113,7 +114,7 @@ export class BaseExecutor {
     return { status: response.status, ...parsed, message: parsed.message || `HTTP ${response.status}` };
   }
 
-  async execute({ model, body, stream, credentials, signal, log, proxyOptions = null, requestContext = null, transport = null }) {
+  async execute({ attemptBudget, model, body, stream, credentials, signal, log, proxyOptions = null, requestContext = null, transport = null }) {
     // Image/media callers supply an account transport for one potentially
     // billable submission. Its routing/cancellation policy is authoritative;
     // replaying a failed POST or trying another URL could create a second job.
@@ -129,6 +130,9 @@ export class BaseExecutor {
     // to the router without a second origin on the same account.
     const tryRetry = async (urlIndex, statusKey, reason, response = null) => {
       if (transport) return false;
+      if (attemptBudget && (!attemptBudget.canRetry(statusKey) || attemptBudget.expired())) {
+        return response ? DEFER_RETRY_TO_ROUTER : false;
+      }
       signal?.throwIfAborted();
       const { attempts, delayMs } = resolveRetryEntry(retryConfig[statusKey]);
       if (attempts <= 0) return false;
@@ -144,12 +148,20 @@ export class BaseExecutor {
         if (dynamic != null) waitMs = dynamic;
       }
       if (!withinBudget) return false;
-      discardAccountResponse(response);
+      if (attemptBudget?.expired(waitMs)) {
+        attemptBudget.deferRetry();
+        return response ? DEFER_RETRY_TO_ROUTER : false;
+      }
+      // For a bounded request retain the real error until admission is
+      // rechecked after sleep, so a delayed timer can still return it.
+      if (!attemptBudget) discardAccountResponse(response);
       signal?.throwIfAborted();
       retryAttemptsByUrl[urlIndex]++;
       log?.debug?.("RETRY", `${reason} retry ${retryAttemptsByUrl[urlIndex]}/${attempts} after ${waitMs / 1000}s`);
       try {
         await delay(waitMs, undefined, { signal });
+        if (attemptBudget?.expired()) return response ? DEFER_RETRY_TO_ROUTER : false;
+        if (attemptBudget) discardAccountResponse(response);
       } catch (error) {
         signal?.throwIfAborted();
         throw error;
@@ -158,7 +170,7 @@ export class BaseExecutor {
     };
 
     for (let urlIndex = 0; urlIndex < fallbackCount; urlIndex++) {
-      signal?.throwIfAborted();
+      checkAttemptWindow(attemptBudget, signal);
       const url = this.buildUrl(model, stream, urlIndex, credentials, requestContext);
       const transformedBody = this.transformRequest(model, body, stream, credentials);
       // Config-driven strip of params this provider/model rejects upstream.
@@ -206,7 +218,8 @@ export class BaseExecutor {
           continue;
         }
 
-        return { response, url, headers, transformedBody };
+        return { response, url, headers, transformedBody,
+          ...(retry === DEFER_RETRY_TO_ROUTER ? { skipAccountRetry: true } : {}) };
       } catch (error) {
         clearTimeout(connectTimer);
         discardAccountResponse(response);
@@ -224,7 +237,7 @@ export class BaseExecutor {
         // Map network/fetch exceptions to 502 retry config
         if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) { urlIndex--; continue; }
 
-        if (urlIndex + 1 < fallbackCount) {
+        if (urlIndex + 1 < fallbackCount && (!attemptBudget || (attemptBudget.canRetry(HTTP_STATUS.BAD_GATEWAY) && !attemptBudget.expired()))) {
           log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
           continue;
         }

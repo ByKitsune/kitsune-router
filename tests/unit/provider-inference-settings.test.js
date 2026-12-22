@@ -96,3 +96,44 @@ describe("provider speed settings remain independent from reasoning", () => {
     expect(stored()).toEqual(before);
   });
 });
+
+describe("account routing controls", () => {
+  it("persists provider and combo budgets atomically and rejects ambiguous rules", async () => {
+    const rules = { providerAttemptBudget: { gemini: { maxAttempts: 3, maxWindowMs: 30_000, retry: false } },
+      comboAttemptBudget: { fast: { retry: { 502: { attempts: 0 } } } } };
+    expect((await route.PATCH(request(rules))).status).toBe(200);
+    expect(stored()).toMatchObject(rules);
+    expect(await (await route.GET()).json()).toMatchObject(rules);
+    for (const invalid of [[], null, { gemini: {} }, { constructor: { maxAttempts: 1 } }, { gemini: { maxWindowMs: 0 } },
+      { gemini: { maxAttempts: 1.5 } }, { gemini: { retry: { 401: { attempts: 0 } } } }, { gemini: { retry: "false" } }]) {
+      expect((await route.PATCH(request({ providerAttemptBudget: {}, comboAttemptBudget: invalid }))).status).toBe(400);
+      expect(stored()).toMatchObject(rules);
+    }
+    expect((await route.PATCH(request({ providerAttemptBudget: {} }))).status).toBe(200);
+    expect(stored().providerAttemptBudget).toEqual({});
+  });
+  it("round trips either or both caps through the real DB, preserving credentials and other fields", async () => {
+    const api = await import("../../src/app/api/providers/[id]/route.js");
+    for (const provider of ["codex", "claude", "openai"]) {
+      const { id } = await db.createProviderConnection({ provider, authType: "oauth", accessToken: "secret-fixture", name: "a",
+        ...(provider === "openai" ? {} : { quotaCaps: { weekly: 45 } }) });
+      if (provider !== "openai") expect((await db.getProviderConnectionById(id)).quotaCaps).toEqual({ weekly: 45 });
+      const context = { params: Promise.resolve({ id }) };
+      const save = async quotaCaps => (await api.PUT(request({ quotaCaps }), context)).status;
+      for (const bad of [{}, { weekly: "80" }, { session: -1 }, { daily: 1 }, { weekly: 101 }, []]) {
+        expect(await save(bad)).toBe(400);
+      }
+      if (provider === "openai") {
+        expect(await save({ session: 50 })).toBe(400);
+        continue;
+      }
+      for (const caps of [{ session: 50 }, { weekly: 50.5, session: 30 }, null]) {
+        expect(await save(caps)).toBe(200);
+        const result = await (await api.GET(request({}), context)).json();
+        expect(result.connection.quotaCaps ?? null).toEqual(caps);
+        expect(JSON.stringify(result)).not.toContain("secret-fixture");
+        expect((await db.getProviderConnectionById(id)).accessToken).toBe("secret-fixture");
+      }
+    }
+  });
+});

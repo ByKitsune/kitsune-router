@@ -17,6 +17,7 @@ import { onLocaleChange } from "@/i18n/runtime";
 import { readDisplayLocale } from "@/shared/constants/locales";
 import LocaleBadge from "@/shared/components/LocaleBadge";
 import { resolveDashboardAuthMode } from "@/shared/utils/dashboardAuthMode.js";
+import AttemptBudgetEditor from "./AttemptBudgetEditor";
 import ObservabilityControl from "./ObservabilityControl";
 
 function ProfilePage() {
@@ -1459,6 +1460,8 @@ function ProfilePage() {
               hint={ACCOUNT_STRATEGIES.find(option => option.value === (settings.fallbackStrategy || "auto"))?.description}
               disabled={loading}
             />
+
+            <AttemptBudgetEditor settings={settings} setSettings={setSettings} disabled={loading} />
 
             {/* Sticky Round Robin Limit */}
             {settings.fallbackStrategy === "round-robin" && (

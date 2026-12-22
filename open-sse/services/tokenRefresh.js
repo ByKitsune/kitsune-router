@@ -1,3 +1,4 @@
+import { AttemptWindowExpired, checkAttemptWindow } from "./attemptBudget.js";
 import { requiresOfficialAgent } from "./antigravityAccess.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
@@ -288,11 +289,12 @@ export async function getAllAccessTokens(userInfo, log, signal = null) {
   return results;
 }
 
-export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, signal = null) {
+export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, signal = null, attemptBudget = null) {
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     signal?.throwIfAborted();
     if (attempt > 0) {
       const delayMs = attempt * 1000;
+      if (attemptBudget?.expired(delayMs)) throw new AttemptWindowExpired();
       log?.debug?.("TOKEN_REFRESH", `Retry ${attempt}/${maxRetries} after ${delayMs}ms`);
       try {
         await delay(delayMs, undefined, { signal: signal || undefined });
@@ -302,6 +304,7 @@ export async function refreshWithRetry(refreshFn, maxRetries = 3, log = null, si
       }
     }
 
+    checkAttemptWindow(attemptBudget, signal);
     try {
       const result = await refreshFn();
       signal?.throwIfAborted();

@@ -1,3 +1,4 @@
+import { validAttemptBudgets } from "open-sse/services/attemptBudget.js";
 import { NextResponse } from "next/server";
 import { usesDefaultPassword } from "@/lib/auth/dashboardSession";
 import { getSettings, isApiKeyRequired, updateSettings } from "@/lib/localDb";
@@ -25,6 +26,8 @@ const ALLOWED_SETTING_KEYS = new Set([
   "tailscaleUrl",
   "stickyRoundRobinLimit",
   "providerStrategies",
+  "providerAttemptBudget",
+  "comboAttemptBudget",
   "providerThinking",
   "providerServiceTier",
   "quotaAwareSelection",
@@ -145,6 +148,11 @@ export async function PATCH(request) {
       return NextResponse.json({ error: "No supported settings supplied" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
     }
 
+    for (const key of ["providerAttemptBudget", "comboAttemptBudget"]) {
+      if (Object.hasOwn(body, key) && !validAttemptBudgets(body[key])) {
+        return NextResponse.json({ error: "Invalid attempt budget" }, { status: 400, headers: SETTINGS_RESPONSE_HEADERS });
+      }
+    }
     if (Object.hasOwn(body, "providerThinking") && !validProviderModes(body.providerThinking, THINKING_MODES)) {
       return NextResponse.json({ error: "Invalid provider thinking settings" }, { status: 400 });
     }

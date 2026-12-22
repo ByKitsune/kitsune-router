@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Exercise real combo dispatch (including Fusion trees), resolving declared
 // model capabilities at the app boundary. Stop before a provider is contacted.
-const io = vi.hoisted(() => ({ combos: {}, settings: {}, chat: vi.fn(), facts: vi.fn(), network: vi.fn() }));
+const io = vi.hoisted(() => ({ combos: {}, settings: {}, select: vi.fn(), chat: vi.fn(), facts: vi.fn(), network: vi.fn() }));
 vi.mock("open-sse/index.js", () => ({}));
 vi.mock("@/lib/localDb", () => ({
   getComboByName: async name => io.combos[name] ? { name, models: io.combos[name] } : null,
@@ -15,8 +15,8 @@ vi.mock("open-sse/providers/declaredCaps.js", () => ({
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => [] }));
 vi.mock("@/sse/services/auth.js", () => ({
   extractApiKey: () => null, isValidApiKey: async () => true,
-  getProviderCredentials: async () => ({ connectionId: "synthetic", apiKey: "synthetic", providerSpecificData: {} }),
-  markAccountUnavailable: vi.fn(), clearAccountError: vi.fn(),
+  getProviderCredentials: io.select,
+  markAccountUnavailable: async () => ({ shouldFallback: true }), clearAccountError: vi.fn(),
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: async (_provider, credentials) => credentials, updateProviderCredentials: vi.fn(),
@@ -53,6 +53,9 @@ beforeEach(() => {
   resetRateLimiter();
   io.combos = { root: ["pool", backup], pool: [primary, text] };
   io.settings = {};
+  io.select.mockReset().mockImplementation(async (_, excluded, model, opts) => ({
+    connectionId: opts.retryConnectionId ?? "synthetic-" + excluded.size, apiKey: "synthetic", providerSpecificData: {},
+  }));
   io.facts.mockReset().mockImplementation(async (_provider, name) => ({
     vision: name.startsWith("image-") || name === "multimedia",
     audioInput: name === "multimedia", videoInput: name === "multimedia", pdf: name === "multimedia",
@@ -218,5 +221,49 @@ describe("nested multimodal fallback (9router #6212 / #6213)", () => {
     io.chat.mockResolvedValueOnce(fail());
     await request("hi");
     expect(seen()).toEqual([primary, text]);
+  });
+});
+
+describe("account attempt budgets (#6203)", () => {
+  const unavailable = status => ({
+    success: false, status, error: "temporary failure",
+    response: Response.json({ error: "temporary failure" }, { status }),
+  });
+  it("bounds account fan-out through nested aliases and advances the combo", async () => {
+    io.settings.providerAttemptBudget = { openai: { maxAttempts: 2, retry: false } };
+    io.combos.pool = [primary];
+    io.combos.root = ["pool", primary, backup];
+    io.chat.mockImplementation(async ({ body }) => body.model === primary
+      ? unavailable(503) : { success: true, response: Response.json(body) });
+    expect((await request()).status).toBe(200);
+    expect(seen()).toEqual([primary, primary, backup]);
+    expect(io.chat.mock.calls.map(([arg]) => arg.connectionId)).toEqual(["synthetic-0", "synthetic-1", "synthetic-0"]);
+  });
+  it("resets the budget per request and keeps a permitted pinned retry on the same seat", async () => {
+    io.settings.providerAttemptBudget = { openai: { maxAttempts: 1 } };
+    io.chat.mockImplementation(async () => unavailable(502));
+    for (let i = 0; i < 2; i++) {
+      const result = await request("ok", undefined, primary);
+      expect(result.status).toBe(503);
+      expect(result.headers.get("x-should-retry")).not.toBe("false");
+      expect(await result.text()).not.toMatch(/openai|synthetic/);
+    }
+    expect(seen()).toEqual(Array(4).fill(primary));
+  });
+  it("honors per-status opt-out and the outer combo limit", async () => {
+    io.settings.comboAttemptBudget = { root: { maxAttempts: 1, retry: { 502: { attempts: 0 } } } };
+    io.chat.mockResolvedValueOnce(unavailable(502));
+    expect((await request()).status).toBe(200);
+    expect(seen()).toEqual([primary, backup]);
+  });
+  it("checks the window after slow selection, without starting late requests", async () => {
+    io.settings.providerAttemptBudget = { openai: { maxWindowMs: 10 } };
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      io.select.mockImplementationOnce(async () => { now += 10; return { connectionId: "late" }; });
+      expect((await request("ok", undefined, primary)).status).toBe(503);
+      expect(seen()).toEqual([]);
+    } finally { clock.mockRestore(); }
   });
 });
