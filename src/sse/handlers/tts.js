@@ -95,7 +95,7 @@ const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr,
 
   const { provider, model } = modelInfo;
   const voice = body.voice;
-  const usesBodyVoice = provider === "fish-audio" && !model.includes("/")
+  const usesBodyVoice = provider === "openrouter" || provider === "fish-audio" && !model.includes("/")
     || provider === "elevenlabs" && /^eleven_[^/]+$/.test(model);
   if (usesBodyVoice && voice !== undefined && (typeof voice !== "string" || !voice.trim())) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "voice must be a nonempty string", { param: "voice" });
@@ -103,9 +103,10 @@ const handleSingleModelTts = withAccountLoad(async (accountLoad, body, modelStr,
   const modelVoice = provider === "openai" && typeof model === "string" ? model.split("/") : null;
   const retirement = getRetiredModelResponse(provider, modelVoice?.length === 2 ? modelVoice[0] : model, "tts");
   if (retirement) return retirement;
-  const format = provider === "openai" || provider === "ollama-local"
-    ? responseFormat ?? body.response_format ?? (provider === "openai" ? "mp3" : "wav")
-    : responseFormat || "mp3";
+  const format = provider === "openrouter" ? responseFormat ?? body.response_format ?? null
+    : provider === "openai" || provider === "ollama-local"
+      ? responseFormat ?? body.response_format ?? (provider === "openai" ? "mp3" : "wav")
+      : responseFormat || "mp3";
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
 
   // noAuth providers — no credential needed

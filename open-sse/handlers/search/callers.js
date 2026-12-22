@@ -142,6 +142,37 @@ function buildBraveRequest(config, params) {
   };
 }
 
+function buildJinaRequest(config, params) {
+  // The no-content header skips page bodies; without it Jina fetches every result.
+  if (!Number.isInteger(params.maxResults) || params.maxResults < 1) throw new Error("Invalid Jina result count");
+  if (params.searchType && !["web", "news"].includes(params.searchType)) throw new Error("Jina supports web or news search");
+  if (params.domainFilter != null && (!Array.isArray(params.domainFilter) ||
+    params.domainFilter.some(domain => typeof domain !== "string" || !domain.trim()))) {
+    throw new Error("Invalid Jina domain filter");
+  }
+  const { includes, excludes } = parseDomainFilter(params.domainFilter?.map(domain => domain.trim()));
+  if (excludes.length) throw new Error("Jina only supports included domains");
+  const qp = new URLSearchParams({ num: String(params.maxResults) });
+  for (const d of includes) qp.append("site", d);
+  if (params.searchType === "news") qp.set("type", "news");
+  if (params.country) qp.set("gl", params.country.toLowerCase());
+  if (params.language) qp.set("hl", params.language);
+  // URL parsers collapse dot segments. Use Jina's query parameter in that case.
+  const path = params.query === "." || params.query === ".." ? "" : encodeURIComponent(params.query);
+  if (!path) qp.set("q", params.query);
+  return {
+    url: `${resolveBaseUrl(config, params)}/${path}?${qp}`,
+    init: {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Respond-With": "no-content",
+        ...(params.token ? { Authorization: `Bearer ${params.token}` } : {}),
+      },
+    },
+  };
+}
+
 function buildPerplexityRequest(config, params) {
   const body = { query: params.query, max_results: params.maxResults };
   if (params.country) body.country = params.country;
@@ -432,6 +463,7 @@ function buildGlmSearchRequest(config, params) {
 // ── Dispatcher ──────────────────────────────────────────────────────────
 
 const BUILDERS = {
+  "jina-reader": buildJinaRequest,
   "serper": buildSerperRequest,
   "brave-search": buildBraveRequest,
   "perplexity": buildPerplexityRequest,

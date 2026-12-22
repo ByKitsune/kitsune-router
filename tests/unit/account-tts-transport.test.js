@@ -496,3 +496,47 @@ describe("TTS account transport", () => {
     expect(upstream.body.locked).toBe(false);
   });
 });
+
+describe("OpenRouter Speech (#6049)", () => {
+  it("sends the full vendor/model and explicit voice, streaming audio through completion", async () => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/pcm;rate=24000" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("openrouter", "elevenlabs/eleven-v4-turbo", undefined,
+      { voice: "alice", response_format: "pcm" }, ""));
+    expect(dispatch.mock.calls[0][0]).toBe("https://openrouter.ai/api/v1/audio/speech");
+    expect(JSON.parse(dispatch.mock.calls[0][1].body)).toEqual({
+      model: "elevenlabs/eleven-v4-turbo", voice: "alice", input: "Synthetic speech fixture", response_format: "pcm",
+    });
+    expect(response.headers.get("content-type")).toBe("audio/pcm;rate=24000");
+    expect(state.clearError).not.toHaveBeenCalled();
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(audio);
+    expect(state.clearError).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["elevenlabs/eleven-v4-turbo/george", "elevenlabs/eleven-v4-turbo", "george", "mp3"],
+    ["fish-audio/drama-3", "fish-audio/drama-3", undefined, "mp3"],
+    ["google/gemini-3.8-flash-tts/Kore", "google/gemini-3.8-flash-tts", "Kore", "pcm"],
+    ["nova", "openai/gpt-4o-mini-tts", "nova", "mp3"],
+  ])("supports %s and keeps the JSON/base64 contract", async (selector, model, voice, format) => {
+    state.credentials = credentials({});
+    const dispatch = vi.fn(async () => new Response(audio, { headers: { "Content-Type": "application/octet-stream" } }));
+    vi.stubGlobal("fetch", dispatch);
+    const response = await handleTts(request("openrouter", selector));
+    expect(await response.json()).toEqual({ audio: audio.toString("base64"), format });
+    const body = JSON.parse(dispatch.mock.calls[0][1].body);
+    expect(body).toMatchObject({ model, response_format: format });
+    expect(body.voice).toBe(voice);
+    expect(body.messages).toBeUndefined();
+  });
+
+  it("rejects unsupported formats locally without affecting account health", async () => {
+    state.credentials = credentials({});
+    vi.stubGlobal("fetch", vi.fn());
+    const response = await handleTts(request("openrouter", "fish-audio/drama-3", undefined, { response_format: "wav" }, ""));
+    expect(response.status).toBe(400);
+    expect(state.health).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

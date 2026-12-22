@@ -663,6 +663,19 @@ export function parseQuotaData(provider, data) {
         }
         break;
 
+      case "openrouter":
+        for (const quota of Object.values(data.quotas || {})) {
+          normalizedQuotas.push({
+            name: quota.name,
+            unlimited: false,
+            unit: quota.unit,
+            used: quota.used,
+            total: quota.total,
+            resetAt: quota.resetAt,
+          });
+        }
+        break;
+
       case "groq":
         // Requests/Tokens rate-limit windows from response headers — absolute
         // used/total (calculatePercentage derives the bar), like Codex/Kiro.

@@ -166,7 +166,8 @@ export default function QuotaTable({
           const isUnlimited = quota.unlimited === true;
           const isBalance = quota.isCreditBalance === true;
           const used = formatAmount(quota.used, quota.unit, locale);
-          const total = formatAmount(quota.total, quota.unit, locale);
+          const total = quota.total > 0 || quota.unlimited === false
+            ? formatAmount(quota.total, quota.unit, locale) : "∞";
           const colors = getColorClasses(isBalance ? (quota.balance > 0 ? 100 : 0) : quota.remaining);
           const countdown = formatResetTime(quota.resetAt);
           const resetDisplay = formatResetTimeDisplay(quota.resetAt, locale);
@@ -210,14 +211,14 @@ export default function QuotaTable({
                         ? translate("Remaining balance")
                         : isUnlimited
                           ? translate("{used} used · Unlimited", { used })
-                          : `${used} / ${quota.total > 0 ? total : "∞"}`
+                          : `${used} / ${total}`
                     }
                   >
                     {isBalance
                       ? translate("Remaining balance")
                       : isUnlimited
                         ? translate("{used} used · Unlimited", { used })
-                        : `${used} / ${quota.total > 0 ? total : "∞"}`}
+                        : `${used} / ${total}`}
                   </span>
                   <span className={`font-medium ${isUnlimited ? "text-green-600 dark:text-green-400" : colors.text} shrink-0`}>
                     {isBalance ? formatAmount(quota.balance, quota.unit, locale) : isUnlimited ? translate("Unlimited") : `${quota.remaining}%`}

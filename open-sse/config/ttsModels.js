@@ -1,3 +1,4 @@
+import { openRouterSpeech } from "../providers/metadata/openrouterSpeech.js";
 import { GOOGLE_TTS_LANGUAGES } from "./googleTtsLanguages.js";
 
 // ── Voice definitions (DRY — reused across providers) ──────────────────────
@@ -98,11 +99,15 @@ export const TTS_MODELS_CONFIG = {
   },
   openrouter: {
     models: [
+      ...openRouterSpeech.map(({ id, name }) => ({ id, name, type: "tts" })),
       { id: "openai/gpt-4o-mini-tts", name: "GPT-4o Mini TTS", type: "tts" },
       { id: "openai/tts-1-hd",        name: "TTS-1 HD",        type: "tts" },
       { id: "openai/tts-1",           name: "TTS-1",           type: "tts" },
     ],
     voices: {
+      ...Object.fromEntries(openRouterSpeech.map(({ id, voices }) => [
+        id, voices.map(voice => ({ id: voice, name: voice, type: "tts" })),
+      ])),
       "openai/gpt-4o-mini-tts": VOICES_FULL,
       "openai/tts-1":           VOICES_STANDARD,
       "openai/tts-1-hd":        VOICES_STANDARD,

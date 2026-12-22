@@ -80,6 +80,11 @@ async function tryDedicatedProvider({ provider, providerConfig, body, credential
     return { success: false, status: 401, error: `No credentials for provider: ${provider.id}` };
   }
 
+  if (provider.id === "jina-reader" && body.max_results != null &&
+      (!Number.isSafeInteger(body.max_results) || body.max_results < 1)) {
+    return { success: false, status: 400, error: "Invalid Jina result count" };
+  }
+
   const params = {
     query: body.query,
     searchType: body.search_type || (providerConfig.searchTypes?.[0] || "web"),

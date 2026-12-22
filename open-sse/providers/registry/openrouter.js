@@ -1,3 +1,4 @@
+import { openRouterSpeech } from "../metadata/openrouterSpeech.js";
 import { withGatewayChatModels } from "../models/gatewayChatModels.js";
 
 export default {
@@ -37,6 +38,8 @@ export default {
     { id: "perplexity/pplx-embed-v1-4b", name: "Perplexity Embed V1 4B", kind: "embedding" },
     { id: "perplexity/pplx-embed-v1-0.6b", name: "Perplexity Embed V1 0.6B", kind: "embedding" },
     { id: "nvidia/llama-nemotron-embed-vl-1b-v2:free", name: "NVIDIA Nemotron Embed VL 1B V2 (Free)", kind: "embedding" },
+    ...openRouterSpeech.map(({ id, name }) => ({ id, name, kind: "tts" })),
+    // Retain explicit legacy routes for existing installations.
     { id: "openai/gpt-4o-mini-tts", name: "GPT-4o Mini TTS", kind: "tts" },
     { id: "openai/tts-1-hd", name: "TTS-1 HD", kind: "tts" },
     { id: "openai/tts-1", name: "TTS-1", kind: "tts" },
@@ -62,7 +65,7 @@ export default {
   ]),
   serviceKinds: ["llm","embedding","tts","image","imageToText"],
   ttsConfig: {
-    baseUrl: "https://openrouter.ai/api/v1/chat/completions",
+    baseUrl: "https://openrouter.ai/api/v1/audio/speech",
     defaultModel: "openai/gpt-4o-mini-tts",
     headers: {"HTTP-Referer":"https://endpoint-proxy.local","X-Title":"Endpoint Proxy"},
   },
@@ -78,4 +81,5 @@ export default {
   },
   modelsFetcher: { url: "https://openrouter.ai/api/v1/models", type: "openrouter-free" },
   passthroughModels: true,
+  features: { usage: true, usageApikey: true },
 };
