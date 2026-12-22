@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -18,6 +19,10 @@ import { publicMessage } from "open-sse/utils/clientErrors.js";
 import { withInferenceLimit } from "@/lib/rateLimit/inferenceLimit.js";
 import { withInferenceJsonBody } from "../utils/inferenceJson.js";
 import { getRetiredModelResponse } from "../utils/modelLifecycle.js";
+import { getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
+import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
+import { getModelUpstreamId } from "open-sse/config/providerModels.js";
+import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 const MAX_RESOURCE_FALLBACK_ATTEMPTS = 3;
 
 function localFailureResponse(status, message) {
@@ -132,6 +137,7 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
   }
 
   const providerId = resolveProviderId(requestedProvider);
+  if (requiresOfficialAgent(providerId)) return officialAgentResponse();
   // Some clients send both fields with the same provider selector. That does
   // not select an upstream model named after the provider.
   if (requestedModel && resolveProviderId(requestedModel) === providerId) requestedModel = undefined;
@@ -263,16 +269,48 @@ async function handleSingleProviderSearch(body, providerInput, request, apiKey, 
     }
     if (request.signal.aborted) return cancelledResponse();
 
+    let proxyOptions = null;
+    if (providerId === "antigravity") {
+      const model = requestedModel || resolvedProvider.searchViaChat.defaultModel;
+      proxyOptions = getAccountRoutingPolicy(refreshedCredentials);
+      let access;
+      try {
+        access = await verifyGoogleAccess({
+          connectionId: credentials.connectionId, accessToken: refreshedCredentials.accessToken,
+          projectId: refreshedCredentials.projectId, provider: providerId, model,
+          wireModel: stripThinkingSuffix(getModelUpstreamId("ag", model)),
+          proxyOptions, signal: request.signal, policy: settings.providerStrategies?.[providerId],
+        });
+      } catch {
+        if (request.signal.aborted) return cancelledResponse();
+      }
+      if (!access?.eligible || !access.projectId) {
+        return localFailureResponse(access?.httpStatus || 503, "Google access for this search model could not be verified");
+      }
+      // Search must use the OAuth token that was just checked even when
+      // an imported record also holds an unrelated API key.
+      refreshedCredentials = { ...refreshedCredentials, apiKey: null, projectId: access.projectId };
+    }
     const result = await handleSearchCore({
       body: coreBody,
       provider: resolvedProvider,
       providerConfig,
+      proxyOptions,
       credentials: refreshedCredentials,
       signal: request.signal,
       log
     });
 
     if (request.signal.aborted) return cancelledResponse();
+    if (["antigravity", "gemini"].includes(providerId) && [401, 403].includes(result.status)) {
+      if (providerId === "antigravity" && result.status === 403) {
+        blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, providerId, proxyOptions);
+      }
+      return localFailureResponse(result.status, "Google denied search access");
+    }
+    if (providerId === "antigravity" && result.status === 404) {
+      return localFailureResponse(404, "Google search model or project unavailable");
+    }
     if (result.localFailure) return result.response;
 
     if (result.success) {

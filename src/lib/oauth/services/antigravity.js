@@ -1,4 +1,7 @@
-import crypto from "crypto";
+import { googleLoadedProject, googleOnboardingTier } from "open-sse/services/googleEligibility.js";
+import googleProfile from "../providers/antigravity.js";
+import { generatePKCE } from "../utils/pkce.js";
+import { googleOAuthRiskAccepted } from "open-sse/services/antigravityAccess.js";
 import open from "open";
 import { ANTIGRAVITY_CONFIG, getOAuthClientMetadata } from "../constants/oauth.js";
 import { getServerCredentials } from "../config/index.js";
@@ -17,46 +20,14 @@ export class AntigravityService {
   /**
    * Build Antigravity authorization URL
    */
-  buildAuthUrl(redirectUri, state) {
-    const params = new URLSearchParams({
-      client_id: this.config.clientId,
-      response_type: "code",
-      redirect_uri: redirectUri,
-      scope: this.config.scopes.join(" "),
-      state: state,
-      access_type: "offline",
-      prompt: "consent",
-    });
-
-    return `${this.config.authorizeUrl}?${params.toString()}`;
+  buildAuthUrl(redirectUri, state, challenge) {
+    if (!googleOAuthRiskAccepted("antigravity")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
+    return googleProfile.buildAuthUrl(this.config, redirectUri, state, challenge);
   }
 
-  /**
-   * Exchange authorization code for tokens
-   */
-  async exchangeCode(code, redirectUri) {
-    const response = await fetch(this.config.tokenUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: this.config.clientId,
-        client_secret: this.config.clientSecret,
-        code: code,
-        redirect_uri: redirectUri,
-      }),
-      redirect: "error",
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Token exchange failed: ${error}`);
-    }
-
-    return await response.json();
+  async exchangeCode(code, redirectUri, verifier, state) {
+    if (!googleOAuthRiskAccepted("antigravity")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
+    return googleProfile.exchangeToken(this.config, code, redirectUri, verifier, state);
   }
 
   /**
@@ -110,29 +81,13 @@ export class AntigravityService {
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Failed to load code assist: ${errorText}`);
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Load Code Assist failed (HTTP ${response.status})`);
     }
-
-    const data = await response.json();
-
-    // Extract project ID
-    let projectId = data.cloudaicompanionProject;
-    if (typeof projectId === 'object' && projectId !== null && projectId.id) {
-      projectId = projectId.id;
-    }
-
-    // Extract tier ID (default to legacy-tier)
-    let tierId = "legacy-tier";
-    if (Array.isArray(data.allowedTiers)) {
-      for (const tier of data.allowedTiers) {
-        if (tier.isDefault && tier.id) {
-          tierId = tier.id.trim();
-          break;
-        }
-      }
-    }
-
+    const data = await response.json().catch(() => null);
+    const projectId = googleLoadedProject("antigravity", data);
+    const tierId = projectId ? null : googleOnboardingTier("antigravity", data);
+    if (!projectId && !tierId) throw new Error("Load Code Assist did not return an eligible project or default onboarding tier");
     return { projectId, tierId, raw: data };
   }
 
@@ -140,6 +95,7 @@ export class AntigravityService {
    * Onboard user to enable Gemini Code Assist for the project
    */
   async onboardUser(accessToken, projectId, tierId) {
+    if (projectId || !tierId) throw new Error("Antigravity onboarding requires a provider-offered default tier");
     const response = await fetch(this.config.onboardUserEndpoint, {
       method: "POST",
       headers: this.getApiHeaders(accessToken),
@@ -148,11 +104,10 @@ export class AntigravityService {
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Failed to onboard user: ${errorText}`);
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Antigravity onboarding failed (HTTP ${response.status})`);
     }
-
-    return await response.json();
+    return await response.json().catch(() => null);
   }
 
   /**
@@ -162,22 +117,16 @@ export class AntigravityService {
     for (let i = 0; i < maxRetries; i++) {
       const result = await this.onboardUser(accessToken, projectId, tierId);
 
-      if (result.done === true) {
-        // Extract final project ID from response
-        let finalProjectId = projectId;
-        if (result.response?.cloudaicompanionProject) {
-          const respProject = result.response.cloudaicompanionProject;
-          if (typeof respProject === 'string') {
-            finalProjectId = respProject.trim();
-          } else if (respProject.id) {
-            finalProjectId = respProject.id.trim();
-          }
-        }
+      if (result?.error || result?.response?.error) throw new Error("Antigravity onboarding returned an error");
+      if (result?.done === true) {
+        const finalProjectId = googleLoadedProject("antigravity", result.response);
+        if (!finalProjectId) throw new Error("Antigravity onboarding completed without a valid project");
         return { success: true, projectId: finalProjectId };
       }
-
-      // Wait 5 seconds before retry
-      await new Promise(resolve => setTimeout(resolve, 5000));
+      if (result?.done !== false && !(result?.done === undefined && typeof result?.name === "string" && result.name.trim())) {
+        throw new Error("Antigravity onboarding returned an invalid operation");
+      }
+      if (i + 1 < maxRetries) await new Promise(resolve => setTimeout(resolve, 5000));
     }
 
     throw new Error("Onboarding timeout - please try again");
@@ -230,6 +179,7 @@ export class AntigravityService {
    * Complete Antigravity OAuth flow
    */
   async connect() {
+    if (!googleOAuthRiskAccepted("antigravity")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
     const spinner = createSpinner("Starting Antigravity OAuth...").start();
 
     try {
@@ -245,10 +195,10 @@ export class AntigravityService {
       spinner.succeed(`Local server started on port ${port}`);
 
       // Generate state
-      const state = crypto.randomBytes(32).toString("base64url");
+      const { state, codeChallenge, codeVerifier } = generatePKCE();
 
       // Build authorization URL
-      const authUrl = this.buildAuthUrl(redirectUri, state);
+      const authUrl = this.buildAuthUrl(redirectUri, state, codeChallenge);
 
       console.log("\nOpening browser for Antigravity authentication...");
       console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
@@ -275,7 +225,7 @@ export class AntigravityService {
       spinner.start("Exchanging code for tokens...");
 
       // Exchange code for tokens
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri);
+      const tokens = await this.exchangeCode(callbackParams.code, redirectUri, codeVerifier, callbackParams.state);
 
       spinner.text = "Fetching user info...";
 
@@ -287,15 +237,12 @@ export class AntigravityService {
       // Load Code Assist to get project ID and tier
       const { projectId, tierId } = await this.loadCodeAssist(tokens.access_token);
 
-      if (!projectId) {
-        throw new Error("No Google Cloud Project found. Please ensure you have a GCP project with Gemini Code Assist enabled.");
+      let finalProjectId = projectId;
+      if (!finalProjectId) {
+        spinner.text = "Onboarding to Gemini Code Assist...";
+        const completed = await this.completeOnboarding(tokens.access_token, null, tierId);
+        finalProjectId = completed.projectId;
       }
-
-      spinner.text = "Onboarding to Gemini Code Assist...";
-
-      // Complete onboarding to enable Gemini Code Assist
-      const onboardResult = await this.completeOnboarding(tokens.access_token, projectId, tierId);
-      const finalProjectId = onboardResult.projectId || projectId;
 
       spinner.text = "Saving tokens to server...";
 

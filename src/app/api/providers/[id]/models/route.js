@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import { NextResponse } from "next/server";
 import { getProviderConnectionById } from "@/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
@@ -461,6 +462,7 @@ export async function GET(request, { params }) {
     if (!connection) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
+    if (requiresOfficialAgent(connection.provider)) return officialAgentResponse();
 
     const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
     request.signal?.throwIfAborted();

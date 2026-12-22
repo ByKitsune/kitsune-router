@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import PropTypes from "prop-types";
+import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
 import { Modal, Button, Input } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
@@ -98,7 +99,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (!res.ok) throw new Error(data.error?.message || data.error);
 
       setStep("success");
       onSuccessRef.current?.();
@@ -360,9 +361,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       if (oauthMeta) {
         Object.entries(oauthMeta).forEach(([k, v]) => { if (v) authorizeUrl.searchParams.set(k, v); });
       }
-      const res = await fetch(authorizeUrl.toString());
+      const res = await fetch(authorizeUrl.toString(), { cache: "no-store" });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (!res.ok) throw new Error(data.error?.message || data.error);
 
       // Codex: start proxy with server-side session (auto-exchange) + fallback to channels
       let codexProxyActive = false;
@@ -566,6 +567,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     const handleCallback = async (data) => {
       if (callbackProcessedRef.current) return; // Already processed
 
+      if (googleOAuthProfile(provider) && (!authData.state || data?.state !== authData.state)) return;
       const { code, token, state, error: callbackError, errorDescription } = data;
 
       if (callbackError) {
@@ -587,6 +589,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       const isLocalhost = event.origin.includes("localhost") || event.origin.includes("127.0.0.1");
       const isSameOrigin = event.origin === window.location.origin;
       if (!isLocalhost && !isSameOrigin) return;
+      if (googleOAuthProfile(provider) && event.origin !== new URL(authData.redirectUri).origin) return;
       
       if (event.data?.type === "oauth_callback") {
         handleCallback(event.data.data);
@@ -636,7 +639,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       window.removeEventListener("storage", handleStorage);
       if (channel) channel.close();
     };
-  }, [authData, exchangeTokens]);
+  }, [authData, exchangeTokens, provider]);
 
   // Handle manual URL input
   const handleManualSubmit = async () => {

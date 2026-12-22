@@ -101,7 +101,55 @@ export async function getEffectiveModelCapabilities(modelStr) {
   return withDeclaredCapabilities(getCapabilitiesForModel(provider, model), await getDeclaredModelCaps(provider, model), provider, model);
 }
 
-export async function resolveModelCapabilities(modelStrs) {
-  const entries = await Promise.all([...new Set(modelStrs)].map(async (modelStr) => [modelStr, await getEffectiveModelCapabilities(modelStr)]));
-  return new Map(entries);
+// Match the native planner's best reachable leaf. A union of independent
+// leaves could claim support for audio + images when no single model has both.
+const MEDIA = new Set(["vision", "pdf", "audioInput", "videoInput"]);
+
+export async function resolveModelCapabilities(modelStrs, required = new Set()) {
+  const needs = [...required];
+  const hard = needs.filter(cap => MEDIA.has(cap));
+  function rank(caps) {
+    if (!hard.every(cap => caps[cap] === true)) return 2;
+    return needs.every(cap => caps[cap] === true) ? 0 : 1;
+  }
+
+  // Share reads only within this request. Memoizing recursive promises here
+  // would deadlock on cycles in imported configuration.
+  const nodes = new Map();
+  const roots = [...new Set(modelStrs)];
+  let frontier = roots;
+  for (let depth = 0; frontier.length && depth < 24; depth++) {
+    const pending = [...new Set(frontier)].filter(name =>
+      typeof name === "string" && name && !nodes.has(name)).slice(0, 512 - nodes.size);
+    if (!pending.length) break;
+    const results = await Promise.all(pending.map(async name => {
+      const children = await getComboModels(name);
+      return Array.isArray(children) ? { children } : { caps: await getEffectiveModelCapabilities(name) };
+    }));
+    frontier = [];
+    for (const [idx, node] of results.entries()) {
+      nodes.set(pending[idx], node);
+      if (node.children) {
+        for (const child of node.children.slice(0, 512)) frontier.push(child);
+      }
+    }
+  }
+  // Each parent receives the best real capability record reachable in a
+  // bounded number of hops. A cycle without a leaf grants no capabilities.
+  for (let pass = 1; pass < 24; pass++) {
+    const improvements = [];
+    for (const node of nodes.values()) {
+      if (!node.children) continue;
+      let best = node.caps;
+      for (const child of node.children.slice(0, 512)) {
+        const caps = nodes.get(child)?.caps;
+        if (caps && (!best || rank(caps) < rank(best))) best = caps;
+        if (best && rank(best) === 0) break;
+      }
+      if (best !== node.caps) improvements.push([node, best]);
+    }
+    if (!improvements.length) break;
+    for (const [node, best] of improvements) node.caps = best;
+  }
+  return new Map(roots.map(name => [name, nodes.get(name)?.caps || {}]));
 }

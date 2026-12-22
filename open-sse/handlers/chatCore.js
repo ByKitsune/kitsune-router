@@ -1,6 +1,7 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { readNativeOpenCodeHeaders } from "../utils/opencodeClientHeaders.js";
 import { rejectGoKimiDeferredTools, translateRequest } from "../translator/index.js";
+import { claude56Family } from "../translator/concerns/claude56.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, clampClaudeOutputTokens, usesCallerClaudeCache } from "../translator/formats/claude.js";
@@ -235,7 +236,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const mode = providerThinking.mode;
     if (mode === "on" && !body.thinking) {
       log?.debug?.("THINK", "Applying provider thinking configuration");
-      body = { ...body, thinking: { type: "enabled", budget_tokens: 10000 } };
+      const thinking = claude56Family(provider, model) ? { type: "adaptive" } : { type: "enabled", budget_tokens: 10000 };
+      body = { ...body, thinking };
     } else if (mode === "off" && !body.thinking) {
       body = { ...body, thinking: { type: "disabled" } };
     } else if (!body.reasoning_effort) {
@@ -537,6 +539,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   preparationDone();
   if (clientSignal?.aborted) return createErrorResult(499, "Client closed request");
 
+  if (modelInfo.verifiedGoogleModel && translatedBody.model !== modelInfo.verifiedGoogleModel) {
+    const failure = createErrorResult(403, "Google model changed after access verification");
+    failure.response.headers.set("x-should-retry", "false");
+    return failure;
+  }
   const executor = getExecutor(provider);
   let usageEventId = crypto.randomUUID();
   let usageTimestamp = new Date(requestStartTime).toISOString();
@@ -660,7 +667,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }, { signal: streamController.signal });
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     providerErrorDiagnostics = await readProviderError();
-    permanentDenial ||= Boolean(providerErrorDiagnostics.claudeAccessFailure) || providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
+    // A Google authorization denial is not a request to try another identity.
+    // Refresh expired OAuth before dispatch. Do not replay a rejected prompt.
+    permanentDenial ||= ["antigravity", "gemini-cli", "gemini"].includes(provider) ||
+      Boolean(providerErrorDiagnostics.claudeAccessFailure) || providerErrorDiagnostics.code === UPSTREAM_ACCOUNT_POLICY_DENIED ||
       permanentDenialEvidence(providerResponse.status, null, providerErrorDiagnostics);
     const alreadyIncurred = incurredUsage && (incurredUsage.prompt_tokens > 0 || incurredUsage.completion_tokens > 0 || incurredUsage.cost > 0 || incurredUsage.usage_invalid || incurredUsage.cache_write_invalid);
     const knownQuota = providerErrorDiagnostics.googleQuota === true ||
@@ -820,6 +830,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     streamController.handleComplete();
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
+    if (["antigravity", "gemini-cli", "gemini"].includes(provider) &&
+        [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.status)) {
+      result.response.headers.set("x-should-retry", "false");
+    }
     if (provider === "claude" && (result.status === HTTP_STATUS.UNAUTHORIZED ||
         (result.status === HTTP_STATUS.FORBIDDEN && !resetsAtMs))) {
       result.response.headers.set("x-should-retry", "false");

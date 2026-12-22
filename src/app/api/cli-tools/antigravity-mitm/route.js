@@ -163,6 +163,9 @@ export async function DELETE(request) {
 export async function PATCH(request) {
   try {
     const { tool, action, sudoPassword } = await request.json();
+    if (tool === "antigravity" && action === "enable") {
+      return NextResponse.json({ error: "Use the official Antigravity client directly" }, { status: 403 });
+    }
     const pwd = getPassword(sudoPassword) || await loadEncryptedPassword() || "";
 
     if (!tool || !action) {

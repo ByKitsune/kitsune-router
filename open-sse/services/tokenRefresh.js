@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "./antigravityAccess.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, REFRESH_LEAD_MS } from "../config/appConstants.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
@@ -189,6 +190,7 @@ const REFRESH_HANDLERS = {
 
 export async function getAccessToken(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return null;
   if (!credentials || !credentials.refreshToken || typeof credentials.refreshToken !== "string") {
     log?.warn?.("TOKEN_REFRESH", `No valid refresh token available for provider: ${provider}`);
     return null;
@@ -210,6 +212,7 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyOptions 
 
 export async function refreshTokenByProvider(provider, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return null;
   if (!credentials.refreshToken) return null;
   const handler = REFRESH_HANDLERS[provider];
   return handler ? handler(credentials, log, proxyOptions, signal) : refreshAccessToken(provider, credentials.refreshToken, credentials, log, proxyOptions, signal);

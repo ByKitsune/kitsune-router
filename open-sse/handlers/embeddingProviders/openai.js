@@ -15,8 +15,16 @@ export default function createOpenAIEmbeddingAdapter(providerId) {
   const cfg = embedCfg(providerId);
   return {
     buildUrl: () => embedUrl(providerId),
-    buildHeaders: (creds) => {
-      return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}), ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
+    buildHeaders: (creds, ctx = {}) => {
+      // Voyage SDK v0.6.1 requires a per-request header matching the wire body.
+      const extra = {};
+      if (providerId === "voyage-ai") {
+        if (typeof ctx.model !== "string" || !ctx.model || /[^!-~]/.test(ctx.model)) {
+          throw Object.assign(new Error("Invalid Voyage embedding model"), { isConfigError: true });
+        }
+        extra["X-Voyage-Model"] = ctx.model;
+      }
+      return { "Content-Type": "application/json", ...bearerAuth(creds), ...(cfg.headers || {}), ...extra, ...openAIKeyMediaHeaders(providerId, creds, cfg.baseUrl) };
     },
     buildBody: (model, { input, encoding_format, dimensions }) => {
       const body = { model, input };

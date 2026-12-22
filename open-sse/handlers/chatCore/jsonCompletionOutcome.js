@@ -1,3 +1,4 @@
+import { responsesToolIdentity } from "../../translator/concerns/responsesNamespaces.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
 import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
@@ -226,7 +227,7 @@ export function openAICompletionToResponses(responseBody, customToolNames = null
       status: "completed",
       id: `${custom ? "ctc" : "fc"}_${tc.id || ""}`,
       call_id: tc.id || "",
-      name: fn.name || "",
+      ...responsesToolIdentity(customToolNames, fn.name),
       ...(custom
         ? { input: extractCustomToolInput(fn.arguments) }
         : { arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments || {}) }),

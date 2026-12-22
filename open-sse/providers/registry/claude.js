@@ -73,6 +73,9 @@ export default {
     { id: "claude-opus-4-7", name: "Claude Opus 4.7" },
     { id: "claude-opus-4-6", name: "Claude Opus 4.6" },
     { id: "claude-haiku-4-5-20251001", name: "Claude 4.5 Haiku" },
+    // Explicit selection only. Keep existing defaults and account restrictions.
+    { id: "claude-opus-5-6", name: "Claude Opus 5.6", description: "Requires account eligibility and compatible data retention settings." },
+    { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", description: "Available on supported accounts and deployments." },
   ],
   oauth: {
     clientId: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",

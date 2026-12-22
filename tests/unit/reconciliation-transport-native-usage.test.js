@@ -29,10 +29,10 @@ async function relay(handler) {
 }
 function dispatch({ signal, stream = false } = {}) {
   const action = stream ? ":streamGenerateContent" : ":generateContent";
-  return route.POST(new Request(`http://localhost/v1beta/models/gemini-3.1-flash-tts-preview${action}`, {
+  return route.POST(new Request(`http://localhost/v1beta/models/gemini-3.8-flash-tts${action}`, {
     method: "POST", signal, headers: { authorization: "Bearer usage-caller-fixture" },
     body: JSON.stringify({ contents: [{ parts: [{ text: "hello" }] }], generationConfig: { responseModalities: ["AUDIO"], maxOutputTokens: 37 } }),
-  }), { params: Promise.resolve({ path: [`gemini-3.1-flash-tts-preview${action}`] }) });
+  }), { params: Promise.resolve({ path: [`gemini-3.8-flash-tts${action}`] }) });
 }
 beforeEach(async () => {
   directory = await mkdtemp("/tmp/opencode/native-usage-");
@@ -79,8 +79,8 @@ describe("native Gemini authoritative usage through the real repository", () => 
     await usage.flushUsageQueue();
     const rows = await usage.getUsageHistory();
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ provider: "gemini", connectionId: "native-usage-fixture", model: "gemini-3.1-flash-tts-preview",
-      endpoint: "/v1beta/models/gemini-3.1-flash-tts-preview:generateContent", tokens: expectedTokens, status: "success" });
+    expect(rows[0]).toMatchObject({ provider: "gemini", connectionId: "native-usage-fixture", model: "gemini-3.8-flash-tts",
+      endpoint: "/v1beta/models/gemini-3.8-flash-tts:generateContent", tokens: expectedTokens, status: "success" });
   });
 
   it("exposes native non-SSE headers and prefix bytes before upstream EOF without buffering the audio", async () => {

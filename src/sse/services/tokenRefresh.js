@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 // Re-export from open-sse with local logger
 import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
@@ -151,7 +152,7 @@ function _refreshProjectId(provider, connectionId, accessToken, proxyOptions = n
   // Evict the stale cached entry so getProjectIdForConnection does a real fetch
   invalidateProjectId(connectionId);
 
-  getProjectIdForConnection(connectionId, accessToken, provider, proxyOptions, signal)
+  getProjectIdForConnection(connectionId, accessToken, provider, proxyOptions, signal, false)
     .then((projectId) => {
       if (!projectId || signal?.aborted) return;
       updateProviderCredentials(connectionId, { projectId }, { expected }).catch((err) => {
@@ -246,6 +247,9 @@ const proactiveRefreshTails = new Map();
  */
 export async function checkAndRefreshToken(provider, credentials, options = {}) {
   options.signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) {
+    throw Object.assign(new Error("This connection requires the official agent."), { status: 403, code: "official_agent_required" });
+  }
   const creds = { ...credentials, providerSpecificData: structuredClone(credentials?.providerSpecificData || {}) };
   if (creds.id === "noauth" && (creds.connectionId === "noauth" || creds.connectionId?.startsWith("noauth:"))) return creds;
   if (!creds.connectionId && creds.id) {

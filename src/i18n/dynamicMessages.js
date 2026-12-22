@@ -1,6 +1,8 @@
 // Display vocabulary whose source values arrive from provider metadata or
 // templated counters rather than static JSX. Never rewrite the underlying IDs.
 export const DYNAMIC_UI_MESSAGES = [
+  "Supports audio input",
+  "Google prohibits third-party use of {provider} OAuth. Connecting this account may lead to suspension or a permanent ban. Continue only if you accept this risk.",
   "Failed to update observability settings",
   "Visit {provider} website (opens in a new tab)",
   "Available languages", "{count} requests", "{count} models", "{count} providers", "{count} accounts", "{count} languages",

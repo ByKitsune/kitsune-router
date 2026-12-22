@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 /**
  * Antigravity live quota cache — in-memory, refreshed on demand.
  * Used by auth.js pre-filter to skip accounts with exhausted model quota.
@@ -230,6 +231,7 @@ export function getAntigravityQuotaCache() {
  * @returns {object|null} quotas map or null on failure
  */
 export async function refreshAntigravityQuota(connectionId, accessToken, providerSpecificData) {
+  if (requiresOfficialAgent("antigravity")) return null;
   const version = getQuotaGeneration();
   const now = Date.now();
   // Coalesce concurrent refreshes before applying the interval gate.
@@ -304,6 +306,7 @@ async function _doRefresh(connectionId, accessToken, providerSpecificData, now, 
  * @returns {number|null} resetAt timestamp ms (for resetsAtMs passthrough) or null (retry next account)
  */
 export async function handleAntigravityQuotaError(connectionId, status, model, accessToken, providerSpecificData) {
+  if (requiresOfficialAgent("antigravity")) return null;
   const version = getQuotaGeneration();
   if (!connectionId || !model) {
     log.warn("AG_QUOTA", `${String(connectionId).slice(0, 8)} | ${status} on ${model} — missing id/model, skipping quota handling`);

@@ -226,8 +226,7 @@ export default function CompatibleModelsSection({
 
       {allModels.length > 0 && (
         <div className="flex flex-col gap-3">
-          {allModels.map(({ id, alias, source }) => {
-            const customEntry = (customModels || []).find((cm) => cm.id === id);
+          {allModels.map(({ id, alias, source, caps }) => {
             return (
               <CompatibleModelRow
                 key={`${source}-${providerStorageAlias}/${id}`}
@@ -239,8 +238,8 @@ export default function CompatibleModelsSection({
                 onTest={connections.length > 0 ? () => handleTestModel(id) : undefined}
                 testStatus={modelTestResults[id]}
                 isTesting={testingModelIds.has(id)}
-                caps={customEntry?.caps}
-                onEditCaps={onEditCaps ? () => onEditCaps(id, customEntry?.caps) : undefined}
+                caps={caps}
+                onEditCaps={onEditCaps ? () => onEditCaps(id, caps) : undefined}
               />
             );
           })}

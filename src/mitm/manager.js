@@ -501,7 +501,7 @@ function restoreToolDNS(sudoPassword) {
     check();
     for (const [tool, enabled] of Object.entries(state)) {
       check();
-      if (!enabled || !TOOL_HOSTS[tool]) continue;
+      if (tool === "antigravity" || !enabled || !TOOL_HOSTS[tool]) continue;
       try { await addDNSEntry(tool, password); }
       catch (error) { check(); err(`DNS ${tool}: restore failed — ${error.message}`); }
     }
@@ -983,6 +983,7 @@ function runDnsMutation(work) {
 }
 
 function enableToolDNS(tool, sudoPassword) {
+  if (tool === "antigravity") return Promise.reject(new Error("Use the official Antigravity client directly"));
   if (!Object.hasOwn(TOOL_HOSTS, tool)) return Promise.reject(new Error(`Unknown tool: ${tool}`));
   return runDnsMutation(async check => {
     const status = await getMitmStatus();

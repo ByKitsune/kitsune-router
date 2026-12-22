@@ -112,7 +112,7 @@ describe("Codex image usage persistence (#4643)", () => {
     });
   });
 
-  it("does not persist fabricated usage when upstream usage is absent", async () => {
+  it("records successful images once with an explicit missing-count marker", async () => {
     mocks.handleImageGenerationCore.mockImplementation(async ({ onRequestSuccess }) => {
       await onRequestSuccess?.();
       return { success: true, response: Response.json({ data: [{ b64_json: "image" }] }) };
@@ -123,7 +123,12 @@ describe("Codex image usage persistence (#4643)", () => {
       body: JSON.stringify({ model: "cx/gpt-5.6-sol-image", prompt: "draw a cat" }),
     }));
 
-    expect(mocks.enqueueRequestUsage).not.toHaveBeenCalled();
+    expect(mocks.enqueueRequestUsage).toHaveBeenCalledTimes(1);
+    expect(mocks.enqueueRequestUsage.mock.calls[0][0]).toMatchObject({
+      tokens: { token_counts_missing: true }, status: "success", apiKey: "client-key",
+      model: "gpt-5.6-sol-image", connectionId: "connection-a",
+    });
+    expect(mocks.enqueueRequestUsage.mock.calls[0][0].tokens).not.toHaveProperty("prompt_tokens");
   });
 
   it("ignores a usage payload without exact integer counts", async () => {

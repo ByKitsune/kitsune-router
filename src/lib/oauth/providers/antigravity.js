@@ -1,13 +1,7 @@
+import { googleAuthorizationUrl, consumeGoogleSignIn } from "../utils/googlePkce.js";
+import { googleLoadedProject, googleOnboardingTier } from "open-sse/services/googleEligibility.js";
 import { ANTIGRAVITY_CONFIG, getOAuthClientMetadata } from "../constants/oauth.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
-
-function extractProjectId(data) {
-  const project = data?.cloudaicompanionProject;
-  const id = typeof project === "string" ? project : project?.id;
-  if (typeof id !== "string") return "";
-  const normalized = id.trim();
-  return normalized && !/\s/.test(normalized) ? normalized : "";
-}
 
 async function readOAuthJson(response, operation) {
   if (!response.ok) {
@@ -24,20 +18,10 @@ async function readOAuthJson(response, operation) {
 
 const antigravity = {
   config: ANTIGRAVITY_CONFIG,
-  flowType: "authorization_code",
-  buildAuthUrl: (config, redirectUri, state) => {
-    const params = new URLSearchParams({
-      client_id: config.clientId,
-      response_type: "code",
-      redirect_uri: redirectUri,
-      scope: config.scopes.join(" "),
-      state: state,
-      access_type: "offline",
-      prompt: "consent",
-    });
-    return `${config.authorizeUrl}?${params.toString()}`;
-  },
-  exchangeToken: async (config, code, redirectUri) => {
+  flowType: "authorization_code_pkce",
+  buildAuthUrl: googleAuthorizationUrl,
+  exchangeToken: async (config, code, redirectUri, codeVerifier, state) => {
+    consumeGoogleSignIn(config, code, redirectUri, codeVerifier, state);
     const response = await fetch(config.tokenUrl, {
       method: "POST",
       redirect: "error",
@@ -50,7 +34,8 @@ const antigravity = {
         grant_type: "authorization_code",
         client_id: config.clientId,
         client_secret: config.clientSecret,
-        code: code,
+        code,
+        code_verifier: codeVerifier,
         redirect_uri: redirectUri,
       }),
     });
@@ -99,19 +84,11 @@ const antigravity = {
     if (data === null || typeof data !== "object" || Array.isArray(data) || data.error) {
       throw new Error("Load Code Assist returned an invalid response");
     }
-    const projectId = extractProjectId(data);
-    // An account that already has a real project needs no onboarding request.
+    const projectId = googleLoadedProject("antigravity", data);
     if (projectId) return { userInfo, projectId };
 
-    let tierId = "legacy-tier";
-    if (Array.isArray(data?.allowedTiers)) {
-      for (const tier of data.allowedTiers) {
-        if (tier?.isDefault === true && typeof tier.id === "string" && tier.id.trim()) {
-          tierId = tier.id.trim();
-          break;
-        }
-      }
-    }
+    const tierId = googleOnboardingTier("antigravity", data);
+    if (!tierId) throw new Error("Load Code Assist did not return an eligible project or default onboarding tier");
 
     // Only a successful pending operation may be polled. Denials and malformed
     // responses are terminal, and no onboarding work outlives this login call.
@@ -125,9 +102,9 @@ const antigravity = {
         body: JSON.stringify({ tierId, metadata }),
       });
       const result = await readOAuthJson(onboardRes, "Antigravity onboarding");
-      if (result?.error) throw new Error("Antigravity onboarding returned an error");
+      if (result?.error || result?.response?.error) throw new Error("Antigravity onboarding returned an error");
       if (result?.done === true) {
-        const completedProjectId = extractProjectId(result.response);
+        const completedProjectId = googleLoadedProject("antigravity", result.response);
         if (completedProjectId) return { userInfo, projectId: completedProjectId };
         throw new Error("Antigravity onboarding completed without a valid project");
       }

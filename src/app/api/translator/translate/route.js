@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import { NextResponse } from "next/server";
 import { detectFormat, getTargetFormat } from "open-sse/services/provider.js";
 import { translateRequest } from "open-sse/translator/index.js";
@@ -43,6 +44,7 @@ export async function POST(request) {
         // OpenAI intermediate → target + build URL/headers (mirrors 4_req_target.json)
         const openaiBody = body.body || body;
         const provider = body.provider;
+        if (requiresOfficialAgent(provider)) return officialAgentResponse();
         const model = body.model;
 
         if (!provider || !model) {

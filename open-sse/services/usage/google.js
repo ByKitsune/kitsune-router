@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "../antigravityAccess.js";
 /**
  * Google usage handlers (Gemini CLI + Antigravity)
  */
@@ -37,6 +38,7 @@ function antigravityUsageHeaders(accessToken) {
  * per-model buckets with remainingFraction + resetTime.
  */
 export async function getGeminiUsage(accessToken, providerSpecificData, proxyOptions = null) {
+  if (requiresOfficialAgent("gemini-cli")) return { message: "Check usage in the official agent.", code: "official_agent_required" };
   if (!accessToken) {
     return { plan: "Free", message: "Gemini CLI access token not available." };
   }
@@ -129,6 +131,7 @@ async function getGeminiSubscriptionInfo(accessToken, proxyOptions = null) {
  * Antigravity Usage - Fetch quota from Google Cloud Code API
  */
 export async function getAntigravityUsage(accessToken, providerSpecificData, proxyOptions = null) {
+  if (requiresOfficialAgent("antigravity")) return { message: "Check usage in the official agent.", code: "official_agent_required" };
   try {
     // Fetch subscription info once — reuse for both projectId and plan
     const subscriptionInfo = await getAntigravitySubscriptionInfo(accessToken, proxyOptions);

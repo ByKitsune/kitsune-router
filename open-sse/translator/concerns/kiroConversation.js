@@ -164,13 +164,21 @@ function cleanSchemaValue(value) {
   if (Array.isArray(value)) return value.map(cleanSchemaValue);
   if (!value || typeof value !== "object") return value;
 
-  const cleaned = {};
+  // Keys of a properties map are user-specified names, even when the
+  // name is also a JSON Schema keyword (9router #6133).
+  const entries = [];
   for (const [key, child] of Object.entries(value)) {
     if (UNSUPPORTED_KIRO_KEYWORDS.has(key)) continue;
     if (key === "required" && Array.isArray(child) && child.length === 0) continue;
-    cleaned[key] = cleanSchemaValue(child);
+    if (key === "properties" && child && typeof child === "object" && !Array.isArray(child)) {
+      entries.push([key, Object.fromEntries(Object.entries(child).map(
+        ([name, schema]) => [name, cleanSchemaValue(schema)]
+      ))]);
+    } else {
+      entries.push([key, cleanSchemaValue(child)]);
+    }
   }
-  return cleaned;
+  return Object.fromEntries(entries);
 }
 
 function normalizeRootSchema(schema) {

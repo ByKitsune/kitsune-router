@@ -92,6 +92,10 @@ function compareUsageData(a, b, sortBy, sortOrder) {
     if (valA === null && valB !== null) return 1;
     if (valB === null && valA !== null) return -1;
   }
+  if (valA == null || valB == null) {
+    if (valA == null && valB == null) return 0;
+    return (valA == null ? -1 : 1) * (sortOrder === "asc" ? 1 : -1);
+  }
   if (typeof valA === "string") valA = valA.toLowerCase();
   if (typeof valB === "string") valB = valB.toLowerCase();
   if (valA < valB) return sortOrder === "asc" ? -1 : 1;
@@ -124,13 +128,14 @@ function getGroupKey(item, keyField) {
     case "accountName": return item.connectionId
       ? JSON.stringify(["account", item.connectionId])
       : JSON.stringify(["legacy-account", item.provider || "", item.accountName || ""]);
-    case "keyName": return item.keyName || "Unknown Key";
+    case "keyName": return JSON.stringify(item.keyId ? ["key", item.keyId] : ["legacy-key", item.keyName || ""]);
     case "endpoint": return item.endpoint || "Unknown Endpoint";
     default: return item[keyField] || "Unknown";
   }
 }
 
 function getGroupLabel(item, keyField) {
+  if (keyField === "keyName") return item.keyName || "Unknown Key";
   if (keyField === "accountName") {
     return item.accountName || (item.connectionId ? `Account ${item.connectionId.slice(0, 8)}…` : "Unknown Account");
   }
@@ -146,7 +151,8 @@ function groupDataByKey(data, keyField, sortBy, sortOrder) {
       groups.set(gk, {
         groupKey: gk,
         groupLabel: getGroupLabel(item, keyField),
-        groupDescription: keyField === "accountName" ? item.connectionId || item.provider || "" : "",
+        groupDescription: keyField === "accountName" ? item.connectionId || item.provider || ""
+          : keyField === "keyName" ? item.keyId || "" : "",
         summary: { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cost: 0, totalCost: 0, inputCost: 0, cachedCost: 0, outputCost: 0, lastUsed: null, pending: 0 },
         items: [],
       });
@@ -171,7 +177,11 @@ function groupDataByKey(data, keyField, sortBy, sortOrder) {
     group.items.push(item);
   });
   const grouped = [...groups.values()];
-  if (sortBy === "cost" || sortBy.endsWith("Cost")) {
+  // Rank groups by the values displayed in their summary. Detail-only
+  // columns retain the existing first-row ordering.
+  if (sortBy === keyField) {
+    grouped.sort((a, b) => compareUsageData(a, b, "groupLabel", sortOrder));
+  } else if (grouped.length && Object.hasOwn(grouped[0].summary, sortBy)) {
     grouped.sort((a, b) => compareUsageData(a.summary, b.summary, sortBy, sortOrder));
   }
   return grouped;

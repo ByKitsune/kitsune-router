@@ -36,7 +36,7 @@ function componentSource(name) {
 // tests, run the real page, ModelRow, effects, and event handlers with deterministic
 // hook scheduling. Only network, unrelated widgets, and browser APIs are seams.
 // This does not replace the isolated browser/keyboard check after the Next build.
-function fixture({ provider = "openai", settings = {}, customModels = [], catalog = null, accounts = null, accountCatalogs = {} } = {}) {
+function fixture({ provider = "openai", googleEnabled = false, settings = {}, customModels = [], catalog = null, accounts = null, accountCatalogs = {} } = {}) {
   const slots = [];
   const effects = [];
   const requests = [];
@@ -103,6 +103,7 @@ function fixture({ provider = "openai", settings = {}, customModels = [], catalo
       savedSettings = { ...savedSettings, ...body };
       return response(savedSettings);
     }
+    if (url === `/api/oauth/${currentProvider}/risk-status`) return response({ provider: currentProvider, enabled: googleEnabled });
     if (url === "/api/providers") return response({ connections: accounts || [{ id: "fixture-account", provider: currentProvider, name: "Fixture account", isActive: true }] });
     if (url === "/api/provider-nodes") return response({ nodes: [] });
     if (url === "/api/proxy-pools?isActive=true") return response({ proxyPools: [] });
@@ -140,7 +141,7 @@ function fixture({ provider = "openai", settings = {}, customModels = [], catalo
     const { filename, code } = componentSource(name);
     const target = { exports: {} };
     vm.runInNewContext(code, {
-      module: target, exports: target.exports, fetch, console: { ...console, log() {} }, setTimeout, clearTimeout, URLSearchParams,
+      module: target, exports: target.exports, fetch, console: { ...console, log() {} }, setTimeout, clearTimeout, URLSearchParams, AbortController,
       require(id) {
         if (id === "react") return hooks;
         if (id === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
@@ -613,5 +614,49 @@ describe("Provider processing speed UI", () => {
     await newTest;
     nextTree = await page.flush();
     expect(row(nextTree).props.testStatus).toBe("ok");
+  });
+});
+
+describe.each(["antigravity", "gemini-cli"])("%s risk prompt", provider => {
+  const button = tree => nodes(tree).find(n => n.type === "Button" && text(n) === "Add Connection");
+  const opened = (tree, type) => nodes(tree).find(n => n.type === type && n.props.isOpen);
+
+  it("explains the server setting without exposing a browser switch", async () => {
+    const page = fixture({provider, accounts:[]});
+    const tree = await page.mount();
+    expect(text(tree)).toContain("Risk of suspension or permanent ban");
+    expect(text(tree)).toContain(`KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED=${provider}`);
+    expect(button(tree)).toBeUndefined();
+    expect(page.requests.filter(x => x.url.includes("/api/oauth/"))).toEqual([
+      {method:"GET", url:`/api/oauth/${provider}/risk-status`, body:undefined},
+    ]);
+  });
+
+  it("requires a new confirmation per login and cancels on navigation", async () => {
+    const page = fixture({provider, googleEnabled:true, accounts:[]});
+    let tree = await page.mount();
+    expect(text(tree)).toContain("Risk of suspension or permanent ban");
+    button(tree).props.onClick();
+    tree = await page.flush();
+    expect(opened(tree,"OAuthModal")).toBeUndefined();
+    const prompt = opened(tree,"ConfirmModal");
+    expect(prompt.props.message).toContain("permanent ban");
+    prompt.props.onClose();
+    tree = await page.flush();
+    expect(opened(tree,"OAuthModal")).toBeUndefined();
+    button(tree).props.onClick();
+    tree = await page.flush();
+    opened(tree,"ConfirmModal").props.onConfirm();
+    tree = await page.flush();
+    expect(opened(tree,"OAuthModal").props.provider).toBe(provider);
+    opened(tree,"OAuthModal").props.onClose();
+    tree = await page.flush();
+    button(tree).props.onClick();
+    tree = await page.flush();
+    expect(opened(tree,"ConfirmModal")).toBeTruthy();
+    tree = await page.navigate(provider === "antigravity" ? "gemini-cli" : "antigravity");
+    expect(opened(tree,"ConfirmModal")).toBeUndefined();
+    expect(opened(tree,"OAuthModal")).toBeUndefined();
+    expect(patches(page)).toHaveLength(0);
   });
 });

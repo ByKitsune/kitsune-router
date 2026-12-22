@@ -15,6 +15,8 @@ export const CLAUDE_STOP = {
   TOOL_USE: "tool_use",
   STOP_SEQUENCE: "stop_sequence",
   REFUSAL: "refusal",
+  SCHEMA_FAILED: "schema_enforcement_failed",
+  CONTEXT_LIMIT: "model_context_window_exceeded",
 };
 
 // Gemini finishReason values.

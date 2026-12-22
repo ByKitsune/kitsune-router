@@ -3,6 +3,7 @@ import {
   STATUS_FILTER_OPTIONS,
   getConnectionStatus,
   matchesStatusFilter,
+  orderProviderCards,
 } from "@/app/(dashboard)/dashboard/providers/utils.js";
 
 describe("providers status filter", () => {
@@ -49,4 +50,13 @@ describe("providers status filter", () => {
     expect(matchesStatusFilter("active", disabledStats)).toBe(false);
     expect(matchesStatusFilter("none", disabledStats)).toBe(false);
   });
+});
+
+it("prioritizes usable accounts over disabled, broken and unconfigured cards (#6173)", () => {
+  const rows = [["unused",{priority:0,official:true}],["disabled",{priority:1}],
+    ["broken",{priority:2}],["late",{priority:200}],["local",{noAuth:true,priority:100}]];
+  const stats = {disabled:{connected:1,allDisabled:true}, broken:{connected:0,total:1},late:{connected:1}};
+  const result = orderProviderCards(rows, id => stats[id]);
+  expect(result.map(([id]) => id)).toEqual(["local","late","unused","disabled","broken"]);
+  expect(rows[0][0]).toBe("unused");
 });

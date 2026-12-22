@@ -65,19 +65,27 @@ describe("antigravity computeRetryDelay hook (D3)", () => {
     expect(await ag.computeRetryDelay(r, 1)).toBe(false);
   });
 
-  it("deduplicates sanitized tool names", () => {
+  it("deduplicates identical tool declarations", () => {
     const out = ag.transformRequest("claude-opus-4-6-thinking", {
       request: {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],
         tools: [{ functionDeclarations: [
           { name: "read/file", parameters: { type: "object", properties: {} } },
-          { name: "read file", parameters: { type: "object", properties: {} } },
           { name: "read/file", parameters: { type: "object", properties: {} } },
         ] }],
       },
     }, true, { projectId: "project-1", connectionId: "conn-1" });
 
     expect(out.request.tools[0].functionDeclarations.map(fn => fn.name)).toEqual(["read_file"]);
+  });
+
+  it("rejects ambiguous function names and never invents mandatory tool arguments", () => {
+    const make = names => ag.transformRequest("claude-opus-4-6-thinking", {
+      request:{contents:[{role:"user",parts:[{text:"hi"}]}],tools:[{functionDeclarations:names.map(name=>({name}))}]}
+    },true,{projectId:"project-1",connectionId:"conn-1"});
+    expect(()=>make(["read/file","read file"])).toThrow("Ambiguous Google function declarations");
+    const declarations=make(["now"]).request.tools.flatMap(group=>group.functionDeclarations);
+    expect(declarations).toEqual([{name:"now",parameters:{type:"object",properties:{}}}]);
   });
 
   it("caps oversized output while retaining native request correlation", () => {
@@ -95,4 +103,9 @@ describe("antigravity computeRetryDelay hook (D3)", () => {
     expect(out.requestId).toMatch(/^agent\/[0-9a-f-]{36}\/\d{13}\/[0-9a-f-]{36}\/\d+$/);
     expect(out.request.generationConfig.maxOutputTokens).toBe(65536);
   });
+});
+
+it("never changes the Code Assist host after a rejection", () => {
+  const client=new AntigravityExecutor();
+  for (const status of [401,403,429]) expect(client.shouldRetry(status,0)).toBe(false);
 });

@@ -1,3 +1,4 @@
+import { responsesToolIdentity } from "../concerns/responsesNamespaces.js";
 /**
  * Translator: OpenAI Chat Completions → OpenAI Responses API (response)
  * Converts streaming chunks from Chat Completions to Responses API events
@@ -382,7 +383,7 @@ function startToolCall(state, emit, idx) {
     item: { id: `${custom ? "ctc" : "fc"}_${callId}`,
       type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
       status: "in_progress", ...(custom ? { input: "" } : { arguments: "" }),
-      call_id: callId, name: state.funcNames[idx] }
+      call_id: callId, ...responsesToolIdentity(state.toolNameMap, state.funcNames[idx]) }
   });
   const pending = state.funcArgsBuf[idx];
   if (pending?.length && !custom) {
@@ -463,7 +464,7 @@ function closeToolCall(state, emit, idx) {
       status: "completed",
       ...(custom ? { input: extractCustomToolInput(args) } : { arguments: args }),
       call_id: callId,
-      name: state.funcNames[idx] || ""
+      ...responsesToolIdentity(state.toolNameMap, state.funcNames[idx])
     };
 
     emit("response.output_item.done", {

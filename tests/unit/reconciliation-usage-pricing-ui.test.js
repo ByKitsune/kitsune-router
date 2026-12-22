@@ -175,6 +175,27 @@ describe("usage costs retain known estimates beside unpriced requests", () => {
     expect(unused[0]).toMatchObject({ totalCost: 0, inputCost: 0, cachedCost: 0, outputCost: 0 });
   });
 
+  it.each(["requests", "totalTokens", "cachedTokens"])("ranks groups using their displayed %s total", field => {
+    const rows = sortData({
+      left: { rawModel: "small", requests: 4, promptTokens: 4, cachedTokens: 4, cost: 0 },
+      middle: { rawModel: "combined", requests: 3, promptTokens: 3, cachedTokens: 3, cost: 0 },
+      right: { rawModel: "combined", requests: 2, promptTokens: 2, cachedTokens: 2, cost: 0 },
+    }, {}, field, "desc");
+    const groups = groupDataByKey(rows, "rawModel", field, "desc");
+    expect(groups.map(g => g.summary[field])).toEqual([5, 4]);
+    expect(groups[0].items.map(i => i.key)).toEqual(["middle", "right"]);
+  });
+
+  it("sorts groups using the visible fallback labels and missing date values", () => {
+    const items = [
+      { accountName: "Zephyr", connectionId: "a", lastUsed: "2026-11-30" },
+      { connectionId: "z", lastUsed: null },
+    ];
+    expect(groupDataByKey(items, "accountName", "accountName", "asc")[0].groupLabel).toMatch(/^Account z/);
+    expect(groupDataByKey(items, "accountName", "lastUsed", "asc")[0].summary.lastUsed).toBeNull();
+    expect(groupDataByKey(items, "accountName", "lastUsed", "desc")[0].summary.lastUsed).toBe("2026-11-30");
+  });
+
   it("keeps same-named connections separate while displaying friendly account labels", () => {
     const rows = sortData({
       first: { accountName: "main", connectionId: "first-connection", rawModel: "synthetic", provider: "bykitsune", requests: 1, cost: 2 },
@@ -232,4 +253,15 @@ describe("recorded pricing coverage explanation", () => {
     expect(html).not.toMatch(/\d+ unpriced/);
     expect(html).not.toContain("$0.00 known subtotal");
   });
+});
+
+it("keeps two API keys with the same label and masked prefix in distinct totals", () => {
+  const groups = groupDataByKey([
+    { keyName: "Team", keyId: "second", apiKeyMasked: "example-***", totalCost: 0.5, requests: 4 },
+    { keyName: "Team", keyId: "first", apiKeyMasked: "example-***", totalCost: 0.2, requests: 3 },
+    { keyName: "Team", keyId: "first", apiKeyMasked: "example-***", totalCost: 0.3, requests: 2 },
+  ], "keyName", "requests", "desc");
+  expect(groups.map(group => group.groupLabel)).toEqual(["Team", "Team"]);
+  expect(groups.map(group => group.groupDescription)).toEqual(["first", "second"]);
+  expect(groups.map(group => group.summary.requests)).toEqual([5, 4]);
 });

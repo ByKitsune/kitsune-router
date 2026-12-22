@@ -14,7 +14,7 @@ describe("Antigravity & Gemini-CLI Proxy Support for Project ID & Token Refresh"
   it("passes connection proxyOptions through getProjectIdForConnection", async () => {
     const connectionId = `proxy-test-${Date.now()}`;
     const fetchMock = vi.fn(async (url, options) => ({
-      ok: true,
+      ok: true, status: 200,
       json: async () => ({
         cloudaicompanionProject: { id: "proxied-gcp-project-123" }
       })

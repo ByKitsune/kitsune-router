@@ -153,6 +153,25 @@ describe("runtime UI localization", () => {
     stop();
   });
 
+  it.each(["Antigravity", "Gemini CLI"])("localizes the %s suspension warning without changing config or provider IDs", async provider => {
+    const dictionary = JSON.parse(readFileSync(new URL("../../public/i18n/literals/id.json", import.meta.url), "utf8"));
+    const f = fixture({ dictionaries: { id: dictionary } });
+    const message = `Google prohibits third-party use of ${provider} OAuth. Connecting this account may lead to suspension or a permanent ban. Continue only if you accept this risk.`;
+    const prompt = f.document.body.appendChild(f.element("p")).appendChild(f.text(message));
+    const confirm = f.document.body.appendChild(f.element("button")).appendChild(f.text("Accept risk and sign in"));
+    const setting = "KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED=antigravity,gemini-cli";
+    const code = f.document.body.appendChild(f.element("code")).appendChild(f.text(setting));
+    const stop = await f.runtime.initRuntimeI18n();
+    expect(prompt.nodeValue).toContain(`OAuth ${provider} oleh pihak ketiga`);
+    expect(prompt.nodeValue).toContain("penangguhan atau pemblokiran permanen");
+    expect(confirm.nodeValue).toBe("Terima risiko dan masuk");
+    expect(code.nodeValue).toBe(setting);
+    f.document.cookie = "locale=en";
+    await f.runtime.reloadTranslations();
+    expect(prompt.nodeValue).toBe(message);
+    stop();
+  });
+
   it("formats named zero values, known numeric templates and whitespace without inventing missing translations", async () => {
     const f = fixture({ dictionaries: { id } });
     await f.runtime.reloadTranslations();

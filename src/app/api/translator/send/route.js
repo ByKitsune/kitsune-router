@@ -1,5 +1,15 @@
-import { getProviderConnections, updateProviderConnection } from "@/lib/localDb.js";
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
+import { getProviderConnections, getSettings, updateProviderConnection } from "@/lib/localDb.js";
+import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getExecutor } from "open-sse/index.js";
+import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
+import { discardAccountResponse, getAccountRoutingPolicy } from "open-sse/utils/accountTransport.js";
+import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+
+function googleFailure(status = 503) {
+  return Response.json({ success: false, error: "Google account verification or dispatch failed." },
+    { status, headers: { "x-should-retry": "false" } });
+}
 
 async function persistRefreshedCredentials(connection, newCredentials) {
   const updateData = {};
@@ -33,12 +43,16 @@ async function persistRefreshedCredentials(connection, newCredentials) {
 }
 
 export async function POST(request) {
+  let google = false;
   try {
     const { provider, model, body } = await request.json();
+    if (requiresOfficialAgent(provider)) return officialAgentResponse();
 
-    if (!provider || !model || !body) {
+    if (typeof provider !== "string" || !provider || !model || !body) {
       return Response.json({ success: false, error: "provider, model, and body required" }, { status: 400 });
     }
+    const codeAssist = provider === "antigravity" || provider === "gemini-cli";
+    google = codeAssist || provider === "gemini";
 
     const connections = await getProviderConnections({ provider });
     const connection = connections.find(c => c.isActive !== false);
@@ -62,9 +76,41 @@ export async function POST(request) {
     const executor = getExecutor(provider);
     const stream = body.stream !== false;
 
-    let { response } = await executor.execute({ model, body, stream, credentials });
+    const args = { model, body, stream, credentials };
+    if (codeAssist) {
+      // The dashboard can edit the final envelope. Never verify one model
+      // and let the executor send another, or trust the envelope's project.
+      if (typeof model !== "string" || !model.trim() || model.trim() !== model
+          || typeof body !== "object" || Array.isArray(body)
+          || (body.model != null && body.model !== model)) return googleFailure(400);
+      const settings = await getSettings();
+      args.proxyOptions = getAccountRoutingPolicy(credentials, await resolveConnectionProxyConfig(connection.providerSpecificData));
+      args.signal = request.signal;
+      const wireModel = provider === "gemini-cli" ? stripThinkingSuffix(model) : model.replace(/-\d+x\d+$/, "");
+      for (const target of new Set([model, wireModel])) {
+        const access = await verifyGoogleAccess({
+          provider, model: target, wireModel, connectionId: connection.id, accessToken: credentials.accessToken,
+          projectId: credentials.projectId, proxyOptions: args.proxyOptions, signal: request.signal,
+          policy: settings.providerStrategies?.[provider],
+        });
+        if (access?.eligible !== true || !access.projectId || (credentials.projectId && credentials.projectId !== access.projectId)) {
+          return googleFailure(access?.eligible ? 503 : access?.httpStatus);
+        }
+        credentials.projectId = access.projectId;
+      }
+      if (body.project != null && body.project !== credentials.projectId) return googleFailure(400);
+    }
 
-    // Auto-refresh token on 401/403 and retry (same as chatCore.js)
+    let { response } = await executor.execute(args);
+    if (google && !response.ok) {
+      discardAccountResponse(response);
+      if (codeAssist && response.status === 403) {
+        blockGoogleAccess(connection.id, credentials.accessToken, provider, args.proxyOptions);
+      }
+      return googleFailure(response.status);
+    }
+
+    // Google rejections are terminal. Only other providers reach this retry.
     if (response.status === 401 || response.status === 403) {
       const newCredentials = await executor.refreshCredentials(credentials, console);
       if (newCredentials?.accessToken || newCredentials?.copilotToken) {
@@ -88,6 +134,7 @@ export async function POST(request) {
       }
     });
   } catch (error) {
+    if (google) return googleFailure(request.signal?.aborted ? 499 : 503);
     console.error("[Translator] Send error:", error);
     return Response.json({ success: false, error: error.message }, { status: 500 });
   }

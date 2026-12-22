@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("../../open-sse/services/projectId.js", () => ({
+  verifyGoogleAccess: async () => ({ eligible: true, projectId: "synthetic-image-project" }),
+  blockGoogleAccess: vi.fn(),
+}));
 import { createServer } from "node:http";
 
 const fixture = vi.hoisted(() => ({ executor: null, policy: {}, health: [], entries: [], provider: "codex" }));

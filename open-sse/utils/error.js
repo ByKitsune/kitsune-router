@@ -1,3 +1,4 @@
+import { googlePolicyDenial } from "../services/googleEligibility.js";
 import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
@@ -222,7 +223,7 @@ function isGroqRequestOverTokenBudget({ message, code, type }) {
 export async function parseUpstreamError(response, executor = null, onResponseBody = null, { signal } = {}) {
   const capture = await readBoundedErrorBody(response, onResponseBody ? MAX_UPSTREAM_ACCOUNTING_BYTES : MAX_UPSTREAM_ERROR_BYTES, signal);
   const bodyText = capture.diagnostic;
-  const inspectPolicyDenial = executor?.provider === "antigravity" && response.status === 403 && capture.complete && !capture.truncated && !signal?.aborted;
+  const inspectPolicyDenial = ["antigravity","gemini-cli"].includes(executor?.provider) && response.status === 403 && capture.complete && !capture.truncated && !signal?.aborted;
   const inspectClaudeDenial = executor?.provider === "claude" && [401, 403].includes(response.status) && capture.complete && !capture.truncated && !signal?.aborted;
   let parsed;
   if (onResponseBody || inspectPolicyDenial || inspectClaudeDenial) {
@@ -240,8 +241,12 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     return { statusCode: status, message, type: ERROR_TYPES[status].type, code: claudeAccessFailure,
       request_id: generic.request_id, claudeAccessFailure };
   }
-  const policyDenial = inspectPolicyDenial && readAntigravityPolicyDenial(parsed);
+  const policyDenial = inspectPolicyDenial && executor?.provider === "antigravity" && readAntigravityPolicyDenial(parsed);
   if (policyDenial) return { ...policyDenial, statusCode: response.status, request_id: generic.request_id };
+  if (inspectPolicyDenial && googlePolicyDenial(executor.provider, response.status, parsed)) {
+    return { statusCode: 403, message: "Google account authorization or verification is required.",
+      type: ERROR_TYPES[403].type, code: UPSTREAM_ACCOUNT_POLICY_DENIED, request_id: generic.request_id };
+  }
   if (capture.complete && !capture.truncated && !signal?.aborted && capture.body === bodyText &&
       isCopilotContextOverflow(response, executor, bodyText)) {
     generic.code = "context_length_exceeded";

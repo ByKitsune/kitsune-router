@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "./antigravityAccess.js";
 import { createHash } from "node:crypto";
 import { PROVIDERS } from "../config/providers.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT, ANTIGRAVITY_CLI_USER_AGENT, ANTIGRAVITY_CLI_VERSION } from "../config/clientVersions.js";
@@ -108,6 +109,7 @@ export function clearGoogleOAuthModelsCache() {
 export async function resolveGoogleOAuthModels(provider, connection, options = {}) {
   const callerSignal = options.signal;
   callerSignal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return options.forDispatch ? { denied: 403 } : null;
   const selected = profile(provider);
   if (!selected || typeof connection?.accessToken !== "string" || !connection.accessToken.trim()
     || connection.provider && connection.provider !== provider) return null;
@@ -116,12 +118,15 @@ export async function resolveGoogleOAuthModels(provider, connection, options = {
   // or replace the caller's objects while a coalesced request is queued.
   const binding = { accessToken: connection.accessToken, projectId: project(connection) };
   const proxyOptions = options.proxyOptions ? { ...options.proxyOptions } : options.proxyOptions;
-  const onUnauthorized = options.onUnauthorized;
+  // A listing can be informative without proving dispatch availability.
+  // Never replay an authenticated catalog probe with another credential.
+  const dispatch = options.forDispatch === true;
+  const onUnauthorized = dispatch ? null : options.onUnauthorized;
   const requestGeneration = generation;
   const requestImport = importedGeneration;
   const key = createHash("sha256").update(JSON.stringify([
     provider, connection.id || null, binding.accessToken, binding.projectId,
-    selected, getRefreshProxyKey(proxyOptions), requestImport, typeof onUnauthorized === "function",
+    selected, getRefreshProxyKey(proxyOptions), requestImport, typeof onUnauthorized === "function", dispatch,
   ])).digest("hex");
   if (options.useCache !== false && !options.forceRefresh) {
     const saved = cache.get(key);
@@ -161,6 +166,7 @@ export async function resolveGoogleOAuthModels(provider, connection, options = {
         }
         if (!response.ok) {
           void response.body?.cancel().catch(() => {});
+          if (dispatch && [401,403].includes(response.status)) return { denied: response.status };
           return null;
         }
         const data = await readModelCatalogResponse(response, signal);
@@ -168,7 +174,15 @@ export async function resolveGoogleOAuthModels(provider, connection, options = {
         // A failed/partial contract cannot establish that the account has no
         // models. A verified complete empty/internal-only response can.
         if (!rows || !rows.every(validDescriptor) || data.nextPageToken || data.has_more === true) return null;
-        const models = parseGoogleOAuthModels(provider, data);
+        let models = parseGoogleOAuthModels(provider, data);
+        if (dispatch) {
+          if (data.error || data.response?.error || data.partial === true || data.complete === false
+              || data.hasMore === true || new Set(rows.map(([id]) => id)).size !== rows.length) return null;
+          const denied = new Set(rows.filter(([, entry]) => entry.disabled === true ||
+            entry.isDisabled === true || entry.available === false || entry.isAvailable === false
+            || entry.enabled === false || entry.isEnabled === false).map(([id]) => id));
+          models = models.filter(model => !denied.has(model.id));
+        }
         if (requestGeneration !== generation || requestImport !== getDbImportGeneration()) return null;
         // A rotated credential is never cached under the proof it replaced.
         if (!refreshed) remember(key, models);
@@ -182,6 +196,7 @@ export async function resolveGoogleOAuthModels(provider, connection, options = {
   }
   try {
     const result = await waitForRefresh(operation, callerSignal);
+    if (dispatch && result?.denied) return { complete: false, denied: result.denied };
     return result ? { models: structuredClone(result.models), complete: result.complete === true } : null;
   } catch (error) {
     callerSignal?.throwIfAborted();

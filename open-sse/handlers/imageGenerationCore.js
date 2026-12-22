@@ -20,7 +20,7 @@ function serializeRequestBody(requestBody) {
  */
 export async function handleImageGenerationCore({
   body, modelInfo, credentials, log, streamToClient = false, binaryOutput = false,
-  onCredentialsRefreshed, onRequestSuccess, onUsage, clientSignal, proxyOptions = null,
+  onCredentialsRefreshed, onRequestSuccess, onUsage, clientSignal, proxyOptions = null, googleAccess,
 }) {
   const { provider, model } = modelInfo;
   const cancelled = () => createErrorResult(499, "Client closed request");
@@ -77,6 +77,11 @@ export async function handleImageGenerationCore({
       return { ...createErrorResult(503, error.message, null, { code: error.code }), localFailure: true };
     }
     if (clientSignal?.aborted) return cancelled();
+    if (provider === "antigravity" && error?.code === "google_image_access_failed") {
+      const result = createErrorResult(error.status, error.message, null, { code: error.code });
+      result.response.headers.set("x-should-retry", "false");
+      return { ...result, localFailure: true, allowAccountFallback: false };
+    }
     if (error?.name === "TimeoutError") return { ...createErrorResult(HTTP_STATUS.REQUEST_TIMEOUT, "Image provider response timed out"), localFailure: true };
     if (isAccountRoutingFailure(error) || error?.code === "unsafe_image_provider_route") {
       return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Configured account proxy unavailable"), localFailure: true };
@@ -152,7 +157,7 @@ export async function handleImageGenerationCore({
 
   if (adapter.useExecutor && adapter.executeViaExecutor) {
     try {
-      const responseBody = await adapter.executeViaExecutor(model, body, credentials, log, { clientSignal, observeUsage, transport });
+      const responseBody = await adapter.executeViaExecutor(model, body, credentials, log, { clientSignal, observeUsage, transport, googleAccess });
       return await finishBody(responseBody);
     } catch (error) {
       try { await acceptUsage(measured, { status: clientSignal?.aborted ? "aborted" : "error" }); }

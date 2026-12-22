@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { generatePKCE } from "../../src/lib/oauth/utils/pkce.js";
 import { createServer } from "node:http";
 import { fetch as fixtureFetch } from "undici/index.js";
 import claude from "../../src/lib/oauth/providers/claude.js";
@@ -32,7 +33,16 @@ afterEach(async () => {
 afterAll(async () => { const { closeUpstreamPools } = await import("../../open-sse/utils/proxyFetch.js"); await closeUpstreamPools(); });
 const config = source => ({ tokenUrl: `${source}/source`, deviceCodeUrl: `${source}/source`, validationUrl: `${source}/source`, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" });
 const codeCases = [["Claude", claude], ["Codex", codex], ["Gemini", gemini], ["Antigravity", antigravity], ["iFlow", iflow]]
-  .map(([name, provider]) => [`${name} code exchange`, source => provider.exchangeToken(config(source), "synthetic-code", "http://127.0.0.1/callback", "synthetic-verifier", "synthetic-state")]);
+  .map(([name, provider]) => [`${name} code exchange`, source => {
+    const redirectUri = "http://127.0.0.1/callback";
+    if (provider === gemini || provider === antigravity) {
+      const { codeVerifier, codeChallenge, state } = generatePKCE();
+      const settings = { ...provider.config, ...config(source) };
+      provider.buildAuthUrl(settings, redirectUri, state, codeChallenge);
+      return provider.exchangeToken(settings, "synthetic-code", redirectUri, codeVerifier, state);
+    }
+    return provider.exchangeToken(config(source), "synthetic-code", redirectUri, "synthetic-verifier", "synthetic-state");
+  }]);
 const xaiTokenUrl = "https://auth.x.ai/oauth2/token";
 async function xaiFixture(source, invoke) {
   // Validate the production endpoint and redirect policy before connecting the

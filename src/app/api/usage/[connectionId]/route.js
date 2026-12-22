@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 // Ensure proxyFetch is loaded to patch globalThis.fetch
 import "open-sse/index.js";
 
@@ -155,6 +156,7 @@ export async function GET(request, { params }) {
     if (!connection) {
       return Response.json({ error: "Connection not found" }, { status: 404 });
     }
+    if (requiresOfficialAgent(connection.provider)) return officialAgentResponse();
     const restriction = savedClaudeAccessRestriction(connection);
     if (restriction) return deniedClaudeUsage(restriction);
 

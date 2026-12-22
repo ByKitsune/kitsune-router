@@ -86,17 +86,88 @@ describe("Google real project provisioning", () => {
   });
 
   it.each([{ done: true }, { done: true, response: { cloudaicompanionProject: {} } }, { error: { code: 7, message: "synthetic-secret-echo" } }])("fails closed for completed/error provisioning without an actual project %#", async payload => {
-    io.fetch.mockResolvedValueOnce(Response.json({}));
+    io.fetch.mockResolvedValueOnce(Response.json({ allowedTiers: [{ id: "approved-tier", isDefault: true }] }));
     io.fetch.mockResolvedValue(Response.json(payload));
     expect(await lookup()).toBeNull();
     expect(io.fetch).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(console.warn.mock.calls)).not.toContain("synthetic-secret-echo");
   });
 
+  it.each([{}, {allowedTiers:[{id:"A"}]}, {allowedTiers:[{id:"A",isDefault:true},{id:"B",isDefault:true}]}])("never guesses an onboarding tier %#", async data => {
+    io.fetch.mockResolvedValueOnce(Response.json(data));
+    expect(await lookup()).toBeNull();
+    expect(io.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("uses the project returned by successful onboarding with no local replacement", async () => {
-    io.fetch.mockResolvedValueOnce(Response.json({}));
+    io.fetch.mockResolvedValueOnce(Response.json({ allowedTiers: [{ id: "approved-tier", isDefault: true }] }));
     io.fetch.mockResolvedValueOnce(Response.json({ done: true, response: { cloudaicompanionProject: { id: "provider-provisioned-project" } } }));
     expect(await lookup()).toBe("provider-provisioned-project");
     expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Code Assist dispatch preflight", () => {
+  async function preflight(options={}) {
+    const {verifyGoogleAccess} = await import("../../open-sse/services/projectId.js");
+    return verifyGoogleAccess({ connectionId: connection, accessToken:"fixture", provider:"antigravity",
+      proxyOptions:proxy, model:"m", ...options });
+  }
+  const valid=()=>Response.json({cloudaicompanionProject:{id:"account-project"},
+    currentTier:{id:"base"}, paidTier:{id:"verified"}});
+  it("binds concurrent reads to token and proxy and rechecks local tier policy",async()=>{
+    io.fetch.mockImplementation(async url => url.endsWith(":fetchAvailableModels")
+      ? Response.json({models:{m:{}}}) : valid());
+    const [a,b]=await Promise.all([preflight(),preflight({policy:{requiredTierId:"base"}})]);
+    expect(a).toMatchObject({eligible:true,tierId:"verified",projectId:"account-project"});
+    expect(b).toMatchObject({eligible:false,state:"tier_mismatch"});
+    expect(await preflight({projectId:"another-project"})).toMatchObject({eligible:false,state:"project_mismatch"});
+    expect(await preflight({policy:{tierRequirements:{m:["different"]}}})).toMatchObject({eligible:false,httpStatus:403});
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+    expect(io.fetch.mock.calls[1][0]).toContain(":fetchAvailableModels");
+    expect(JSON.parse(io.fetch.mock.calls[1][1].body)).toEqual({project:"account-project"});
+    expect(io.fetch.mock.calls[1][2]).toMatchObject(proxy);
+    await preflight({accessToken:"other"});
+    await preflight({proxyOptions:null});
+    expect(io.fetch).toHaveBeenCalledTimes(6);
+  });
+  it.each([{}, {allowedTiers:[{id:"base",isDefault:true}]},
+    {cloudaicompanionProject:"p"}, {currentTier:{id:"base"}}, {currentTier:{id:"no_tier"},cloudaicompanionProject:"p"},
+    {cloudaicompanionProject:"p",currentTier:{id:"base",hasAcceptedTos:false}}])("does not infer or onboard from unverified grants %#",async data=>{
+    io.fetch.mockResolvedValue(Response.json(data));
+    expect((await preflight()).eligible).toBe(false);
+    expect(io.fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    [{models:{m:{}}},403],
+    [{models:{"wire-id":{isInternal:true}}},403],
+    [{models:{"wire-id":{available:false}}},403],
+    [{models:{"wire-id":{}},nextPageToken:"more"},503],
+    [{models:{"wire-id":{}},error:{code:403}},503],
+    [{models:[{id:"wire-id"},{id:"wire-id",enabled:false}]},503],
+    [{models:{"wire-id":{}},complete:false},503],
+  ])("requires the exact available wire model in a complete account catalog %#",async(data,httpStatus)=>{
+    io.fetch.mockResolvedValueOnce(valid()).mockResolvedValueOnce(Response.json(data));
+    expect(await preflight({wireModel:"wire-id"})).toMatchObject({eligible:false,httpStatus});
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+  it("a denied catalog holds this credential and never triggers a refresh",async()=>{
+    io.fetch.mockResolvedValueOnce(valid()).mockResolvedValueOnce(new Response("sensitive",{status:403}));
+    expect(await preflight()).toMatchObject({eligible:false,httpStatus:403});
+    expect(await preflight()).toMatchObject({eligible:false,httpStatus:403});
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+  });
+  it("holds a rejected account, never returns verification links and invalidates on reconnect",async()=>{
+    const {blockGoogleAccess}=await import("../../open-sse/services/projectId.js");
+    io.fetch.mockResolvedValueOnce(new Response("private denial",{status:403})).mockResolvedValueOnce(valid());
+    expect(await preflight()).toMatchObject({httpStatus:403,eligible:false});
+    expect(JSON.stringify(await preflight())).not.toContain("private denial");
+    expect(io.fetch).toHaveBeenCalledTimes(1);
+    removeConnection(connection);
+    io.fetch.mockResolvedValueOnce(Response.json({models:{m:{}}}));
+    expect((await preflight()).eligible).toBe(true);
+    blockGoogleAccess(connection,"fixture","antigravity",proxy);
+    expect((await preflight()).eligible).toBe(false);
+    expect(io.fetch).toHaveBeenCalledTimes(3);
   });
 });

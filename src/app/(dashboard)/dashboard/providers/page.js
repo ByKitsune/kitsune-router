@@ -28,7 +28,7 @@ import { useHeaderSearchStore } from "@/store/headerSearchStore";
 import ModelAvailabilityBadge from "./components/ModelAvailabilityBadge";
 import AddCompatibleModal from "./components/AddCompatibleModal";
 import OfficialProvider from "./components/OfficialProvider";
-import { STATUS_FILTER_OPTIONS, matchesStatusFilter } from "./utils";
+import { STATUS_FILTER_OPTIONS, matchesStatusFilter, orderProviderCards } from "./utils";
 
 function getStatusDisplay(connected, error, errorCode) {
   const parts = [];
@@ -127,32 +127,6 @@ function ProvidersPage() {
     return name.toLowerCase().includes(searchQuery.trim().toLowerCase());
   };
 
-  const sortByPriority = (entries, authType) =>
-    [...entries].sort(([ka, a], [kb, b]) => {
-      const pa = a.priority ?? 999;
-      const pb = b.priority ?? 999;
-      if (pa !== pb) return pa - pb;
-      const sa = getProviderStats(ka, authType);
-      const sb = getProviderStats(kb, authType);
-      const ca = sa.connected > 0 ? 1 : 0;
-      const cb = sb.connected > 0 ? 1 : 0;
-      if (ca !== cb) return cb - ca;
-      return (a.name || "").localeCompare(b.name || "");
-    });
-
-  const sortItemsByPriority = (items, authType) =>
-    [...items].sort((a, b) => {
-      const pa = a.priority ?? 999;
-      const pb = b.priority ?? 999;
-      if (pa !== pb) return pa - pb;
-      const sa = getProviderStats(a.id, authType);
-      const sb = getProviderStats(b.id, authType);
-      const ca = sa.connected > 0 ? 1 : 0;
-      const cb = sb.connected > 0 ? 1 : 0;
-      if (ca !== cb) return cb - ca;
-      return (a.name || "").localeCompare(b.name || "");
-    });
-
   useEffect(() => {
     const fetchData = async () => {
       try {
@@ -174,16 +148,44 @@ function ProvidersPage() {
     fetchData();
   }, []);
 
+  // Group once per render. Filtering, ordering and rendering must all see
+  // the same health snapshot, including providers with two login methods.
+  const byProvider = new Map();
+  for (const connection of connections) {
+    if (!byProvider.has(connection.provider)) byProvider.set(connection.provider, []);
+    byProvider.get(connection.provider).push(connection);
+  }
+  const statsByProvider = new Map();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    // Refresh the ranking when a model lock expires, without polling.
+    let nextExpiry = Infinity;
+    for (const connection of connections) {
+      if (connection.testStatus !== "unavailable") continue;
+      for (const [key, value] of Object.entries(connection)) {
+        if (!key.startsWith("modelLock_") || !value) continue;
+        const expiry = new Date(value).getTime();
+        if (expiry > now && expiry < nextExpiry) nextExpiry = expiry;
+      }
+    }
+    if (!Number.isFinite(nextExpiry)) return;
+    const delay = Math.min(2147483647, Math.max(1, nextExpiry - Date.now()));
+    const timer = setTimeout(() => setNow(Date.now()), delay);
+    return () => clearTimeout(timer);
+  }, [connections, now]);
+
   const getProviderStats = (providerId, authType) => {
     const authTypes = Array.isArray(authType) ? authType : [authType];
-    const providerConnections = connections.filter(
-      (c) => c.provider === providerId && authTypes.includes(c.authType),
+    const scope = JSON.stringify([providerId, authTypes]);
+    if (statsByProvider.has(scope)) return statsByProvider.get(scope);
+    const providerConnections = (byProvider.get(providerId) || []).filter(
+      (c) => authTypes.includes(c.authType),
     );
 
     const getEffectiveStatus = (conn) => {
       const isCooldown = Object.entries(conn).some(
         ([k, v]) =>
-          k.startsWith("modelLock_") && v && new Date(v).getTime() > Date.now(),
+          k.startsWith("modelLock_") && v && new Date(v).getTime() > now,
       );
       return conn.testStatus === "unavailable" && !isCooldown
         ? "active"
@@ -192,7 +194,7 @@ function ProvidersPage() {
 
     const connected = providerConnections.filter((c) => {
       const status = getEffectiveStatus(c);
-      return status === "active" || status === "success";
+      return c.isActive !== false && (status === "active" || status === "success");
     }).length;
 
     const errorConns = providerConnections.filter((c) => {
@@ -215,7 +217,9 @@ function ProvidersPage() {
       ? getRelativeTime(latestError.lastErrorAt)
       : null;
 
-    return { connected, error, total, errorCode, errorTime, allDisabled };
+    const stats = { connected, error, total, errorCode, errorTime, allDisabled };
+    statsByProvider.set(scope, stats);
+    return stats;
   };
 
   const matchStatus = (stats, isNoAuth) =>
@@ -310,62 +314,21 @@ function ProvidersPage() {
     return ["oauth", "apikey", "api_key"];
   };
 
-  const oauthEntries = sortByPriority(
-    Object.entries(OAUTH_PROVIDERS).filter(
-      ([key, info]) =>
-        !info.hidden &&
-        matchSearch(info.name) &&
-        matchStatus(getProviderStats(key, dualAuthTypes(info, key)), info.noAuth),
-    ),
-    "oauth",
+  const cardStats = (key, info) => getProviderStats(key, dualAuthTypes(info, key));
+  const matchingEntries = (providers, llmOnly = false) => Object.entries(providers).filter(
+    ([key, info]) => !info.hidden && matchSearch(info.name) &&
+      (!llmOnly || (info.serviceKinds ?? ["llm"]).includes("llm")) &&
+      matchStatus(cardStats(key, info), info.noAuth),
   );
-  const freeEntries = Object.entries(FREE_PROVIDERS)
-    .filter(
-      ([key, info]) =>
-        !info.hidden &&
-        matchSearch(info.name) &&
-        matchStatus(getProviderStats(key, dualAuthTypes(info, key)), info.noAuth),
-    )
-    .sort(([, a], [, b]) => (b.noAuth ? 1 : 0) - (a.noAuth ? 1 : 0));
-  // Free Tier cards may be oauth-only (e.g. kimchi) or dual-auth, so count via
-  // dualAuthTypes per provider instead of a fixed "apikey" — otherwise oauth
-  // connections are invisible here (mismatch with the detail page).
-  const freeTierEntries = Object.entries(FREE_TIER_PROVIDERS)
-    .filter(
-      ([key, info]) =>
-        !info.hidden &&
-        matchSearch(info.name) &&
-        (info.serviceKinds ?? ["llm"]).includes("llm") &&
-        matchStatus(getProviderStats(key, dualAuthTypes(info, key)), info.noAuth),
-    )
-    .sort(([ka, a], [kb, b]) => {
-      const pa = a.priority ?? 999;
-      const pb = b.priority ?? 999;
-      if (pa !== pb) return pa - pb;
-      const noAuthDiff = (b.noAuth ? 1 : 0) - (a.noAuth ? 1 : 0);
-      if (noAuthDiff !== 0) return noAuthDiff;
-      const ca = getProviderStats(ka, dualAuthTypes(a, ka)).connected > 0 ? 0 : 1;
-      const cb = getProviderStats(kb, dualAuthTypes(b, kb)).connected > 0 ? 0 : 1;
-      if (ca !== cb) return ca - cb;
-      return (a.name || "").localeCompare(b.name || "");
-    });
-  // API Key: connected providers first, then alphabetical by name
-  const apikeyEntries = Object.entries(APIKEY_PROVIDERS)
-    .filter(
-      ([key, info]) =>
-        !info.hidden &&
-        (info.serviceKinds ?? ["llm"]).includes("llm") &&
-        matchSearch(info.name) &&
-        matchStatus(getProviderStats(key, "apikey"), info.noAuth),
-    )
-    .sort(([ka, a], [kb, b]) => {
-      const officialOrder = Number(!!b.official) - Number(!!a.official);
-      if (officialOrder !== 0) return officialOrder;
-      const ca = getProviderStats(ka, "apikey").total > 0 ? 0 : 1;
-      const cb = getProviderStats(kb, "apikey").total > 0 ? 0 : 1;
-      if (ca !== cb) return ca - cb;
-      return (a.name || "").localeCompare(b.name || "");
-    });
+  const oauthEntries = orderProviderCards(matchingEntries(OAUTH_PROVIDERS), cardStats);
+  const freeEntries = matchingEntries(FREE_PROVIDERS);
+  const freeTierEntries = matchingEntries(FREE_TIER_PROVIDERS, true);
+  const sortedFreeEntries = orderProviderCards([...freeEntries, ...freeTierEntries], cardStats);
+  const apikeyEntries = orderProviderCards(matchingEntries(APIKEY_PROVIDERS, true), cardStats);
+  const sortedCompatible = orderProviderCards(
+    [...compatibleProviders, ...anthropicCompatibleProviders].map(info => [info.id, info]),
+    key => getProviderStats(key, "apikey"),
+  ).map(([, info]) => info);
   const isApikeySearching = !!searchQuery.trim() || statusFilter !== "all";
   const visibleApikeyEntries =
     isApikeySearching || showAllApikey
@@ -439,7 +402,7 @@ function ProvidersPage() {
           </div>
         ) : (
           <div className="provider-card-grid">
-            {[...compatibleProviders, ...anthropicCompatibleProviders].map(
+            {sortedCompatible.map(
               (info) => (
                 <ApiKeyProviderCard
                   key={info.id}
@@ -531,32 +494,17 @@ function ProvidersPage() {
           </button>
         </div>
         <div className="provider-card-grid">
-          {freeEntries.map(([key, info]) => {
-            // Dual-auth (e.g. kiro): count/toggle oauth + apikey/api_key so the
-            // card total matches the provider detail page.
+          {sortedFreeEntries.map(([key, info]) => {
             const freeAuthTypes = dualAuthTypes(info, key);
+            const isFree = Object.hasOwn(FREE_PROVIDERS, key);
+            const ProviderTile = isFree ? ProviderCard : ApiKeyProviderCard;
             return (
-              <ProviderCard
+              <ProviderTile
                 key={key}
                 providerId={key}
                 provider={info}
-                stats={getProviderStats(key, freeAuthTypes)}
-                authType="free"
-                onToggle={(active) =>
-                  handleToggleProvider(key, freeAuthTypes, active)
-                }
-              />
-            );
-          })}
-          {freeTierEntries.map(([key, info]) => {
-            const freeAuthTypes = dualAuthTypes(info, key);
-            return (
-              <ApiKeyProviderCard
-                key={key}
-                providerId={key}
-                provider={info}
-                stats={getProviderStats(key, freeAuthTypes)}
-                authType={Array.isArray(freeAuthTypes) ? (freeAuthTypes[0] ?? "apikey") : freeAuthTypes}
+                stats={cardStats(key, info)}
+                authType={isFree ? "free" : Array.isArray(freeAuthTypes) ? (freeAuthTypes[0] ?? "apikey") : freeAuthTypes}
                 onToggle={(active) => handleToggleProvider(key, freeAuthTypes, active)}
               />
             );
@@ -597,9 +545,9 @@ function ProvidersPage() {
               key={key}
               providerId={key}
               provider={info}
-              stats={getProviderStats(key, "apikey")}
+              stats={cardStats(key, info)}
               authType="apikey"
-              onToggle={(active) => handleToggleProvider(key, "apikey", active)}
+              onToggle={(active) => handleToggleProvider(key, dualAuthTypes(info, key), active)}
             />
           ))}
         </div>

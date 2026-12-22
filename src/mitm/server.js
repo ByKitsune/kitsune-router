@@ -11,7 +11,6 @@ const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATT
 const { DATA_DIR, MITM_DIR } = require("./paths");
 const { generateCert, getCertForDomain } = require("./cert/generate");
 const { getMitmAlias } = require("./dbReader");
-const { applyAntigravityIdeVersionOverride } = require("./antigravityIdeVersion");
 const LOCAL_PORT = 443;
 const IS_WIN = process.platform === "win32";
 const ENABLE_FILE_LOG = IS_DEV;
@@ -20,14 +19,7 @@ const ENABLE_FILE_LOG = IS_DEV;
 clearDumpDir();
 const INTERNAL_REQUEST_HEADER = { name: "x-request-source", value: "local" };
 
-// Host rewrite for upstream forward: PROD cloudcode-pa is rate-limited (429),
-// daily-cloudcode-pa (dev endpoint) accepts same body+token. Same trick as open-sse.
-const HOST_REWRITE = {
-  "cloudcode-pa.googleapis.com": "daily-cloudcode-pa.googleapis.com",
-};
-
 const handlers = {
-  antigravity: require("./handlers/antigravity"),
   copilot: require("./handlers/copilot"),
   kiro: require("./handlers/kiro"),
   cursor: require("./handlers/cursor"),
@@ -115,21 +107,10 @@ function getMappedModel(tool, model) {
  * Also tees full stream into a dump file when ENABLE_FILE_LOG is on.
  */
 async function passthrough(req, res, bodyBuffer, onResponse) {
-  const originalHost = (req.headers.host || TARGET_HOSTS[0]).split(":")[0];
-  // Only rewrite host for chat endpoints — daily-cloudcode-pa rejects auth/login requests
-  const isChatEndpoint = req.url.includes(":generateContent") || req.url.includes(":streamGenerateContent");
-  const targetHost = isChatEndpoint ? (HOST_REWRITE[originalHost] || originalHost) : originalHost;
+  const targetHost = (req.headers.host || TARGET_HOSTS[0]).split(":")[0];
   const dumper = ENABLE_FILE_LOG ? createResponseDumper(req, "passthrough") : null;
-
-  const tool = getToolForHost(req.headers.host);
-  const versionOverride = tool === "antigravity"
-    ? applyAntigravityIdeVersionOverride(bodyBuffer, req.headers)
-    : { bodyBuffer, headers: req.headers };
-  const bodyForForwarding = versionOverride.bodyBuffer;
-  const headersForForwarding = { ...versionOverride.headers, host: targetHost };
-  if (bodyForForwarding !== bodyBuffer) {
-    headersForForwarding["content-length"] = String(bodyForForwarding.length);
-  }
+  const bodyForForwarding = bodyBuffer;
+  const headersForForwarding = { ...req.headers, host: targetHost };
 
   // ALPN selects the protocol only after authenticating the upstream certificate.
   try {
@@ -295,6 +276,13 @@ async function handleRequest(req, res) {
       return;
     }
 
+    // A previous installation may still point Code Assist traffic here.
+    // Never inspect, log, modify or forward the official client's session.
+    if (getToolForHost(req.headers.host) === "antigravity") {
+      res.writeHead(403, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+      res.end("Disable legacy Antigravity DNS routing and reconnect with the official client.");
+      return;
+    }
     const bodyBuffer = await collectBodyRaw(req);
     if (ENABLE_FILE_LOG) dumpRequest(req, bodyBuffer, "raw");
 

@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+vi.mock("../../open-sse/services/projectId.js", () => ({
+  verifyGoogleAccess: async () => ({ eligible: true, projectId: "synthetic-image-project" }),
+  blockGoogleAccess: vi.fn(),
+}));
 import antigravityAdapter from "../../open-sse/handlers/imageProviders/antigravity.js";
 import { getExecutor } from "../../open-sse/executors/index.js";
 

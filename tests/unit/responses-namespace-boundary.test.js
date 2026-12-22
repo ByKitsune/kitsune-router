@@ -58,8 +58,10 @@ describe("Responses namespace tools stay on a supported protocol boundary", () =
     expect(body).toEqual(original);
   });
 
-  it.each(["custom", "function"])("returns a local 400 for a %s namespace before Chat dispatch or account writes", async type => {
-    const response = await handleChat(request({ ...source(type), model: "openrouter/openai/gpt-4o" }));
+  it.each(["custom", "function"])("returns a local 400 for an ambiguous %s namespace before Chat dispatch or account writes", async type => {
+    const body = source(type);
+    body.tools[1].tools.push({ ...body.tools[1].tools[0], description: "conflicting declaration" });
+    const response = await handleChat(request({ ...body, model: "openrouter/openai/gpt-4o" }));
     expect(response.status).toBe(400);
     expect((await response.json()).error).toMatchObject({ code: "unsupported_parameter", param: "tools.1" });
     expect(io.execute).not.toHaveBeenCalled();
@@ -68,6 +70,28 @@ describe("Responses namespace tools stay on a supported protocol boundary", () =
     expect(io.write).not.toHaveBeenCalled();
     expect(io.clear).not.toHaveBeenCalled();
     expect(io.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["custom", "function"])("restores a valid %s namespace after Chat dispatch", async type => {
+    io.execute.mockImplementationOnce(async ({body}) => {
+      const name = body.tools[1].function.name;
+      expect(name).not.toBe("exec");
+      expect(body._toolNameMap).toBeUndefined();
+      expect(body._customToolNames).toBeUndefined();
+      const message = { role:"assistant", content:null, tool_calls:[{
+        type:"function", id:"call_1", function:{name,arguments:JSON.stringify({input:"test"})},
+      }] };
+      return { response:Response.json({
+        id:"chatcmpl-test",object:"chat.completion",choices:[{index:0,message,finish_reason:"tool_calls"}],
+        usage:{prompt_tokens:1,completion_tokens:2,total_tokens:3},
+      }),url:"https://upstream.invalid/chat/completions",headers:{},transformedBody:body };
+    });
+    const response = await handleChat(request({...source(type),model:"openrouter/openai/gpt-4o"}));
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.output).toMatchObject([{name:"exec",namespace:"functions",call_id:"call_1",
+      ...(type==="custom" ? {type:"custom_tool_call",input:"test"} : {type:"function_call",arguments:'{"input":"test"}'})}]);
+    expect(io.execute).toHaveBeenCalledOnce();
   });
 
   it.each(["custom", "function"])("preserves native Responses %s namespace wrappers through preparation and Codex execution shaping", type => {
@@ -92,4 +116,25 @@ describe("Responses namespace tools stay on a supported protocol boundary", () =
     expect(JSON.stringify(io.execute.mock.calls[0][0].body.tools)).toBe(JSON.stringify(body.tools));
     expect(io.health).not.toHaveBeenCalled();
   });
+});
+
+it("restores a split custom-tool name in the public Responses event stream", async () => {
+  io.execute.mockImplementationOnce(async ({body}) => {
+    const name = body.tools[1].function.name;
+    const chunks = [
+      { delta:{tool_calls:[{index:0,id:"call_2",type:"function",function:{name:name.slice(0,4),arguments:""}}]} },
+      { delta:{tool_calls:[{index:0,function:{name:name.slice(4),arguments:'{"input":"inspect"}'}}]} },
+      { delta:{},finish_reason:"tool_calls" },
+    ];
+    const payload = chunks.map(choice => "data: " + JSON.stringify({id:"chatcmpl-2",choices:[choice]}) + "\n\n").join("") + "data: [DONE]\n\n";
+    return {response:new Response(payload,{headers:{"content-type":"text/event-stream"}}),
+      url:"https://upstream.invalid/chat/completions",headers:{},transformedBody:body};
+  });
+  const response = await handleChat(request({...source("custom"),model:"openrouter/openai/gpt-4o",stream:true}));
+  expect(response.status).toBe(200);
+  const events = (await response.text()).split("\n").filter(line=>line.startsWith("data: {")).map(line=>JSON.parse(line.slice(6)));
+  const identity = {type:"custom_tool_call",name:"exec",namespace:"functions",call_id:"call_2"};
+  expect(events.filter(event => event.type === "response.output_item.added")).toMatchObject([{item:identity}]);
+  expect(events.filter(event => event.type === "response.output_item.done")).toMatchObject([{item:{...identity,input:"inspect"}}]);
+  expect(events.filter(event => event.type === "response.completed")).toMatchObject([{response:{output:[{...identity,input:"inspect"}]}}]);
 });

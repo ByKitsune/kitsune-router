@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { getApiKeys } from "@/lib/localDb";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -68,7 +69,13 @@ async function getInternalHeaders() {
 }
 
 export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`, controls = {}) {
+  if (requiresOfficialAgent(parseModel(model).provider)) {
+    return { ok: false, latencyMs: 0, error: "Use the official agent.", status: 403, code: "official_agent_required" };
+  }
+  controls.signal?.throwIfAborted();
   const headers = await getInternalHeaders();
+  const deadline = AbortSignal.timeout(15000);
+  const signal = controls.signal ? AbortSignal.any([controls.signal, deadline]) : deadline;
   const start = Date.now();
 
   if (kind === "embedding") {
@@ -76,7 +83,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
       method: "POST",
       headers,
       body: JSON.stringify({ model, input: "test" }),
-      signal: AbortSignal.timeout(15000),
+      signal,
     });
     const latencyMs = Date.now() - start;
     const rawText = await res.text().catch(() => "");
@@ -99,7 +106,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
       method: "POST",
       headers,
       body: JSON.stringify({ model, prompt: "test" }),
-      signal: AbortSignal.timeout(15000),
+      signal,
     });
     const latencyMs = Date.now() - start;
     const rawText = await res.text().catch(() => "");
@@ -128,7 +135,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
       method: "POST",
       headers: Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "content-type")),
       body: form,
-      signal: AbortSignal.timeout(15000),
+      signal,
     });
     const latencyMs = Date.now() - start;
     const rawText = await res.text().catch(() => "");
@@ -159,7 +166,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
       stream: false,
       messages: [{ role: "user", content: "hi" }],
     }),
-    signal: AbortSignal.timeout(15000),
+    signal,
   });
   const latencyMs = Date.now() - start;
 

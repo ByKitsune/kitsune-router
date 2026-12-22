@@ -301,7 +301,7 @@ function getContentBlocksFromMessage(msg, toolNameMap = new Map()) {
       type: CLAUDE_BLOCK.TOOL_RESULT,
       tool_use_id: msg.tool_call_id,
       content: normalizeClaudeToolContent(msg.content, toolNameMap),
-      is_error: msg.is_error === true
+      is_error: msg.is_error === true || msg.status === "error"
     });
   } else if (msg.role === ROLE.USER) {
     if (typeof msg.content === "string") {
@@ -318,7 +318,7 @@ function getContentBlocksFromMessage(msg, toolNameMap = new Map()) {
             type: CLAUDE_BLOCK.TOOL_RESULT,
             tool_use_id: part.tool_use_id,
             content: normalizeClaudeToolContent(part.content, toolNameMap),
-            is_error: part.is_error === true
+            is_error: part.is_error === true || part.status === "error"
           });
         } else if (part.type === OPENAI_BLOCK.IMAGE_URL) {
           const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;

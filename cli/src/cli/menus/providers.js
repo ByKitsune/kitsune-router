@@ -474,12 +474,18 @@ async function handleAddOAuthConnection(providerId) {
   clearScreen();
   const provider = ALL_PROVIDERS[providerId];
   
+  const google = providerId === "antigravity" || providerId === "gemini-cli";
+  if (google) {
+    showStatus("Google prohibits third-party use of this OAuth login. Proceeding may cause suspension or a permanent ban.", "warning");
+    if (!await confirm("Accept this risk and sign in?")) return;
+  }
+
   // Step 1: Get auth URL
   showStatus("Requesting authorization URL...", "info");
   const authResult = await api.getOAuthAuthUrl(providerId);
   
   if (!authResult.success) {
-    showStatus(`Failed: ${authResult.error}`, "error");
+    showStatus(`Failed: ${authResult.error?.message || authResult.error}`, "error");
     await pause();
     return;
   }
@@ -545,6 +551,12 @@ async function handleAddOAuthConnection(providerId) {
     return;
   }
   
+  if (google && (!state || urlState !== state)) {
+    showStatus("The callback does not match this Google sign-in.", "error");
+    await pause();
+    return;
+  }
+
   // Step 4: Exchange code for tokens
   console.log();
   showStatus("Exchanging code for tokens...", "info");
@@ -558,7 +570,7 @@ async function handleAddOAuthConnection(providerId) {
   if (exchangeResult.success) {
     showStatus("Connection created successfully!", "success");
   } else {
-    showStatus(`Failed: ${exchangeResult.error}`, "error");
+    showStatus(`Failed: ${exchangeResult.error?.message || exchangeResult.error}`, "error");
   }
   
   await pause();

@@ -2,6 +2,7 @@
 // Config-driven: thinking format/limits come from capabilities.js + registry transport,
 // never hardcoded per-model here. See .docs/thinking/plan.md MATRIX VI-A.
 
+import { claude56Family } from "./claude56.js";
 import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { getThinkingLevels } from "../../providers/thinkingLevels.js";
 import { getReviewedModelMetadata } from "../../providers/metadata/reviewed.js";
@@ -737,7 +738,11 @@ export function applyThinking(targetFormat, model, body, provider = null, intent
       ...captured?.responsesReasoning,
     } : null;
   stripAll(body);
-  if (cfg.mode) {
+  if (cfg.mode === "auto" && targetFormat === "claude" && claude56Family(provider, cleanModel)) {
+    // Omitted effort on 5.6 uses the provider's medium default. Older models
+    // historically force high for auto, which changes cost on this generation.
+    body.thinking = { type: "adaptive", ...(display ? { display } : {}) };
+  } else if (cfg.mode) {
     applyFormat(fmt, body, cfg, thinkingCaps, supportedLevels, display, provider, includeThoughts, targetFormat);
   } else {
     // Visibility alone must not select a thinking mode, budget or effort.

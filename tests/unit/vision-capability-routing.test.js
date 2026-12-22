@@ -130,6 +130,30 @@ afterEach(() => {
 });
 
 describe("vision capability resolution at the serialized upstream boundary", () => {
+  it("forwards the original audio bytes only for the enabled compatible route (#6244, #6247)", async () => {
+    const model = "vendor/fixture-opaque";
+    const other = "openai-compatible-other-fixture";
+    fixture.rows = [
+      { providerAlias: other, id: model, type: "llm", caps: { audioInput: false, vision: true } },
+      { providerAlias: PROVIDER, id: model, type: "llm", caps: { audioInput: true, vision: true, reasoning: true } },
+    ];
+    const audio = { type: "input_audio", input_audio: { format: "wav", data: "UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAP8C//4AAA==" } };
+    const request = () => ({ messages: [{ role: "user", content: [
+      { type: "text", text: "Compare the clip with the screenshot." }, structuredClone(audio), openAIImage(),
+    ] }] });
+    const enabled = await dispatch(request(), { model });
+    expect(enabled.body.messages[0].content).toEqual(request().messages[0].content);
+    for (const route of [{ provider: other, model }, { model: "vendor/different" }]) {
+      const disabled = await dispatch(request(), route);
+      expect(JSON.stringify(disabled.body)).not.toContain(audio.input_audio.data);
+    }
+    fixture.rows[1].caps.audioInput = false;
+    invalidateDeclaredModelCaps();
+    const disabled = await dispatch(request(), { model });
+    expect(JSON.stringify(disabled.body)).not.toContain(audio.input_audio.data);
+    expect(disabled.body.messages[0].content).toContainEqual(openAIImage());
+  });
+
   it.each([undefined, { reasoning: true }])("honors custom imageToText kind without requiring a duplicate vision checkbox (%j)", async (caps) => {
     fixture.rows = [{ providerAlias: PROVIDER, id: "opaque", type: "imageToText", ...(caps ? { caps } : {}) }];
     const { body } = await dispatch(imageBody());

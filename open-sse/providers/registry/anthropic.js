@@ -55,6 +55,9 @@ export default {
     { id: "claude-opus-4-5", name: "Claude Opus 4.5 (Alias)", ...opus45Lifecycle },
     { id: "claude-opus-4-5-20251101", name: "Claude Opus 4.5 (2025-11-01)", ...opus45Lifecycle },
     { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+    // Explicit selection only. Keep existing defaults and account restrictions.
+    { id: "claude-opus-5-6", name: "Claude Opus 5.6", description: "Requires account eligibility and compatible data retention settings." },
+    { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", description: "Available on supported accounts and deployments." },
   ],
   serviceKinds: ["llm","imageToText"],
 };

@@ -359,3 +359,22 @@ describe("getUsageStats overlay aggregation", () => {
     }
   });
 });
+
+it("preserves missing image token counts as unpriced successes through the outbox and daily projection", async () => {
+  const entry = {
+    eventId: "image-without-usage", provider: "codex", model: "image-fixture", endpoint: "/v1/images/generations",
+    status: "success", tokens: { token_counts_missing: true },
+  };
+  await saveRequestUsage(entry);
+  await saveRequestUsage({ ...entry });
+  const row = global._dbAdapter.instance.get("SELECT cost, tokens, meta FROM usageHistory WHERE eventId = ?", [entry.eventId]);
+  expect(row.cost).toBeNull();
+  expect(JSON.parse(row.tokens)).toEqual({ token_counts_missing: true });
+  expect(JSON.parse(row.meta).canonicalTokens).toEqual({ token_counts_missing: true });
+  for (const period of ["all", "24h"]) {
+    const stats = await getUsageStats(period);
+    expect(stats.totalRequests).toBe(1);
+    expect(stats.totalCost).toBeNull();
+    expect(stats.costCoverage.totalCost.unknownRequests).toBe(1);
+  }
+});

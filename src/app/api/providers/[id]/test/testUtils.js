@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "open-sse/services/antigravityAccess.js";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { testProxyUrl } from "@/lib/network/proxyTest";
@@ -510,6 +511,7 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
 }
 
 export async function testApiKeyConnection(connection, effectiveProxy = null) {
+  if (requiresOfficialAgent(connection.provider)) return { valid: false, error: "Use the official agent.", statusCode: 403, code: "official_agent_required" };
   if (isOpenAICompatibleProvider(connection.provider)) {
     const modelsBase = normalizeProviderNodeBaseUrl(connection.providerSpecificData?.baseUrl);
     if (!modelsBase) return { valid: false, error: PROVIDER_NODE_URL_ERROR };
@@ -912,6 +914,12 @@ case "llm7": {
 export async function testSingleConnection(id) {
   const connection = await getProviderConnectionById(id);
   if (!connection) return { valid: false, error: "Connection not found", latencyMs: 0, testedAt: new Date().toISOString() };
+  // Single and batch tests share this entry. Do not probe proxies, exchange
+  // tokens or mark a saved connection unhealthy when testing is disabled.
+  if (requiresOfficialAgent(connection.provider)) {
+    return { valid: false, error: "Use the official agent.", statusCode: 403, code: "official_agent_required",
+      latencyMs: 0, testedAt: new Date().toISOString() };
+  }
   const restriction = savedClaudeAccessRestriction(connection);
   if (restriction) return { valid: false, error: claudeAccessDetails(restriction).message, latencyMs: 0, testedAt: new Date().toISOString() };
 

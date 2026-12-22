@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import "open-sse/index.js";
 
 import {
@@ -30,14 +31,14 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { correlateResponse } from "../utils/requestCorrelation.js";
 import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { detectFormat } from "open-sse/services/provider.js";
-import { getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
+import { getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
-import { stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
+import { extractThinking, stripThinkingSuffix } from "open-sse/translator/concerns/thinkingUnified.js";
 import { resolveSessionId } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getAccountRoutingPolicy, isAccountRoutingFailure } from "open-sse/utils/accountTransport.js";
-import { getProjectIdForConnection } from "open-sse/services/projectId.js";
+import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
 import { publicMessage } from "open-sse/utils/clientErrors.js";
@@ -104,7 +105,7 @@ async function shortcutMaySelectGoKimi(modelStr, body, settings, signal) {
       // member, the configured judge is not called at all.
       const media = [...required].filter(cap => ["vision", "pdf", "audioInput", "videoInput"].includes(cap));
       if (media.length) {
-        const caps = await resolveModelCapabilities([...base, ...pool]);
+        const caps = await resolveModelCapabilities([...base, ...pool], required);
         if (signal?.aborted) return false;
         const capable = base.filter(candidate => media.every(cap => caps.get(candidate)?.[cap] === true));
         if (capable.length) candidates = capable;
@@ -112,7 +113,7 @@ async function shortcutMaySelectGoKimi(modelStr, body, settings, signal) {
     }
     // Fusion uses its original panel, not the augmented capacity-adapter list.
     if (!fusion && pool.length && (root || combo)) {
-      const caps = await resolveModelCapabilities([...base, ...pool]);
+      const caps = await resolveModelCapabilities([...base, ...pool], required);
       if (signal?.aborted) return false;
       candidates = augmentModelsWithCapacityAdapter(base, required, settings, caps);
     }
@@ -163,7 +164,7 @@ async function shortcutModelsAreRetired(modelStr, body, settings, signal) {
           candidates.some(member => typeof member !== "string" || !member.trim())) return false;
       if (adapterModels.length && (root || combo) && !(combo && strategy === "fusion")) {
         if (candidates.length + adapterModels.length > MAX_SHORTCUT_MODELS) return false;
-        const capabilities = await resolveModelCapabilities([...candidates, ...adapterModels]);
+        const capabilities = await resolveModelCapabilities([...candidates, ...adapterModels], required);
         if (signal?.aborted) return false;
         candidates = augmentModelsWithCapacityAdapter(candidates, required, settings, capabilities);
       }
@@ -372,7 +373,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
     const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
     const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
     const modelCapabilities = requiredCapabilities.size
-      ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(settings, requiredCapabilities)]) : null;
+      ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(settings, requiredCapabilities)], requiredCapabilities) : null;
     const augmentedModels = augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, settings, modelCapabilities);
     const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
 
@@ -394,7 +395,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             cleanRawReq = { ...clientRawRequest, body: cleanBody };
           }
-          return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext);
+          return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext, [modelStr]);
         },
         log,
         comboName: modelStr,
@@ -410,7 +411,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
       models: augmentedModels,
       modelCapabilities,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext),
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext, [modelStr]),
         adapterAdded, modelCapabilities
       ),
       log,
@@ -424,7 +425,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
   const modelCapabilities = requiredCapabilities.size
-    ? await resolveModelCapabilities([modelStr, ...getCapacityAdapterModels(settings, requiredCapabilities)]) : null;
+    ? await resolveModelCapabilities([modelStr, ...getCapacityAdapterModels(settings, requiredCapabilities)], requiredCapabilities) : null;
   const soloAugmented = augmentModelsWithCapacityAdapter([modelStr], requiredCapabilities, settings, modelCapabilities);
   if (soloAugmented.length > 1) {
     const adapterAdded = soloAugmented.filter((m) => m !== modelStr);
@@ -450,7 +451,7 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, rateLimit = null, requestContext = null, ancestors = []) {
   const settings = requestContext?.settings || await getSettings();
   const sourceFormat = requestContext?.sourceFormat || (request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null);
   // Optional account pinning, same opt-in header as the image/video endpoints:
@@ -470,6 +471,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
     if (comboModels) {
+      if (ancestors.length >= 24 || ancestors.includes(modelStr)) {
+        const blocked = errorResponse(400, "Invalid recursive combo or excessive nesting");
+        blocked.headers.set("x-should-retry", "false");
+        return withRateLimitHeaders(blocked, rateLimit);
+      }
+      const nextPath = [...ancestors, modelStr];
       const chatSettings = settings;
       // Check for combo-specific strategy first, fallback to global
       const comboStrategies = chatSettings.comboStrategies || {};
@@ -477,7 +484,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
       const requiredCapabilities = detectRequiredCapabilities(body);
       const modelCapabilities = requiredCapabilities.size
-        ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(chatSettings, requiredCapabilities)]) : null;
+        ? await resolveModelCapabilities([...comboModels, ...getCapacityAdapterModels(chatSettings, requiredCapabilities)], requiredCapabilities) : null;
       const augmentedModels = augmentModelsWithCapacityAdapter(comboModels, requiredCapabilities, chatSettings, modelCapabilities);
       const adapterAdded = augmentedModels.filter((m) => !comboModels.includes(m));
 
@@ -497,7 +504,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext);
+            return handleSingleModelChat(b, m, cleanRawReq, attemptRequest, apiKey, rateLimit, requestContext, nextPath);
           },
           log,
           comboName: modelStr,
@@ -513,7 +520,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         models: augmentedModels,
         modelCapabilities,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext),
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, rateLimit, requestContext, nextPath),
           adapterAdded, modelCapabilities
         ),
         log,
@@ -528,6 +535,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   }
 
   const { provider, model } = modelInfo;
+  if (requiresOfficialAgent(provider)) return withRateLimitHeaders(officialAgentResponse(), rateLimit);
   if (typeof model !== "string" || !model.trim()) {
     return withRateLimitHeaders(errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format", { param: "model" }), rateLimit);
   }
@@ -689,22 +697,36 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
 
-    // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
-    if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
-      let pid;
+    let verifiedGoogleModel;
+    // A saved project alone does not prove that this token is entitled to it.
+    // No inference, provisioning, fallback or identity switching on a failed check.
+    if (provider === "antigravity" || provider === "gemini-cli") {
+      let access;
       try {
-        pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions, request?.signal || null);
+        const mode = settings.providerThinking?.[provider]?.mode;
+        const intent = extractThinking(body) || (mode && mode !== "auto" ? extractThinking({reasoning_effort: mode}) : null);
+        const wireModel = stripThinkingSuffix(getModelUpstreamId(PROVIDER_ID_TO_ALIAS[provider] || provider, model, intent));
+        access = await verifyGoogleAccess({
+          wireModel,
+          provider, model, proxyOptions, connectionId: credentials.connectionId,
+          accessToken: refreshedCredentials.accessToken, projectId: refreshedCredentials.projectId,
+          signal: request?.signal, policy: settings.providerStrategies?.[provider],
+        });
       } catch (error) {
         if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
         if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") {
-          const failure = createChatRoutingFailure(error);
-          log.warn("PROXY", failure.error);
-          return withRateLimitHeaders(failure.response, rateLimit);
+          return withRateLimitHeaders(createChatRoutingFailure(error).response, rateLimit);
         }
-        throw error;
       }
-      if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
-      if (pid) {
+      if (!access?.eligible) {
+        const blocked = errorResponse(access?.httpStatus || 503,
+          "Google account access, tier or project could not be verified. Check the account with the provider before retrying.");
+        blocked.headers.set("x-should-retry", "false");
+        return withRateLimitHeaders(blocked, rateLimit);
+      }
+      verifiedGoogleModel = access.wireModel;
+      const pid = access.projectId;
+      if (!refreshedCredentials.projectId && pid) {
         refreshedCredentials.projectId = pid;
         const committed = await updateProviderCredentials(credentials.connectionId, { projectId: pid }, {
           expected: refreshedCredentials._writeFence,
@@ -730,7 +752,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
-      modelInfo: { provider, model },
+      modelInfo: { provider, model, ...(verifiedGoogleModel ? { verifiedGoogleModel } : {}) },
       credentials: refreshedCredentials,
       proxyOptions,
       log,
@@ -828,6 +850,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (result.success) return withRateLimitHeaders(result.response, rateLimit);
     if (provider === "claude" && result.diagnostics?.claudeAccessFailure) {
       await recordClaudeAccessFailure(credentials.connectionId, result.diagnostics.claudeAccessFailure, refreshedCredentials._writeFence);
+      return withRateLimitHeaders(result.response, rateLimit);
+    }
+    if (["antigravity", "gemini-cli", "gemini"].includes(provider)
+        && [401, 403].includes(result.status) && result.response) {
+      if (provider !== "gemini" && result.status === 403) {
+        blockGoogleAccess(credentials.connectionId, refreshedCredentials.accessToken, provider, proxyOptions);
+      }
+      result.response.headers.set("x-should-retry", "false");
       return withRateLimitHeaders(result.response, rateLimit);
     }
     if (result.credentialsSuperseded === true || result.response?.headers?.get("x-should-retry") === "false") return withRateLimitHeaders(result.response, rateLimit);

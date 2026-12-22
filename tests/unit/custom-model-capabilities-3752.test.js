@@ -132,6 +132,39 @@ describe("Custom Model Capabilities & Upsert (#3752)", () => {
     await deleteCustomModel({ providerAlias, id: modelId, type: "llm" });
   });
 
+  it("updates imported chat capabilities independently for each compatible provider (#6244, #6247)", async () => {
+    const { getProviderCustomModelRows } = await import("@/shared/utils/providerCustomModels.js");
+    const { getDeclaredModelCaps } = await import("../../open-sse/providers/declaredCaps.js");
+    const a = "openai-compatible-chat-first";
+    const b = "openai-compatible-chat-second";
+    const id = "vendor/shared";
+    const post = (providerAlias, caps) => postCustomModel({ json: async () => ({ providerAlias, id, type: "llm", caps }) });
+    const { createProviderNode } = await import("@/lib/db/repos/nodesRepo.js");
+    for (const providerAlias of [a, b]) {
+      await createProviderNode({
+        id: providerAlias, name: providerAlias, type: "openai-compatible", apiType: "chat",
+        prefix: providerAlias, baseUrl: "https://fixture.invalid/v1",
+      });
+      await addCustomModel({ providerAlias, id, type: "llm" });
+    }
+    await addCustomModel({ providerAlias: b, id, type: "stt", caps: { audioInput: true } });
+    const first = { audioInput: true, vision: false, reasoning: true };
+    const second = { audioInput: false, vision: true, reasoning: false };
+    expect((await post(a, first)).status).toBe(200);
+    expect((await post(b, second)).status).toBe(200);
+    const customModels = await getCustomModels();
+    for (const [providerAlias, expected] of [[a, first], [b, second]]) {
+      const rows = getProviderCustomModelRows({ providerAlias, customModels });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].caps).toEqual(expected);
+      expect(await getDeclaredModelCaps(providerAlias, id)).toEqual(expected);
+    }
+    await post(a, { audioInput: false });
+    await post(b, { audioInput: "true" });
+    expect(await getDeclaredModelCaps(a, id)).toEqual({ ...first, audioInput: false });
+    expect(await getDeclaredModelCaps(b, id)).toEqual(second);
+  });
+
   it("GET /api/models includes custom models with their custom caps", async () => {
     await addCustomModel({
       providerAlias,

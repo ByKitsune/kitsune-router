@@ -1,3 +1,4 @@
+import { officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import { NextResponse } from "next/server";
 import { testSingleConnection } from "./testUtils.js";
 import { hasValidCliToken, isAuthenticated } from "@/dashboardGuard";
@@ -15,6 +16,7 @@ export async function POST(request, { params }) {
   try {
     const { id } = await params;
     const result = await testSingleConnection(id);
+    if (result.code === "official_agent_required") return officialAgentResponse();
 
     if (result.error === "Connection not found") {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });

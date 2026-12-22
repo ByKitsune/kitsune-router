@@ -40,7 +40,7 @@ vi.mock("../../open-sse/utils/requestLogger.js", () => ({ createRequestLogger: a
   logClientRawRequest: vi.fn(), logRawRequest: vi.fn(), logTargetRequest: vi.fn(),
   logProviderResponse: vi.fn(), logConvertedResponse: vi.fn(), logError: vi.fn(),
 }) }));
-vi.mock("../../open-sse/services/projectId.js", () => ({ getProjectIdForConnection: io.project }));
+vi.mock("../../open-sse/services/projectId.js", () => ({ getProjectIdForConnection: io.project, verifyGoogleAccess: io.project, blockGoogleAccess: vi.fn() }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: io.proactive, updateProviderCredentials: io.persist }));
 vi.mock("../../open-sse/executors/index.js", async () => {
   const { BaseExecutor } = await import("../../open-sse/executors/base.js");
@@ -299,7 +299,7 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(io.project).toHaveBeenCalledOnce();
     const selected = io.proactive.mock.calls[0][2]?.proxyOptions;
     expect(selected).toMatchObject({ proxyPoolId: "selected-project-pool" }); expect(Object.isFrozen(selected)).toBe(true);
-    expect(io.project.mock.calls[0][3]).toBe(selected);
+    expect(io.project.mock.calls[0][0].proxyOptions).toBe(selected);
     expect(io.calls).toEqual([]); expect(wire).toEqual([]);
   });
   it("preserves ordinary transient upstream fallback to the next account", async () => {

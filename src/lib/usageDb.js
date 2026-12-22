@@ -2,7 +2,7 @@
 export {
   statsEmitter, watchCommittedUsage, trackPendingRequest, getActiveRequests,
   saveRequestUsage, enqueueRequestUsage, flushUsageQueue, getUsageQueueMetrics,
-  getUsageHistory, getUsageStats, getChartData,
+  getUsageHistory, getUsageStats, getKeyUsage, getChartData,
   appendRequestLog, getRecentLogs,
   saveRequestDetail, getRequestDetails, getRequestDetailById,
   flushRequestDetails, getRequestDetailQueueMetrics,

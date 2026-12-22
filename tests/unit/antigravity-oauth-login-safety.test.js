@@ -1,14 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import antigravity from "../../src/lib/oauth/providers/antigravity.js";
-import { exchangeTokens } from "../../src/lib/oauth/providers/index.js";
+import { generateAuthData, exchangeTokens } from "../../src/lib/oauth/providers/index.js";
 
 const tokens = { access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600 };
 const userInfo = { email: "synthetic@example.test" };
 const realProject = "real-account-project";
-const config = { tokenUrl: antigravity.config.tokenUrl, clientId: "synthetic-client", clientSecret: "synthetic-client-secret" };
+const enrollment = { allowedTiers: [{ id: "allowed-default-tier", isDefault: true }] };
+const config = antigravity.config;
 let fetchMock;
 beforeEach(() => { fetchMock = vi.spyOn(globalThis, "fetch"); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+async function exchangeFixture() {
+  const { state, codeVerifier, redirectUri } = await generateAuthData("antigravity", "http://localhost/callback");
+  return antigravity.exchangeToken(antigravity.config, "synthetic-code", redirectUri, codeVerifier, state);
+}
 
 function mockLoad(data) {
   fetchMock.mockResolvedValueOnce(Response.json(userInfo)).mockResolvedValueOnce(Response.json(data));
@@ -17,7 +23,7 @@ function mockLoad(data) {
 describe("Antigravity OAuth credential transport", () => {
   it("binds the authorization grant to the configured token endpoint and refuses redirects", async () => {
     fetchMock.mockResolvedValue(Response.json(tokens));
-    expect(await antigravity.exchangeToken(config, "synthetic-code", "http://localhost/callback")).toEqual(tokens);
+    expect(await exchangeFixture()).toEqual(tokens);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe(config.tokenUrl);
@@ -28,19 +34,19 @@ describe("Antigravity OAuth credential transport", () => {
 
   it.each([307, 401, 403])("rejects HTTP %s token responses without exposing their credential echoes", async status => {
     fetchMock.mockResolvedValue(Response.json({ ...tokens, message: `Echo ${config.clientSecret}` }, { status }));
-    await expect(antigravity.exchangeToken(config, "synthetic-code", "http://localhost/callback")).rejects.toThrow(`Token exchange failed (HTTP ${status})`);
+    await expect(exchangeFixture()).rejects.toThrow(`Token exchange failed (HTTP ${status})`);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it.each([null, {}, { access_token: {} }, { access_token: "invalid token" }, { ...tokens, refresh_token: {} },
     { ...tokens, token_type: "Basic" }, { ...tokens, expires_in: -1 }, { ...tokens, error: "access_denied" }])("rejects malformed successful exchanges: %j", async payload => {
     fetchMock.mockResolvedValue(Response.json(payload));
-    await expect(antigravity.exchangeToken(config, "synthetic-code", "http://localhost/callback")).rejects.toThrow("invalid token response");
+    await expect(exchangeFixture()).rejects.toThrow("invalid token response");
   });
 
   it("redacts parser errors containing credential-bearing response text", async () => {
     fetchMock.mockResolvedValue(new Response(`invalid-json ${tokens.access_token}`));
-    await expect(antigravity.exchangeToken(config, "synthetic-code", "http://localhost/callback")).rejects.toThrow("Token exchange returned invalid JSON");
+    await expect(exchangeFixture()).rejects.toThrow("Token exchange returned invalid JSON");
   });
 });
 
@@ -72,7 +78,7 @@ describe("Antigravity account-bound project provisioning", () => {
 
   it.each([401, 403, 429, 503])("treats onboarding HTTP %s as terminal without background retries", async status => {
     vi.useFakeTimers();
-    mockLoad({});
+    mockLoad(enrollment);
     fetchMock.mockResolvedValueOnce(Response.json({ done: true, response: { cloudaicompanionProject: realProject }, message: `Echo ${tokens.access_token}` }, { status }));
     await expect(antigravity.postExchange(tokens)).rejects.toThrow(`Antigravity onboarding failed (HTTP ${status})`);
     await vi.advanceTimersByTimeAsync(50_000);
@@ -81,7 +87,7 @@ describe("Antigravity account-bound project provisioning", () => {
 
   it.each([{ done: false }, { name: "operations/synthetic-operation" }])("polls only a successful pending operation and preserves the completed real project: %j", async pending => {
     vi.useFakeTimers();
-    mockLoad({});
+    mockLoad(enrollment);
     fetchMock.mockResolvedValueOnce(Response.json(pending))
       .mockResolvedValueOnce(Response.json({ done: true, response: { cloudaicompanionProject: realProject } }));
     const result = antigravity.postExchange(tokens);
@@ -94,7 +100,7 @@ describe("Antigravity account-bound project provisioning", () => {
 
   it("bounds pending-operation polling and leaves no background onboarding", async () => {
     vi.useFakeTimers();
-    mockLoad({});
+    mockLoad(enrollment);
     fetchMock.mockImplementation(() => Promise.resolve(Response.json({ done: false })));
     const settled = antigravity.postExchange(tokens).then(value => ({ value }), error => ({ error }));
     await vi.advanceTimersByTimeAsync(45_000);
@@ -107,7 +113,7 @@ describe("Antigravity account-bound project provisioning", () => {
     vi.useFakeTimers();
     const controller = new AbortController();
     vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
-    mockLoad({});
+    mockLoad(enrollment);
     fetchMock.mockResolvedValue(Response.json({ done: false }));
     const settled = antigravity.postExchange(tokens).then(value => ({ value }), error => ({ error }));
     await vi.advanceTimersByTimeAsync(0);
@@ -130,7 +136,7 @@ describe("Antigravity account-bound project provisioning", () => {
     { done: true, response: { cloudaicompanionProject: { id: {} } } },
     { done: true, response: { cloudaicompanionProject: "not a project" } },
     { done: true, response: { cloudaicompanionProject: { id: "not\ta-project" } } }])("does not synthesize a project or retry malformed provisioning responses: %j", async payload => {
-    mockLoad({});
+    mockLoad(enrollment);
     fetchMock.mockResolvedValueOnce(Response.json(payload));
     await expect(antigravity.postExchange(tokens)).rejects.toThrow(/Antigravity onboarding/);
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -139,9 +145,10 @@ describe("Antigravity account-bound project provisioning", () => {
   it("does not map account credentials when provisioning returns a whitespace-containing project", async () => {
     const mapTokens = vi.spyOn(antigravity, "mapTokens");
     fetchMock.mockResolvedValueOnce(Response.json(tokens));
-    mockLoad({ cloudaicompanionProject: "not a project" });
+    mockLoad(enrollment);
     fetchMock.mockResolvedValueOnce(Response.json({ done: true, response: { cloudaicompanionProject: { id: "also not a project" } } }));
-    await expect(exchangeTokens("antigravity", "synthetic-code", "http://localhost/callback"))
+    const { state, codeVerifier, redirectUri } = await generateAuthData("antigravity", "http://localhost/callback");
+    await expect(exchangeTokens("antigravity", "synthetic-code", redirectUri, codeVerifier, state))
       .rejects.toThrow("Antigravity onboarding completed without a valid project");
     expect(mapTokens).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(4);

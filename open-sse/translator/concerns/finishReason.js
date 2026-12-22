@@ -16,6 +16,9 @@ export function toOpenAIFinish(reason, format) {
     case "claude":
       switch (reason) {
         case CLAUDE_STOP.END_TURN: return OPENAI_FINISH.STOP;
+        // Keep provider-specific failure distinct from successful structured output.
+        case CLAUDE_STOP.SCHEMA_FAILED: return CLAUDE_STOP.SCHEMA_FAILED;
+        case CLAUDE_STOP.CONTEXT_LIMIT:
         case CLAUDE_STOP.MAX_TOKENS: return OPENAI_FINISH.LENGTH;
         case CLAUDE_STOP.TOOL_USE: return OPENAI_FINISH.TOOL_CALLS;
         case CLAUDE_STOP.STOP_SEQUENCE: return OPENAI_FINISH.STOP;

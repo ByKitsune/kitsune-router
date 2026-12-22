@@ -10,6 +10,9 @@
  */
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 
+import { estimateInputTokens } from "../utils/usageTracking.js";
+import { ROLE, GEMINI_ROLE, CLAUDE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
+
 const CAPABILITY_KEYS = ["vision", "pdf", "audioInput", "videoInput"];
 const HARD_CAPS = new Set(CAPABILITY_KEYS);
 const DEFAULT_FALLBACK_MODEL = "oc/mimo-v2.5-free";
@@ -106,60 +109,83 @@ export function augmentModelsWithCapacityAdapter(models, requiredCapabilities, s
   return [...pool, ...models];
 }
 
-const CHARS_PER_TOKEN = 4; // rough estimate; avoids pulling in a tokenizer dependency
+
 const HEAD_KEEP = 6;      // messages after system kept verbatim before dropping the middle
 
-function blockLength(content) {
-  if (typeof content === "string") return content.length;
-  if (Array.isArray(content)) {
-    return content.reduce((sum, b) => sum + (typeof b?.text === "string" ? b.text.length : 50), 0);
+// Keep paired calls and results in the same removable interval, including
+// parallel calls, interleaved replies and the reasoning preceding a call.
+function exchanges(items) {
+  const spans = new Array(items.length).fill(0);
+  const calls = new Map();
+  let lastCall = -1;
+  const link = (start, end) => {
+    if (start >= 0) spans[start] = Math.max(spans[start], end);
+  };
+  for (const [index, item] of items.entries()) {
+    const call = id => {
+      lastCall = index;
+      if (id) calls.set(id, index);
+    };
+    const reply = id => link(id ? calls.get(id) : lastCall, index);
+    if (index && items[index - 1]?.type === RESPONSES_ITEM.REASONING) link(index - 1, index);
+    if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) call(item.call_id);
+    if (item?.type === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) reply(item.call_id);
+    if (item?.role === ROLE.TOOL) reply(item.tool_call_id);
+    for (const tc of Array.isArray(item?.tool_calls) ? item.tool_calls : []) call(tc?.id);
+    for (const block of Array.isArray(item?.content) ? item.content : []) {
+      if (block?.type === CLAUDE_BLOCK.TOOL_USE) call(block.id);
+      if (block?.type === CLAUDE_BLOCK.TOOL_RESULT) reply(block.tool_use_id);
+    }
+    for (const part of Array.isArray(item?.parts) ? item.parts : []) {
+      if (part?.functionCall) call(part.functionCall.id);
+      if (part?.functionResponse) reply(part.functionResponse.id);
+    }
   }
-  return 0;
+  const ranges = [];
+  for (let start = 0; start < items.length;) {
+    let end = start;
+    for (let i = start; i <= end; i++) end = Math.max(end, spans[i]);
+    ranges.push({ start, end });
+    start = end + 1;
+  }
+  return ranges;
 }
 
-// Trim history to fit a (possibly smaller) context window by dropping the MIDDLE.
-// Preserves: all system/instruction messages (head), and the trailing user run
-// carrying the media the switch happened for (tail). Older middle turns between
-// the head instructions and the current turn are dropped first.
+// Apply the existing 80% input budget only to capacity-adapter attempts.
+// Keep instructions in their original positions, not moved ahead of history.
 export function stripHistoryForContext(body, contextWindow) {
-  const key = Array.isArray(body.messages) ? "messages"
-    : Array.isArray(body.input) ? "input"
-    : Array.isArray(body.contents) ? "contents"
-    : null;
-  if (!key) return body;
-  const arr = body[key];
-  if (!arr || arr.length === 0) return body;
+  const key = ["messages", "input", "contents"].find(field => Array.isArray(body[field]));
+  if (!key || !body[key].length) return body;
+  const budget = (contextWindow || 200000) * 0.8;
+  if (estimateInputTokens(body) <= budget) return body;
 
-  const isSystem = (r) => r === "system" || r === "developer";
-  const systemMsgs = arr.filter((m) => isSystem(m?.role));
-  const rest = arr.filter((m) => !isSystem(m?.role));
-  if (rest.length === 0) return body;
-
-  const isAssistant = (r) => r === "assistant" || r === "model";
-  let i = rest.length - 1;
-  while (i >= 0 && !isAssistant(rest[i]?.role)) i--;
-  const tail = rest.slice(i + 1);          // current user turn (has media) — always kept
-  const older = rest.slice(0, i + 1);      // everything before it
-  if (older.length === 0) return body;
-
-  const contentOf = (m) => m.content ?? m.parts;
-  // Cap at 80% of the adapter model's context window — leaves room for the response.
-  const budgetChars = (contextWindow || 200000) * 0.8 * CHARS_PER_TOKEN;
-
-  // Prefer keeping the first HEAD_KEEP messages (initial instructions/context) verbatim;
-  // only trim further if even that exceeds the adapter model's context window.
-  const headKept = older.slice(0, HEAD_KEEP);
-  let total = systemMsgs.concat(headKept, tail).reduce((s, m) => s + blockLength(contentOf(m)), 0);
-
-  // If head + tail overflow, drop head turns from the end (closest to middle) first.
-  let head = headKept;
-  while (total > budgetChars && head.length > 0) {
-    const dropped = head.pop();
-    total -= blockLength(contentOf(dropped));
+  const items = body[key];
+  let tail = items.length - 1;
+  while (tail > 0) {
+    const previous = items[tail - 1];
+    if (previous?.role === ROLE.ASSISTANT || previous?.role === GEMINI_ROLE.MODEL ||
+        previous?.type === RESPONSES_ITEM.FUNCTION_CALL || previous?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) break;
+    tail--;
   }
-
-  if (head.length === older.length) return body;
-  return { ...body, [key]: [...systemMsgs, ...head, ...tail] };
+  const retained = new Set();
+  const candidates = [];
+  let remaining = budget - estimateInputTokens({ ...body, [key]: [] });
+  for (const { start, end } of exchanges(items)) {
+    const group = items.slice(start, end + 1);
+    if (end >= tail || group.some(item => item?.role === ROLE.SYSTEM || item?.role === ROLE.DEVELOPER)) {
+      remaining -= estimateInputTokens(group);
+      for (let i = start; i <= end; i++) retained.add(i);
+    } else if (start < HEAD_KEEP) {
+      candidates.push({ start, end, tokens: estimateInputTokens(group) });
+    }
+  }
+  for (const { start, end, tokens } of candidates) {
+    if (tokens > remaining) break;
+    remaining -= tokens;
+    for (let i = start; i <= end; i++) retained.add(i);
+  }
+  if (retained.size === items.length) return body;
+  return { ...body, [key]: items.filter((_, index) => retained.has(index)) };
 }
 
 // Wrap a handleSingleModel callback so calls to a capacity-adapter model strip

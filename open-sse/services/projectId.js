@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "./antigravityAccess.js";
 /**
  * Project ID Service - Fetch and cache real Project IDs from Google Cloud Code API
  *
@@ -6,9 +7,11 @@
  */
 
 import { CLOUD_CODE_API, LOAD_CODE_ASSIST_HEADERS, ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS, LOAD_CODE_ASSIST_METADATA, GEMINI_CLI_CLIENT_METADATA } from "../config/appConstants.js";
+import { isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { createRefreshOperation, getRefreshProxyKey, waitForRefresh } from "./tokenRefresh/dedup.js";
 import { FETCH_CONNECT_TIMEOUT_MS } from "../config/runtimeConfig.js";
+import { assessGoogleEligibility, googleOnboardingTier, googleLoadedProject } from "./googleEligibility.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -35,6 +38,7 @@ let _cleanupTimer = null;
 /** Run one sweep immediately: evict stale cache entries and abort orphaned pending fetches. */
 export function cleanupNow() {
     const now = Date.now();
+    for (const [key, entry] of accessSnapshots) if (entry.expires <= now) accessSnapshots.delete(key);
 
     for (const [id, entry] of projectIdCache) {
         if (!entry || now - entry.fetchedAt >= CACHE_TTL_MS) {
@@ -76,6 +80,110 @@ export function stopCacheCleanup() {
 // Start automatically when the module is first imported
 startCacheCleanup();
 
+// Code Assist verification is deliberately separate from project onboarding.
+// A cached project by itself is not proof of entitlement. This check may read
+// account metadata, but must never provision a project or send a prompt.
+const ACCESS_FRESH_MS = 5 * 60 * 1000;
+const ACCESS_FAILURE_MS = 30 * 1000;
+const accessSnapshots = new Map();
+
+function accessKey(connectionId, token, provider, proxy) {
+    return JSON.stringify([connectionId, provider,
+        createHash("sha256").update(token).digest("hex"), getRefreshProxyKey(proxy)]);
+}
+
+function rememberAccess(key, connectionId, result, lifetime) {
+    if (accessSnapshots.size >= 1024) accessSnapshots.delete(accessSnapshots.keys().next().value);
+    accessSnapshots.set(key, { connectionId, result, expires: Date.now() + lifetime });
+}
+
+export function blockGoogleAccess(connectionId, accessToken, provider, proxyOptions = null) {
+    if (!connectionId || !accessToken) return;
+    removeConnection(connectionId);
+    const key = accessKey(connectionId, accessToken, provider, proxyOptions);
+    rememberAccess(key, connectionId, { eligible: false, state: "restricted", httpStatus: 403 }, Infinity);
+}
+
+export async function verifyGoogleAccess({ connectionId, accessToken, projectId, provider, proxyOptions, signal, model, wireModel = model, policy = {} }) {
+    signal?.throwIfAborted();
+    const unavailable = { eligible: false, state: "unavailable", httpStatus: 503 };
+    if (requiresOfficialAgent(provider)) return { eligible: false, state: "official_agent_required", httpStatus: 403 };
+    if (!connectionId || !accessToken || !["antigravity", "gemini-cli"].includes(provider)) return unavailable;
+    const key = accessKey(connectionId, accessToken, provider, proxyOptions);
+    const cached = accessSnapshots.get(key);
+    let snapshot = cached && cached.expires > Date.now() ? cached.result : null;
+    if (!snapshot) {
+        const pendingKey = "access:" + key;
+        let pending = pendingFetches.get(pendingKey);
+        if (!pending || pending.controller.signal.aborted) {
+            pending = createRefreshOperation(async sharedSignal => {
+                const lookup = AbortSignal.any([sharedSignal, AbortSignal.timeout(PENDING_TTL_MS)]);
+                let access = unavailable;
+                try {
+                    const { status, data } = await readGoogleSubscription(accessToken, lookup, provider, proxyOptions);
+                    const assessment = assessGoogleEligibility({ provider, status, subscriptionInfo: data });
+                    if ([401,403].includes(status) && assessment.state === "unavailable") {
+                        access = { ...unavailable, state: "access_denied", httpStatus: status };
+                    } else {
+                        access = assessment.eligible ? { ...assessment, projectId: extractProjectId(data) } : assessment;
+                    }
+                } catch (error) {
+                    if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw error;
+                    // Never propagate provider bodies, validation links, proxy details or keys.
+                    if (sharedSignal.aborted) return unavailable;
+                }
+                if (pendingFetches.get(pendingKey) !== pending || lookup.aborted) return unavailable;
+                rememberAccess(key, connectionId, access, access.eligible ? ACCESS_FRESH_MS :
+                    ["restricted","validation_required"].includes(access.state) ? Infinity : ACCESS_FAILURE_MS);
+                return access;
+            });
+            Object.assign(pending, { connectionId, startedAt: Date.now() });
+            pendingFetches.set(pendingKey, pending);
+            const clear = () => { if (pendingFetches.get(pendingKey) === pending) pendingFetches.delete(pendingKey); };
+            pending.promise.then(clear, clear);
+        }
+        snapshot = await waitForRefresh(pending, signal);
+    }
+    signal?.throwIfAborted();
+    if (!snapshot?.eligible) return snapshot ? { ...snapshot } : unavailable;
+    if (!snapshot.projectId || (projectId && projectId !== snapshot.projectId)) {
+        return { ...unavailable, state: "project_mismatch" };
+    }
+    // Apply operator restrictions on every use, even if a lookup was shared.
+    const expected = policy?.requiredTierId;
+    const allowed = policy?.allowedTiers;
+    const requirements = policy?.tierRequirements ?? {};
+    const modelDenied = [model, wireModel].some(id => {
+        if (!Object.hasOwn(requirements, id)) return false;
+        const ids = requirements[id];
+        return !(Array.isArray(ids) ? ids : [ids]).includes(snapshot.tierId);
+    });
+    if ((expected != null && expected !== snapshot.tierId) ||
+        (allowed != null && (!Array.isArray(allowed) || !allowed.includes(snapshot.tierId))) ||
+        modelDenied) {
+        return { ...unavailable, httpStatus: 403, state: "tier_mismatch" };
+    }
+    if (typeof wireModel !== "string" || !wireModel || wireModel.trim() !== wireModel) return unavailable;
+    // A plan label never grants access to individual models. Verify the exact
+    // dispatch ID against this project and token, not a public alias list.
+    const { resolveGoogleOAuthModels } = await import("./googleOAuthModels.js");
+    const catalog = await resolveGoogleOAuthModels(provider, {
+        id: connectionId, accessToken, projectId: snapshot.projectId, provider,
+    }, { signal, proxyOptions, forDispatch: true });
+    signal?.throwIfAborted();
+    const current = accessSnapshots.get(key);
+    if (current?.result !== snapshot || !(current.expires > Date.now())) return unavailable;
+    if (catalog?.denied) {
+        if (catalog.denied === 403) blockGoogleAccess(connectionId, accessToken, provider, proxyOptions);
+        return { ...unavailable, state: "access_denied", httpStatus: catalog.denied };
+    }
+    if (!catalog?.complete) return unavailable;
+    if (!catalog.models.some(row => row.id === wireModel)) {
+        return { ...unavailable, state: "model_unavailable", httpStatus: 403 };
+    }
+    return { ...snapshot, wireModel };
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -89,12 +197,13 @@ startCacheCleanup();
  * @param {AbortSignal|null} signal - Cancels only this caller's subscription
  * @returns {Promise<string|null>} Real project ID or null
  */
-export async function getProjectIdForConnection(connectionId, accessToken, provider = "gemini-cli", proxyOptions = null, signal = null) {
+export async function getProjectIdForConnection(connectionId, accessToken, provider = "gemini-cli", proxyOptions = null, signal = null, allowOnboarding = true) {
     signal?.throwIfAborted();
+    if (requiresOfficialAgent(provider)) return null;
     if (!connectionId || !accessToken) return null;
 
     const credential = createHash("sha256").update(accessToken).digest("hex");
-    const key = JSON.stringify([connectionId, provider, credential, getRefreshProxyKey(proxyOptions)]);
+    const key = JSON.stringify([connectionId, provider, credential, getRefreshProxyKey(proxyOptions), allowOnboarding]);
 
     // Return cached value if still fresh
     const cached = projectIdCache.get(key);
@@ -110,7 +219,7 @@ export async function getProjectIdForConnection(connectionId, accessToken, provi
         // Enforce the orphan cap directly, not only during the ten-minute sweep.
         const requestSignal = AbortSignal.any([sharedSignal, AbortSignal.timeout(PENDING_TTL_MS)]);
         try {
-            const projectId = await fetchProjectId(accessToken, requestSignal, provider, proxyOptions);
+            const projectId = await fetchProjectId(accessToken, requestSignal, provider, proxyOptions, allowOnboarding);
             if (requestSignal.aborted || pendingFetches.get(key) !== operation) return null;
             if (projectId) {
                 projectIdCache.set(key, { connectionId, projectId, fetchedAt: Date.now() });
@@ -147,6 +256,7 @@ export function invalidateProjectId(connectionId) {
  */
 export function removeConnection(connectionId) {
     if (!connectionId) return;
+    for (const [key, entry] of accessSnapshots) if (entry.connectionId === connectionId) accessSnapshots.delete(key);
     for (const [key, entry] of projectIdCache) {
         if (entry.connectionId === connectionId) projectIdCache.delete(key);
     }
@@ -169,7 +279,7 @@ export function removeConnection(connectionId) {
  * @param {object|null} proxyOptions
  * @returns {Promise<string|null>}
  */
-async function fetchProjectId(accessToken, signal, provider, proxyOptions = null) {
+async function readGoogleSubscription(accessToken, signal, provider, proxyOptions = null) {
     signal.throwIfAborted();
     const endpoints = CLOUD_CODE_API[provider] || CLOUD_CODE_API["gemini-cli"];
     const headers = provider === "antigravity" ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS;
@@ -184,28 +294,24 @@ async function fetchProjectId(accessToken, signal, provider, proxyOptions = null
 
     if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new Error(`loadCodeAssist failed: HTTP ${response.status}`);
+        return { status: response.status, data: null };
     }
-
     const data = await response.json();
     signal.throwIfAborted();
-    if (!data || typeof data !== "object" || Array.isArray(data) || data.error) return null;
-    const projectId = extractProjectId(data);
+    return { status: response.status, data };
+}
+
+async function fetchProjectId(accessToken, signal, provider, proxyOptions, allowOnboarding) {
+    const {status, data} = await readGoogleSubscription(accessToken, signal, provider, proxyOptions);
+    if (status !== 200) return null;
+    const projectId = googleLoadedProject(provider, data);
     if (projectId) return projectId;
 
-    // Determine the tier to use for onboarding
-    let tierID = "legacy-tier";
-    if (Array.isArray(data.allowedTiers)) {
-        for (const tier of data.allowedTiers) {
-            if (tier && typeof tier === "object" && tier.isDefault === true) {
-                if (tier.id && typeof tier.id === "string" && tier.id.trim()) {
-                    tierID = tier.id.trim();
-                    break;
-                }
-            }
-        }
-    }
-
+    if (!allowOnboarding) return null;
+    const tierID = googleOnboardingTier(provider, data);
+    if (!tierID) return null;
+    const endpoints = CLOUD_CODE_API[provider];
+    if (!endpoints) return null;
     return onboardUser(accessToken, tierID, signal, endpoints, provider, proxyOptions);
 }
 

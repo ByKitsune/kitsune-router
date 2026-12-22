@@ -36,3 +36,19 @@ describe("provider model probes", () => {
     expect(new Set(paths)).toEqual(new Set(["/api/v1/embeddings"]));
   });
 });
+
+it.each([0,1])("retains sibling results after model probe %i times out (#6135)", async failure => {
+  let calls = 0;
+  const fetcher = vi.fn(async () => {
+    if (calls++ === failure) throw new DOMException("private token", "TimeoutError");
+    return Response.json({ data: [{embedding:[0.1]}] });
+  });
+  vi.stubGlobal("fetch",fetcher);
+  const response = await POST(new Request("http://localhost/api/providers/example/test-models"), {params:{id:"example"}});
+  const {results} = await response.json();
+  expect(response.status).toBe(200);
+  expect(results[failure]).toMatchObject({ok:false,status:504});
+  expect(JSON.stringify(results)).not.toContain("private token");
+  expect(results.filter(r => r.ok)).toHaveLength(results.length-1);
+  expect(results.length).toBeGreaterThan(1);
+});

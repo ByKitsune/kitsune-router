@@ -829,9 +829,14 @@ function resolveBaselineCapabilities(provider, model) {
     }
   }
 
+  // Blablador publishes display labels and aliases in place of model IDs.
+  // Restrict normalization to the V4 family so unrelated product labels
+  // cannot accidentally match a parameter, pricing or capability rule.
+  const alias = normalizedModel.replace(/deepseek[\s_-]+v4[.\s_-]?1(?=$|[^\d])/i, "deepseek-v4.1")
+    .replace(/deepseek[\s_]+v4(?=$|[\s_-])/i, "deepseek-v4");
   // 3. Pattern match (first match wins), refined by catalog + name heuristic
   for (const { pattern, caps } of PATTERN_CAPABILITIES) {
-    if (matchPattern(pattern, baseModel) || matchPattern(pattern, model) || matchPattern(pattern, normalizedModel)) {
+    if (matchPattern(pattern, baseModel) || matchPattern(pattern, model) || matchPattern(pattern, normalizedModel) || (alias !== normalizedModel && matchPattern(pattern, alias))) {
       return refine(caps, provider, model);
     }
   }

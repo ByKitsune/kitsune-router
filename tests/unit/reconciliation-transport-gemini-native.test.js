@@ -65,7 +65,7 @@ import { POST } from "../../src/app/api/v1beta/models/[...path]/route.js";
 
 const servers = [];
 afterAll(() => { globalThis.fetch = transport.nativeFetch; });
-const model = "gemini-3.1-flash-tts-preview";
+const model = "gemini-3.8-flash-tts";
 const audioBody = {
   contents: [{ role: "user", parts: [{ text: "Speak naturally: hello" }] }],
   generationConfig: { maxOutputTokens: 37, responseModalities: ["AUDIO"],

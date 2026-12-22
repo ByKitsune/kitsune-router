@@ -1,3 +1,6 @@
+// See gateway/research/releases.md and clientReleases.json for the updated
+// publisher inventory. These transport identifiers require independent wire
+// evidence. Do not substitute publisher versions for a tested protocol.
 // Provider-scoped client versions and wire identities for gateway compatibility.
 // App release, bundled SDK, API version and signed wire protocol are separate
 // facts: a newer app does not establish a new SDK, API header or entitlement.

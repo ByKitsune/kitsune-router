@@ -1,3 +1,4 @@
+import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
 import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
@@ -318,7 +319,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   if (!isSSE) return null; // not handled here
 
   trackDone();
-  customToolNames = new Set(Array.from(customToolNames || [], name => toolNameMap?.get(name) || name));
+  customToolNames = restoredCustomNames(customToolNames, toolNameMap);
 
   const ctx = {
     provider, model, connectionId, serviceTier,

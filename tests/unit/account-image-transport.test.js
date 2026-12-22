@@ -15,7 +15,7 @@ vi.mock("@/sse/services/auth.js", () => ({
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: state.checkAndRefreshToken, updateProviderCredentials: state.updateProviderCredentials }));
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: state.provider, model: "synthetic-image" }), getComboModels: async () => state.comboModels }));
-vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({}), isApiKeyRequired: () => false }));
+vi.mock("@/lib/localDb", () => ({ getSettings: async () => ({ providerStrategies: { antigravity: state.policy } }), isApiKeyRequired: () => false }));
 vi.mock("@/lib/usageDb.js", () => ({ enqueueRequestUsage: async () => ({ accepted: true }) }));
 vi.mock("@/sse/utils/logger.js", () => ({ request() {}, debug() {}, info() {}, warn() {}, error() {} }));
 vi.mock("node:dns/promises", async importOriginal => ({
@@ -38,7 +38,7 @@ const tokens = { input_tokens: 3, output_tokens: 5, total_tokens: 8 };
 const inline = { created: 1, data: [{ b64_json: "iVBORw0KGgo=" }] };
 const invoke = (provider = "openai", extra = {}) => handleImageGenerationCore({
   body: { prompt: "synthetic prompt" }, modelInfo: { provider, model: "synthetic-image" },
-  credentials: state.credentials, log, ...extra,
+  credentials: provider === "antigravity" ? { accessToken: "synthetic-token", ...state.credentials } : state.credentials, log, ...extra,
 });
 
 beforeEach(() => {
@@ -47,6 +47,9 @@ beforeEach(() => {
   state.executor = { noAuth: true };
   state.provider = "openai";
   state.comboModels = null;
+  state.policy = {};
+  state.models = { "synthetic-image": {}, "gemini-3.1-flash-image": {} };
+  state.subscription = { cloudaicompanionProject: "synthetic-image-project", currentTier: { id: "basic" } };
   state.credentials = { connectionId: "synthetic-image-account", apiKey: "synthetic-image-key", providerSpecificData: {} };
   state.getProviderCredentials.mockImplementation(async () => state.credentials);
   state.checkAndRefreshToken.mockImplementation(async (_provider, credentials) => credentials);
@@ -71,6 +74,8 @@ afterEach(async () => {
 
 async function relay(handler) {
   const requests = [];
+  const accessChecks = [];
+  const catalogChecks = [];
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -78,6 +83,18 @@ async function relay(handler) {
       target: request.headers["x-relay-target"], path: request.headers["x-relay-path"],
       headers: request.headers, method: request.method, body: Buffer.concat(chunks).toString(),
     };
+    if (entry.path === "/v1internal:loadCodeAssist") {
+      accessChecks.push(entry);
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify(state.subscription));
+      return;
+    }
+    if (entry.path === "/v1internal:fetchAvailableModels") {
+      catalogChecks.push(entry);
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ models: state.models }));
+      return;
+    }
     requests.push(entry);
     response.setHeader("content-type", "application/json");
     handler(entry, response, requests);
@@ -86,7 +103,7 @@ async function relay(handler) {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const proxyOptions = { strictProxy: true, vercelRelayUrl: `http://127.0.0.1:${server.address().port}` };
   state.credentials.providerSpecificData = proxyOptions;
-  return { requests, proxyOptions };
+  return { requests, proxyOptions, accessChecks, catalogChecks };
 }
 
 describe("image account route", () => {
@@ -177,6 +194,12 @@ describe("image account route", () => {
     const result = await invoke("antigravity");
     expect(result.success).toBe(true);
     expect(route.requests).toHaveLength(1);
+    expect(route.accessChecks).toHaveLength(1);
+    expect(route.accessChecks[0].headers.authorization).toBe("Bearer synthetic-executor-token");
+    expect(route.accessChecks[0].body).not.toContain("synthetic prompt");
+    expect(route.catalogChecks).toHaveLength(1);
+    expect(route.catalogChecks[0].headers.authorization).toBe("Bearer synthetic-executor-token");
+    expect(JSON.parse(route.catalogChecks[0].body)).toEqual({ project: "synthetic-image-project" });
     expect(route.requests[0].headers.authorization).toBe("Bearer synthetic-executor-token");
     expect(route.requests[0].path).toBe("/v1internal:generateContent");
     const envelope = JSON.parse(route.requests[0].body);
@@ -214,7 +237,7 @@ describe("image account route", () => {
     const guardedFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (...args) => {
       const response = await guardedFetch(...args);
-      caller.abort(new Error("synthetic late image cancellation"));
+      if (route.requests.length) caller.abort(new Error("synthetic late image cancellation"));
       return response;
     });
     state.executor = new AntigravityExecutor();
@@ -329,11 +352,96 @@ describe("image submissions are not replayed after uncertain or accepted work", 
     expect(route.requests).toHaveLength(1);
   });
 
-  it.each([401, 403, 429])("marks real Antigravity HTTP %s as an explicit pre-work rejection", async status => {
+  it.each([
+    ["missing entitlement", {}, {}, 503],
+    ["mismatched project", { cloudaicompanionProject: "different", currentTier: { id: "basic" } }, {}, 503],
+    ["tier policy", null, { tierRequirements: { "synthetic-image": ["premium"] } }, 403],
+    ["unaccepted terms", { hasAcceptedTos: false, currentTier: { id: "basic" } }, {}, 403],
+  ])("blocks Antigravity %s before image work or combo/account fallback", async (_reason, subscription, policy, status) => {
+    state.provider = "antigravity";
+    state.comboModels = ["ag/first", "ag/second"];
+    state.credentials.projectId = "synthetic-image-project";
+    state.credentials.accessToken = "expired";
+    state.checkAndRefreshToken.mockImplementation(async (_provider, creds) => ({ ...creds, accessToken: "refreshed" }));
+    state.policy = policy;
+    if (subscription) state.subscription = subscription;
+    state.executor = { execute: vi.fn() };
+    const route = await relay((_entry, response) => response.end("{}"));
+    const result = await requestImage();
+    expect(result.status).toBe(status);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(await result.text()).not.toMatch(/different|synthetic-image-project|expired|refreshed/);
+    expect(route.accessChecks).toHaveLength(1);
+    expect(route.accessChecks[0].headers.authorization).toBe("Bearer refreshed");
+    expect(route.requests).toHaveLength(0);
+    expect(state.executor.execute).not.toHaveBeenCalled();
+    expect(state.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(state.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(state.clearAccountError).not.toHaveBeenCalled();
+    expect(direct).toEqual([]);
+  });
+
+  it("rejects an unavailable image model even with a verified project and tier", async () => {
+    state.provider = "antigravity";
+    state.credentials.accessToken = "synthetic-executor-token";
+    state.models = { "another-image": {} };
+    state.executor = { execute: vi.fn() };
+    const route = await relay((_entry, response) => response.end("{}"));
+    const result = await requestImage();
+    expect(result.status).toBe(403);
+    expect(result.headers.get("x-should-retry")).toBe("false");
+    expect(state.getProviderCredentials).toHaveBeenCalledOnce();
+    expect(state.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(route.accessChecks).toHaveLength(1);
+    expect(route.catalogChecks).toHaveLength(1);
+    expect(route.requests).toHaveLength(0);
+    expect(state.executor.execute).not.toHaveBeenCalled();
+    expect(direct).toEqual([]);
+  });
+
+  it("uses a verified project for an unbound image account, without mutating credentials", async () => {
+    const route = await relay((_entry, response) => response.end(JSON.stringify({
+      candidates: [{ content: { parts: [{ inlineData: { data: "iVBORw0KGgo=" } }] } }],
+    })));
+    state.executor = new AntigravityExecutor();
+    state.credentials.accessToken = "synthetic-executor-token";
+    const result = await invoke("antigravity", { credentials: state.credentials });
+    expect(result.success).toBe(true);
+    expect(route.accessChecks).toHaveLength(1);
+    expect(route.catalogChecks).toHaveLength(1);
+    expect(JSON.parse(route.requests[0].body).project).toBe("synthetic-image-project");
+    expect(state.credentials.projectId).toBeUndefined();
+    expect(direct).toEqual([]);
+  });
+
+  it.each([200, 403])("blocks typed image access denial at HTTP %s and invalidates the cached entitlement", async status => {
+    state.provider = "antigravity";
+    state.credentials.accessToken = "synthetic-executor-token";
+    state.executor = new AntigravityExecutor();
+    const route = await relay((_entry, response) => {
+      response.statusCode = status;
+      response.end(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "private denial",
+        details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED",
+          domain: "cloudcode-pa.googleapis.com", metadata: { validationUrl: "private-link" } }] } }));
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await requestImage();
+      expect(result.status).toBe(403);
+      expect(result.headers.get("x-should-retry")).toBe("false");
+      expect(await result.text()).not.toContain("private");
+    }
+    expect(state.getProviderCredentials).toHaveBeenCalledTimes(2);
+    expect(state.markAccountUnavailable).not.toHaveBeenCalled();
+    expect(route.accessChecks).toHaveLength(1);
+    expect(route.requests).toHaveLength(1);
+    expect(direct).toEqual([]);
+  });
+
+  it.each([401, 403, 429])("permits only quota fallback for real Antigravity HTTP %s", async status => {
     const route = await relay((_entry, response) => { response.statusCode = status; response.end('{"error":{"message":"request rejected"}}'); });
     state.executor = new AntigravityExecutor();
     state.credentials.projectId = "synthetic-image-project";
-    expect(await invoke("antigravity")).toMatchObject({ success: false, status, allowAccountFallback: true });
+    expect(await invoke("antigravity")).toMatchObject({ success: false, status, allowAccountFallback: status === 429 });
     expect(route.requests).toHaveLength(1);
     expect(direct).toEqual([]);
   });

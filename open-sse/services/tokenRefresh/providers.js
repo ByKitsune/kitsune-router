@@ -1,3 +1,4 @@
+import { requiresOfficialAgent } from "../antigravityAccess.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../../config/providers.js";
 import { OAUTH_ENDPOINTS, GITHUB_COPILOT, buildKimiHeaders } from "../../config/appConstants.js";
 import { ManagedRelayConfigurationError } from "../../config/managedRelay.js";
@@ -105,6 +106,7 @@ function buildRefreshBody(profile, config, refreshToken) {
 
 export async function refreshAccessToken(provider, refreshToken, credentials, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
+  if (requiresOfficialAgent(provider)) return null;
   const config = PROVIDERS[provider];
   const profile = REFRESH_PROFILES[provider] || {};
   const url = resolveRefreshUrl(provider, config, profile);
@@ -233,6 +235,10 @@ export async function refreshClaudeOAuthToken(refreshToken, log, proxyOptions = 
 export async function refreshGoogleToken(refreshToken, clientId, clientSecret, log, proxyOptions = null, signal = null) {
   signal?.throwIfAborted();
   if (!refreshToken) return null;
+  // Executors can call this grant directly without naming the originating
+  // provider. Only the registered CLI clients are gated. Vertex ADC uses its own ID.
+  if (clientId && ["antigravity", "gemini-cli"].some(id =>
+    requiresOfficialAgent(id) && PROVIDERS[id]?.clientId === clientId)) return null;
   return dedupRefresh(`google:${clientId}`, refreshToken, async (refreshSignal) => {
   try {
     const response = await proxyAwareFetch(OAUTH_ENDPOINTS.google.token, {

@@ -1,5 +1,6 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    process.env.KITSUNE_OFFICIAL_AGENT_ONLY = "1";
     const { installRuntimeLifecycle } = await import("@/lib/runtimeLifecycle.js");
     installRuntimeLifecycle();
     const { initConsoleLogCapture } = await import("@/lib/consoleLogBuffer");

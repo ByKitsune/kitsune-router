@@ -51,6 +51,7 @@ export function getModelKind(m, fallback = null) {
 // Capacity metadata for UI badges — icon + label + color per capability.
 export const CAPACITY_META = {
   vision: { icon: "visibility", label: "Vision", desc: "Supports image input", color: "text-blue-500" },
+  audioInput: { icon: "graphic_eq", label: "Audio", desc: "Supports audio input", color: "text-teal-500" },
   // search: temporarily hidden (feature not wired yet)
   reasoning: { icon: "neurology", label: "Reasoning", desc: "Supports reasoning / thinking", color: "text-amber-500" },
 };

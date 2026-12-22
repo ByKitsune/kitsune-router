@@ -113,7 +113,7 @@ export function getModelUpstreamId(aliasOrId, modelId, thinkingIntent = null) {
   const sufMatch = typeof modelId === "string" ? modelId.match(/\(([^()]+)\)\s*$/) : null;
   const suffix = sufMatch ? sufMatch[0] : "";
   const baseId = suffix ? modelId.slice(0, sufMatch.index).trim() : modelId;
-  const models = PROVIDER_MODELS[aliasOrId];
+  const models = getProviderModels(aliasOrId);
   let found = findModel(models, baseId, aliasOrId);
   if (found?.resolveThinkingTier) {
     const tier = sufMatch ? sufMatch[1].trim().toLowerCase()

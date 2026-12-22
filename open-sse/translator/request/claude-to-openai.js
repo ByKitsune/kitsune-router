@@ -5,6 +5,7 @@ import { encodeDataUri } from "../concerns/image.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { collapseTextParts } from "../concerns/message.js";
 import { splitToolResultContent } from "../concerns/multimodal.js";
+import { getCapabilitiesForModel } from "../../providers/capabilities.js";
 import { PROVIDERS } from "../../providers/index.js";
 
 function stripAnthropicBillingHeader(text) {
@@ -18,7 +19,7 @@ function collapseClaudeTextParts(parts, preserveCacheControl) {
 }
 
 // Convert Claude request to OpenAI format
-export function claudeToOpenAIRequest(model, body, stream, _credentials = null, provider = null) {
+export function claudeToOpenAIRequest(model, body, stream, _credentials = null, provider = null, capabilities = null) {
   const preserveCacheControl = PROVIDERS[provider]?.quirks?.preserveCacheControl === true;
   const result = {
     model: model,
@@ -29,7 +30,8 @@ export function claudeToOpenAIRequest(model, body, stream, _credentials = null, 
   // Max tokens (gpt-5/o-series Chat Completions only accept max_completion_tokens)
   if (body.max_tokens !== undefined || body.max_completion_tokens !== undefined) {
     const tokenParam = requiresMaxCompletionTokens(model) ? "max_completion_tokens" : "max_tokens";
-    result[tokenParam] = adjustMaxTokens(body, null, { sourceFormat: "claude" });
+    const ceiling = (capabilities ?? getCapabilitiesForModel(provider, model)).maxOutput;
+    result[tokenParam] = adjustMaxTokens(body, ceiling, { sourceFormat: "claude" });
   }
 
   // Temperature

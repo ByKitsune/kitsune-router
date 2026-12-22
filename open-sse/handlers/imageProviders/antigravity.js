@@ -3,8 +3,18 @@
 import { nowSec, parseMediaError, sizeToAspectRatio } from "./_base.js";
 import { getExecutor } from "../../executors/index.js";
 import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
-import { createAccountTransport, hasAccountProxyPolicy } from "../../utils/accountTransport.js";
+import { createAccountTransport, hasAccountProxyPolicy, isAccountRoutingFailure } from "../../utils/accountTransport.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
+
+import { verifyGoogleAccess, blockGoogleAccess } from "../../services/projectId.js";
+import { googlePolicyDenial } from "../../services/googleEligibility.js";
+
+function accessFailure(status = 503) {
+  return Object.assign(new Error("Google account access, tier or project could not be verified."), {
+    code: "google_image_access_failed", status: [401, 403, 502, 503].includes(status) ? status : 503,
+    allowAccountFallback: false,
+  });
+}
 
 // Convert image input (data URI, remote URL, or raw base64) to Gemini inlineData.
 async function resolveImageInput(input, signal, transport) {
@@ -52,11 +62,9 @@ export default {
   buildHeaders: () => ({}),
   buildBody: () => ({}),
 
-  async executeViaExecutor(model, body, credentials, log, { clientSignal, observeUsage, transport } = {}) {
+  async executeViaExecutor(model, body, credentials, log, { clientSignal, observeUsage, transport, googleAccess } = {}) {
     clientSignal?.throwIfAborted();
     transport ||= createAccountTransport(credentials, { signal: clientSignal });
-    const executor = getExecutor("antigravity");
-    if (!executor) throw new Error("Antigravity executor not found");
 
     // Ensure we use an image model for image generation
     const isImageModel = (m) => /image|imagen|image-generation/i.test(m || "");
@@ -76,6 +84,32 @@ export default {
         targetModel = `${targetModel}-${suffix}`;
       }
     }
+
+    // Verify the actual wire model before fetching any references or sending the
+    // prompt. The account, egress and tier policy come from the selected route.
+    const connectionId = googleAccess?.connectionId ?? credentials?.connectionId;
+    const projectId = googleAccess?.projectId || credentials?.projectId;
+    const accessToken = credentials?.accessToken;
+    if ((credentials?.connectionId && credentials.connectionId !== connectionId) ||
+        (credentials?.projectId && credentials.projectId !== projectId)) throw accessFailure();
+    const proxyOptions = transport.proxyOptions;
+    let access;
+    try {
+      access = await verifyGoogleAccess({
+        provider: "antigravity", model: targetModel.replace(/-\d+x\d+$/, ""),
+        connectionId, accessToken, projectId, proxyOptions, signal: clientSignal, policy: googleAccess?.policy,
+      });
+    } catch (error) {
+      clientSignal?.throwIfAborted();
+      if (isAccountRoutingFailure(error) || error?.code === "ACCOUNT_REDIRECT_REFUSED") throw accessFailure(502);
+      throw accessFailure();
+    }
+    clientSignal?.throwIfAborted();
+    if (access?.eligible !== true || !access.projectId || (projectId && access.projectId !== projectId)) {
+      throw accessFailure(access?.httpStatus);
+    }
+    const executor = getExecutor("antigravity");
+    if (!executor) throw new Error("Antigravity executor not found");
 
     // Collect all image inputs (single image or array of images)
     const imageInputs = [];
@@ -106,7 +140,7 @@ export default {
       model: targetModel,
       body: chatBody,
       stream: false,
-      credentials,
+      credentials: { ...credentials, connectionId, accessToken, projectId: access.projectId },
       log,
       signal: clientSignal,
       proxyOptions: transport?.proxyOptions,
@@ -118,14 +152,22 @@ export default {
       clientSignal.throwIfAborted();
     }
     if (!result.response.ok) {
-      const diagnostics = await parseMediaError(result.response, observeUsage, clientSignal);
+      let denied = false;
+      const diagnostics = await parseMediaError(result.response, value => {
+        denied = !!googlePolicyDenial("antigravity", result.response.status, value);
+        observeUsage?.(value);
+      }, clientSignal);
+      if (denied && diagnostics.bodyComplete) blockGoogleAccess(connectionId, accessToken, "antigravity", proxyOptions);
+      if ([HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.response.status)) {
+        throw accessFailure(result.response.status);
+      }
       const error = new Error(diagnostics.message || `HTTP ${result.response.status}`);
       error.status = result.response.status;
       // Explicit upstream marker: imageGenerationCore uses this to preserve the
       // real status (e.g. 404 for an unavailable model) instead of reporting a
       // generic 502 that would cool down healthy pooled accounts.
       error.upstreamStatus = result.response.status;
-      error.allowAccountFallback = diagnostics.bodyComplete && [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN, HTTP_STATUS.RATE_LIMITED].includes(result.response.status);
+      error.allowAccountFallback = diagnostics.bodyComplete && result.response.status === HTTP_STATUS.RATE_LIMITED;
       error.resetsAtMs = diagnostics.resetsAtMs;
       throw error;
     }
@@ -133,6 +175,10 @@ export default {
     const responseBody = await result.response.json();
     observeUsage?.(responseBody);
     clientSignal?.throwIfAborted();
+    if (googlePolicyDenial("antigravity", result.response.status, responseBody)) {
+      blockGoogleAccess(connectionId, accessToken, "antigravity", proxyOptions);
+      throw accessFailure(403);
+    }
     return responseBody;
   },
 

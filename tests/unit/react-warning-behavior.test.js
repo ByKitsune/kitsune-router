@@ -50,6 +50,7 @@ function fixture(relative) {
       if (id === "next/image") return { __esModule: true, default: "Image" };
       if (id === "./codexConfig") return codexConfig;
       if (id === "@/shared/utils/codewhaleConfig.js") return { buildCodewhaleProfile };
+      if (id === "open-sse/config/googleOAuth.js") return require("../../open-sse/config/googleOAuth.js");
       if (id === "open-sse/utils/providerNodeUrl.js") return require("../../open-sse/utils/providerNodeUrl.js");
       if (["./BaseUrlSelect", "./ApiKeySelect"].includes(id)) return { __esModule: true, default: id.slice(2) };
       if (id === "./cliEndpointMatch") return { matchKnownEndpoint: () => null };

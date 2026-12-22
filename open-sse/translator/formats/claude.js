@@ -10,12 +10,14 @@ import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 import { CLAUDE_SYSTEM_MESSAGE_BETAS, CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS } from "../../config/claudeMessages.js";
 import { applyAssistantPrefillPolicy } from "../concerns/assistantPrefillPolicy.js";
 import { getThinkingContext, setThinkingContext, reconcileClaudeThinkingBudget, supportsClaudeManualInterleaving } from "../concerns/thinking.js";
+import { claude56Family, validateClaude56Request } from "../concerns/claude56.js";
 import { validateClaudeThinkingBinding } from "../concerns/thinkingUnified.js";
 
 const CACHE_CONTROL_5M = { type: "ephemeral" };
 const CACHE_CONTROL_1H = { type: "ephemeral", ttl: "1h" };
 
 function preservesClaudeSystemMessages(rawHeaders, provider, model) {
+  if (provider && claude56Family(provider, model)) return true;
   if (provider && provider !== "claude" && provider !== "anthropic") return false;
   if ((provider === "claude" || provider === "anthropic") && CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS.has(model)) return true;
   const value = typeof rawHeaders?.get === "function" ? rawHeaders.get("anthropic-beta")
@@ -292,6 +294,7 @@ function applyClaudeModelRestrictions(body, model, provider = null) {
 //    models and explicit native opt-ins retain history and prefix continuity.
 export function normalizeClaudePassthrough(body, model = "", rawHeaders = null, provider = null) {
   if (!body || typeof body !== "object") return body;
+  validateClaude56Request(provider, model || body.model, body);
   const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, model || body.model);
   const adaptiveUnsupported = isAdaptiveThinkingUnsupported(model || body.model, provider);
 
@@ -629,8 +632,10 @@ export function scrubClaudeOAuthWorkspaceLine(body) {
 // - Preserve native signed thinking; never synthesize signatures
 // - Fix tool_use/tool_result ordering
 export function prepareClaudeRequest(body, provider = null, apiKey = null, connectionId = null, rawHeaders = null, preserveCallerCache = false, resolvedModel = body.model) {
+  validateClaude56Request(provider, resolvedModel, body);
   if (provider === "claude") validateClaudeThinkingContinuity(body);
-  const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider, body.model);
+  const preserveSystemMessages = preservesClaudeSystemMessages(rawHeaders, provider,
+    claude56Family(provider, resolvedModel) ? resolvedModel : body.model);
   const filtersOutputConfig = PROVIDERS[provider]?.quirks?.dropOutputConfig;
   // Same-format input can still carry the client's provider-prefixed model ID.
   const modelCaps = applyClaudeModelRestrictions(body, filtersOutputConfig ? resolvedModel : body.model, provider);

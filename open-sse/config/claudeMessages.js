@@ -15,6 +15,7 @@ export const CLAUDE_SYSTEM_MESSAGE_BETAS = new Set([
 // frontmatter and expressly unsupported Sonnet 5. Do not infer reseller support
 // or future model aliases from a family prefix.
 export const CLAUDE_STABLE_SYSTEM_MESSAGE_MODELS = new Set([
+  "claude-opus-5-6", "claude-sonnet-5-6",
   "claude-fable-5-2", "claude-mythos-5-2",
   "claude-fable-5-1", "claude-mythos-5-1",
   "claude-fable-5", "claude-mythos-5",

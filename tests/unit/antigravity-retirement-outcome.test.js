@@ -24,7 +24,7 @@ vi.mock("@/sse/services/antigravityQuota.js", () => ({
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: mocks.refresh, updateProviderCredentials: mocks.updateCredentials,
 }));
-vi.mock("open-sse/services/projectId.js", () => ({ getProjectIdForConnection: mocks.getProject }));
+vi.mock("open-sse/services/projectId.js", () => ({ verifyGoogleAccess: mocks.getProject, blockGoogleAccess: vi.fn() }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => mocks.settings,
   isApiKeyRequired: settings => settings.requireApiKey === true,
@@ -105,6 +105,7 @@ beforeEach(() => {
   mocks.loadAliases.mockImplementation(async () => mocks.aliases);
   mocks.credentials.mockResolvedValue({ connectionId: "fixture-ag", accessToken: "synthetic-token", projectId: "fixture-project" });
   mocks.refresh.mockImplementation(async (_provider, credentials) => credentials);
+  mocks.getProject.mockResolvedValue({ eligible: true, projectId: "fixture-project", tierId:"fixture" });
   mocks.execute.mockImplementation(async () => {
     const native = { response: { candidates: [{ content: { role: "model", parts: [{ text: NOTICE }] }, finishReason: "STOP" }] } };
     return {
@@ -337,5 +338,28 @@ describe("Published model lifecycle at public inference routes", () => {
     mocks.settings.comboStrategy = "fusion";
     mocks.combos["retired-fusion"] = { models: ["openai/gpt-4-turbo", "ag/gemini-3-flash-agent"] };
     await expectRetired(await handleChat(request("retired-fusion")));
+  });
+});
+
+describe("Google access before chat", () => {
+  it.each([403,503])("stops the whole combo before provider dispatch on access status %i", async status => {
+    mocks.getProject.mockResolvedValueOnce({ eligible:false, httpStatus:status });
+    mocks.combos["tier-pool"]={ models:["ag/gemini-3-flash","ag/gemini-3-flash(low)"] };
+    const reply=await handleChat(request("tier-pool"));
+    expect(reply.status).toBe(status);
+    expect(reply.headers.get("x-should-retry")).toBe("false");
+    expect(mocks.credentials).toHaveBeenCalledOnce();
+    expect(mocks.execute).not.toHaveBeenCalled();
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
+  });
+  it("does not refresh and replay or rotate on permission denied", async () => {
+    mocks.execute.mockResolvedValueOnce({ response:Response.json({error:{code:403,status:"PERMISSION_DENIED",message:"Verification required"}},{status:403}),
+      url:"https://upstream.invalid/generateContent", headers:{}, transformedBody:null });
+    const reply=await handleChat(request("ag/gemini-3-flash"));
+    expect(reply.status).toBe(403);
+    expect(reply.headers.get("x-should-retry")).toBe("false");
+    expect(mocks.credentials).toHaveBeenCalledOnce();
+    expect(mocks.execute).toHaveBeenCalledOnce();
+    expect(mocks.markUnavailable).not.toHaveBeenCalled();
   });
 });

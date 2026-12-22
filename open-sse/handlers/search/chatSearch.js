@@ -462,6 +462,12 @@ export async function handleChatSearch({
     };
   }
   const upstreamLatency = Date.now() - upstreamStart;
+  const google = provider === "antigravity" || provider === "gemini";
+  if (google && [401, 403].includes(resp.status)) {
+    clearTimeout(timer);
+    void resp.body?.cancel().catch(() => {});
+    return { success: false, status: resp.status, error: "Google denied search access", errorScope: "request" };
+  }
 
   let data;
   try {
@@ -479,6 +485,9 @@ export async function handleChatSearch({
     clearTimeout(timer);
   }
 
+  if (google && [7, 401, 403].includes(data?.error?.code ?? data?.response?.error?.code)) {
+    return { success: false, status: 403, error: "Google denied search access", errorScope: "request" };
+  }
   if (!resp.ok) {
     const errMsg =
       data?.error?.message ||
@@ -495,11 +504,7 @@ export async function handleChatSearch({
       ...(provider === "gemini" && resp.status === 404 &&
         typeof errMsg === "string" && /models\/\S+ is not found for API version/i.test(errMsg)
         ? { errorScope: "request" } : {}),
-      // Antigravity's generic resource 404 can be model OR project-scoped.
-      // Permit a bounded account probe without marking credentials unhealthy.
-      ...(provider === "antigravity" && resp.status === 404 &&
-        typeof errMsg === "string" && errMsg.trim() === "Requested entity was not found."
-        ? { errorScope: "resource" } : {}),
+      ...(provider === "antigravity" && resp.status === 404 ? { errorScope: "request" } : {}),
     };
   }
 

@@ -34,7 +34,7 @@ vi.mock("@/lib/usageDb.js", () => ({
 }));
 
 const globals = ["_dbAdapter", "_pendingRequests", "_lastErrorProvider", "_statsEmitter", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitTimers", "_requestFailureCounts"];
-const model = "gemini-3.1-flash-tts-preview";
+const model = "gemini-3.8-flash-tts";
 const metadata = { promptTokenCount: 3, candidatesTokenCount: 5, thoughtsTokenCount: 2, cachedContentTokenCount: 1, totalTokenCount: 10 };
 let directory, previous, adapter, usage, embeddings, images, native, resetRateLimiter;
 

@@ -3,6 +3,7 @@
 import withRuntimeI18nPage from "@/i18n/withRuntimeI18nPage";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { ProviderLoadingState } from "../components/ProviderWorkspace";
@@ -53,7 +54,8 @@ function ProviderDetailPage() {
   const [loading, setLoading] = useState(true);
   const [providerNode, setProviderNode] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
-  const [showOAuthModal, setShowOAuthModal] = useState(false);
+  const [oauthScope, setOAuthScope] = useState(null);
+  const showOAuthModal = oauthScope === providerScope;
   const [showIFlowCookieModal, setShowIFlowCookieModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
   const [addConnectionError, setAddConnectionError] = useState("");
@@ -88,7 +90,6 @@ function ProviderDetailPage() {
   const [liveFetching, setLiveFetching] = useState(false);
   const [disabledModelIds, setDisabledModelIds] = useState([]);
   const [confirmState, setConfirmState] = useState(null);
-  const [showAgRiskModal, setShowAgRiskModal] = useState(false);
   const [oneByOneRunning, setOneByOneRunning] = useState(false);
   const [oneByOneStopping, setOneByOneStopping] = useState(false);
   const [oneByOneCurrentConnectionId, setOneByOneCurrentConnectionId] = useState(null);
@@ -125,22 +126,38 @@ function ProviderDetailPage() {
     setModelTestError(null);
   }, []);
 
-  const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
+  const googleProfile = googleOAuthProfile(providerId);
+  const [googleAccess, setGoogleAccess] = useState(null);
+  const [googleRiskPrompt, setGoogleRiskPrompt] = useState(null);
+  const accessStatus = googleAccess?.scope === providerScope ? googleAccess.status : "loading";
+  const officialAgentOnly = !!googleProfile && accessStatus !== "enabled";
 
-  const openOAuthConnection = () => {
-    setShowOAuthModal(true);
-  };
+  useEffect(() => {
+    if (!googleProfile) return;
+    const controller = new AbortController();
+    fetch(`/api/oauth/${googleProfile}/risk-status`, { cache: "no-store", signal: controller.signal })
+      .then(async res => {
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (data.provider !== googleProfile || typeof data.enabled !== "boolean") throw new Error();
+        if (!controller.signal.aborted) {
+          setGoogleAccess({ scope: providerScope, status: data.enabled ? "enabled" : "disabled" });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setGoogleAccess({ scope: providerScope, status: "error" });
+      });
+    return () => controller.abort();
+  }, [googleProfile, providerScope]);
 
   const triggerOAuthConnection = () => {
-    if (providerId === "antigravity" && typeof window !== "undefined") {
-      const confirmed = window.localStorage.getItem(AG_RISK_STORAGE_KEY) === "true";
-      if (!confirmed) {
-        setShowAgRiskModal(true);
-        return;
-      }
+    if (officialAgentOnly) return;
+    if (googleProfile) {
+      setGoogleRiskPrompt(providerScope);
+      return;
     }
     if (isOAuth) {
-      openOAuthConnection();
+      setOAuthScope(providerScope);
       return;
     }
     setAddConnectionError("");
@@ -155,18 +172,6 @@ function ProviderDetailPage() {
   const triggerAddConnection = () => {
     if (isOAuth) {
       triggerOAuthConnection();
-      return;
-    }
-    triggerApiKeyConnection();
-  };
-
-  const handleAgRiskConfirm = () => {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(AG_RISK_STORAGE_KEY, "true");
-    }
-    setShowAgRiskModal(false);
-    if (isOAuth) {
-      openOAuthConnection();
       return;
     }
     triggerApiKeyConnection();
@@ -954,7 +959,7 @@ function ProviderDetailPage() {
         handleImportQoderModels();
       }, 300);
     }
-    setShowOAuthModal(false);
+    setOAuthScope(null);
   };
 
   const handleIFlowCookieSuccess = () => {
@@ -1668,7 +1673,28 @@ function ProviderDetailPage() {
         <a href="#provider-models"><span aria-hidden="true" className="material-symbols-outlined text-[16px]">deployed_code</span>Available Models</a>
       </nav>
 
-      {providerInfo.deprecated && (
+      {googleProfile ? (
+        <aside className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm leading-relaxed">
+          <strong>Risk of suspension or permanent ban</strong>
+          <p>
+            <a href={googleProfile === "antigravity" ? "https://antigravity.google/docs/faq" : "https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md"}
+              target="_blank" rel="noopener noreferrer" className="text-primary underline">Google’s terms</a>
+            {" "}prohibit direct use of {providerInfo.name} OAuth in third-party software.
+            Google can suspend or terminate access even if your subscription includes the selected model.
+            Use the official client or{" "}
+            <Link href="/dashboard/providers/gemini" className="text-primary underline">configure a separate Gemini API key</Link>.
+          </p>
+          <p className="mt-2" role="status">
+            {accessStatus === "loading" ? "Checking the server’s OAuth configuration…" :
+              accessStatus === "error" ? "Unable to verify OAuth settings. Reload to try again." :
+              officialAgentOnly ? <>
+                OAuth is disabled. If you accept the risk for all saved and new {providerInfo.name} accounts,
+                set <code className="break-all">KITSUNE_GOOGLE_OAUTH_RISK_ACCEPTED={googleProfile}</code>
+                {" "}on the server and restart it. Use a comma-separated list to select both providers.
+              </> : "OAuth is enabled for this provider, including saved accounts and background requests."}
+          </p>
+        </aside>
+      ) : providerInfo.deprecated && (
         <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30">
           <span className="material-symbols-outlined text-[16px] text-yellow-500 mt-0.5 shrink-0">warning</span>
           <p className="text-xs text-red-600 dark:text-yellow-400 leading-relaxed">{providerInfo.deprecationNotice}</p>
@@ -1830,7 +1856,9 @@ function ProviderDetailPage() {
             </div>
           </div>
 
-          {connections.length === 0 ? (
+          {officialAgentOnly && connections.length === 0 ? (
+            <p className="text-sm text-text-muted">No saved connections.</p>
+          ) : connections.length === 0 ? (
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-3">
                 <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-primary/10 text-primary shrink-0">
@@ -1915,7 +1943,7 @@ function ProviderDetailPage() {
                 </div>
               )}
               {connectionsList}
-              {!isCompatible && (
+              {!isCompatible && !officialAgentOnly && (
                 <div className="mt-4 grid grid-cols-1 gap-2 sm:flex">
                   {providerId === "iflow" && (
                     <Button
@@ -2084,35 +2112,35 @@ function ProviderDetailPage() {
           isOpen={showOAuthModal}
           providerInfo={providerInfo}
           onSuccess={handleOAuthSuccess}
-          onClose={() => setShowOAuthModal(false)}
+          onClose={() => setOAuthScope(null)}
         />
       ) : providerId === "cursor" ? (
         <CursorAuthModal
           isOpen={showOAuthModal}
           onSuccess={handleOAuthSuccess}
-          onClose={() => setShowOAuthModal(false)}
+          onClose={() => setOAuthScope(null)}
         />
       ) : providerId === "zed" ? (
         <ZedAuthModal
           isOpen={showOAuthModal}
           providerInfo={providerInfo}
           onSuccess={handleOAuthSuccess}
-          onClose={() => setShowOAuthModal(false)}
+          onClose={() => setOAuthScope(null)}
         />
       ) : providerId === "gitlab" ? (
         <GitLabAuthModal
           isOpen={showOAuthModal}
           providerInfo={providerInfo}
           onSuccess={handleOAuthSuccess}
-          onClose={() => setShowOAuthModal(false)}
+          onClose={() => setOAuthScope(null)}
         />
-      ) : (
+      ) : officialAgentOnly ? null : (
         <OAuthModal
           isOpen={showOAuthModal}
           provider={providerId}
           providerInfo={providerInfo}
           onSuccess={handleOAuthSuccess}
-          onClose={() => setShowOAuthModal(false)}
+          onClose={() => setOAuthScope(null)}
         />
       )}
       {providerId === "iflow" && (
@@ -2200,17 +2228,21 @@ function ProviderDetailPage() {
         />
       )}
 
-      {/* AG Risk Confirmation Modal */}
-      <ConfirmModal
-        isOpen={showAgRiskModal}
-        onClose={() => setShowAgRiskModal(false)}
-        onConfirm={handleAgRiskConfirm}
-        title="Risk Notice"
-        message={providerInfo?.deprecationNotice}
-        confirmText="I Understand, Continue"
-        cancelText="Cancel"
-        variant="danger"
-      />
+      {googleProfile && !officialAgentOnly && (
+        <ConfirmModal
+          isOpen={googleRiskPrompt === providerScope}
+          onClose={() => setGoogleRiskPrompt(null)}
+          onConfirm={() => {
+            setGoogleRiskPrompt(null);
+            setOAuthScope(providerScope);
+          }}
+          title="Risk of account suspension"
+          message={`Google prohibits third-party use of ${providerInfo.name} OAuth. Connecting this account may lead to suspension or a permanent ban. Continue only if you accept this risk.`}
+          confirmText="Accept risk and sign in"
+          cancelText="Cancel"
+          variant="danger"
+        />
+      )}
 
       {/* Confirm Modal */}
       <ConfirmModal

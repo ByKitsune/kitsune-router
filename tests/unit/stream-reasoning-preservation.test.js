@@ -73,7 +73,8 @@ describe.each(["passthrough", "translate"])("%s OpenAI reasoning preservation", 
       toolCalls: [{ id: "call_reasoning", name: "lookup", arguments: '{"q":"weather"}' }],
     });
     expect(result.payloads.filter((value) => value.choices?.[0]?.finish_reason)).toHaveLength(1);
-    expect(result.payloads.find((value) => value.choices?.[0]?.finish_reason)?.choices[0].finish_reason).toBe("stop");
+    // The full tool ID and name survive reasoning and text deltas (#6196).
+    expect(result.payloads.find((value) => value.choices?.[0]?.finish_reason)?.choices[0].finish_reason).toBe("tool_calls");
     expect(result.payloads.find((value) => value.choices?.length === 0)?.usage).toEqual(usage);
     expect(result.text.match(/data: \[DONE\]/g)).toHaveLength(1);
   });

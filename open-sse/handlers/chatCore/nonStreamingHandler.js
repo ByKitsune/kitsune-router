@@ -1,3 +1,4 @@
+import { restoredCustomNames } from "../../translator/concerns/responsesNamespaces.js";
 import { outputBudgetError, emptyNonfinalCompletionError, openAICompletionToClient, nativeGeminiResponseToClient } from "./jsonCompletionOutcome.js";
 export { isTruncatedEmptyCompletion } from "./jsonCompletionOutcome.js";
 import { FORMATS, isGoogleFormat } from "../../translator/formats.js";
@@ -299,7 +300,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // Decloak tool_use names once on raw body, before any translation (INPUT side)
   responseBody = decloakToolNames(responseBody, toolNameMap);
   responseBody = decloakOpenAIChunk(responseBody, toolNameMap);
-  customToolNames = new Set(Array.from(customToolNames || [], name => toolNameMap?.get(name) || name));
+  customToolNames = restoredCustomNames(customToolNames, toolNameMap);
   for (const choice of responseBody?.choices || []) {
     const reasoning = extractReasoningText(choice?.message);
     if (reasoning) choice.message.reasoning_content = reasoning;

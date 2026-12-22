@@ -66,6 +66,7 @@ afterEach(() => {
 import { getEventListeners } from "node:events";
 
 const io = vi.hoisted(() => ({
+  eligibility: vi.fn(), blockGoogle: vi.fn(),
   credentials: vi.fn(), markUnavailable: vi.fn(), clearError: vi.fn(), refresh: vi.fn(),
   update: vi.fn(), proactive: vi.fn(), execute: vi.fn(), latest: vi.fn(), accountUpdate: vi.fn(),
   usage: vi.fn(async () => ({ accepted: true })),
@@ -82,6 +83,9 @@ vi.mock("@/lib/localDb", () => ({
   updateProviderConnection: io.accountUpdate,
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => [] }));
+vi.mock("open-sse/services/projectId.js", () => ({
+  verifyGoogleAccess: io.eligibility, blockGoogleAccess: io.blockGoogle,
+}));
 vi.mock("open-sse/providers/declaredCaps.js", () => ({ getDeclaredModelCaps: async () => undefined }));
 vi.mock("@/lib/usageDb.js", () => ({
   trackPendingRequest() {}, appendRequestLog: async () => {}, saveRequestDetail: async () => {},
@@ -205,6 +209,7 @@ describe("routed credential persistence fences", () => {
   it("returns a typed Antigravity policy denial before refresh or selecting another account", async () => {
     const model = "gemini-3.8-flash";
     io.credentials.mockResolvedValue({ ...credential(), provider: "antigravity", projectId: "test-project" });
+    io.eligibility.mockResolvedValueOnce({ eligible: true, projectId: "test-project", tierId: "test-tier" });
     io.markUnavailable.mockResolvedValue({ shouldFallback: true });
     io.execute.mockResolvedValueOnce({
       ...result(), response: Response.json({ response: { error: {
@@ -219,6 +224,8 @@ describe("routed credential persistence fences", () => {
         model: `antigravity/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
       }),
     }));
+    expect(io.eligibility).toHaveBeenCalledWith(expect.objectContaining({ provider: "antigravity", projectId: "test-project" }));
+    expect(io.blockGoogle).toHaveBeenCalledOnce();
     expect(response.status).toBe(403);
     expect(response.headers.get("x-should-retry")).toBe("false");
     const body = await response.json();
@@ -233,6 +240,7 @@ describe("routed credential persistence fences", () => {
   it("honors a typed Google 403 quota deadline without refreshing or replaying inference", async () => {
     const model = "gemini-3.1-pro-preview";
     io.credentials.mockResolvedValue({ ...credential(), provider: "gemini-cli", projectId: "test-project" });
+    io.eligibility.mockResolvedValueOnce({ eligible: true, projectId: "test-project", tierId: "test-tier" });
     io.execute.mockResolvedValueOnce({
       response: Response.json({ error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Request unavailable", details: [
         { "@type": "type.googleapis.com/google.rpc.RetryInfo", retry_delay: "37s" },
@@ -244,6 +252,8 @@ describe("routed credential persistence fences", () => {
         model: `gemini-cli/${model}`, stream: false, messages: [{ role: "user", content: "fixture" }],
       }),
     }));
+    expect(io.eligibility).toHaveBeenCalledWith(expect.objectContaining({ provider: "gemini-cli", projectId: "test-project" }));
+    expect(io.blockGoogle).not.toHaveBeenCalled();
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("37");
     expect(io.execute).toHaveBeenCalledOnce();

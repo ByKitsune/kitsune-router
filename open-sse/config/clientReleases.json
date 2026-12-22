@@ -1,7 +1,7 @@
 {
   "amp": {
-    "version": "0.0.1797105643-g70ef0f",
-    "source": "https://registry.npmjs.org/@sourcegraph%2famp/0.0.1797105643-g70ef0f"
+    "version": "0.0.1797912038-g99059a",
+    "source": "https://registry.npmjs.org/@sourcegraph%2famp/0.0.1797912038-g99059a"
   },
   "antigravity-cli": {
     "version": "1.5.30",
@@ -16,16 +16,16 @@
     "source": "https://antigravity.google/releases?tab=ide&version=2.10.0"
   },
   "claude": {
-    "version": "2.1.346",
-    "source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.346"
+    "version": "2.1.355",
+    "source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.355"
   },
   "cline": {
-    "version": "3.0.76",
-    "source": "https://registry.npmjs.org/cline/3.0.76"
+    "version": "3.0.77",
+    "source": "https://registry.npmjs.org/cline/3.0.77"
   },
   "codebuddy-cn": {
-    "version": "2.191.0",
-    "source": "https://registry.npmjs.org/@tencent-ai%2fcodebuddy-code/2.191.0"
+    "version": "2.191.3",
+    "source": "https://registry.npmjs.org/@tencent-ai%2fcodebuddy-code/2.191.3"
   },
   "codebuddy-intl": {
     "version": "5.0.0",
@@ -33,12 +33,12 @@
     "channel": "IDE release notes"
   },
   "codex": {
-    "version": "0.177.4",
-    "source": "https://github.com/openai/codex/releases/tag/rust-v0.177.4"
+    "version": "0.179.0",
+    "source": "https://github.com/openai/codex/releases/tag/rust-v0.179.0"
   },
   "commandcode": {
-    "version": "1.96.1",
-    "source": "https://registry.npmjs.org/command-code/1.96.1"
+    "version": "1.100.1",
+    "source": "https://registry.npmjs.org/command-code/1.100.1"
   },
   "continue": {
     "version": "2.0.0",
@@ -49,8 +49,8 @@
     "source": "https://github.com/microsoft/vscode/blob/c1c08d4bc39acf595a956a93846b9cd257d466af/extensions/copilot/package.json"
   },
   "copilot-cli": {
-    "version": "1.0.125",
-    "source": "https://github.com/github/copilot-cli/releases/tag/v1.0.125"
+    "version": "1.0.129",
+    "source": "https://registry.npmjs.org/@github%2fcopilot/1.0.129"
   },
   "cowork": {
     "version": "19.9903.1",
@@ -73,8 +73,8 @@
     "source": "https://docs.factory.com/changelog/release-notes.md"
   },
   "gemini-cli": {
-    "version": "0.73.0",
-    "source": "https://github.com/google-gemini/gemini-cli/releases/tag/v0.73.0"
+    "version": "0.74.1",
+    "source": "https://github.com/google-gemini/gemini-cli/releases/tag/v0.74.1"
   },
   "grok-build": {
     "version": "1.0.106",
@@ -89,8 +89,8 @@
     "source": "https://github.com/1jehuang/jcode/releases/tag/v1.7.0"
   },
   "kilo": {
-    "version": "7.8.40",
-    "source": "https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40"
+    "version": "7.10.0",
+    "source": "https://registry.npmjs.org/@kilocode%2fcli/7.10.0"
   },
   "kimchi": {
     "version": "1.59.0",
@@ -105,24 +105,24 @@
     "source": "https://prod.download.cli.kiro.dev/stable/latest/manifest.json"
   },
   "openclaw": {
-    "version": "2026.12.10",
-    "source": "https://github.com/openclaw/openclaw/releases/tag/v2026.12.10"
+    "version": "2026.12.17",
+    "source": "https://registry.npmjs.org/openclaw/2026.12.17"
   },
   "opencode": {
-    "version": "2.5.1",
-    "source": "https://github.com/anomalyco/opencode/releases/tag/v2.5.1"
+    "version": "2.6.7",
+    "source": "https://github.com/anomalyco/opencode/releases/tag/v2.6.7"
   },
   "opendesign": {
     "version": "0.3.1",
     "source": "https://github.com/manalkaff/opendesign/releases/tag/v0.3.1"
   },
   "qoder-cli": {
-    "version": "1.1.111",
-    "source": "https://registry.npmjs.org/@qoder-ai%2fqodercli/1.1.111"
+    "version": "1.2.2",
+    "source": "https://registry.npmjs.org/@qoder-ai%2fqodercli/1.2.2"
   },
   "qwen": {
-    "version": "0.29.10",
-    "source": "https://registry.npmjs.org/@qwen-code%2fqwen-code/0.29.10"
+    "version": "0.31.0",
+    "source": "https://registry.npmjs.org/@qwen-code%2fqwen-code/0.31.0"
   },
   "roo": {
     "version": "3.54.0",
@@ -141,7 +141,7 @@
     "source": "https://docs.devin.ai/desktop/changelog.md"
   },
   "zed": {
-    "version": "1.32.0",
-    "source": "https://github.com/zed-industries/zed/releases/tag/v1.32.0"
+    "version": "1.33.0",
+    "source": "https://github.com/zed-industries/zed/releases/tag/v1.33.0"
   }
 }

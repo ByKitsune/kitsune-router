@@ -608,6 +608,14 @@ export function createSSEStream(options = {}) {
         }
         generatedChatChoices.set(index, evidence);
       }
+      // Some compatible endpoints emit a complete tool turn followed by
+      // "stop". Preserve real failure/truncation reasons and other choices.
+      if (choice.finish_reason === OPENAI_FINISH.STOP && targetFormat === FORMATS.OPENAI) {
+        const calls = generatedChatChoices.get(index)?.tools;
+        if (calls?.size && [...calls.values()].every(tool => tool.ids.join("") && tool.names.join(""))) {
+          choice.finish_reason = OPENAI_FINISH.TOOL_CALLS;
+        }
+      }
       if (choice.finish_reason) upstreamFinishedChoices.add(index);
     }
     const nativeTerminal = chatInput ? allChatChoicesFinished() : isTerminalPayload(parsed, targetFormat, eventName);

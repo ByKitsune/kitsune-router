@@ -1,4 +1,6 @@
-import crypto from "crypto";
+import googleProfile from "../providers/gemini-cli.js";
+import { generatePKCE } from "../utils/pkce.js";
+import { googleOAuthRiskAccepted } from "open-sse/services/antigravityAccess.js";
 import { GEMINI_AUTH_USER_AGENT, GEMINI_CLI_API_CLIENT } from "open-sse/config/clientVersions.js";
 import open from "open";
 import { GEMINI_CONFIG, getGeminiOAuthClientMetadata } from "../constants/oauth.js";
@@ -18,46 +20,14 @@ export class GeminiCLIService {
   /**
    * Build Gemini CLI authorization URL
    */
-  buildAuthUrl(redirectUri, state) {
-    const params = new URLSearchParams({
-      client_id: this.config.clientId,
-      response_type: "code",
-      redirect_uri: redirectUri,
-      scope: this.config.scopes.join(" "),
-      state: state,
-      access_type: "offline",
-      prompt: "consent",
-    });
-
-    return `${this.config.authorizeUrl}?${params.toString()}`;
+  buildAuthUrl(redirectUri, state, challenge) {
+    if (!googleOAuthRiskAccepted("gemini-cli")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
+    return googleProfile.buildAuthUrl(this.config, redirectUri, state, challenge);
   }
 
-  /**
-   * Exchange authorization code for tokens
-   */
-  async exchangeCode(code, redirectUri) {
-    const response = await fetch(this.config.tokenUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: this.config.clientId,
-        client_secret: this.config.clientSecret,
-        code: code,
-        redirect_uri: redirectUri,
-      }),
-      redirect: "error",
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Token exchange failed: ${error}`);
-    }
-
-    return await response.json();
+  async exchangeCode(code, redirectUri, verifier, state) {
+    if (!googleOAuthRiskAccepted("gemini-cli")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
+    return googleProfile.exchangeToken(this.config, code, redirectUri, verifier, state);
   }
 
   /**
@@ -160,6 +130,7 @@ export class GeminiCLIService {
    * Complete Gemini OAuth flow
    */
   async connect() {
+    if (!googleOAuthRiskAccepted("gemini-cli")) throw new Error("Google OAuth disabled. Third-party use may result in suspension.");
     const spinner = createSpinner("Starting Gemini OAuth...").start();
 
     try {
@@ -175,10 +146,10 @@ export class GeminiCLIService {
       spinner.succeed(`Local server started on port ${port}`);
 
       // Generate state
-      const state = crypto.randomBytes(32).toString("base64url");
+      const { state, codeChallenge, codeVerifier } = generatePKCE();
 
       // Build authorization URL
-      const authUrl = this.buildAuthUrl(redirectUri, state);
+      const authUrl = this.buildAuthUrl(redirectUri, state, codeChallenge);
 
       console.log("\nOpening browser for Google authentication...");
       console.log(`If browser doesn't open, visit:\n${authUrl}\n`);
@@ -205,7 +176,7 @@ export class GeminiCLIService {
       spinner.start("Exchanging code for tokens...");
 
       // Exchange code for tokens
-      const tokens = await this.exchangeCode(callbackParams.code, redirectUri);
+      const tokens = await this.exchangeCode(callbackParams.code, redirectUri, codeVerifier, callbackParams.state);
 
       spinner.text = "Fetching user info...";
 

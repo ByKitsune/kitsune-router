@@ -1,4 +1,5 @@
-import { FORMATS } from "./formats.js";
+import { lowerResponsesNamespaces, attachNamespaceMetadata } from "./concerns/responsesNamespaces.js";
+import { FORMATS, isGoogleFormat } from "./formats.js";
 import { ensureToolCallIds, fixMissingToolResponses } from "./concerns/toolCall.js";
 import { clampClaudeOutputTokens, prepareClaudeRequest, ensureTrailingUserTurn, usesCallerClaudeCache } from "./formats/claude.js";
 import { cloakClaudeTools, decloakStreamChunk } from "../utils/claudeCloaking.js";
@@ -155,6 +156,9 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
       throw error;
     }
   }
+  const scoped = sourceFormat === FORMATS.OPENAI_RESPONSES &&
+    (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.CLAUDE || isGoogleFormat(targetFormat))
+    ? lowerResponsesNamespaces(body) : null;
   const clientLastRole = detectClientLastRole(body);
   let result = provider === "kimi" && targetFormat === FORMATS.CLAUDE
     ? lowerKimiDeferredTools(body, { ownership: "owned" }) : body;
@@ -201,13 +205,13 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     // pairs like claude:kiro (avoids the claude->openai->kiro double-hop).
     const directFn = requestRegistry.get(`${sourceFormat}:${targetFormat}`);
     if (directFn) {
-      result = directFn(model, result, stream, credentials, provider);
+      result = directFn(model, result, stream, credentials, provider, capabilities);
     } else {
       // Step 1: source -> openai (if source is not openai)
       if (sourceFormat !== FORMATS.OPENAI) {
         const toOpenAI = requestRegistry.get(`${sourceFormat}:${FORMATS.OPENAI}`);
         if (toOpenAI) {
-          result = toOpenAI(model, result, stream, credentials, provider);
+          result = toOpenAI(model, result, stream, credentials, provider, capabilities);
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -315,6 +319,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
     }
   }
 
+  attachNamespaceMetadata(result, scoped);
   if (thinkingContext) setThinkingContext(result, thinkingContext);
   return result;
 }

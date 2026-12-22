@@ -3,6 +3,7 @@ import { PROVIDERS } from "../../providers/index.js";
 import { canonicalizeProviderId } from "../../providers/identity.js";
 import { getReviewedModelMetadata } from "../../providers/metadata/reviewed.js";
 import { isGemini4Model, isGpt62Model, isGpt63AstraModel, OPENAI_PROMPT_CACHE_TTLS, usesOpenAIModernPromptCache } from "../../config/models.js";
+import { validateClaude56Request } from "./claude56.js";
 import { FORMATS } from "../formats.js";
 import { rejectClaudeAudio, visitRequestMedia } from "./requestMedia.js";
 import { antigravityOutputConfig } from "./structuredOutput.js";
@@ -112,6 +113,7 @@ export function validateSupportedParams(provider, model, body, targetFormat = nu
   if (!model || !body || typeof body !== "object") return;
   const nativeProvider = canonicalizeProviderId(provider || targetFormat);
   const format = targetFormat || PROVIDERS[nativeProvider]?.format;
+  if (format === FORMATS.CLAUDE) validateClaude56Request(nativeProvider, model, body);
   validateThinkingParams(nativeProvider, model, body, format, requestedModel, options);
   if (nativeProvider === "openai" && typeof model === "string") {
     const modelId = stripThinkingSuffix(model).replace(/^openai\//, "");

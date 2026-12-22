@@ -14,7 +14,7 @@ vi.mock("@/sse/services/auth.js", () => ({
   markAccountUnavailable: fixture.health, clearAccountError: vi.fn(),
 }));
 vi.mock("@/sse/services/model.js", () => ({
-  getComboModels: async name => name === "fixture-combo" ? ["openai/first", "openai/second"] : null,
+  getComboModels: async name => name === "loop" ? ["loop", "openai/second"] : name === "fixture-combo" ? ["openai/first", "openai/second"] : null,
   getModelInfo: async name => {
     const slash = name.indexOf("/");
     return slash < 0 ? { provider: null, model: name } : { provider: name.slice(0, slash), model: name.slice(slash + 1) };
@@ -102,4 +102,14 @@ describe("terminal decisions through public combo routes", () => {
       await pending;
     }
   }, 10000);
+});
+
+it("stops cyclic imported combos before selecting any provider", async () => {
+  const res = await chatRoute(request("/v1/chat/completions", {
+    model: "loop", stream: false, messages: [{ role: "user", content: "fixture" }],
+  }));
+  expect(res.status).toBe(400);
+  expect(res.headers.get("x-should-retry")).toBe("false");
+  expect(fixture.select).not.toHaveBeenCalled();
+  expect(fixture.chat).not.toHaveBeenCalled();
 });

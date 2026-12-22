@@ -65,7 +65,7 @@ describe("verified client release migrations", () => {
       version: "5.0.0", channel: "IDE release notes",
       source: "https://www.codebuddy.ai/docs/ide/release-notes/release-notes#_5-0-0",
     });
-    expect(releases["codebuddy-cn"].version).toBe("2.191.0");
+    expect(releases["codebuddy-cn"].version).toBe("2.191.3");
     expect(versions.CODEBUDDY_INTL_WIRE_VERSION).toBe("2.161.1");
   });
 

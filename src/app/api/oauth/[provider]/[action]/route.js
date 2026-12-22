@@ -37,6 +37,8 @@ import {
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
 import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
+import { googleOAuthRiskAccepted, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 
 async function completeXaiManualCode(code, state) {
   const session = state ? getXaiSessionStatus(state) : null;
@@ -86,7 +88,14 @@ async function completeXaiManualCode(code, state) {
 // GET /api/oauth/[provider]/device-code - Request device code (for device_code flow)
 export async function GET(request, { params }) {
   try {
-    const { provider, action } = await params;
+    const { provider: requestedProvider, action } = await params;
+    const google = googleOAuthProfile(requestedProvider);
+    const provider = google || requestedProvider;
+    if (google && action === "risk-status") {
+      return NextResponse.json({ provider, enabled: googleOAuthRiskAccepted(provider) },
+        { headers: { "Cache-Control": "private, no-store" } });
+    }
+    if (google && !googleOAuthRiskAccepted(provider)) return officialAgentResponse();
     const { searchParams } = new URL(request.url);
 
     if (action === "authorize") {
@@ -101,7 +110,7 @@ export async function GET(request, { params }) {
         try { const p = new URL(redirectUri).port; if (p) meta.nativeAppPort = p; } catch { /* ignore */ }
       }
       const authData = await generateAuthData(provider, redirectUri, Object.keys(meta).length ? meta : undefined);
-      return NextResponse.json(authData);
+      return NextResponse.json(authData, { headers: { "Cache-Control": "private, no-store" } });
     }
 
     if (action === "start-proxy") {
@@ -244,7 +253,10 @@ export async function GET(request, { params }) {
 // POST /api/oauth/[provider]/poll - Poll for token (device_code flow)
 export async function POST(request, { params }) {
   try {
-    const { provider, action } = await params;
+    const { provider: requestedProvider, action } = await params;
+    const google = googleOAuthProfile(requestedProvider);
+    const provider = google || requestedProvider;
+    if (google && !googleOAuthRiskAccepted(provider)) return officialAgentResponse();
     let body;
     try {
       body = await request.json();
@@ -299,6 +311,12 @@ export async function POST(request, { params }) {
         } catch (err) {
           return NextResponse.json({ error: err.message }, { status: 500 });
         }
+      }
+
+      // Google accounts must complete the normal code exchange and project
+      // checks. Never save a pasted token using another client's import path.
+      if (google && (typeof code !== "string" || (code.startsWith("eyJ") && code.includes(".")))) {
+        return NextResponse.json({ error: "A Google authorization code is required" }, { status: 400 });
       }
 
       // Detect if "code" is actually a raw JWT access token (starts with eyJ)

@@ -1,3 +1,4 @@
+import { requiresOfficialAgent, officialAgentResponse } from "open-sse/services/antigravityAccess.js";
 import {
   getProviderCredentials,
   markAccountUnavailable,
@@ -25,33 +26,46 @@ import { withMediaKeepalive } from "./mediaKeepalive.js";
 // Providers that don't require credentials (noAuth)
 const NO_AUTH_PROVIDERS = new Set(["sdwebui", "comfyui"]);
 
-// Persist exact provider-reported usage for image requests (9router #4643):
-// Codex image generation reports tokens on the Responses stream, but the
-// image path never entered the chat usage pipeline, so those requests and
-// their tokens were missing from usage history, provider/model statistics
-// and request counts. Only exact integer counts are recorded — no
-// fabricated 0/0 rows.
-function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoint, eventId, timestamp, usage, status = "success" }) {
-  if (!usage || typeof usage !== "object" || usage.estimated === true) return;
-  const promptTokens = usage.prompt_tokens;
-  const completionTokens = usage.completion_tokens;
-  if (!Number.isSafeInteger(promptTokens) || promptTokens < 0 ||
-      !Number.isSafeInteger(completionTokens) || completionTokens < 0 ||
-      promptTokens + completionTokens === 0) {
-    return;
+// Each accepted image response contributes one request. Codex can deliver
+// measured usage before its terminal event. Stream creation alone is not a
+// completion, so only the terminal success callback may fill in a missing row.
+function imageUsageRecorder({ provider, model, connectionId, apiKey, endpoint, clientSignal }) {
+  const eventId = randomUUID();
+  const timestamp = new Date().toISOString();
+  let acceptance;
+  function submit(tokens, status) {
+    if (!acceptance) {
+      acceptance = enqueueRequestUsage({
+        eventId, timestamp, provider, model,
+        connectionId: connectionId || undefined,
+        apiKey: apiKey || undefined,
+        endpoint: endpoint || null,
+        tokens: structuredClone(tokens),
+        status,
+      }).catch(() => {
+        log.error("IMAGE", "Durable usage acceptance failed");
+        throw Object.assign(new Error("Usage accounting could not be accepted"), { code: "usage_acceptance_failed" });
+      });
+      acceptance.catch(() => {});
+    }
+    return acceptance;
   }
-
-  return enqueueRequestUsage({
-    eventId,
-    timestamp,
-    provider,
-    model,
-    connectionId: connectionId || undefined,
-    apiKey: apiKey || undefined,
-    endpoint: endpoint || null,
-    tokens: structuredClone(usage),
-    status,
-  });
+  return {
+    get acceptance() { return acceptance; },
+    onUsage(usage, terminal = {}) {
+      if (acceptance) return acceptance;
+      const input = usage?.prompt_tokens;
+      const output = usage?.completion_tokens;
+      if (usage?.estimated === true || !Number.isSafeInteger(input) || input < 0 ||
+          !Number.isSafeInteger(output) || output < 0 || input + output === 0) return;
+      return submit(usage, clientSignal?.aborted ? "aborted" : terminal.status || "success");
+    },
+    complete() {
+      if (acceptance || clientSignal?.aborted) return acceptance;
+      // No measured counts means no tariff estimate, including for free models.
+      return submit({ token_counts_missing: true }, "success");
+    },
+  };
 }
 
 /**
@@ -105,6 +119,7 @@ async function handleImageGenerationInner(request) {
         models: comboModels,
         handleSingleModel: (b, m) => usageFailureResponse || handleSingleModelImage(b, m, {
           wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, clientSignal: request.signal,
+          googlePolicy: settings.providerStrategies?.antigravity,
           onUsageAcceptanceFailure: response => { usageFailureResponse = response; },
         }),
         log,
@@ -115,11 +130,14 @@ async function handleImageGenerationInner(request) {
       });
     }
 
-    return handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, clientSignal: request.signal });
+    return handleSingleModelImage(body, modelStr, {
+      wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint: url.pathname, clientSignal: request.signal,
+      googlePolicy: settings.providerStrategies?.antigravity,
+    });
   }));
 }
 
-async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, onUsageAcceptanceFailure, clientSignal } = {}) {
+async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutput, preferredConnectionId, apiKey, endpoint, onUsageAcceptanceFailure, clientSignal, googlePolicy } = {}) {
   const cancelled = () => errorResponse(499, "Client closed request");
   if (clientSignal?.aborted) return cancelled();
   const modelInfo = await getModelInfo(modelStr);
@@ -127,16 +145,16 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
   const { provider, model } = modelInfo;
+  if (requiresOfficialAgent(provider)) return officialAgentResponse();
   const retirement = getRetiredModelResponse(provider, model, "image");
   if (retirement) return retirement;
 
   // noAuth providers — no credential needed
   if (NO_AUTH_PROVIDERS.has(provider)) {
-    const eventId = randomUUID();
-    const timestamp = new Date().toISOString();
+    const recorder = imageUsageRecorder({ provider, model, apiKey, endpoint, clientSignal });
     const result = await handleImageGenerationCore({
       body, modelInfo: { provider, model }, credentials: null, binaryOutput, clientSignal,
-      onUsage: (usage, terminal = {}) => recordImageRequestUsage({ provider, model, apiKey, endpoint, eventId, timestamp, usage, status: terminal.status }),
+      onUsage: recorder.onUsage, onRequestSuccess: recorder.complete,
     });
     if (!result.success && result.allowAccountFallback !== true) result.response.headers.set("x-should-retry", "false");
     // The combo can return 499 before a cancelled attempt's accounting settles.
@@ -181,9 +199,9 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       throw error;
     }
     if (clientSignal?.aborted) return cancelled();
-    const usageEventId = randomUUID();
-    const usageTimestamp = new Date().toISOString();
-    let usageAcceptance;
+    const recorder = imageUsageRecorder({
+      provider, model, connectionId: credentials.connectionId, apiKey, endpoint, clientSignal,
+    });
 
     const result = await handleImageGenerationCore({
       body,
@@ -193,6 +211,9 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       binaryOutput,
       clientSignal,
       proxyOptions,
+      googleAccess: provider === "antigravity" ? {
+        connectionId: credentials.connectionId, projectId: credentials.projectId, policy: googlePolicy,
+      } : undefined,
       onCredentialsRefreshed: async (newCreds) => {
         const committed = await updateProviderCredentials(credentials.connectionId, {
           accessToken: newCreds.accessToken,
@@ -202,37 +223,16 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
         }, { expected: refreshedCredentials._writeFence });
         if (committed === false) throw Object.assign(new Error("Credentials changed during refresh"), { code: "STALE_CONNECTION_WRITE" });
       },
-      onUsage: (usage, terminal = {}) => {
-        if (!usageAcceptance) {
-          const pending = recordImageRequestUsage({
-            provider,
-            model,
-            connectionId: credentials.connectionId,
-            apiKey,
-            endpoint,
-            eventId: usageEventId,
-            timestamp: usageTimestamp,
-            usage,
-            status: clientSignal?.aborted ? "aborted" : terminal.status || "success",
-          });
-          if (pending) {
-            usageAcceptance = pending.catch(() => {
-              log.error("IMAGE", "Durable usage acceptance failed");
-              throw Object.assign(new Error("Usage accounting could not be accepted"), { code: "usage_acceptance_failed" });
-            });
-            usageAcceptance.catch(() => {});
-          }
-        }
-        return usageAcceptance;
-      },
+      onUsage: recorder.onUsage,
       onRequestSuccess: async () => {
+        await recorder.complete();
         await clearAccountError(credentials.connectionId, credentials, model);
       }
     });
     if (!result.success && result.allowAccountFallback !== true) result.response.headers.set("x-should-retry", "false");
 
-    if (usageAcceptance) {
-      try { await usageAcceptance; }
+    if (recorder.acceptance) {
+      try { await recorder.acceptance; }
       catch {
         void result.response?.body?.cancel().catch(() => {});
         const response = errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Usage accounting could not be accepted", { code: "usage_acceptance_failed" });

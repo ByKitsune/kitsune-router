@@ -41,22 +41,34 @@ export async function POST(request, { params }) {
       return NextResponse.json({ error: "No models configured for this provider" }, { status: 400 });
     }
 
-    // Warm up with first model to trigger token refresh (if needed) before parallel calls.
-    // This prevents race condition where multiple requests concurrently refresh the same token.
-    const [first, ...rest] = models;
-    const firstKind = first.kind || first.type || "llm";
-    const firstResult = await pingModelByKind(`${alias}/${first.id}`, firstKind, baseUrl);
-    const results = [{ modelId: first.id, name: first.name || first.id, ...firstResult }];
-
-    if (rest.length > 0) {
-      const restResults = await Promise.all(
-        rest.map(async (model) => {
-          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl);
-          return { modelId: model.id, name: model.name || model.id, ...result };
-        })
-      );
-      results.push(...restResults);
+    // One timeout must not erase all previous probe results (#6135).
+    // Never return the raw error: transport errors may contain credentials.
+    async function probe(model) {
+      const meta = { modelId: model.id, name: model.name || model.id };
+      const start = Date.now();
+      try {
+        const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl,
+          { signal: request.signal });
+        return { ...meta, ...result };
+      } catch (error) {
+        const timeout = ["TimeoutError", "AbortError"].includes(error?.name);
+        return { ...meta, ok: false, latencyMs: Date.now() - start, status: timeout ? 504 : 502,
+          error: timeout ? "Model probe timed out" : "Model probe failed" };
+      }
     }
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
+    // Preserve first-model warmup so refresh operations cannot race. Keep
+    // ordering stable and avoid issuing all calls at once for large catalogs.
+    const results = [await probe(models[0])];
+    let next = 1;
+    async function consume() {
+      while (next < models.length && !request.signal?.aborted) {
+        const i = next++;
+        results[i] = await probe(models[i]);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, models.length - 1) }, consume));
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
 
     return NextResponse.json({ provider: providerId, connectionId: id, results });
   } catch (error) {

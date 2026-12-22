@@ -32,6 +32,8 @@ vi.mock("@/sse/utils/logger.js", () => ({
 
 import { handleSearch } from "@/sse/handlers/search.js";
 
+import { removeConnection } from "open-sse/services/projectId.js";
+import { clearGoogleOAuthModelsCache } from "open-sse/services/googleOAuthModels.js";
 const wire = [];
 let server;
 let origin;
@@ -47,7 +49,23 @@ beforeAll(async () => {
     let text = "";
     for await (const chunk of req) text += chunk;
     const body = JSON.parse(text);
+    if (req.url.endsWith(":loadCodeAssist")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({currentTier:{id:"active"},cloudaicompanionProject:"fixture-project"}));
+      return;
+    }
+    if (req.url.endsWith(":fetchAvailableModels")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({models:{"gemini-2.5-flash":{}, "gemini-3.8-flash-medium":{},
+        "gemini-pro-agent":{}, "fixture-ag-not-found":{}, "fixture-ag-denied":{}}}));
+      return;
+    }
     wire.push({ path: req.url, body, target: req.headers["x-fixture-target"] });
+    if (body.model === "fixture-ag-denied") {
+      res.writeHead(403);
+      res.end("private denial");
+      return;
+    }
     const model = /\/models\/([^:]+):generateContent/.exec(req.url)?.[1] || body.model;
     const invalidModel = ["gemini", "antigravity", "ag", "fixture-invalid-model"].includes(model);
     if (model === "fixture-ag-not-found") {
@@ -97,6 +115,8 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
+  removeConnection("fixture-connection");
+  clearGoogleOAuthModelsCache();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -201,18 +221,32 @@ describe("search selector reaches the final upstream wire", () => {
     expect(mocks.logWarn).toHaveBeenCalledWith("SEARCH", expect.stringContaining("upstream error provider=gemini status=404"));
   });
 
-  it("bounds repeated Antigravity resource 404s without locking all healthy credentials", async () => {
-    const accounts = Array.from({ length: 15 }, (_, index) => ({
-      accessToken: "fixture", projectId: `fixture-project-${index}`,
-      connectionId: `fixture-${index}`, connectionName: `fixture-${index}`,
-    }));
-    mocks.getProviderCredentials.mockImplementation(async (_provider, excluded) =>
-      accounts.find(account => !excluded.has(account.connectionId)) || null);
+  it("rejects a model outside this account catalog before sending the search", async () => {
+    const response = await handleSearch(request({model:"ag/fixture-ag-absent"}));
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(wire).toHaveLength(0);
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a combo and subsequent dispatch on a non-JSON 403", async () => {
+    mocks.getCombos.mockResolvedValue([{name:"blocked",models:["ag/fixture-ag-denied","gemini"]}]);
+    const response = await handleSearch(request({model:"blocked"}));
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain("private denial");
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
+    expect((await handleSearch(request({model:"antigravity"}))).status).toBe(403);
+    expect(wire).toHaveLength(1);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
+  });
+
+  it("never probes other projects after an ambiguous Antigravity 404", async () => {
     const response = await handleSearch(request({ model: "ag/fixture-ag-not-found" }));
     expect(response.status).toBe(404);
-    expect(wire).toHaveLength(3);
+    expect(wire).toHaveLength(1);
+    expect(mocks.getProviderCredentials).toHaveBeenCalledTimes(1);
     expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
-    expect((await response.json()).error.message).toBe("Requested entity was not found.");
+    expect(response.headers.get("x-should-retry")).toBe("false");
   });
 
   it("clears only the successful search scope", async () => {
@@ -238,4 +272,16 @@ describe("search selector reaches the final upstream wire", () => {
     expect(wire).toHaveLength(1);
     expect(wire[0].path).toBe("/v1beta/models/gemini-3.8-flash:generateContent");
   });
+});
+
+it("blocks Antigravity search before credential selection while preserving Gemini API search", async () => {
+  vi.stubEnv("KITSUNE_OFFICIAL_AGENT_ONLY", "1");
+  const response = await handleSearch(request({ model: "ag/gemini-pro-agent" }));
+  expect(response.status).toBe(403);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect((await response.json()).error.code).toBe("official_agent_required");
+  expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  expect(wire).toHaveLength(0);
+  expect((await handleSearch(request({ model: "gemini" }))).status).toBe(200);
+  expect(wire).toHaveLength(1);
 });

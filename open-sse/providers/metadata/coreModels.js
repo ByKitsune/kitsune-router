@@ -1583,7 +1583,42 @@ const openai = {
   }
 };
 
+function claude56(model, pricing) {
+  return {
+    capabilities: {
+      contextWindow: 1000000, maxOutput: 128000, vision: true, pdf: true,
+      audioInput: false, videoInput: false, imageOutput: false, audioOutput: false,
+      reasoning: true, tools: true, search: true, structuredOutput: true, temperature: false,
+      thinkingFormat: "claude-adaptive", thinkingCanDisable: false,
+      thinkingEffortSupported: true, thinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+      forcedToolChoice: false,
+    },
+    pricing,
+    sources: [
+      `https://platform.claude.com/docs/en/models/${model}/overview.md`,
+      `https://platform.claude.com/docs/en/models/${model}/migration-guide.md`,
+      "https://platform.claude.com/docs/en/about-claude/pricing.md",
+    ],
+    billing: {
+      currency: "USD", unit: "1M tokens", kind: "api", reviewedAt: "2026-12-22",
+      cacheWriteTtl: "5m", cacheWrite1h: pricing.cache_creation_1h,
+      note: "Published standard Claude API pricing. Availability varies by deployment and account.",
+    },
+    limits: {
+      scope: "public-api-specification", authenticatedRouteVerified: false,
+      maxOutputScope: "Synchronous Messages API", unverifiedCapabilityFields: ["maxInput"],
+      apiDefaultEffort: "medium",
+    },
+  };
+}
+
 const anthropic = {
+  "claude-opus-5-6": claude56("opus-5-6", {
+    input: 4, output: 20, reasoning: 20, cached: 0.20, cache_creation: 5, cache_creation_1h: 8,
+  }),
+  "claude-sonnet-5-6": claude56("sonnet-5-6", {
+    input: 2, output: 10, reasoning: 10, cached: 0.10, cache_creation: 2.5, cache_creation_1h: 4,
+  }),
   "claude-haiku-5-5": {
     "capabilities": {
       "contextWindow": 1000000,
@@ -4059,6 +4094,11 @@ for (const [id, api] of Object.entries(anthropic)) {
     entry.limits.cliContextNote = "Native 1M window; configuration, gateways, or third-party deployments can instead compact at 200K.";
   } else {
     entry.limits.cliContextNote = "API model maximum is not proof of CLI account configuration; Opus/Sonnet 4.6 need extended context to exceed the 200K compaction boundary.";
+  }
+  if (id === "claude-opus-5-6" || id === "claude-sonnet-5-6") {
+    entry.sources.push("https://github.com/anthropics/claude-code/blob/efbf289785ba5cb8c5fbfd199d41d5cab0948f4a/CHANGELOG.md#L7-L21");
+    entry.limits.cliDefaultEffort = "medium";
+    entry.limits.cliContextNote = "Requires explicit selection in this router. Access and context settings depend on the organization and deployment.";
   }
   if (id === "claude-sonnet-5-5") {
     entry.limits.cliDefaultEffort = "medium";
