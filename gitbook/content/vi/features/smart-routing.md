@@ -17,4 +17,4 @@ Tạo `my-route` trước. Sắp mô hình được bật theo khả năng, riê
 
 Quota chưa rõ không phải vô hạn. Hủy/lỗi yêu cầu không nên làm cạn pool tài khoản; fallback không âm thầm tăng output trả phí hay bỏ tài liệu/tham số. Output một phần và usage thật không phải lần thử miễn phí. Tôn trọng quota, khu vực và điều khoản; mọi thành viên có thể cùng lỗi.
 
-[Usage](/vi/features/quota-tracking/) · [Kiến trúc](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md). Không cam kết không gián đoạn, tiết kiệm cố định hoặc trần tiền tuyệt đối.
+[Usage](/vi/features/quota-tracking/) · [Kiến trúc](https://github.com/ByKitsune/kitsune-router/blob/js/docs/ARCHITECTURE.md). Không cam kết không gián đoạn, tiết kiệm cố định hoặc trần tiền tuyệt đối.

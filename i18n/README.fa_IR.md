@@ -18,7 +18,7 @@ ByKitsune به‌عنوان ارائه‌دهندهٔ رسمی اصلی برجس
 
 ### سابقهٔ انتشار در نوامبر ۲۰۲۶
 
-**نسخهٔ 1.0.8 در npm، GitHub Release و GHCR رسمی منتشر شده است.** [گزارش انتشار](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) یکپارچگی، منشأ و نصب و اجرای موفق بستهٔ عمومی را ثبت می‌کند. انتشار و runtime در GHCR با احراز هویت تأیید شدند؛ درخواست مجوز pull ناشناس HTTP 401 داد و تنظیم دیدپذیری بسته را اثبات نمی‌کند.
+**نسخهٔ 1.0.8 در npm، GitHub Release و GHCR رسمی منتشر شده است.** [گزارش انتشار](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) یکپارچگی، منشأ و نصب و اجرای موفق بستهٔ عمومی را ثبت می‌کند. انتشار و runtime در GHCR با احراز هویت تأیید شدند؛ درخواست مجوز pull ناشناس HTTP 401 داد و تنظیم دیدپذیری بسته را اثبات نمی‌کند.
 
 این اصلاح وابستگی‌های runtime مربوط به SQLite و tray را نگه می‌دارد. برای npm 11.17، lifecycle دقیق CLI را طبق [راهنمای نصب](../docs/INSTALLATION.md#npm-1117-script-review) بازبینی کنید؛ تأیید یک‌باره فقط برای نصب سراسری همان نسخه است.
 

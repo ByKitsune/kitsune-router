@@ -13,4 +13,4 @@ Kitsune Router 可连接受支持 OAuth/订阅服务以及 API-key、本地兼�
 
 配额按实际账户/路由观察，未知保持未知。速度档位可能消耗更多额度，API 美元参考价不是订阅账单。见 [用量](/zh-CN/features/quota-tracking/)。无需 ByKitsune 账户，赞助方不优先；其他 [API-key](/zh-CN/providers/cheap/) 或 [免费/本地](/zh-CN/providers/free/) 路由可自由排序。
 
-[迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) 时保留 OAuth 和秘密状态，不保证所有凭据都静态加密。
+[迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) 时保留 OAuth 和秘密状态，不保证所有凭据都静态加密。

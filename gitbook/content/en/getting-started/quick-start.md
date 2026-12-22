@@ -32,4 +32,4 @@ Health checks gateway/storage, not upstream inference. Select an exact available
 
 OpenAI-compatible base URL: `http://localhost:20128/v1`. Supply the gateway key and exact model/combo. New custom provider identifiers use **`kitsunerouter`**, while the executable is **`kitsune-router`**. [Codex](/en/integration/codex/) and [Claude Code](/en/integration/claude-code/) have different wire/base-URL requirements.
 
-Before upgrading old state, stop its writer/helpers and read [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Keep the full private state, not just SQLite. Existing `DATA_DIR`/container volumes stay in place; originals and keys/certificates must survive.
+Before upgrading old state, stop its writer/helpers and read [migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Keep the full private state, not just SQLite. Existing `DATA_DIR`/container volumes stay in place; originals and keys/certificates must survive.

@@ -2,9 +2,9 @@
 
 ## Kitsune Router 1.1.2 — リリース候補のソース
 
-この項目は公開に向けて準備中のソースコードについて記載しています。ダッシュボードからデータベースをバックアップするには、現在のパスワードと有効なゲートウェイの API キーが必要です。Headroom の追加機能は独立した Python 環境を使い、ダッシュボード内のリンクは Kitsune のプロキシ経由で開きます。互換性の修正により、Kiro のアカウント別モデルカタログ、Codex のツール実行結果、Antigravity が報告するトークン使用量を維持します。 [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+この項目は公開に向けて準備中のソースコードについて記載しています。ダッシュボードからデータベースをバックアップするには、現在のパスワードと有効なゲートウェイの API キーが必要です。Headroom の追加機能は独立した Python 環境を使い、ダッシュボード内のリンクは Kitsune のプロキシ経由で開きます。互換性の修正により、Kiro のアカウント別モデルカタログ、Codex のツール実行結果、Antigravity が報告するトークン使用量を維持します。 [技術変更履歴](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.1.2.md)
 
-CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+CLI ツール画面に開発元で確認したバージョンを表示します。モデル一覧にチャット用の経路と提供終了予定を追加し、入力・出力・キャッシュの料金を更新しました。 [クライアントのバージョン](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-client-releases.md) · [モデルと料金](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md)
 
 12月12日のカタログでは、Codex と OpenAI API 向けにそれぞれ GPT-6.3 Astra のルートを追加しました。依存関係には Next.js 16.5.1 と Playwright 1.66.0 が含まれます。
 
@@ -36,7 +36,7 @@ Cloudflare、Deno、Vercel に新しくデプロイするリレーは、API 呼�
 - メディア処理ではアカウントのプロキシとキャンセル方針を明示的に渡し、検索・Web取得・リモート画像は DNS 固定、非公開アドレス、リダイレクト検査を維持できないプロキシ経路を拒否します。
 
 出典、回帰結果、明示的なポリシー変更と実環境の制限は
-[依存・ランタイム監査](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-dependency-runtime-audit.md)と[上流照合監査](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-upstream-reconciliation.md)を参照してください。
+[依存・ランタイム監査](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-dependency-runtime-audit.md)と[上流照合監査](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-upstream-reconciliation.md)を参照してください。
 
 ### 安定性の追加監査
 
@@ -52,7 +52,7 @@ Cloudflare、Deno、Vercel に新しくデプロイするリレーは、API 呼�
 - 変換時のツール・本文・キャッシュ・使用量を保持し、実行器と OAuth の
   キャンセル、認証情報のスコープ、リダイレクト拒否を改善します。
 
-[詳細安定性監査](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-deep-stability-audit.md)は、
+[詳細安定性監査](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-deep-stability-audit.md)は、
 この追加フェーズ、実際の issue 調査と検証を、同日の先行結果および公開済み成果物から区別します。
 
 ## Kitsune Router 1.0.8 — インストーラー修正
@@ -71,7 +71,7 @@ SQLite/tray の正確なバージョンを optional 依存として保存し、�
 依存関係のグラフは Undici **8.12.4** を含めて維持します。
 
 上記は準備時点の集中検証記録であり、公開や通常インストール候補の実結果を置き換えるものではありません。
-各配布チャネルの実結果と取得可否は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
+各配布チャネルの実結果と取得可否は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
 既存の 1.0.7／1.0.6 のタグや成果物は変更しません。
 
 ### 確定ソースと配布結果の確認
@@ -83,7 +83,7 @@ SQLite/tray の正確なバージョンを optional 依存として保存し、�
 失敗 0 件を記録しました。ブラウザー検証は各 32 件成功、再試行 0 件です。
 
 GitHub Release・npm・GHCR の公開、読戻し、取得権限はそれぞれ別に確認します。
-現在の実結果と利用可能な取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
+現在の実結果と利用可能な取得方法は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
 ソース CI の成功だけでは、いずれのチャネルの公開や匿名取得も証明しません。
 
 ### 公開成果物と公開レジストリーからのインストール確認
@@ -92,7 +92,7 @@ GitHub Release・npm・GHCR の公開、読戻し、取得権限はそれぞれ�
 [正規 GHCR ワークフロー 42096714778](https://github.com/ByKitsune/kitsune-router/actions/runs/42096714778) は
 ともに成功しました。不変タグ `v1.0.8` とソース `1314af7b228e91226be4e8bbc3beff962dd5ae60` は変更しません。
 公開 npm 原本は先行 CI 候補とは別の成果物として照合しています。完全なハッシュと取得範囲は
-[公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)に保持します。
+[公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)に保持します。
 
 Node **24.19.0**／npm **11.17.0** で、公開 registry の正確な版 `@bykitsune/router@1.0.8` に
 対する一度限りのグローバルインストール用スクリプト承認を使い、通常のインストールを確認しました。
@@ -110,10 +110,10 @@ visibility が private とも、公開処理の書込権限が不足したとも
 実行予算を持ちますが、変更はテストハーネスだけで、本番の移行処理は変えません。
 
 依存関係のグラフは Undici **8.12.4** を含めて維持します。GitHub Release・npm・GHCR
-それぞれの実際の配布結果と取得可否は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
+それぞれの実際の配布結果と取得可否は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。
 この準備は公開完了を意味せず、既存の 1.0.6 タグや成果物の履歴は変更しません。
 
-**公開後の結果と既知の問題:** 1.0.7 は不変ソース `b7f77d07` から npm・GHCR・GitHub Release に配布されました。逐次 `--no-save` インストールによる SQLite/tray の相互削除が判明しています。隔離したオフライン CLI は無出力の同期自己修復中に npm `ENETUNREACH` を 4 回再試行し、30 秒以内には health に到達しませんでした。最終ドライバーは観測されておらず、SQL.js の利用を有効にした検証でもありません。この観測だけで恒久的な DB 障害とは判断しません。実結果と修正準備は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)に分けて記録します。
+**公開後の結果と既知の問題:** 1.0.7 は不変ソース `b7f77d07` から npm・GHCR・GitHub Release に配布されました。逐次 `--no-save` インストールによる SQLite/tray の相互削除が判明しています。隔離したオフライン CLI は無出力の同期自己修復中に npm `ENETUNREACH` を 4 回再試行し、30 秒以内には health に到達しませんでした。最終ドライバーは観測されておらず、SQL.js の利用を有効にした検証でもありません。この観測だけで恒久的な DB 障害とは判断しません。実結果と修正準備は [公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)に分けて記録します。
 
 ## Kitsune Router 1.0.6 — 2026-11-05 ソースの追加更新
 
@@ -128,9 +128,9 @@ Vitest 5.1.0 などを更新しました。
 以前の成果物の記録を保持し、アップグレード時は既存の非公開データと秘密情報を
 引き継いでください。
 
-[ソース技術メモ](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.6.md) · [ソースと成果物の状態](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.6.md)。
+[ソース技術メモ](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.6.md) · [ソースと成果物の状態](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.6.md)。
 
-後続の安定版確認で **Undici 8.12.4** を選択しました。ソース／runtime の検証と、GitHub Release・npm・GHCR の公開／読戻しは別のゲートです。各チャネルの実結果と取得可否は [1.0.6 の公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。この追記だけでは公開完了や実アカウントの利用権を主張しません。
+後続の安定版確認で **Undici 8.12.4** を選択しました。ソース／runtime の検証と、GitHub Release・npm・GHCR の公開／読戻しは別のゲートです。各チャネルの実結果と取得可否は [1.0.6 の公開確認記録](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)を参照してください。この追記だけでは公開完了や実アカウントの利用権を主張しません。
 
 ## Kitsune Router 1.0.5 — 2026-10-31 ソースの締め
 
@@ -143,11 +143,11 @@ Kiro カタログのリソース寿命制限、モデルストリームの終端
 公開、GitHub Release や本番配備を示すものではありません。1.0.2 の記録とタグは
 変更せず、取得できない提供元情報と不明な料金の制限も保持します。
 
-[ソース技術メモ](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.5.md) · [ソースと成果物の状態](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.5.md).
+[ソース技術メモ](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.5.md) · [ソースと成果物の状態](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.5.md).
 
 安定版 npm 依存関係も更新し、Next/React の整合性、SAML/PKI の互換性、CI の依存監査を修正しました。既存の安全性チェックは維持します。
 
-[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
+[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
 
 ## 未リリース — 料金・モデル機能・翻訳の監査
 
@@ -159,7 +159,7 @@ Kiro カタログのリソース寿命制限、モデルストリームの終端
 - 読み取り専用の料金診断、Ollamaキャッシュ使用量の保持、Cloud残高の代替読取を追加。
 - 動的テキストと属性の翻訳を修正し、コードと識別子を保護してUI辞書を拡張。
 
-[監査全体と検証範囲](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/22-pricing-capability-localization-2026-10.md)。
+[監査全体と検証範囲](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/22-pricing-capability-localization-2026-10.md)。
 
 ## 未リリース — 2026-10-29 のソース追補
 
@@ -183,7 +183,7 @@ Kiro カタログのリソース寿命制限、モデルストリームの終端
   プロバイダーとモデルを特定した価格参照は請求書ではなく、推定に使うのは
   一部のテキスト用データのみで、取得から24時間以内に限ります。
 
-[ソース追補と検証の限界](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
+[ソース追補と検証の限界](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
 
 ## 未リリース — ダッシュボード、モバイルナビゲーション、agent skills
 
@@ -192,8 +192,8 @@ ByKitsune 公式画像、モバイルのクイックナビゲーション、検�
 更新します。全9件のプロジェクト skill を、実際のモデル検出、認証、リクエストと
 レスポンス処理に合わせて見直します。不変の 1.0.2 タグは移動せず、新しい
 npm/コンテナ、ホストされた文書、production 配備の証拠ではありません。
-[ソース変更履歴](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased) と
-[UI ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/UI-DESIGN.md) を参照してください。
+[ソース変更履歴](https://github.com/ByKitsune/kitsune-router/blob/js/CHANGELOG.md#unreleased) と
+[UI ガイド](https://github.com/ByKitsune/kitsune-router/blob/js/docs/UI-DESIGN.md) を参照してください。
 
 ## Kitsune Router 1.0.2 — private コンテナ配布済み、匿名 pull 未確認、npm ブロック中
 
@@ -201,13 +201,13 @@ npm/コンテナ、ホストされた文書、production 配備の証拠では�
 
 npm `40469972263` は gate/docs/pack 後 **E403**（2FA または bypass 2fa 有効の granular token が必要）、公開読戻し HTTP 404。原本 CI 成果物 `12718343077`、SHA-256 `a52d736ade6b8cbcf17ba114c9b55018956a7f1b35c4280edcae2912de8a3114` はローカル tarball と別バイトですが、双方独立 help/version/runtime/upgrade smoke に成功し原本状態/キー保持、secret 0600、終了 0。GitHub UI token 交換は未確認、1.0.1 npm 原因は不明のままです。
 
-以前の GHCR `40469972099` は build/push 前に失敗、初回 recovery `40483141695` は caller `GITHUB_SHA` context で registry 前に停止。PR #4 merge `802c61bf` で明示 API ソース検証を採用。成功 recovery **`40485038668`** が同 tooling で不変 runtime `65c8b97d` を配布し、9,041 成功/100 skip/失敗ゼロ、labels/SLSA v1/SPDX と `latest` promotion 成功。独立認証読戻しで両タグ index **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`** を確認。配布 image `af6416b6` は16層/rootfs検証・六つの実 SSH start/restart に成功、健康な1.0.2、キー安定/0600。最新 package は **private**、Public 選択未確認、匿名 grant HTTP 401。npm ブロック中、GitHub Release/production 配備なし、preview 未更新。以前の失敗、tooling/runtime、各成果物は別証拠のままです。[1.0.2 証拠](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md) · [技術詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.2.md)。
+以前の GHCR `40469972099` は build/push 前に失敗、初回 recovery `40483141695` は caller `GITHUB_SHA` context で registry 前に停止。PR #4 merge `802c61bf` で明示 API ソース検証を採用。成功 recovery **`40485038668`** が同 tooling で不変 runtime `65c8b97d` を配布し、9,041 成功/100 skip/失敗ゼロ、labels/SLSA v1/SPDX と `latest` promotion 成功。独立認証読戻しで両タグ index **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`** を確認。配布 image `af6416b6` は16層/rootfs検証・六つの実 SSH start/restart に成功、健康な1.0.2、キー安定/0600。最新 package は **private**、Public 選択未確認、匿名 grant HTTP 401。npm ブロック中、GitHub Release/production 配備なし、preview 未更新。以前の失敗、tooling/runtime、各成果物は別証拠のままです。[1.0.2 証拠](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.2.md) · [技術詳細](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.2.md)。
 
 ## Kitsune Router 1.0.1 — 不変の試行、公開成功は未確立
 
 `v1.0.1` は **`745834026a5a9f55dffce40c0ad01bf3106e8237`** に固定、PR #1 は master `ce752a9f` に統合。SSH は **9,039 成功、100 skip、失敗ゼロ**、CI `40463259397` 成功。GHCR `40465152324` は exact-source ゲートで **9,038 成功、一件失敗**（`db-scoped-cache:216`）、login/push 前に停止し正規 1.0.1 イメージは未公開です。
 
-npm `40465152995` は exact gate/docs build/pack 成功後 publish 失敗。冗長出力で最終エラーが切れ、原因未確定です。保存原本 `12716498091`、tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`。2026-10-27 公開読戻し HTTP 404、GitHub Release 1.0.1 未作成。[試行記録](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.1.md)。移行テストは **計58件に拒否8件を含みます**。本番所有権検査は fail-closed、限定 UID 65534 Linux 証拠は一般 non-root 対応を示さず、ネイティブ Windows/macOS 移行は未検証。ByKitsune PR #6 は `73a14982` に統合、production 配備なし。旧件数は 1.0.2 の証明ではありません。
+npm `40465152995` は exact gate/docs build/pack 成功後 publish 失敗。冗長出力で最終エラーが切れ、原因未確定です。保存原本 `12716498091`、tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`。2026-10-27 公開読戻し HTTP 404、GitHub Release 1.0.1 未作成。[試行記録](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.1.md)。移行テストは **計58件に拒否8件を含みます**。本番所有権検査は fail-closed、限定 UID 65534 Linux 証拠は一般 non-root 対応を示さず、ネイティブ Windows/macOS 移行は未検証。ByKitsune PR #6 は `73a14982` に統合、production 配備なし。旧件数は 1.0.2 の証明ではありません。
 
 ## Kitsune Router 1.0.0 — 試行タグ保持、npm/GHCR 未公開
 
@@ -217,7 +217,7 @@ npm `40465152995` は exact gate/docs build/pack 成功後 publish 失敗。冗�
 
 writer 停止・全体保存後、`~/.zenrouter`/`~/.9router` → `~/.kitsune-router` を検証コピーし、原本保持・既存 target 上書き拒否。明示 `DATA_DIR` 優先。秘密/auth/ソルト/信頼証明書を維持。変数 `KITSUNE_ROUTER_*`、ヘッダー `x-kitsune-router-*`、`/v1/*` と 20128 は不変です。
 
-この試行は npm/GHCR を公開していません。旧 tag・範囲・証拠を保持し、現行 1.0.2 の検証・公開は未完了です。[試行記録](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.0.md) · [当時の技術履歴](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.0.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+この試行は npm/GHCR を公開していません。旧 tag・範囲・証拠を保持し、現行 1.0.2 の検証・公開は未完了です。[試行記録](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.0.md) · [当時の技術履歴](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.0.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。
 
 > **歴史資料：** 以下は当時の ZenRouter 名称・成果物・URL・検証を保持します。Kitsune 0.x 公開や現行ソースの検証ではありません。[現行インストール](/ja/getting-started/installation/) を使い、旧更新コマンドを使わないでください。下の Unreleased 作業はリブランド提案以前の記録です。
 

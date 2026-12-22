@@ -21,6 +21,6 @@ print(response.choices[0].message.content)
 
 Đặt hai biến client riêng tư với key/route đã có, không refresh token. Biến không tạo key.
 
-OpenCode cũ dùng `provider.kitsunerouter`, model `kitsunerouter/my-route`; V2 dùng `providers`/`package`/`settings`, không trộn schema. [Tham khảo](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) có JavaScript, Codex TOML và origin Claude Code.
+OpenCode cũ dùng `provider.kitsunerouter`, model `kitsunerouter/my-route`; V2 dùng `providers`/`package`/`settings`, không trộn schema. [Tham khảo](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) có JavaScript, Codex TOML và origin Claude Code.
 
-Remote dùng HTTPS riêng, không endpoint hosted mặc định. Health `/api/health`, catalog `/v1/models`. Test không chứng minh quyền/billing; tôn trọng quota/cancel. [Khắc phục](/vi/troubleshooting/) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+Remote dùng HTTPS riêng, không endpoint hosted mặc định. Health `/api/health`, catalog `/v1/models`. Test không chứng minh quyền/billing; tôn trọng quota/cancel. [Khắc phục](/vi/troubleshooting/) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).

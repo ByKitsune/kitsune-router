@@ -19,4 +19,4 @@ Un combo es una ruta con nombre que contiene los modelos elegidos. No crea cuent
 
 Es una solicitud, no un esquema de importación. Crea primero el combo; evita ciclos y comprueba límites conservadores de rutas anidadas. El mayor contexto o soporte de herramientas no se comparte automáticamente.
 
-Ningún patrocinador/categoría tiene posición obligatoria. Precio/límites desconocidos siguen desconocidos. El fallback es acotado y puede facturar intentos adicionales. [Enrutamiento](/es/features/smart-routing/) · [Uso](/es/features/quota-tracking/). La [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) conserva combos; no vacíes la base para cambiar la marca.
+Ningún patrocinador/categoría tiene posición obligatoria. Precio/límites desconocidos siguen desconocidos. El fallback es acotado y puede facturar intentos adicionales. [Enrutamiento](/es/features/smart-routing/) · [Uso](/es/features/quota-tracking/). La [migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) conserva combos; no vacíes la base para cambiar la marca.

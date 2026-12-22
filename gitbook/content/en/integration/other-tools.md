@@ -42,6 +42,6 @@ Set both client variables privately. They select an already issued gateway key a
 
 ## OpenCode and other clients
 
-The legacy OpenCode preset uses `provider.kitsunerouter` and model `kitsunerouter/my-route`; V2 uses the installed schema's `providers`/`package`/`settings`. Do not mix schemas. Full examples, including Codex TOML and Claude Code's origin-only base URL, are in the [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md).
+The legacy OpenCode preset uses `provider.kitsunerouter` and model `kitsunerouter/my-route`; V2 uses the installed schema's `providers`/`package`/`settings`. Do not mix schemas. Full examples, including Codex TOML and Claude Code's origin-only base URL, are in the [integration reference](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md).
 
-Use your own HTTPS origin for remote access; no hosted Kitsune endpoint is assumed. Health is `/api/health`, discovery `/v1/models`. Respect cancellation, quota and error semantics. Translation has route-specific limitations; estimates and tests do not prove account entitlement or billing. [Troubleshooting](/en/troubleshooting/) · [Migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+Use your own HTTPS origin for remote access; no hosted Kitsune endpoint is assumed. Health is `/api/health`, discovery `/v1/models`. Respect cancellation, quota and error semantics. Translation has route-specific limitations; estimates and tests do not prove account entitlement or billing. [Troubleshooting](/en/troubleshooting/) · [Migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).

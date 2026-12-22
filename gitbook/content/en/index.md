@@ -36,6 +36,6 @@ No unlimited quota, free-forever upstream service, zero downtime or universal mo
 
 - [Quick start](/en/getting-started/quick-start/) · [Installation](/en/getting-started/installation/)
 - [Integrations](/en/integration/other-tools/) · [Combos](/en/features/combos/) · [Usage](/en/features/quota-tracking/)
-- [Migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)
+- [Migration guide](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) · [Operations](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md)
 
-MIT licensed; upstream notices and ZenRouter/9Router contributor credit remain in the repository's [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE) and [README](https://github.com/ByKitsune/kitsune-router#maintainers-acknowledgments-and-license).
+MIT licensed; upstream notices and ZenRouter/9Router contributor credit remain in the repository's [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/js/LICENSE) and [README](https://github.com/ByKitsune/kitsune-router#maintainers-acknowledgments-and-license).

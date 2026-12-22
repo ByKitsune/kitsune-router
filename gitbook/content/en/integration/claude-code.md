@@ -20,4 +20,4 @@ Review the Claude Code preset's edits in `~/.claude/settings.json`. The preset w
 
 Use `http://localhost:20128/api/health` to inspect gateway health and authenticated `/v1/models` for routes. A model listing does not establish tools/media/document support or account entitlement. For remote access, use your operator-managed HTTPS origin, without `/v1`; there is no default hosted Kitsune service.
 
-See [integration reference](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) and [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Review current client documentation if your installed version differs.
+See [integration reference](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) and [migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Review current client documentation if your installed version differs.

@@ -2,9 +2,9 @@
 
 ## Kitsune Router 1.1.2 — Mã nguồn chuẩn bị phát hành
 
-Mục này mô tả mã nguồn đang được chuẩn bị để phát hành. Để sao lưu cơ sở dữ liệu từ bảng điều khiển, cần nhập mật khẩu hiện tại và một khóa API gateway đang hoạt động. Các tùy chọn bổ sung của Headroom dùng môi trường Python riêng, còn các liên kết trên bảng điều khiển Headroom đi qua proxy của Kitsune. Các bản sửa tương thích giữ đúng danh mục mô hình theo tài khoản Kiro, kết quả công cụ Codex và số token Antigravity báo cáo. [Nhật ký kỹ thuật](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+Mục này mô tả mã nguồn đang được chuẩn bị để phát hành. Để sao lưu cơ sở dữ liệu từ bảng điều khiển, cần nhập mật khẩu hiện tại và một khóa API gateway đang hoạt động. Các tùy chọn bổ sung của Headroom dùng môi trường Python riêng, còn các liên kết trên bảng điều khiển Headroom đi qua proxy của Kitsune. Các bản sửa tương thích giữ đúng danh mục mô hình theo tài khoản Kiro, kết quả công cụ Codex và số token Antigravity báo cáo. [Nhật ký kỹ thuật](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.1.2.md)
 
-Bảng công cụ CLI hiển thị phiên bản đã xác minh từ nhà phát hành. Danh mục bổ sung các tuyến chat, lịch ngừng cung cấp và cập nhật giá đầu vào, đầu ra và bộ nhớ đệm. [Phiên bản ứng dụng](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Danh mục và giá](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+Bảng công cụ CLI hiển thị phiên bản đã xác minh từ nhà phát hành. Danh mục bổ sung các tuyến chat, lịch ngừng cung cấp và cập nhật giá đầu vào, đầu ra và bộ nhớ đệm. [Phiên bản ứng dụng](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-client-releases.md) · [Danh mục và giá](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md)
 
 Danh mục ngày 12 tháng 12 bổ sung các tuyến GPT-6.3 Astra riêng cho Codex và API OpenAI. Bản cập nhật phụ thuộc gồm Next.js 16.5.1 và Playwright 1.66.0.
 
@@ -37,7 +37,7 @@ Tại ngày 17 tháng 11, mã nguồn mang phiên bản **1.0.8**. Các mục d�
 - Truyền rõ chính sách proxy/hủy của tài khoản qua tác vụ media; tìm kiếm, web và ảnh từ xa có bảo vệ sẽ từ chối tuyến không giữ được DNS cố định và kiểm tra địa chỉ riêng/chuyển hướng.
 
 Nguồn, hồi quy, thay đổi chính sách và giới hạn nền tảng/tài khoản thật nằm trong
-[kiểm toán phụ thuộc và runtime](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-dependency-runtime-audit.md) và [đối chiếu upstream](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-upstream-reconciliation.md).
+[kiểm toán phụ thuộc và runtime](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-dependency-runtime-audit.md) và [đối chiếu upstream](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-upstream-reconciliation.md).
 
 ### Kiểm toán sâu hơn về độ ổn định
 
@@ -53,7 +53,7 @@ Nguồn, hồi quy, thay đổi chính sách và giới hạn nền tảng/tài 
 - Bảo toàn công cụ, nội dung, cache và usage khi dịch định dạng; cải thiện hủy,
   phạm vi thông tin xác thực và từ chối chuyển hướng trong executor/OAuth.
 
-[Kiểm toán ổn định chuyên sâu](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-deep-stability-audit.md)
+[Kiểm toán ổn định chuyên sâu](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-deep-stability-audit.md)
 tách giai đoạn bổ sung, khảo sát issue thật và kết quả xác minh khỏi kết quả
 trước đó ngày 17 tháng 11 và các gói đã phát hành.
 
@@ -85,7 +85,7 @@ Tag bất biến `v1.0.8` xác định mã nguồn `1314af7b228e91226be4e8bbc3be
 CI [chạy thủ công 42094761177](https://github.com/ByKitsune/kitsune-router/actions/runs/42094761177) và [push 42094761905](https://github.com/ByKitsune/kitsune-router/actions/runs/42094761905) đều thành công: mỗi lần ghi nhận **11.042 trường hợp đạt, 99 trường hợp bỏ qua có điều kiện, không lỗi trong 866 tệp và 32 trường hợp trình duyệt, không thử lại và không có chẩn đoán lỗi**.
 
 Xác minh mã nguồn không tự chứng minh đã xuất bản hoặc có quyền truy cập hiện
-vật. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả thực tế riêng của GitHub Release, npm và GHCR cùng phép đọc lại và kiểm tra runtime tương ứng.
+vật. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả thực tế riêng của GitHub Release, npm và GHCR cùng phép đọc lại và kiểm tra runtime tương ứng.
 
 ### Xuất bản và xác minh gói công khai 1.0.8
 
@@ -102,7 +102,7 @@ khác bản ứng viên CI; không hoán đổi định danh hay kết quả c�
 
 Xuất bản không chứng minh có thể truy cập container ẩn danh: yêu cầu cấp quyền
 GHCR ẩn danh quan sát được trả HTTP 401 và tự nó không xác định tính công khai
-của gói. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu checksum đầy đủ, giới hạn truy cập và bằng chứng cài đặt/runtime riêng biệt. Các phép kiểm tra này không xác minh tài khoản provider thật.
+của gói. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu checksum đầy đủ, giới hạn truy cập và bằng chứng cài đặt/runtime riêng biệt. Các phép kiểm tra này không xác minh tài khoản provider thật.
 
 ## Kitsune Router 1.0.7 — chuẩn bị phát hành ngày 2026-11-05
 
@@ -111,9 +111,9 @@ kiểm tra trình duyệt trước khi xuất bản. Giới hạn 30 giây của
 native chỉ áp dụng trong bộ kiểm thử; di chuyển dữ liệu production không đổi.
 Đồ thị phụ thuộc giữ nguyên, bao gồm Undici 8.12.4.
 
-Xem [bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) để biết kết quả thực tế của từng kênh. Bước chuẩn bị này không xác nhận đã xuất bản trên GitHub Release, npm hay GHCR.
+Xem [bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) để biết kết quả thực tế của từng kênh. Bước chuẩn bị này không xác nhận đã xuất bản trên GitHub Release, npm hay GHCR.
 
-**Kết quả bổ sung của 1.0.7:** GitHub Release, npm và Docker đã được xuất bản từ mã nguồn bất biến `b7f77d07`. Trình cài đặt có lỗi các lần cài SQLite và khay hệ thống tuần tự bằng `--no-save` xóa phụ thuộc của nhau. Phép thử CLI cô lập, không dùng mạng ngoài, ghi nhận bốn lần thử lại npm `ENETUNREACH` và chưa đạt health trong 30 giây khi tự sửa chữa đồng bộ không in thông báo. Chưa quan sát kết quả cuối hay driver mặc định, và không bật SQL.js. Kết quả này không chứng minh cơ sở dữ liệu hoàn toàn không hoạt động. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu bằng chứng của từng kênh và lỗi đã biết.
+**Kết quả bổ sung của 1.0.7:** GitHub Release, npm và Docker đã được xuất bản từ mã nguồn bất biến `b7f77d07`. Trình cài đặt có lỗi các lần cài SQLite và khay hệ thống tuần tự bằng `--no-save` xóa phụ thuộc của nhau. Phép thử CLI cô lập, không dùng mạng ngoài, ghi nhận bốn lần thử lại npm `ENETUNREACH` và chưa đạt health trong 30 giây khi tự sửa chữa đồng bộ không in thông báo. Chưa quan sát kết quả cuối hay driver mặc định, và không bật SQL.js. Kết quả này không chứng minh cơ sở dữ liệu hoàn toàn không hoạt động. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu bằng chứng của từng kênh và lỗi đã biết.
 
 ## Kitsune Router 1.0.6 — cập nhật mã nguồn ngày 2026-11-05
 
@@ -124,12 +124,12 @@ SQL.js và cài đặt runtime cục bộ của CLI, cùng định tuyến theo 
 do gói tài khoản Codex với phạm vi cách ly rõ ràng. Các phụ thuộc theo bản ổn định
 đã rà soát được cập nhật, gồm Next 16.4.5, Vite 8.3.6 và Vitest 5.1.0.
 
-Lần đọc bản ổn định sau đó chọn **Undici 8.12.4**. Kiểm tra mã nguồn, runtime và xuất bản là các bước riêng. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả thực tế của GitHub Release, npm và GHCR; CI thành công tự nó không chứng minh đã xuất bản hay có quyền truy cập ẩn danh.
+Lần đọc bản ổn định sau đó chọn **Undici 8.12.4**. Kiểm tra mã nguồn, runtime và xuất bản là các bước riêng. [Bản ghi phát hành](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) lưu kết quả thực tế của GitHub Release, npm và GHCR; CI thành công tự nó không chứng minh đã xuất bản hay có quyền truy cập ẩn danh.
 
 Kiểm tra mã nguồn không xác nhận xuất bản npm/GHCR, triển khai hay quyền truy cập
 tài khoản thực. Giữ nguyên hồ sơ hiện vật cũ, dữ liệu riêng và bí mật khi nâng cấp.
 
-[Chi tiết mã nguồn](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.6.md) · [Trạng thái mã nguồn và hiện vật](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.6.md).
+[Chi tiết mã nguồn](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.6.md) · [Trạng thái mã nguồn và hiện vật](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.6.md).
 
 ## Kitsune Router 1.0.5 — chốt mã nguồn ngày 2026-10-31
 
@@ -144,11 +144,11 @@ riêng biệt. Mục này không xác nhận phát hành npm/GHCR, GitHub Releas
 khai mới. Hồ sơ và tag 1.0.2 giữ nguyên; nguồn provider bị chặn và giá chưa rõ
 vẫn có các giới hạn đã ghi nhận.
 
-[Chi tiết mã nguồn](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.5.md) · [Trạng thái mã nguồn và hiện vật](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.5.md).
+[Chi tiết mã nguồn](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.5.md) · [Trạng thái mã nguồn và hiện vật](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.5.md).
 
 Đợt cập nhật npm ổn định cũng đồng bộ Next/React, xử lý tương thích SAML/PKI và sửa kiểm tra dependency CI, giữ nguyên các kiểm tra bảo mật.
 
-[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
+[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
 
 ## Chưa phát hành — kiểm tra giá, capability và bản địa hóa
 
@@ -163,7 +163,7 @@ vẫn có các giới hạn đã ghi nhận.
 - Sửa dịch văn bản/thuộc tính động, bảo vệ mã và ID, mở rộng danh mục văn bản UI
   cùng các từ điển.
 
-[Báo cáo đầy đủ và giới hạn](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/22-pricing-capability-localization-2026-10.md).
+[Báo cáo đầy đủ và giới hạn](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/22-pricing-capability-localization-2026-10.md).
 
 ## Chưa phát hành — cập nhật mã nguồn 2026-10-29
 
@@ -187,7 +187,7 @@ Các thay đổi mã nguồn này tách biệt với hiện vật 1.0.2; chúng 
   lưu không đổi. Giá tham khảo theo đúng provider/model không phải hóa đơn; chỉ
   một nhóm nhỏ model văn bản cho ước tính trong 24 giờ từ lúc ghi nhận.
 
-[Rà soát mã nguồn và giới hạn](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
+[Rà soát mã nguồn và giới hạn](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
 
 ## Chưa phát hành — giao diện, điều hướng di động và agent skills
 
@@ -196,8 +196,8 @@ Nguồn hiện tại cập nhật bố cục dashboard, phông DM Sans đóng g�
 chọn ngôn ngữ có tìm kiếm. Cả chín agent skill được rà soát theo discovery,
 xác thực, request và response thực tế của gateway. Các thay đổi không di chuyển
 tag 1.0.2 bất biến và không xác nhận phát hành npm/container, docs hay production.
-Xem [changelog nguồn](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased)
-và [hướng dẫn UI](https://github.com/ByKitsune/kitsune-router/blob/master/docs/UI-DESIGN.md).
+Xem [changelog nguồn](https://github.com/ByKitsune/kitsune-router/blob/js/CHANGELOG.md#unreleased)
+và [hướng dẫn UI](https://github.com/ByKitsune/kitsune-router/blob/js/docs/UI-DESIGN.md).
 
 ## Kitsune Router 1.0.2 — container private đã xuất bản; pull ẩn danh chờ; npm bị chặn
 
@@ -205,13 +205,13 @@ Tag bất biến **`65c8b97d783becab3f1e1210d2ab9ce67992e13b`**, PR #2 merge `23
 
 npm `40469972263` qua gate/docs/pack rồi publish bị **E403** (cần 2FA hoặc granular token bật bypass 2fa), readback HTTP 404. Hiện vật CI gốc `12718343077`, SHA-256 `a52d736ade6b8cbcf17ba114c9b55018956a7f1b35c4280edcae2912de8a3114`, khác byte tarball local; cả hai độc lập qua help/version/runtime/upgrade smoke, giữ trạng thái/khóa gốc, secrets 0600 và thoát 0. Người dùng thay token qua GitHub UI chưa xác nhận; nguyên nhân npm 1.0.1 vẫn chưa rõ.
 
-GHCR cũ `40469972099` lỗi trước build/push; recovery đầu `40483141695` lỗi trước registry do context `GITHUB_SHA`. PR #4 merge `802c61bf` dùng xác minh nguồn API tường minh. Recovery thành công **`40485038668`** dùng tooling đó xuất bản runtime không đổi `65c8b97d`, gate 9.041/100 skip/không lỗi, labels/SLSA v1/SPDX và promote `latest` qua. Readback xác thực độc lập xác nhận index hai tag **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**. Image đã xuất bản `af6416b6` qua kiểm tra 16 lớp/rootfs và sáu start/restart SSH thật, khỏe ở 1.0.2, khóa ổn định/0600. Gói vẫn **private**, chọn Public chưa xác nhận, grant ẩn danh HTTP 401. npm bị chặn; không GitHub Release/production, preview chưa cập nhật. Giữ lỗi cũ và định danh tooling/runtime/hiện vật tách biệt. [Bằng chứng 1.0.2](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md) · [Chi tiết](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.2.md).
+GHCR cũ `40469972099` lỗi trước build/push; recovery đầu `40483141695` lỗi trước registry do context `GITHUB_SHA`. PR #4 merge `802c61bf` dùng xác minh nguồn API tường minh. Recovery thành công **`40485038668`** dùng tooling đó xuất bản runtime không đổi `65c8b97d`, gate 9.041/100 skip/không lỗi, labels/SLSA v1/SPDX và promote `latest` qua. Readback xác thực độc lập xác nhận index hai tag **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**. Image đã xuất bản `af6416b6` qua kiểm tra 16 lớp/rootfs và sáu start/restart SSH thật, khỏe ở 1.0.2, khóa ổn định/0600. Gói vẫn **private**, chọn Public chưa xác nhận, grant ẩn danh HTTP 401. npm bị chặn; không GitHub Release/production, preview chưa cập nhật. Giữ lỗi cũ và định danh tooling/runtime/hiện vật tách biệt. [Bằng chứng 1.0.2](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.2.md) · [Chi tiết](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.2.md).
 
 ## Kitsune Router 1.0.1 — lần thử bất biến; chưa xác lập xuất bản
 
 Tag `v1.0.1` giữ ở **`745834026a5a9f55dffce40c0ad01bf3106e8237`**; PR #1 merge master `ce752a9f`. SSH **9.039 qua, 100 skip, không lỗi**; CI `40463259397` qua. GHCR `40465152324` gate nguồn chính xác **9.038 qua, một lỗi** tại `db-scoped-cache:216`, trước login/push; không xuất bản image chính thức 1.0.1.
 
-npm `40465152995` qua gate chính xác/docs build/pack rồi publish lỗi. Output dài bị cắt nên chưa rõ nguyên nhân. Lưu hiện vật gốc `12716498091`, tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`; readback công khai HTTP 404 ngày 2026-10-27, không GitHub Release 1.0.1. [Lần thử](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.1.md). **58 test di chuyển đã gồm tám denial**, production vẫn fail-closed cho same-UID không đọc được. Bằng chứng Linux UID 65534 không chứng nhận non-root chung; Windows/macOS native chưa xác minh. ByKitsune PR #6 merge `73a14982`, không triển khai production. Số cũ không xác minh 1.0.2.
+npm `40465152995` qua gate chính xác/docs build/pack rồi publish lỗi. Output dài bị cắt nên chưa rõ nguyên nhân. Lưu hiện vật gốc `12716498091`, tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`; readback công khai HTTP 404 ngày 2026-10-27, không GitHub Release 1.0.1. [Lần thử](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.1.md). **58 test di chuyển đã gồm tám denial**, production vẫn fail-closed cho same-UID không đọc được. Bằng chứng Linux UID 65534 không chứng nhận non-root chung; Windows/macOS native chưa xác minh. ByKitsune PR #6 merge `73a14982`, không triển khai production. Số cũ không xác minh 1.0.2.
 
 ## Kitsune Router 1.0.0 — giữ lần thử; không xuất bản npm/GHCR
 
@@ -221,7 +221,7 @@ Tag bất biến `v1.0.0` ở `390a65677c06a30084386d2a2adf8b0c48709281`; workfl
 
 Dừng writer, backup toàn bộ. Di chuyển kiểm tra `~/.zenrouter`/`~/.9router` → `~/.kitsune-router`, giữ gốc, không ghi đè đích; `DATA_DIR` tường minh ưu tiên. Giữ secret/auth/salt/chứng chỉ tin cậy. Biến `KITSUNE_ROUTER_*`, header `x-kitsune-router-*`; `/v1/*` và 20128 không đổi.
 
-Lần thử lỗi không xuất bản npm/GHCR. Giữ tag, phạm vi và bằng chứng; bản tiếp theo hiện tại 1.0.2 còn chờ. [Lần thử](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.0.md) · [Chi tiết lịch sử](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.0.md) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+Lần thử lỗi không xuất bản npm/GHCR. Giữ tag, phạm vi và bằng chứng; bản tiếp theo hiện tại 1.0.2 còn chờ. [Lần thử](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.0.md) · [Chi tiết lịch sử](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.0.md) · [Di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
 
 > **Lưu trữ lịch sử:** phần sau giữ tên, hiện vật, URL và bằng chứng ZenRouter gốc; không phải phát hành Kitsune 0.x hay xác minh nguồn hiện tại. Dùng [cài đặt mới](/vi/getting-started/installation/), không lệnh nâng cấp cũ. Công việc Unreleased bên dưới được ghi trước đề xuất đổi thương hiệu.
 

@@ -2,9 +2,9 @@
 
 ## Kitsune Router 1.1.2 — Código fuente candidato
 
-Esta entrada describe el código fuente preparado para una futura publicación. Las copias de seguridad de la base de datos desde el panel requieren la contraseña actual y una clave de API activa del gateway. Los extras de Headroom usan un entorno Python aislado y los enlaces de su panel permanecen dentro del proxy de Kitsune. Las correcciones de compatibilidad conservan los catálogos de modelos por cuenta de Kiro, los resultados de herramientas de Codex y el uso de tokens informado por Antigravity. [Registro técnico](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.1.2.md)
+Esta entrada describe el código fuente preparado para una futura publicación. Las copias de seguridad de la base de datos desde el panel requieren la contraseña actual y una clave de API activa del gateway. Los extras de Headroom usan un entorno Python aislado y los enlaces de su panel permanecen dentro del proxy de Kitsune. Las correcciones de compatibilidad conservan los catálogos de modelos por cuenta de Kiro, los resultados de herramientas de Codex y el uso de tokens informado por Antigravity. [Registro técnico](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.1.2.md)
 
-El panel de herramientas CLI muestra la versión verificada del editor de cada cliente. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-client-releases.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md)
+El panel de herramientas CLI muestra la versión verificada del editor de cada cliente. El catálogo incorpora rutas de chat y avisos de retirada, y actualiza las tarifas de entrada, salida y caché. [Versiones de clientes](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-client-releases.md) · [Modelos y precios](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md)
 
 El catálogo del 12 de diciembre incorpora rutas de GPT-6.3 Astra para Codex y para la API de OpenAI. Las dependencias incluyen Next.js 16.5.1 y Playwright 1.66.0.
 
@@ -37,8 +37,8 @@ El código del 17 de noviembre llevaba la versión **1.0.8**. Estas notas corres
 - Propaga la política de proxy/cancelación de cada cuenta en operaciones multimedia; las lecturas protegidas de búsqueda, web e imágenes remotas rechazan rutas que no mantienen DNS fijado y controles de direcciones privadas/redirecciones.
 
 Las fuentes, regresiones, cambios de política y límites de plataforma/cuentas reales
-figuran en la [auditoría de dependencias y runtime](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-dependency-runtime-audit.md) y la
-[reconciliación con upstream](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-upstream-reconciliation.md).
+figuran en la [auditoría de dependencias y runtime](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-dependency-runtime-audit.md) y la
+[reconciliación con upstream](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-upstream-reconciliation.md).
 
 ### Revisión adicional de estabilidad
 
@@ -55,7 +55,7 @@ figuran en la [auditoría de dependencias y runtime](https://github.com/ByKitsun
 - Preservar herramientas, contenido, caché y uso entre traductores; reforzar la
   cancelación, el alcance de credenciales y el rechazo de redirecciones OAuth.
 
-La [auditoría profunda de estabilidad](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-11-17-deep-stability-audit.md)
+La [auditoría profunda de estabilidad](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-11-17-deep-stability-audit.md)
 separa esta fase, la revisión de issues reales y su validación de los resultados
 anteriores del 17 de noviembre y de los artefactos publicados.
 
@@ -88,7 +88,7 @@ El tag inmutable `v1.0.8` identifica la fuente `1314af7b228e91226be4e8bbc3beff96
 Los CI [manual 42094761177](https://github.com/ByKitsune/kitsune-router/actions/runs/42094761177) y [push 42094761905](https://github.com/ByKitsune/kitsune-router/actions/runs/42094761905) terminaron correctamente: cada uno registra **11.042 pruebas aprobadas, 99 omisiones condicionadas, cero fallos en 866 archivos y 32 casos de navegador sin reintentos ni diagnósticos**.
 
 Esta verificación del código no establece por sí sola publicación ni acceso a
-los artefactos. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva los resultados reales de GitHub Release, npm y GHCR y sus comprobaciones de lectura y runtime por separado.
+los artefactos. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva los resultados reales de GitHub Release, npm y GHCR y sus comprobaciones de lectura y runtime por separado.
 
 ### Publicación y verificación del paquete público 1.0.8
 
@@ -105,7 +105,7 @@ no se intercambian sus identidades ni sus resultados.
 
 La publicación no demuestra acceso anónimo al contenedor: el grant GHCR anónimo
 observado devolvió HTTP 401 y no permite inferir por sí solo la visibilidad del
-paquete. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva checksums completos, límites de acceso y evidencia de instalación/runtime por separado. Estas comprobaciones no validan cuentas de proveedores reales.
+paquete. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva checksums completos, límites de acceso y evidencia de instalación/runtime por separado. Estas comprobaciones no validan cuentas de proveedores reales.
 
 ## Kitsune Router 1.0.7 — preparación de la publicación del 2026-11-05
 
@@ -115,9 +115,9 @@ SQLite dispone de un límite de 30 segundos solo en el entorno de pruebas; la
 migración de producción no cambia. Se conserva el mismo grafo de dependencias,
 incluido Undici 8.12.4.
 
-Consulta el [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) para conocer los resultados reales de cada canal. Esta preparación no confirma una publicación en GitHub Release, npm o GHCR.
+Consulta el [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) para conocer los resultados reales de cada canal. Esta preparación no confirma una publicación en GitHub Release, npm o GHCR.
 
-**Cierre posterior de 1.0.7:** GitHub Release, npm y Docker se publicaron desde la fuente inmutable `b7f77d07`. El instalador presenta un problema de eliminación mutua de dependencias entre las instalaciones secuenciales `--no-save` de SQLite y bandeja. En una prueba aislada del CLI sin red externa se observaron cuatro reintentos npm `ENETUNREACH`; no se alcanzó health en 30 segundos durante la autorreparación síncrona silenciosa. No se observó el resultado terminal ni el driver por defecto, y no se habilitó SQL.js. Esto no demuestra un fallo definitivo de la base de datos. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva la evidencia de cada canal y del problema conocido.
+**Cierre posterior de 1.0.7:** GitHub Release, npm y Docker se publicaron desde la fuente inmutable `b7f77d07`. El instalador presenta un problema de eliminación mutua de dependencias entre las instalaciones secuenciales `--no-save` de SQLite y bandeja. En una prueba aislada del CLI sin red externa se observaron cuatro reintentos npm `ENETUNREACH`; no se alcanzó health en 30 segundos durante la autorreparación síncrona silenciosa. No se observó el resultado terminal ni el driver por defecto, y no se habilitó SQL.js. Esto no demuestra un fallo definitivo de la base de datos. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva la evidencia de cada canal y del problema conocido.
 
 ## Kitsune Router 1.0.6 — actualización del código del 2026-11-05
 
@@ -129,13 +129,13 @@ CLI, y rutas con ámbito aislado tras rechazos de modelos por el plan de una cue
 Codex. Las dependencias se alinean con la versión estable revisada, incluidos
 Next 16.4.5, Vite 8.3.6 y Vitest 5.1.0.
 
-Una lectura estable posterior seleccionó **Undici 8.12.4**. Las comprobaciones del código, del runtime y de publicación son etapas distintas. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva los resultados reales de GitHub Release, npm y GHCR; superar CI no demuestra por sí solo publicación ni acceso anónimo.
+Una lectura estable posterior seleccionó **Undici 8.12.4**. Las comprobaciones del código, del runtime y de publicación son etapas distintas. El [registro de publicación](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) conserva los resultados reales de GitHub Release, npm y GHCR; superar CI no demuestra por sí solo publicación ni acceso anónimo.
 
 La verificación del código no acredita publicación npm/GHCR, despliegue ni acceso
 de cuentas reales. Conserva los registros de artefactos, datos privados y secretos
 existentes al actualizar.
 
-[Notas técnicas del código](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.6.md) · [Estado de código y artefactos](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.6.md).
+[Notas técnicas del código](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.6.md) · [Estado de código y artefactos](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.6.md).
 
 ## Kitsune Router 1.0.5 — cierre del código del 2026-10-31
 
@@ -150,11 +150,11 @@ pruebas distintas. Esta entrada no acredita una nueva publicación npm/GHCR,
 GitHub Release ni despliegue. Los registros y tags 1.0.2 siguen intactos; las
 fuentes bloqueadas y los precios desconocidos conservan sus límites documentados.
 
-[Notas técnicas del código](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.5.md) · [Estado de código y artefactos](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.5.md).
+[Notas técnicas del código](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.5.md) · [Estado de código y artefactos](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.5.md).
 
 La actualización estable de npm también alinea Next/React, resuelve la compatibilidad SAML/PKI y repara la auditoría de dependencias CI manteniendo los controles de seguridad.
 
-[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
+[Dependency / CI evidence](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/27-dependency-upgrade-and-ci-repair-2026-10-31.md).
 
 ## Sin publicar — auditoría de precios, capacidades y traducción
 
@@ -169,7 +169,7 @@ La actualización estable de npm también alinea Next/React, resuelve la compati
 - Corregir traducción de texto y atributos dinámicos, proteger código e
   identificadores y ampliar el catálogo de textos y los diccionarios.
 
-[Auditoría completa y límites](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/22-pricing-capability-localization-2026-10.md).
+[Auditoría completa y límites](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/22-pricing-capability-localization-2026-10.md).
 
 ## Sin publicar — seguimiento del código del 2026-10-29
 
@@ -195,7 +195,7 @@ no acreditan una publicación, despliegue, acceso real ni una factura.
   referencias exactas por proveedor/modelo no son facturas; solo un pequeño grupo
   de texto aporta estimaciones durante 24 horas desde la captura.
 
-[Revisión y límites del código](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
+[Revisión y límites del código](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/21-upstream-9router-2026-10-29.md#2026-10-29-source-follow-up)
 
 ## Sin publicar — dashboard, navegación móvil y agent skills
 
@@ -205,8 +205,8 @@ móvil rápida y el selector de idioma con búsqueda. Se revisan las nueve skill
 según el descubrimiento, la autenticación, las solicitudes y las respuestas reales
 del gateway. Esto no mueve el tag inmutable 1.0.2 ni confirma una nueva publicación
 npm/container, documentación alojada o despliegue de producción. Véanse el
-[changelog fuente](https://github.com/ByKitsune/kitsune-router/blob/master/CHANGELOG.md#unreleased)
-y la [guía de UI](https://github.com/ByKitsune/kitsune-router/blob/master/docs/UI-DESIGN.md).
+[changelog fuente](https://github.com/ByKitsune/kitsune-router/blob/js/CHANGELOG.md#unreleased)
+y la [guía de UI](https://github.com/ByKitsune/kitsune-router/blob/js/docs/UI-DESIGN.md).
 
 ## Kitsune Router 1.0.2 — contenedor privado publicado; pull anónimo pendiente; npm bloqueado
 
@@ -214,13 +214,13 @@ Tag inmutable **`65c8b97d783becab3f1e1210d2ab9ce67992e13b`**; PR #2 merge `23375
 
 npm `40469972263` pasó gate/docs/pack, pero publish recibió **E403** por requerir 2FA o granular token con bypass 2fa. Readback público HTTP 404. Artefacto CI original `12718343077`, SHA-256 `a52d736ade6b8cbcf17ba114c9b55018956a7f1b35c4280edcae2912de8a3114`, distinto del tarball local; ambos pasaron de forma independiente help/version/runtime/upgrade, originales y claves retenidos, secretos 0600 y salida 0. Reemplazo de token en GitHub UI no confirmado; causa npm 1.0.1 aún desconocida.
 
-El fallo GHCR `40469972099` paró antes de build/push; primera recuperación `40483141695` falló antes del registro por contexto `GITHUB_SHA`. PR #4 merge `802c61bf` usa verificación API explícita. Recovery **`40485038668`** publicó runtime inmutable `65c8b97d` con ese tooling, gate 9.041/100 skip/cero fallos, labels/SLSA v1/SPDX y promoción `latest`. Lectura autenticada independiente confirmó índice `1.0.2`/`latest` **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**. Imagen publicada `af6416b6`: 16 capas/rootfs verificadas y seis start/restart reales SSH sanos a 1.0.2, claves estables/0600. Paquete aún **private**, Public seleccionado sin confirmar, grants anónimos HTTP 401. npm sigue bloqueado; sin GitHub Release/producción ni preview actualizado. Fallos anteriores e identidades de tooling/runtime/artefactos permanecen separados. [Evidencia 1.0.2](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.2.md) · [Detalles](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.2.md).
+El fallo GHCR `40469972099` paró antes de build/push; primera recuperación `40483141695` falló antes del registro por contexto `GITHUB_SHA`. PR #4 merge `802c61bf` usa verificación API explícita. Recovery **`40485038668`** publicó runtime inmutable `65c8b97d` con ese tooling, gate 9.041/100 skip/cero fallos, labels/SLSA v1/SPDX y promoción `latest`. Lectura autenticada independiente confirmó índice `1.0.2`/`latest` **`sha256:7abd76eee998d516020cbe015e6989394085dbfc7c330559e945a2c21494d45b`**. Imagen publicada `af6416b6`: 16 capas/rootfs verificadas y seis start/restart reales SSH sanos a 1.0.2, claves estables/0600. Paquete aún **private**, Public seleccionado sin confirmar, grants anónimos HTTP 401. npm sigue bloqueado; sin GitHub Release/producción ni preview actualizado. Fallos anteriores e identidades de tooling/runtime/artefactos permanecen separados. [Evidencia 1.0.2](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.2.md) · [Detalles](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.2.md).
 
 ## Kitsune Router 1.0.1 — intento inmutable; publicación no establecida
 
 Tag `v1.0.1` en **`745834026a5a9f55dffce40c0ad01bf3106e8237`**; PR #1 fusionado a master `ce752a9f`. SSH: **9.039 aprobados, 100 omitidos, cero fallos**; CI `40463259397` pasó. GHCR `40465152324`: **9.038 aprobados, uno falló** en `db-scoped-cache:216`, antes de login/push; no imagen canónica 1.0.1 publicada.
 
-npm `40465152995` pasó gate exacto/docs build/pack, pero publish falló con causa aún desconocida por salida truncada. Artefacto original `12716498091`, tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`; lectura pública HTTP 404 el 2026-10-27. No GitHub Release 1.0.1. [Registro](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.1.md). Las **58 pruebas de migración incluyen ocho denegaciones**; producción sigue fail-closed, Linux UID 65534 no certifica non-root general y Windows/macOS nativos no están verificados. ByKitsune PR #6 fusionado en `73a14982`, sin despliegue de producción. No reutilizar cifras como pruebas de 1.0.2.
+npm `40465152995` pasó gate exacto/docs build/pack, pero publish falló con causa aún desconocida por salida truncada. Artefacto original `12716498091`, tarball SHA-256 `f00e2f581631065a9afa4719999487bf2f5eba31c096393d2a9141fb13bd55e8`; lectura pública HTTP 404 el 2026-10-27. No GitHub Release 1.0.1. [Registro](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.1.md). Las **58 pruebas de migración incluyen ocho denegaciones**; producción sigue fail-closed, Linux UID 65534 no certifica non-root general y Windows/macOS nativos no están verificados. ByKitsune PR #6 fusionado en `73a14982`, sin despliegue de producción. No reutilizar cifras como pruebas de 1.0.2.
 
 ## Kitsune Router 1.0.0 — intento conservado; npm/GHCR no publicados
 
@@ -230,7 +230,7 @@ Tag inmutable `v1.0.0` en `390a65677c06a30084386d2a2adf8b0c48709281`. Falló el 
 
 Detén escritores y respalda todo. Migración verificada `~/.zenrouter`/`~/.9router` → `~/.kitsune-router`, originales conservados, sin sobrescribir destinos; `DATA_DIR` explícito manda. Conserva secretos/auth/sales/certificados. Variables `KITSUNE_ROUTER_*`, cabeceras `x-kitsune-router-*`; `/v1/*` y 20128 permanecen.
 
-El intento fallido no publicó npm/GHCR. Conserva tag, alcance y evidencia; el seguimiento actual 1.0.2 sigue pendiente. [Intento](https://github.com/ByKitsune/kitsune-router/blob/master/releases/RELEASE_NOTES_v1.0.0.md) · [Detalles históricos](https://github.com/ByKitsune/kitsune-router/blob/master/docs/CHANGELOG_v1.0.0.md) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+El intento fallido no publicó npm/GHCR. Conserva tag, alcance y evidencia; el seguimiento actual 1.0.2 sigue pendiente. [Intento](https://github.com/ByKitsune/kitsune-router/blob/js/releases/RELEASE_NOTES_v1.0.0.md) · [Detalles históricos](https://github.com/ByKitsune/kitsune-router/blob/js/docs/CHANGELOG_v1.0.0.md) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).
 
 > **Archivo:** lo siguiente conserva nombres, artefactos, URLs y pruebas ZenRouter originales. No son publicaciones Kitsune 0.x ni verifican la fuente actual. Usa [instalación actual](/es/getting-started/installation/), no comandos históricos. El trabajo Unreleased siguiente se registró antes de esta propuesta.
 

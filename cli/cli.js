@@ -166,7 +166,7 @@ try {
 }
 
 // Configuration constants
-const INSTALL_CMD_LATEST = "curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/master/install.sh | bash";
+const INSTALL_CMD_LATEST = "curl -fsSL https://raw.githubusercontent.com/ByKitsune/kitsune-router/js/install.sh | bash";
 
 const DEFAULT_PORT = 20128;
 const DEFAULT_HOST = "0.0.0.0";

@@ -27,13 +27,13 @@ services:
       INITIAL_PASSWORD: ${INITIAL_PASSWORD:?Set a strong dashboard password}
 ```
 
-Canonical GHCR is the release target; a Docker Hub mirror is optional and must be independently verified. Keep the existing volume at the effective `DATA_DIR` (`/app/data` by default, or your supported custom mount). A renamed/new empty volume is not a migration. Read [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md).
+Canonical GHCR is the release target; a Docker Hub mirror is optional and must be independently verified. Keep the existing volume at the effective `DATA_DIR` (`/app/data` by default, or your supported custom mount). A renamed/new empty volume is not a migration. Read [Docker](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md).
 
 ## HTTPS and trust
 
 Use authenticated HTTPS, reviewed firewall/body limits, disabled SSE buffering and suitable bounded timeouts. A trusted loopback proxy must append the real peer to `X-Forwarded-For`, not forward client input verbatim. Never expose optional process-capable Headroom/MITM control services publicly. Use `https://router.example.com/v1` only as a placeholder for your deployment, not an advertised service.
 
-Back up all stopped state, including keys and certificates. Explicit `DATA_DIR` stays in place; preserve secret values and existing trusted roots. [Migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md). No deployment, current scan or production verification is implied here.
+Back up all stopped state, including keys and certificates. Explicit `DATA_DIR` stays in place; preserve secret values and existing trusted roots. [Migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) · [Operations](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md). No deployment, current scan or production verification is implied here.
 
 ## Managed provider relays
 

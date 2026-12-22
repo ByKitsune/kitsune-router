@@ -25,4 +25,4 @@ curl http://localhost:20128/v1/models \
 
 ヘルスはゲートウェイ・ストレージの確認であり、上流権限の証明ではありません。OpenAI 互換基底 URL は `http://localhost:20128/v1`。キー識別子は **`kitsunerouter`**、コマンドは **`kitsune-router`**。[Codex](/ja/integration/codex/) と [Claude Code](/ja/integration/claude-code/) の違いを確認してください。
 
-移行前に旧ゲートウェイと補助プロセスを止め、非公開状態全体をバックアップして [移行ガイド](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) を読んでください。改名のために空ボリュームや新しいソルト・ルート証明書へ交換しないでください。
+移行前に旧ゲートウェイと補助プロセスを止め、非公開状態全体をバックアップして [移行ガイド](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) を読んでください。改名のために空ボリュームや新しいソルト・ルート証明書へ交換しないでください。

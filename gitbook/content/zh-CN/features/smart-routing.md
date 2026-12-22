@@ -17,4 +17,4 @@ Kitsune Router 使用**你配置的**模型与账户，不强制“订阅→低�
 
 未知配额不是无限额度。无效请求和取消不应耗尽账户池；回退不能静默提高付费输出上限或丢弃文档/参数。已有部分输出与真实用量不能伪装成免费重试。遵守配额、地域与服务条款；所有成员都可能不可用。
 
-见 [用量](/zh-CN/features/quota-tracking/) 与 [架构](https://github.com/ByKitsune/kitsune-router/blob/master/docs/ARCHITECTURE.md)。没有零停机、固定节省或绝不超支保证。
+见 [用量](/zh-CN/features/quota-tracking/) 与 [架构](https://github.com/ByKitsune/kitsune-router/blob/js/docs/ARCHITECTURE.md)。没有零停机、固定节省或绝不超支保证。

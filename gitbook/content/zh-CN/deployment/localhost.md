@@ -17,4 +17,4 @@ DATA_DIR=/absolute/private/path kitsune-router
 
 显式 `DATA_DIR` 优先且不搬迁。使用启动器或 `Ctrl+C` 正常停止，避免广泛杀进程或并发写入。停止后备份整个目录，含 SQLite、秘密、机器身份、auth 和证书。不要覆盖活跃状态或放宽权限。
 
-默认迁移可验证复制停止的 `~/.zenrouter`/`~/.9router`，保留原件、拒绝覆盖目标。阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)，保留加密派生输入和受信任根。对外开放前设置强初始密码。源码需绝对数据路径；参阅 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md) 和 `.env.example`，不采用旧 Node 20/`db.json` 指令。
+默认迁移可验证复制停止的 `~/.zenrouter`/`~/.9router`，保留原件、拒绝覆盖目标。阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)，保留加密派生输入和受信任根。对外开放前设置强初始密码。源码需绝对数据路径；参阅 [运维](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md) 和 `.env.example`，不采用旧 Node 20/`db.json` 指令。

@@ -10,4 +10,4 @@ Model ID: modelo habilitado o combo configurado
 
 Revisa el preset, conserva ajustes del editor y protege secretos. Proveedor `kitsunerouter`; comando `kitsune-router`.
 
-Prueba una solicitud pequeña y después herramientas/visión requeridas. Catálogo no demuestra permisos ni soporte completo. Compresión no promete ahorro fijo. Respeta plazos 429/503; remoto requiere tu HTTPS autenticado, sin cuenta ByKitsune obligatoria. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).
+Prueba una solicitud pequeña y después herramientas/visión requeridas. Catálogo no demuestra permisos ni soporte completo. Compresión no promete ahorro fijo. Respeta plazos 429/503; remoto requiere tu HTTPS autenticado, sin cuenta ByKitsune obligatoria. [Referencia](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Diagnóstico](/es/troubleshooting/).

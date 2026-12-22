@@ -16,4 +16,4 @@ claude --model my-route
 
 プリセットは `~/.claude/settings.json` の `env` を変更し、架空のトップレベル `baseUrl`/`defaultModel` は使いません。確認・バックアップしてください。Claude Desktop は別製品であり、これは汎用 Desktop 手順ではありません。
 
-`/api/health` と認証 `/v1/models` はツール・文書・権限を証明しません。リモートは自己 HTTPS origin を `/v1` なしで使います。既定の Kitsune hosted はありません。[詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+`/api/health` と認証 `/v1/models` はツール・文書・権限を証明しません。リモートは自己 HTTPS origin を `/v1` なしで使います。既定の Kitsune hosted はありません。[詳細](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [移行](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。

@@ -23,4 +23,4 @@ curl http://localhost:20128/v1/models \
 
 Health chỉ kiểm tra gateway/lưu trữ, không xác nhận quyền upstream. Base OpenAI-compatible `http://localhost:20128/v1`. Khóa provider **`kitsunerouter`**, lệnh **`kitsune-router`**. Xem [Codex](/vi/integration/codex/) và [Claude Code](/vi/integration/claude-code/).
 
-Trước nâng cấp, dừng gateway/helper cũ, sao lưu cả thư mục riêng và đọc [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Không thay volume bằng bản trống hoặc đổi salt/chứng chỉ chỉ vì tên mới.
+Trước nâng cấp, dừng gateway/helper cũ, sao lưu cả thư mục riêng và đọc [di chuyển](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Không thay volume bằng bản trống hoặc đổi salt/chứng chỉ chỉ vì tên mới.

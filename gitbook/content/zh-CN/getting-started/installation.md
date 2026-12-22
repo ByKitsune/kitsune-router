@@ -21,9 +21,9 @@ kitsune-router --host 127.0.0.1
 
 在已确认规范仓库或现有工作副本的根目录执行，不存在 `app/` 子目录。
 
-以下仅为**全新**安装生成一次私有 `kitsune-router.source.env` 密钥（POSIX shell/Bun）。`next dev` 不运行启动器生成；缺少至少 32 字符强 `JWT_SECRET` 会登录失败。升级须按 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) 保留已有有效 JWT/API/身份秘密与绝对 `DATA_DIR`。其他公开示例值也仅在全新安装时替换；不提交或输出 `kitsune-router.source.env`。
+以下仅为**全新**安装生成一次私有 `kitsune-router.source.env` 密钥（POSIX shell/Bun）。`next dev` 不运行启动器生成；缺少至少 32 字符强 `JWT_SECRET` 会登录失败。升级须按 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) 保留已有有效 JWT/API/身份秘密与绝对 `DATA_DIR`。其他公开示例值也仅在全新安装时替换；不提交或输出 `kitsune-router.source.env`。
 
-从源码开发和生产运行请使用 Bun。 [使用 Bun 从源码安装](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
+从源码开发和生产运行请使用 Bun。 [使用 Bun 从源码安装](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
@@ -55,4 +55,4 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 生产源码方式使用 `bun run build` 后 `HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js`；`DATA_DIR` 必须是绝对路径。对外开放前设置强 `INITIAL_PASSWORD`。
 
-默认状态为 `~/.kitsune-router` 或 Windows `%APPDATA%\kitsune-router`。活跃数据库是 `db/data.sqlite`，不是 `db.json`；保留密钥、身份和证书。旧版本须停止后整目录备份；显式 `DATA_DIR` 不搬迁。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)、[Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md) 和 [快速开始](/zh-CN/getting-started/quick-start/)。此文档不证明当前测试/构建通过。
+默认状态为 `~/.kitsune-router` 或 Windows `%APPDATA%\kitsune-router`。活跃数据库是 `db/data.sqlite`，不是 `db.json`；保留密钥、身份和证书。旧版本须停止后整目录备份；显式 `DATA_DIR` 不搬迁。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)、[Docker](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md) 和 [快速开始](/zh-CN/getting-started/quick-start/)。此文档不证明当前测试/构建通过。

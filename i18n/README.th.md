@@ -18,7 +18,7 @@ ByKitsune แสดงอย่างโดดเด่นในฐานะผ�
 
 ### ประวัติรุ่นเดือนพฤศจิกายน 2026
 
-**เวอร์ชัน 1.0.8 เผยแพร่บน npm, GitHub Release และ GHCR อย่างเป็นทางการแล้ว** [บันทึกการเผยแพร่](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) ระบุผลตรวจสอบความสมบูรณ์ provenance และการติดตั้ง/รันแพ็กเกจสาธารณะที่ผ่านแล้ว การเผยแพร่และ runtime ของ GHCR ตรวจสอบแบบมีการยืนยันตัวตน ส่วน grant สำหรับ pull แบบไม่ระบุตัวตนตอบ HTTP 401 ซึ่งไม่ยืนยันการตั้งค่าการมองเห็นแพ็กเกจ
+**เวอร์ชัน 1.0.8 เผยแพร่บน npm, GitHub Release และ GHCR อย่างเป็นทางการแล้ว** [บันทึกการเผยแพร่](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md) ระบุผลตรวจสอบความสมบูรณ์ provenance และการติดตั้ง/รันแพ็กเกจสาธารณะที่ผ่านแล้ว การเผยแพร่และ runtime ของ GHCR ตรวจสอบแบบมีการยืนยันตัวตน ส่วน grant สำหรับ pull แบบไม่ระบุตัวตนตอบ HTTP 401 ซึ่งไม่ยืนยันการตั้งค่าการมองเห็นแพ็กเกจ
 
 แพตช์นี้เก็บ dependency ของ SQLite/tray ใน runtime ไว้ สำหรับ npm 11.17 ให้ตรวจสอบ lifecycle ของ CLI รุ่นที่แน่นอนตาม[คู่มือติดตั้ง](../docs/INSTALLATION.md#npm-1117-script-review) การอนุมัติครั้งเดียวใช้เฉพาะการติดตั้งรุ่นนั้นแบบ global
 

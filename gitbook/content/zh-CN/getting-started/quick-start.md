@@ -25,4 +25,4 @@ curl http://localhost:20128/v1/models \
 
 健康检查只检查网关/存储，不证明上游权限。OpenAI-compatible 基址为 `http://localhost:20128/v1`。新工具提供商标识是 **`kitsunerouter`**，命令是 **`kitsune-router`**。见 [Codex](/zh-CN/integration/codex/) 与 [Claude Code](/zh-CN/integration/claude-code/) 的不同配置。
 
-升级前停止旧网关及辅助进程，备份整个私密状态并阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。不要为了改名新建空卷或更换加密盐/受信任证书。
+升级前停止旧网关及辅助进程，备份整个私密状态并阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。不要为了改名新建空卷或更换加密盐/受信任证书。

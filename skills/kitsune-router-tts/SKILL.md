@@ -5,7 +5,7 @@ description: Convert user-authorized text to speech through Kitsune Router, incl
 
 # Kitsune Router — Text-to-speech
 
-Use this skill for narration, voiceovers or reading text aloud. Start with the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md) if the gateway is not configured. Voice cloning or additional provider features are not implied by this endpoint.
+Use this skill for narration, voiceovers or reading text aloud. Start with the [entry skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md) if the gateway is not configured. Voice cloning or additional provider features are not implied by this endpoint.
 
 ## Authenticate and discover
 

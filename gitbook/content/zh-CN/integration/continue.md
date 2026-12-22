@@ -12,4 +12,4 @@ Model: 准确启用模型 ID 或已创建组合
 
 需要时自定义标识为 **`kitsunerouter`**，命令为 **`kitsune-router`**。审阅预设，保留其他提供商/上下文/编辑器设置，不提交密钥。
 
-`/api/health` 只检查网关。用小请求测试实际协议；目录不保证工具/媒体或账号权限。避免客户端和网关叠加付费重试。远程使用自己的认证 HTTPS `/v1`，无必需 ByKitsune 账户。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) 和 [排查](/zh-CN/troubleshooting/)。
+`/api/health` 只检查网关。用小请求测试实际协议；目录不保证工具/媒体或账号权限。避免客户端和网关叠加付费重试。远程使用自己的认证 HTTPS `/v1`，无必需 ByKitsune 账户。见 [完整集成](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) 和 [排查](/zh-CN/troubleshooting/)。

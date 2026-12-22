@@ -5,7 +5,7 @@ description: Send authorized chat, coding or summarization requests through an e
 
 # Kitsune Router — Chat
 
-Use for the user's requested inference task. For setup and shared error policy, read https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md. Gateway and upstream credentials are distinct; keep keys in secure environment bindings and out of chat, traces and committed files.
+Use for the user's requested inference task. For setup and shared error policy, read https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md. Gateway and upstream credentials are distinct; keep keys in secure environment bindings and out of chat, traces and committed files.
 
 ## Initialize and discover
 

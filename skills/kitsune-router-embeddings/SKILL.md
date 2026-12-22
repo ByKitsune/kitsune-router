@@ -5,7 +5,7 @@ description: Generate authorized text embeddings through Kitsune Router /v1/embe
 
 # Kitsune Router — Embeddings
 
-Use for user-authorized embedding/RAG tasks. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md. Keep the gateway key in a secure binding; do not echo credentials or send unrelated documents upstream.
+Use for user-authorized embedding/RAG tasks. Setup and shared errors: https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md. Keep the gateway key in a secure binding; do not echo credentials or send unrelated documents upstream.
 
 ## Initialize and discover
 

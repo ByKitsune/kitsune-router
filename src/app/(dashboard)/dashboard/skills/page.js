@@ -8,7 +8,7 @@ import { Card, Badge } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import {
   SKILLS,
-  SKILLS_REPO_URL,
+  SKILLS_TREE_URL,
   getSkillRawUrl,
   getSkillBlobUrl,
 } from "@/shared/constants/skills";
@@ -119,7 +119,7 @@ function SkillsPage() {
             </p>
           </div>
           <a
-            href={`${SKILLS_REPO_URL}/tree/master/skills`}
+            href={SKILLS_TREE_URL}
             target="_blank"
             rel="noreferrer"
             className="text-sm text-primary hover:underline inline-flex items-center gap-1"

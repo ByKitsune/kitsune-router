@@ -14,4 +14,4 @@ Model ID: 启用模型或已配置组合
 
 审阅预设变更，保留编辑器其他设置并保护凭据。新提供商标识为 `kitsunerouter`，命令为 `kitsune-router`。
 
-先小请求，再测试所需工具/视觉流程。目录不保证每个账户权限或转换参数。压缩节省取决于任务，没有固定比例。遵守 429/503 重试时间；远程用自己的认证 HTTPS 服务，无需 ByKitsune 账户。见 [完整示例](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) 和 [排查](/zh-CN/troubleshooting/)。
+先小请求，再测试所需工具/视觉流程。目录不保证每个账户权限或转换参数。压缩节省取决于任务，没有固定比例。遵守 429/503 重试时间；远程用自己的认证 HTTPS 服务，无需 ByKitsune 账户。见 [完整示例](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) 和 [排查](/zh-CN/troubleshooting/)。

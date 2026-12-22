@@ -12,4 +12,4 @@ Model: 准确启用模型 ID 或已创建组合
 
 审阅预设并保留其他设置。提供商标识是 **`kitsunerouter`**，执行命令是 **`kitsune-router`**；不要把上游 OAuth 秘密放入示例或 issue。
 
-健康检查 `/api/health` 不证明实时推理；单独测试工具/媒体并遵守重试/取消规则。远程须使用自己的认证 HTTPS，没有默认 Kitsune 云端点。见 [其他工具](/zh-CN/integration/other-tools/)、[排查](/zh-CN/troubleshooting/) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+健康检查 `/api/health` 不证明实时推理；单独测试工具/媒体并遵守重试/取消规则。远程须使用自己的认证 HTTPS，没有默认 Kitsune 云端点。见 [其他工具](/zh-CN/integration/other-tools/)、[排查](/zh-CN/troubleshooting/) 和 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。

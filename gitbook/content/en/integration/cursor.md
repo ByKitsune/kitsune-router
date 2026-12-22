@@ -20,4 +20,4 @@ Review the dashboard preset if available; do not replace unrelated settings. If 
 
 A feature executed on the editor's hosted servers cannot reach your computer's localhost. If you intentionally deploy remotely, use your authenticated HTTPS endpoint, not a claimed bundled Kitsune cloud URL. Do not expose an unauthenticated dashboard to work around access.
 
-Tool, vision, structured-output and document support depend on the selected route and client wire. Check actual errors/capabilities rather than assuming the largest context or every model feature. See [other tools](/en/integration/other-tools/), [troubleshooting](/en/troubleshooting/) and [migration](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+Tool, vision, structured-output and document support depend on the selected route and client wire. Check actual errors/capabilities rather than assuming the largest context or every model feature. See [other tools](/en/integration/other-tools/), [troubleshooting](/en/troubleshooting/) and [migration](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).

@@ -19,4 +19,4 @@
 
 这是请求示例，不是导入/数据库结构。须先创建组合；避免递归或循环。嵌套组合应采用保守能力限制，不能假设所有成员拥有最大上下文或工具支持。
 
-任何提供商类别/赞助方均无强制位置。未知价格/限制保持未知；回退有界，可能产生额外费用，不保证连续服务或硬性金额上限。见 [路由](/zh-CN/features/smart-routing/) 与 [用量](/zh-CN/features/quota-tracking/)。迁移保留组合，不要为改名清空数据库，先阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md)。
+任何提供商类别/赞助方均无强制位置。未知价格/限制保持未知；回退有界，可能产生额外费用，不保证连续服务或硬性金额上限。见 [路由](/zh-CN/features/smart-routing/) 与 [用量](/zh-CN/features/quota-tracking/)。迁移保留组合，不要为改名清空数据库，先阅读 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md)。

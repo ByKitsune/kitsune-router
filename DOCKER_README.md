@@ -35,12 +35,12 @@ The checkout's `start.sh` mounts its selected volume at the exact resolved absol
 
 Compose and `start.sh` bind the gateway to loopback by default. The update script retains the previous container until the replacement passes its health check. A failed update keeps the previous container stopped if SQLite changed or the readback is inconclusive. The Docker guide covers rollback and the optional Headroom profile.
 
-Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) and [Docker guide](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md). Historical 0.x images/packages retain their original names and provenance; they were not published as Kitsune Router 0.x.
+Read the [migration guide](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) and [Docker guide](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md). Historical 0.x images/packages retain their original names and provenance; they were not published as Kitsune Router 0.x.
 
 ## Security and verification limits
 
 Use authenticated HTTPS for remote access, keep secrets out of source/logs and choose a strong initial password. Compression has no guaranteed savings; estimates are not invoices; synthetic tests do not establish entitlement or live availability.
 
-The environment reference covers runtime configuration, native SQLite and deployment settings. The publication record contains the archived digests and access checks for previous versions. [Environment reference](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/.env.example) · [Publication history](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
+The environment reference covers runtime configuration, native SQLite and deployment settings. The publication record contains the archived digests and access checks for previous versions. [Environment reference](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/.env.example) · [Publication history](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/33-1.0.6-publication-and-registry-verification-2026-11-05.md)
 
-MIT licensed; upstream copyright notices remain in [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/master/LICENSE).
+MIT licensed; upstream copyright notices remain in [LICENSE](https://github.com/ByKitsune/kitsune-router/blob/js/LICENSE).

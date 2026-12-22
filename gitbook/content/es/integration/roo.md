@@ -12,4 +12,4 @@ Conecta el upstream permitido y crea la clave primero. `my-route` solo existe tr
 
 Preserva otras configuraciones y revisa presets. Clave de proveedor **`kitsunerouter`**, comando **`kitsune-router`**. No publiques secretos OAuth.
 
-`/api/health` no prueba inferencia; verifica herramientas/medios y respeta reintentos/cancelación. Remoto requiere tu HTTPS autenticado, no una nube Kitsune predeterminada. [Otros clientes](/es/integration/other-tools/) · [Diagnóstico](/es/troubleshooting/) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md).
+`/api/health` no prueba inferencia; verifica herramientas/medios y respeta reintentos/cancelación. Remoto requiere tu HTTPS autenticado, no una nube Kitsune predeterminada. [Otros clientes](/es/integration/other-tools/) · [Diagnóstico](/es/troubleshooting/) · [Migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md).

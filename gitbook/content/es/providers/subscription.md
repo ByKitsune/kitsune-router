@@ -13,4 +13,4 @@ API pública, plan de programación y permisos IDE no son intercambiables. No se
 
 Cuotas desconocidas permanecen desconocidas; velocidad premium puede consumir más. Tarifas API USD no son facturas de suscripción. [Uso](/es/features/quota-tracking/). No requiere ByKitsune ni da prioridad al patrocinador. [API-key](/es/providers/cheap/) · [Gratis/local](/es/providers/free/).
 
-Conserva secretos OAuth en la [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). No se garantiza cifrado en reposo para toda credencial.
+Conserva secretos OAuth en la [migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). No se garantiza cifrado en reposo para toda credencial.

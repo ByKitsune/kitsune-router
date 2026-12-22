@@ -7,7 +7,7 @@ Kitsune Router records request usage locally and displays available upstream quo
 - Measured input/output and cached tokens use route-specific upstream counters where available. Missing values are not fabricated zeroes.
 - Quotas can be account-, model-, service- or time-window-specific. Missing/failed probes do not establish a fresh allowance or invalid account.
 - Cost estimates use reviewed route/tier prices and saved operator overrides. **Unknown is not free.** A known subtotal plus an unpriced count is not a complete total.
-- Delivered processing tier can differ from requested tier. Subscription credits and multipliers are not public API-dollar invoices. See [processing speed](https://github.com/ByKitsune/kitsune-router/blob/master/docs/PROCESSING-SPEED.md).
+- Delivered processing tier can differ from requested tier. Subscription credits and multipliers are not public API-dollar invoices. See [processing speed](https://github.com/ByKitsune/kitsune-router/blob/js/docs/PROCESSING-SPEED.md).
 - Retries can incur usage; client cancellation does not prove the upstream stopped billing. Do not infer a hard monetary budget from a token cap.
 
 ## Dashboard refresh and retry
@@ -24,13 +24,13 @@ If a statistics or chart refresh fails, the dashboard keeps the last successful 
 
 Removing unscoped vendor-family fallbacks prevents prices from being borrowed across different provider products, but reduces future estimate coverage. Some routes that previously showed numeric prices, including Kiro, CodeBuddy and gateway subscription routes, may now show unknown costs. Existing recorded costs are not repriced.
 
-Exact models.dev references use the provider/product and literal model ID. Only compatible public pay-as-you-go text-token rows can supply catalog estimates; subscription, modality, conditional and quote-only references are not automatically token rates. The scheduler attempts a validated full refresh every six hours. Each observation applies from its actual observation time until strictly before 24 hours later, selected by the recorded request timestamp. Failed fetches and HTTP 304 do not renew the observation; `MODEL_CATALOG_SYNC=off` disables outbound refresh but leaves stored observations readable. Saved overrides and recorded history remain separate, missing components stay unknown, and references are not invoices. See the [current all-registry audit](https://github.com/ByKitsune/kitsune-router/blob/master/docs/audit/2026-12-12-modelsdev-refresh.md).
+Exact models.dev references use the provider/product and literal model ID. Only compatible public pay-as-you-go text-token rows can supply catalog estimates; subscription, modality, conditional and quote-only references are not automatically token rates. The scheduler attempts a validated full refresh every six hours. Each observation applies from its actual observation time until strictly before 24 hours later, selected by the recorded request timestamp. Failed fetches and HTTP 304 do not renew the observation; `MODEL_CATALOG_SYNC=off` disables outbound refresh but leaves stored observations readable. Saved overrides and recorded history remain separate, missing components stay unknown, and references are not invoices. See the [current all-registry audit](https://github.com/ByKitsune/kitsune-router/blob/js/docs/audit/2026-12-12-modelsdev-refresh.md).
 
 OpenCode's provider-reported `usage.cost` and Go allowance fields are not yet retained by the usage ledger. Consult the provider's dashboard for those amounts; an allowance reference is not a cash charge, and even a provider-reported amount can differ from the final charge.
 
 ## Storage and backup
 
-Configuration and active usage share SQLite at `${DATA_DIR}/db/data.sqlite`. Legacy `usage.json`/`db.json` are migration inputs, not current active storage. Keep an absolute `DATA_DIR` and back up the entire stopped installation, including secrets, auth keys and optional certificates. See [operations](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md).
+Configuration and active usage share SQLite at `${DATA_DIR}/db/data.sqlite`. Legacy `usage.json`/`db.json` are migration inputs, not current active storage. Keep an absolute `DATA_DIR` and back up the entire stopped installation, including secrets, auth keys and optional certificates. See [operations](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md).
 
 ## Monitoring limits
 

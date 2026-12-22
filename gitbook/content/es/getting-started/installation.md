@@ -21,9 +21,9 @@ El launcher puede escuchar en todas las interfaces por defecto. Añade `--host 1
 
 En la raíz del repositorio confirmado o tu checkout existente, sin subcarpeta `app/`.
 
-Solo en instalación **nueva**, genera una vez el secreto en `kitsune-router.source.env` privado (POSIX shell/Bun). `next dev` no usa el generador del launcher: login falla sin `JWT_SECRET` aleatorio de al menos 32 caracteres. Para actualizar conserva secretos JWT/API/identidad y `DATA_DIR` efectivo según [migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md). Revisa otros valores de ejemplo solo para instalación nueva; nunca publiques/commitees `kitsune-router.source.env`.
+Solo en instalación **nueva**, genera una vez el secreto en `kitsune-router.source.env` privado (POSIX shell/Bun). `next dev` no usa el generador del launcher: login falla sin `JWT_SECRET` aleatorio de al menos 32 caracteres. Para actualizar conserva secretos JWT/API/identidad y `DATA_DIR` efectivo según [migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md). Revisa otros valores de ejemplo solo para instalación nueva; nunca publiques/commitees `kitsune-router.source.env`.
 
-Usa Bun para desarrollo y producción desde código fuente. [Instalación con Bun](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INSTALLATION.md#source-checkout)
+Usa Bun para desarrollo y producción desde código fuente. [Instalación con Bun](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INSTALLATION.md#source-checkout)
 
 ```bash
 git clone https://github.com/ByKitsune/kitsune-router.git
@@ -55,4 +55,4 @@ bun --env-file="$kitsune_env" run dev --hostname 127.0.0.1
 
 Producción: `bun run build` y después `HOSTNAME=127.0.0.1 bun --env-file="$kitsune_env" .next/standalone/custom-server.js`. Usa `DATA_DIR` absoluto y un `INITIAL_PASSWORD` fuerte antes de exponer el servicio.
 
-Estado por defecto: `~/.kitsune-router` o `%APPDATA%\kitsune-router` en Windows. La base activa es `db/data.sqlite`, no `db.json`; conserva secretos, identidad, auth y certificados. Detén y respalda todo el estado antiguo; `DATA_DIR` explícito no se reubica. [Migración](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/master/DOCKER.md) · [Inicio rápido](/es/getting-started/quick-start/). No se certifica un test/build actual.
+Estado por defecto: `~/.kitsune-router` o `%APPDATA%\kitsune-router` en Windows. La base activa es `db/data.sqlite`, no `db.json`; conserva secretos, identidad, auth y certificados. Detén y respalda todo el estado antiguo; `DATA_DIR` explícito no se reubica. [Migración](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) · [Docker](https://github.com/ByKitsune/kitsune-router/blob/js/DOCKER.md) · [Inicio rápido](/es/getting-started/quick-start/). No se certifica un test/build actual.

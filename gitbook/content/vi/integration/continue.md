@@ -12,4 +12,4 @@ Nối upstream hợp lệ, tạo key, xem `/v1/models`. Cấu hình từng vai t
 
 Provider **`kitsunerouter`**, lệnh **`kitsune-router`**. Xem preset và giữ provider/context/editor khác; không commit key.
 
-Health `/api/health` không xác nhận quyền/tools/media. Thử giao thức cần dùng, tránh nhân retry trả phí ở client và gateway. Remote là HTTPS `/v1` của bạn, không bắt buộc ByKitsune. [Tích hợp](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [Khắc phục](/vi/troubleshooting/).
+Health `/api/health` không xác nhận quyền/tools/media. Thử giao thức cần dùng, tránh nhân retry trả phí ở client và gateway. Remote là HTTPS `/v1` của bạn, không bắt buộc ByKitsune. [Tích hợp](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [Khắc phục](/vi/troubleshooting/).

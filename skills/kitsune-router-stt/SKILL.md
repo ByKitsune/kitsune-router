@@ -5,7 +5,7 @@ description: Transcribe a user-authorized local audio file through Kitsune Route
 
 # Kitsune Router — Speech-to-text
 
-Use this skill for transcribing audio or, where the selected provider supports it, producing timestamped transcripts/subtitles. [Entry/setup skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/master/skills/kitsune-router/SKILL.md).
+Use this skill for transcribing audio or, where the selected provider supports it, producing timestamped transcripts/subtitles. [Entry/setup skill](https://raw.githubusercontent.com/ByKitsune/kitsune-router/refs/heads/js/skills/kitsune-router/SKILL.md).
 
 ## Prerequisites and discovery
 

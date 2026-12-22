@@ -12,4 +12,4 @@ Model: 有効な正確 ID または作成済みコンボ
 
 識別子 **`kitsunerouter`**、実行コマンド **`kitsune-router`**。他のプロバイダー・context・editor 設定を保ち、キーはコミットしません。
 
-`/api/health` や一覧は権限・媒体対応を証明しません。実プロトコルを確認し、クライアントとゲートウェイで有料再試行を重複させないでください。リモートは自己管理 HTTPS `/v1` で ByKitsune 必須ではありません。[詳細](https://github.com/ByKitsune/kitsune-router/blob/master/docs/INTEGRATIONS.md) · [診断](/ja/troubleshooting/)。
+`/api/health` や一覧は権限・媒体対応を証明しません。実プロトコルを確認し、クライアントとゲートウェイで有料再試行を重複させないでください。リモートは自己管理 HTTPS `/v1` で ByKitsune 必須ではありません。[詳細](https://github.com/ByKitsune/kitsune-router/blob/js/docs/INTEGRATIONS.md) · [診断](/ja/troubleshooting/)。

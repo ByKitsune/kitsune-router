@@ -22,6 +22,6 @@ Kitsune Router 是由 [ByKitsune](https://bykitsune.com) 维护/赞助的中立�
 
 ## 数据和云服务？
 
-停止旧写入者后整目录备份。迁移验证快照/文件、保留原件、不覆盖目标，`DATA_DIR` 优先。保留秘密、身份、auth 和证书，不因改名换盐或信任根。云同步已移除，无默认托管服务；不是所有凭据都保证静态加密。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/master/docs/MIGRATION.md) 与 [运维](https://github.com/ByKitsune/kitsune-router/blob/master/docs/OPERATIONS.md)。
+停止旧写入者后整目录备份。迁移验证快照/文件、保留原件、不覆盖目标，`DATA_DIR` 优先。保留秘密、身份、auth 和证书，不因改名换盐或信任根。云同步已移除，无默认托管服务；不是所有凭据都保证静态加密。见 [迁移](https://github.com/ByKitsune/kitsune-router/blob/js/docs/MIGRATION.md) 与 [运维](https://github.com/ByKitsune/kitsune-router/blob/js/docs/OPERATIONS.md)。
 
 历史测试数量不证明当前源代码；最终验证需绑定 SHA，合成测试也不证明实时权限或计费。
