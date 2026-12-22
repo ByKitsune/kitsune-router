@@ -9,6 +9,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
+- [Adapt 9Router fixes and provider updates](docs/audit/2026-12-22-9router-ports.md) for nested media routing, tool selection, Claude cache totals, custom prefixes and live Usage. Add Jina Search, OpenRouter quota reporting and 54 speech models.
 - Register [132 additional routes and aliases](docs/audit/2026-12-22-model-pricing.md) and refresh provider-specific prices, cache rates and context tiers. Preserve older quotes by observation time.
 - Add [preview and confirmation for usage repricing](docs/audit/2026-12-22-price-history.md), optional Codex and Claude Code API comparisons, and a separate Codex purchased-credit subtotal.
 - Keep the JS gateway on master and the [Rust alpha](https://github.com/ByKitsune/kitsune-router/tree/rust/gateway) on rust. Add a [Bun CLI](docs/audit/2026-12-22-js-router.md) for JSON profiles, route inspection, planning and native usage ledgers. Install from committed Bun lockfiles.

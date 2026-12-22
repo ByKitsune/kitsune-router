@@ -2,6 +2,12 @@
 
 These changes describe the source candidate. Package and container publication have their own verification and distribution steps.
 
+## 9Router follow-up
+
+The [upstream review](audit/2026-12-22-9router-ports.md) records the original PRs, the local reproductions and differences in behavior. Nested combos now exhaust compatible branches first. Tool selection survives name compression and compatible format changes. Messages usage separates cache reads consistently in JSON and streaming. The dashboard tracks overlapping calls independently and reports prefix conflicts before saving.
+
+Jina Reader gains web and news search. OpenRouter gains account quota reporting and 54 speech models on the dedicated speech endpoint. Existing connections and stored usage records require no conversion.
+
 ## Administration and credentials
 
 - Protected dashboard settings persist through a dedicated authenticated route and display the server's saved values. Database backup and restore require a dashboard session, the current password and an active key. Dashboard export sends the password as UTF-8 JSON and legacy GET clients retain their existing route. [Dashboard administration](audit/2026-12-07-dashboard-administration.md)
