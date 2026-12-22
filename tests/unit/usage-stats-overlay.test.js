@@ -237,7 +237,7 @@ describe("getUsageStats overlay aggregation", () => {
     const stats = await getUsageStats("all");
     expect(stats.byModel["model (fixture)"].lastUsed).toBe(newest);
     expect(Object.values(stats.byAccount).find(row => row.connectionId === "alpha-connection").lastUsed).toBe(newer);
-    expect(Object.values(stats.byApiKey).find(row => row.keyName === "sk-alpha...").lastUsed).toBe(oldest);
+    expect(Object.values(stats.byApiKey).find(row => row.keyName === "sk-alpha***").lastUsed).toBe(oldest);
     expect(Object.values(stats.byApiKey).find(row => row.apiKeyKey === "local-no-key").lastUsed).toBe(newest);
     expect(stats.byEndpoint["/v1/chat/completions|model|fixture"].lastUsed).toBe(oldest);
     expect(stats.byEndpoint["/v1/responses|model|fixture"].lastUsed).toBe(newest);

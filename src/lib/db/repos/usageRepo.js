@@ -14,6 +14,7 @@ import { USAGE_PERIODS, usagePeriodStart } from "../helpers/usagePeriod.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
+  if (key.length === 1) return "***";
   if (key.length <= 8) return key.charAt(0) + "***";
   return key.slice(0, 8) + "***";
 }
@@ -1090,8 +1091,8 @@ async function calculateUsageStats(period, db, release, keyId) {
         const providerDisplayName = providerNodeNameMap[provider] || provider;
         const apiKeyVal = ak.apiKey;
         const keyInfo = apiKeyVal ? apiKeyMap[apiKeyVal] : null;
-        const keyName = keyInfo?.name || (apiKeyVal ? apiKeyVal.slice(0, 8) + "..." : "Local (No API Key)");
         const apiKeyMasked = maskApiKey(apiKeyVal);
+        const keyName = keyInfo?.name || apiKeyMasked || "Local (No API Key)";
         const apiKeyKey = apiKeyMasked || "local-no-key";
         // The stored daily bucket is named by the raw key (aggregateEntryToDay
         // writes `${apiKey}|${model}|${provider}`). Re-derive the response
@@ -1209,8 +1210,8 @@ async function calculateUsageStats(period, db, release, keyId) {
 
       if (r.apiKey && typeof r.apiKey === "string") {
         const keyInfo = apiKeyMap[r.apiKey];
-        const keyName = keyInfo?.name || r.apiKey.slice(0, 8) + "...";
         const apiKeyMasked = maskApiKey(r.apiKey);
+        const keyName = keyInfo?.name || apiKeyMasked;
         // Not the mask: every key on one install shares its first 8 characters,
         // so masking folded them all onto one bucket and the first key seen
         // absorbed the rest of the install's requests, tokens and cost (#3640).

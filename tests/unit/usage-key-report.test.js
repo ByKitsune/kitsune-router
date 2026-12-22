@@ -84,3 +84,25 @@ describe.each([["keys",keys],["stats",stats]])("%s validation", (_, handle) => {
     expect((await handle(request(query))).status).toBe(query === "keyId=missing" ? 404 : 400);
   });
 });
+
+it.each(["24h", "7d"])("masks unnamed short keys in %s reports, including fallback labels", async period => {
+  db.exec("SAVEPOINT short_keys");
+  try {
+    const byApiKey = {};
+    const examples = [["Q", "***"], ["k7", "k***"], ["secret42", "s***"]];
+    for (const [apiKey] of examples) {
+      const rawModel = `fixture-${apiKey.length}`;
+      db.run("INSERT INTO usageHistory(timestamp,apiKey,provider,model) VALUES(?,?,'fixture',?)", [now, apiKey, rawModel]);
+      byApiKey[`${apiKey}|${rawModel}|fixture`] = { apiKey, rawModel, provider: "fixture", requests: 1 };
+    }
+    db.run("INSERT INTO usageDaily(dateKey,data) VALUES(?,?)", [now.slice(0, 10), JSON.stringify({ byApiKey })]);
+    const data = await (await stats(request("period=" + period))).json();
+    for (const [apiKey, mask] of examples) {
+      const row = Object.values(data.byApiKey).find(item => item.rawModel === `fixture-${apiKey.length}`);
+      expect(row).toMatchObject({ apiKeyMasked: mask, apiKeyKey: mask, keyName: mask });
+    }
+    expect(JSON.stringify(data)).not.toContain("secret42");
+  } finally {
+    db.exec("ROLLBACK TO short_keys; RELEASE short_keys");
+  }
+});
