@@ -1,9 +1,9 @@
 name: CI
 on:
   push:
-    branches: [master, main]
+    branches: [js, main]
   pull_request:
-    branches: [master, main]
+    branches: [js, main]
   workflow_dispatch:
     inputs:
       build_candidate:

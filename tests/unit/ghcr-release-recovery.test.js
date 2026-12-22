@@ -129,7 +129,7 @@ function sourceFixture(overrides = {}) {
     writeFileSync(resolve(source, prefix + "package.json"), JSON.stringify({ name, version: "1.0.2", bin }));
     writeFileSync(resolve(source, prefix + "package-lock.json"), JSON.stringify({ name, version: "1.0.2", packages: { "": { name, version: "1.0.2", bin } } }));
   }
-  const env = { GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_REF: "refs/heads/master", GITHUB_SHA: toolingSha, GITHUB_WORKSPACE: directory, RECOVERY_SOURCE_SHA: sha, RECOVERY_TAG: "v1.0.2", ...overrides };
+  const env = { GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_REF: "refs/heads/js", GITHUB_SHA: toolingSha, GITHUB_WORKSPACE: directory, RECOVERY_SOURCE_SHA: sha, RECOVERY_TAG: "v1.0.2", ...overrides };
   const command = (_cmd, args, options) => args.includes("status") ? "" : options.cwd.endsWith("release-tools") ? toolingSha : sha;
   return { env, command, source };
 }
@@ -148,7 +148,7 @@ describe("separate immutable source and reviewed tooling boundaries", () => {
     expect(options.cwd).toBe(fixture.source);
     expect(options.env).toMatchObject({ GITHUB_SHA: sha, GITHUB_REF: "refs/tags/v1.0.2" });
     expect(fixture.env.GITHUB_SHA).toBe(toolingSha);
-    expect(fixture.env.GITHUB_REF).toBe("refs/heads/master");
+    expect(fixture.env.GITHUB_REF).toBe("refs/heads/js");
     expect(options.command).toBe(fixture.command);
   });
   it.each([
@@ -221,7 +221,7 @@ describe("separate immutable source and reviewed tooling boundaries", () => {
     const toolingSha = initialize(tooling);
     const workflow = readFileSync(resolve(import.meta.dirname, "../../.github/workflows/container-recovery.yml"), "utf8");
     const script = workflow.split("      - name: Validate separate tooling and release source boundaries\n")[1].split("\n\n")[0].replace(/^        run: /, "");
-    const env = { PATH: process.env.PATH, HOME: fixture.env.GITHUB_WORKSPACE, GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_WORKSPACE: fixture.env.GITHUB_WORKSPACE, GITHUB_REF: "refs/heads/master", GITHUB_SHA: toolingSha, RECOVERY_SOURCE_SHA: sourceSha, RECOVERY_TAG: "v1.0.2", RUNNER_TEMP: fixture.env.GITHUB_WORKSPACE, GITHUB_OUTPUT: resolve(fixture.env.GITHUB_WORKSPACE, "outputs") };
+    const env = { PATH: process.env.PATH, HOME: fixture.env.GITHUB_WORKSPACE, GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_WORKSPACE: fixture.env.GITHUB_WORKSPACE, GITHUB_REF: "refs/heads/js", GITHUB_SHA: toolingSha, RECOVERY_SOURCE_SHA: sourceSha, RECOVERY_TAG: "v1.0.2", RUNNER_TEMP: fixture.env.GITHUB_WORKSPACE, GITHUB_OUTPUT: resolve(fixture.env.GITHUB_WORKSPACE, "outputs") };
     const run = overrides => spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { cwd: fixture.env.GITHUB_WORKSPACE, env: { ...env, ...overrides }, encoding: "utf8", timeout: 8000 });
     const valid = run({});
     expect(valid.status, valid.stdout + valid.stderr).toBe(0);
@@ -244,7 +244,7 @@ describe("separate immutable source and reviewed tooling boundaries", () => {
         assert.equal(env.GITHUB_SHA, execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim());
         assert.equal(env.GITHUB_REF, "refs/tags/v1.0.2");
         assert.notEqual(process.env.GITHUB_SHA, env.GITHUB_SHA);
-        assert.equal(process.env.GITHUB_REF, "refs/heads/master");
+        assert.equal(process.env.GITHUB_REF, "refs/heads/js");
         return cwd + "/verification/" + env.GITHUB_SHA;
       }
     `);
@@ -258,7 +258,7 @@ describe("separate immutable source and reviewed tooling boundaries", () => {
     const toolingSha = initialize(tooling);
     const workflow = readFileSync(resolve(import.meta.dirname, "../../.github/workflows/container-recovery.yml"), "utf8");
     const script = workflow.split("      - name: Verify exact immutable release source with its original gates\n")[1].split("\n\n")[0].replace(/^        run: /, "");
-    const env = { PATH: process.env.PATH, HOME: fixture.env.GITHUB_WORKSPACE, GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_WORKSPACE: fixture.env.GITHUB_WORKSPACE, GITHUB_REF: "refs/heads/master", GITHUB_SHA: toolingSha, RECOVERY_SOURCE_SHA: sourceSha, RECOVERY_TAG: "v1.0.2", RUNNER_TEMP: fixture.env.GITHUB_WORKSPACE };
+    const env = { PATH: process.env.PATH, HOME: fixture.env.GITHUB_WORKSPACE, GITHUB_REPOSITORY: "ByKitsune/kitsune-router", GITHUB_WORKSPACE: fixture.env.GITHUB_WORKSPACE, GITHUB_REF: "refs/heads/js", GITHUB_SHA: toolingSha, RECOVERY_SOURCE_SHA: sourceSha, RECOVERY_TAG: "v1.0.2", RUNNER_TEMP: fixture.env.GITHUB_WORKSPACE };
     const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { cwd: fixture.env.GITHUB_WORKSPACE, env, encoding: "utf8", timeout: 8000 });
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ verificationDirectory: resolve(fixture.source, "verification", sourceSha) });

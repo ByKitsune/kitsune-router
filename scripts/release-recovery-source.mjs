@@ -24,7 +24,7 @@ export function validateOriginalRun(run, { tag, sha, runId, workflowId }) {
 
 export function eligibleCiRun(run, { sha, event, workflowId }) {
   return canonicalRun(run) && positiveId(run.id) && positiveId(workflowId) && run.workflow_id === workflowId &&
-    run.path === ".github/workflows/ci.yml" && run.head_sha === sha && run.head_branch === "master" && run.event === event &&
+    run.path === ".github/workflows/ci.yml" && run.head_sha === sha && run.head_branch === "js" && run.event === event &&
     run.status === "completed" && run.conclusion === "success";
 }
 
@@ -93,7 +93,7 @@ export function extractReleaseArchive(zip, artifact, file, run = command) {
 export function recoverReleaseFiles({ env = process.env, run = command, directory }) {
   assert.equal(env.GITHUB_REPOSITORY, REPOSITORY, "Recovery must run in the canonical repository");
   assert.equal(env.GITHUB_EVENT_NAME, "workflow_dispatch");
-  assert.equal(env.GITHUB_REF, "refs/heads/master", "Recovery must use the default branch");
+  assert.equal(env.GITHUB_REF, "refs/heads/js", "Recovery must use the default branch");
   assert(exact(env.GITHUB_SHA, /^[a-f0-9]{40}$/), "Invalid recovery workflow SHA");
   assert.equal(run("git", ["rev-parse", "HEAD"]).trim(), env.GITHUB_SHA, "Recovery checkout mismatch");
 
@@ -110,7 +110,7 @@ export function recoverReleaseFiles({ env = process.env, run = command, director
     return output ? output.split("\n").map(line => JSON.parse(line)) : [];
   };
   const repo = api("");
-  assert(repo.full_name === REPOSITORY && repo.default_branch === "master" && positiveId(repo.id), "Unexpected recovery repository");
+  assert(repo.full_name === REPOSITORY && repo.default_branch === "js" && positiveId(repo.id), "Unexpected recovery repository");
 
   const tagRef = "refs/tags/" + tag;
   const serverTag = api("/git/ref/tags/" + tag);
@@ -127,7 +127,7 @@ export function recoverReleaseFiles({ env = process.env, run = command, director
   assert(jobs.some(job => verifiedReleaseJob(job, runId, sha)), "Original release did not reach a tested package and npm upload attempt");
 
   const ciWorkflow = api("/actions/workflows/ci.yml");
-  const ciRuns = list("/actions/workflows/ci.yml/runs?branch=master&head_sha=" + sha + "&status=success&per_page=100", "workflow_runs");
+  const ciRuns = list("/actions/workflows/ci.yml/runs?branch=js&head_sha=" + sha + "&status=success&per_page=100", "workflow_runs");
   for (const event of ["push", "workflow_dispatch"]) {
     const matching = ciRuns.filter(ciRun => eligibleCiRun(ciRun, { sha, event, workflowId: ciWorkflow.id }));
     assert(matching.some(ciRun => verifiedCiJobs(list("/actions/runs/" + ciRun.id + "/jobs?per_page=100", "jobs"),
