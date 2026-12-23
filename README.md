@@ -126,7 +126,7 @@ Set `INITIAL_PASSWORD` securely in the invoking environment first. The example u
 - **Protocol translation:** Chat Completions, Responses, Anthropic Messages, Gemini and Ollama-compatible surfaces, with route-specific support. Unrepresentable controls or documents may be rejected rather than silently discarded.
 - **Local state:** SQLite configuration/usage plus installation secrets and optional auth/certificate files. Protect the whole data directory; do not assume all stored provider keys are encrypted at rest.
 - **Optional token-saving tools** include JavaScript RTK filters based on `v1.2.1` with selected `v1.3.0` fixes, Caveman `v5.1.0` and Ponytail `v5.4.0` prompt projections, managed Headroom `v0.46.0`, and opt-in PXPIPE `v0.18.4`. Savings, answer quality, and latency depend on the workload. [Component releases](docs/audit/2026-12-12-token-saver-components.md) · [Headroom setup](docs/OPERATIONS.md#local-and-remote-access)
-- **Usage visibility:** measured tokens, known cost subtotals and unknown prices are distinct. Estimates are not invoices; subscription credits are not API-dollar charges.
+- **Usage visibility:** measured tokens, known cost subtotals and unknown prices are distinct. See [per-key usage reports](docs/OPERATIONS.md#per-key-usage-reports) for the dashboard and authenticated API. Estimates are not invoices; subscription credits are not API-dollar charges.
 
 ## Migrating from ZenRouter / 9Router
 

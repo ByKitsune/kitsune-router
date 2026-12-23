@@ -111,6 +111,25 @@ The bundled models.dev snapshot compares exact provider products and model IDs. 
 
 Usage Overview also estimates recorded requests at the rates available now. The comparison uses the latest catalog observations and saved overrides, then applies the original request's delivered tier, token counts and cache counters. It rechecks prices while the dashboard is open. The comparison uses individual request histories because a daily legacy total cannot establish each request's tier or token thresholds. Incomplete quotes remain unknown. Recorded cost and provider-reported charges stay available separately. The authenticated `/api/usage/current-pricing` endpoint supports `today`, `24h`, `7d`, `30d`, `60d` and `all` through its `period` query parameter.
 
+## Per-key usage reports
+
+Open **Endpoint → API Keys → Show usage** to see today, 30 days and all retained history for each key. The **Key ID** is the identifier to use in filters. It is not the secret key you send to `/v1`. Keep the dashboard cookie jar private. Use a signed-in dashboard session or the local CLI's `x-kitsune-router-cli-token`, not an inference bearer key, for these management calls.
+
+```bash
+gateway=http://127.0.0.1:20128
+curl -fsS -b "$COOKIE_JAR" "$gateway/api/usage/keys?period=7d"
+curl -fsS -b "$COOKIE_JAR" --get "$gateway/api/usage/stats" \
+  --data-urlencode "period=30d" --data-urlencode "keyId=$key_id"
+```
+
+`GET /api/usage/keys` returns a `period` and a `keys` array. Each row has `keyId`, `keyName`, `requests`, `promptTokens`, `completionTokens`, `cost` and `lastUsed`. Add `keyId` to either URL to filter by one current key. An unknown ID returns 404. Invalid or repeated filters return 400. Authentication runs before lookup. The default period is `7d`; `today`, `7d`, `30d` and `60d` use calendar days in the server's time zone, `24h` is a rolling window and `all` has no lower cutoff.
+
+For the dashboard's three windows in one request, use `/api/usage/keys?view=summary` without `period`. These reports use retained, attributable requests, not legacy daily totals. Zero requests and a zero cost differ from an incomplete cost (`null`). Costs are recorded estimates, not a provider invoice. [Upstream usage request](https://github.com/decolua/9router/pull/6184) · [Report examples request](https://github.com/decolua/9router/issues/6228)
+
+## Opt-in route headers
+
+Set `KITSUNE_ROUTER_ROUTE_HEADERS=1` and restart only if every inference client may see routing names. Successful Chat, Messages and Responses requests can include `x-kitsune-router-provider` (alias or configured prefix), `x-kitsune-router-model` (selected route, not proof of the upstream's wire ID), `x-kitsune-router-combo` (outer combo, when applicable) and `x-kitsune-router-attempts`. Names that are unsafe in headers are omitted. The count includes account attempts and Fusion seats started by the chat router, not internal HTTP retries or token refreshes. An SSE response reports the selected route when its headers are sent, not a guarantee the stream will finish. The default is off. [Upstream routing diagnostics](https://github.com/decolua/9router/pull/5313)
+
 ## Limit retries and reserve account quota
 
 **Profile → Routing Strategy → Chat attempt limits** sets the maximum number of account selections and the time allowed to start new attempts per model. Provider and combo limits apply together. Disable transient retries in the same editor for faster failover. Active responses keep streaming.
@@ -118,6 +137,16 @@ Usage Overview also estimates recorded requests at the rates available now. The 
 **Providers → Codex or Claude Code → Edit → Account usage limits** sets separate percentages of usage for five-hour and weekly windows. Empty fields leave the corresponding window unrestricted. At 50%, the router stops selecting that account once a fresh observation shows half the allowance used. The router also skips capped accounts when it cannot verify the configured windows. An unavailable usage endpoint can therefore prevent routing. Concurrent requests and delayed provider reports can exceed the observed threshold. Background auto-ping skips capped accounts.
 
 Both settings are optional. Auto-ping checks up to four eligible accounts at a time. Simultaneous quota selectors can share an observation, but one caller's cancellation does not cancel a sibling. Claude, Codex and OpenRouter quota reads reject incomplete or oversized responses rather than treating missing counters as available quota. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
+
+## Managing large connection pools
+
+Provider connections display up to 40 rows per page. Priority arrows use the order of the whole pool, including paused accounts, so an account at a page boundary can move to the adjacent page. If another operator moved either neighbor first, the dashboard refreshes the order instead of replaying the move against a different account. Check the refreshed positions before trying again. Pagination bounds the displayed rows, not the size of the initial account list.
+
+## Quota Tracker and Codex reset credits
+
+**Hide connection** removes a row from this browser's Quota Tracker, including refreshes and bulk actions. Open **Hidden connections** to restore it. Hiding is not deactivation: the router and background auto-ping can still use the account. If local storage is blocked, the preference lasts only until you leave the page. [Upstream request](https://github.com/decolua/9router/pull/6258)
+
+Using a Codex reset credit is irreversible. On confirmation the router reads the account's credit list and targets the usable credit that expires first. An unavailable list, missing credit ID or expired selection does not authorize a default or substitute credit. Workers sharing one local SQLite database reject overlapping actions for the same connection or workspace. Without workspace metadata, distinct connections can only be matched by an identical access token. This local lock cannot establish whether a remote operation completed. If the outcome is uncertain, check the account's current usage and credit list before deciding whether to try again. [Upstream request](https://github.com/decolua/9router/issues/6088)
 
 ## Image references
 

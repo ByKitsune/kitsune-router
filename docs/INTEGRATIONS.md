@@ -17,6 +17,12 @@ curl http://localhost:20128/v1/models \
 
 Use an exact enabled model or configured combo from this response. `my-route` below is an **example combo you must create**, not a built-in model. The client environment variable `KITSUNE_ROUTER_API_KEY` holds a real issued gateway key; setting it does not create one. Protect keys and never commit them.
 
+The public model list and Gemini's `/v1beta/models` require active connections for account-backed providers. A fresh installation can still list credential-free models. Pausing the last account removes its paid routes. The dashboard catalog and `/v1/models/info` may still describe a registered model; neither grants access. Discovery uses the first active account for live metadata, not the union of every account's entitlements. Saved combos may be listed even when their members cannot currently serve a request.
+
+## Providers that require streaming
+
+For a custom OpenAI-compatible **Chat Completions** or **Responses API** node, enable **Force streaming upstream** when the provider only accepts streaming generations. All keys on that node use the same setting. Kitsune requests SSE from the provider but still returns one JSON response to clients that omit `stream` or set `stream: false`. Streaming clients continue receiving events. If the upstream accepts a generation but then sends a truncated stream, Kitsune reports the failure rather than replaying it on another account. The option is off by default and does not apply to embeddings. [Upstream request](https://github.com/decolua/9router/pull/6191)
+
 ## OpenAI-compatible SDKs and editors
 
 Set base URL `http://localhost:20128/v1`, your gateway key, and the chosen route. Choose the client's OpenAI-compatible mode; a native provider login may bypass the custom endpoint.
@@ -184,6 +190,16 @@ The published Linux CLI 1.5.25 completed that model selection through Kitsune on
 To use the installed Command Code CLI through Kitsune Router, open `/connect` in the CLI and add a custom provider. Choose the OpenAI-compatible Chat wire, enter the Kitsune base URL ending in `/v1`, supply a Kitsune API key, and add the exact route ID from the gateway's model list. Choose the resulting provider/model in `/model`. Command Code also accepts the Responses wire for routes that implement it. [Command Code BYOK guide](https://commandcode.ai/docs/byok)
 
 To use Command Code as an upstream, its public Provider API supports third-party clients. In Kitsune's **Providers** page, select **Add OpenAI Compatible**, choose **Chat Completions** or **Responses API** for the desired model, and set the base URL to `https://api.commandcode.ai/provider/v1`. Connect a Command Code Studio key with API access. For a model served through Messages, select **Add Anthropic Compatible** and use the same base URL. The provider documents the endpoint choices per model and bills requests against the applicable API allowance or credits. [Command Code Provider API](https://commandcode.ai/docs/provider)
+
+For the three HTTPS Provider API endpoints above, send `CommandCode-Session-Id` with a stable, non-secret conversation ID (1–256 printable ASCII characters). Kitsune accepts Command Code's documented alternative session headers too. Without one, Kitsune generates a fresh ID for that upstream attempt and reuses it for its HTTP retries. Send the ID yourself to preserve continuity across turns and account changes. Session IDs are not authentication and should not contain a prompt, API key or user email. [Publisher's session contract](https://commandcode.ai/docs/provider#session-id) · [Upstream change](https://github.com/decolua/9router/pull/6259)
+
+## AssemblyAI pre-recorded transcription
+
+Use `assemblyai/assemblyai-stt-3-7` or `assemblyai/universal-2` with a multipart file on `/v1/audio/transcriptions`. The `language` field pins a language code; omit it for detection. Existing `best` and `nano` routes map to these two models respectively. Previous-generation Universal-3 Pro and Universal-3.5 Pro remain addressable by their original IDs but are no longer suggested. Realtime WebSocket models are not interchangeable with this endpoint.
+
+Use a gateway bearer key for the client and store the AssemblyAI API key **without** a `Bearer` prefix in Providers. Both connection checks issue a read-only [list transcripts](https://www.assemblyai.com/docs/api-reference/transcripts/list) request and discard the response body. A rate limit or network failure does not prove the key is invalid. The router does not resubmit a job after an ambiguous submission or failed poll. Check the provider's job list before retrying.
+
+The provider quotes [base prices](https://www.assemblyai.com/llms/pricing.md) of $0.21 per submitted audio hour for STT-3.7 and $0.15 for Universal-2, before channel multipliers and add-ons. They are not text-token costs. [Models and legacy identifiers](https://www.assemblyai.com/llms/models.md)
 
 ## Remote endpoints and errors
 
