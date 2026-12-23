@@ -18,11 +18,41 @@ import EndpointRow from "./components/EndpointRow";
 import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
+import KeyUsageSummary, { useKeyUsage } from "./components/KeyUsageSummary";
 import WorkspaceIntro from "../components/WorkspaceIntro";
 import "../cli-tools/integration-workspace.css";
+
+async function loadKeys(signal) {
+  const response = await fetch("/api/keys", { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load API keys.");
+  const data = await response.json();
+  if (!Array.isArray(data?.keys)) throw new Error("Invalid key list");
+  return data.keys;
+}
+
+async function initialKeys(signal) {
+  const existing = await loadKeys(signal);
+  if (existing.length) return existing;
+  signal.throwIfAborted();
+  // Only an authoritative empty list may trigger first-run provisioning.
+  // Concurrent tabs can race; the database decides which one creates the key.
+  const response = await fetch("/api/keys", {
+    method: "POST", signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Default Key", onlyIfEmpty: true }),
+  });
+  if (!response.ok) throw new Error("Could not create the initial key");
+  return response.status === 201 ? [await response.json()] : loadKeys(signal);
+}
+
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [keysFailed, setKeysFailed] = useState(false);
+  const [reloadKeys, setReloadKeys] = useState(0);
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [createFailed, setCreateFailed] = useState(false);
+  const usage = useKeyUsage(keys);
   const [showAddModal, setShowAddModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [createdKey, setCreatedKey] = useState(null);
@@ -146,35 +176,25 @@ export default function APIPageClient({ machineId }) {
   }, [tsInstallLog]);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const fetchKeys = async () => {
-          const res = await fetch("/api/keys");
-          if (!res.ok) return [];
-          const data = await res.json();
-          return data.keys || [];
-        };
-
-        let existing = await fetchKeys();
-        // Auto-provision a default key for first-time users so the endpoint works out of the box.
-        if (existing.length === 0) {
-          try {
-            const createRes = await fetch("/api/keys", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ name: "Default Key" }),
-            });
-            if (createRes.ok) existing = await fetchKeys();
-          } catch { /* fall through to empty render */ }
-        }
-        if (!cancelled) setKeys(existing);
-      } catch (error) {
-        console.log("Error fetching data:", error);
-      } finally {
-        if (!cancelled) setLoading(false);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let active = true;
+    initialKeys(controller.signal).then(existing => {
+      if (active) {
+        setKeys(existing);
+        setKeysFailed(false);
       }
-    })();
+    }).catch(() => {
+      if (active) setKeysFailed(true);
+    }).finally(() => {
+      clearTimeout(timer);
+      if (active) setLoading(false);
+    });
+    return () => { active = false; clearTimeout(timer); controller.abort(); };
+  }, [reloadKeys]);
+
+  useEffect(() => {
+    let cancelled = false;
     (async () => {
       setTunnelChecking(true);
       try {
@@ -286,36 +306,7 @@ export default function APIPageClient({ machineId }) {
     }
   };
 
-  const fetchData = async () => {
-    try {
-      const fetchKeys = async () => {
-        const res = await fetch("/api/keys");
-        if (!res.ok) return [];
-        const data = await res.json();
-        return data.keys || [];
-      };
-
-      let existing = await fetchKeys();
-      // Auto-provision a default key for first-time users so the endpoint works out of the box.
-      if (existing.length === 0) {
-        try {
-          const createRes = await fetch("/api/keys", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: "Default Key" }),
-          });
-          if (createRes.ok) existing = await fetchKeys();
-        } catch { /* fall through to empty render */ }
-      }
-      setKeys(existing);
-    } catch (error) {
-      console.log("Error fetching data:", error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // u2500u2500u2500 Cloudflare Tunnel handlers
+  // Cloudflare Tunnel handlers
   // Ping tunnel health until reachable. Race multiple URLs (shortlink + direct) — 1 OK is enough.
   const pingTunnelHealth = async (...urls) => {
     setTunnelLoading(true);
@@ -656,24 +647,25 @@ export default function APIPageClient({ machineId }) {
   };
 
   const handleCreateKey = async () => {
-    if (!newKeyName.trim()) return;
-
+    if (!newKeyName.trim() || creatingKey) return;
+    setCreatingKey(true);
+    setCreateFailed(false);
     try {
       const res = await fetch("/api/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName }),
+        body: JSON.stringify({ name: newKeyName.trim() }),
       });
+      if (!res.ok) throw new Error("Key creation failed");
       const data = await res.json();
-
-      if (res.ok) {
-        setCreatedKey(data.key);
-        await fetchData();
-        setNewKeyName("");
-        setShowAddModal(false);
-      }
-    } catch (error) {
-      console.log("Error creating key:", error);
+      setKeys(previous => [...previous, data]);
+      setCreatedKey(data.key);
+      setNewKeyName("");
+      setShowAddModal(false);
+    } catch {
+      setCreateFailed(true);
+    } finally {
+      setCreatingKey(false);
     }
   };
 
@@ -686,7 +678,7 @@ export default function APIPageClient({ machineId }) {
         try {
           const res = await fetch(`/api/keys/${id}`, { method: "DELETE" });
           if (res.ok) {
-            setKeys(keys.filter((k) => k.id !== id));
+            setKeys(previous => previous.filter((k) => k.id !== id));
             setVisibleKeys(prev => {
               const next = new Set(prev);
               next.delete(id);
@@ -716,7 +708,7 @@ export default function APIPageClient({ machineId }) {
   };
 
   const maskKey = (fullKey) => {
-    if (!fullKey || fullKey.length <= 10) return fullKey || "";
+    if (!fullKey || fullKey.length <= 10) return "••••••••";
     return fullKey.slice(0, 6) + "•".repeat(fullKey.length - 10) + fullKey.slice(-4);
   };
 
@@ -1028,9 +1020,17 @@ export default function APIPageClient({ machineId }) {
             <span className="material-symbols-outlined text-primary">vpn_key</span>
             API Keys
           </h2>
-          <Button icon="add" onClick={() => setShowAddModal(true)}>
-            Create Key
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {keys.length > 0 && (
+              <Button variant="outline" aria-expanded={usage.visible} aria-controls="endpoint-keys"
+                onClick={usage.visible ? usage.hide : usage.refresh}>
+                {usage.visible ? "Hide usage" : "Show usage"}
+              </Button>
+            )}
+            <Button icon="add" disabled={keysFailed} onClick={() => { setCreateFailed(false); setShowAddModal(true); }}>
+              Create Key
+            </Button>
+          </div>
         </div>
 
         <div className="mb-5 flex items-start justify-between gap-4 border-b border-border-subtle pb-5">
@@ -1053,7 +1053,21 @@ export default function APIPageClient({ machineId }) {
           </div>
         )}
 
-        {keys.length === 0 ? (
+        {usage.visible && keys.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2 text-xs text-text-muted">
+            <p role="status">{usage.failed ? "Could not load key usage." : usage.loading ? "Loading key usage…" : "Estimates use retained requests only."}</p>
+            <Button size="sm" variant="ghost" icon="refresh" disabled={usage.loading} onClick={usage.refresh}>
+              {usage.failed ? "Retry" : "Refresh"}
+            </Button>
+          </div>
+        )}
+
+        {keysFailed ? (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-4 text-sm text-text-muted">
+            Could not load API keys.
+            <Button variant="outline" onClick={() => setReloadKeys(value => value + 1)}>Retry</Button>
+          </div>
+        ) : keys.length === 0 ? (
           <div className="text-center py-8">
             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-primary/10 text-primary mb-4">
               <span className="material-symbols-outlined text-[32px]">vpn_key</span>
@@ -1065,7 +1079,7 @@ export default function APIPageClient({ machineId }) {
             </Button>
           </div>
         ) : (
-          <div className="integration-key-list flex flex-col" role="list" aria-label="API Keys" tabIndex={0}>
+          <div id="endpoint-keys" className="integration-key-list flex flex-col" role="list" aria-label="API Keys" tabIndex={0}>
             {keys.map((key) => (
               <div
                 key={key.id}
@@ -1103,6 +1117,12 @@ export default function APIPageClient({ machineId }) {
                   </p>
                   {key.isActive === false && (
                     <p className="text-xs text-orange-500 mt-1">Paused</p>
+                  )}
+                  {usage.visible && (
+                    <>
+                      <p className="mt-1 text-xs text-text-muted">Key ID: <code className="select-all break-all">{key.id}</code></p>
+                      {usage.byId && <KeyUsageSummary row={usage.byId.get(key.id)} />}
+                    </>
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2 self-end sm:self-auto">
@@ -1158,8 +1178,9 @@ export default function APIPageClient({ machineId }) {
             onChange={(e) => setNewKeyName(e.target.value)}
             placeholder="Production Key"
           />
+          {createFailed && <p role="alert" className="text-sm text-warning">Could not confirm creation. Check the key list before trying again.</p>}
           <div className="flex gap-2">
-            <Button onClick={handleCreateKey} fullWidth disabled={!newKeyName.trim()}>
+            <Button onClick={handleCreateKey} fullWidth loading={creatingKey} disabled={!newKeyName.trim()}>
               Create
             </Button>
             <Button
@@ -1188,7 +1209,7 @@ export default function APIPageClient({ machineId }) {
               Save this key now!
             </p>
             <p className="text-sm text-yellow-700 dark:text-yellow-300">
-              This is the only time you will see this key. Store it securely.
+              Store this key securely. Anyone with it can send requests through your gateway.
             </p>
           </div>
           <div className="flex gap-2">
