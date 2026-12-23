@@ -2,46 +2,84 @@
 
 import { PROVIDER_ACCOUNT_STRATEGIES, updateAccountStrategy } from "@/shared/components/accountStrategies.js";
 
-import { memo, useState, useEffect, useCallback, useRef } from "react";
+import { memo, useState, useEffect, useCallback, useRef, useId } from "react";
+import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
 import { getStatusLabel, getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import { savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import PropTypes from "prop-types";
 import { Card, Badge, Button, Modal, Select, Toggle, EditConnectionModal, ConfirmModal } from "@/shared/components";
 
-// ── CooldownTimer ──────────────────────────────────────────────
-function CooldownTimer({ until }) {
-  const [remaining, setRemaining] = useState("");
+// Only visible, active accounts with a future lock subscribe. One clock
+// drives their small status badges, not the entire connection controls.
+const cooldowns = new Set();
+let cooldownInterval;
 
-  useEffect(() => {
-    const update = () => {
-      const diff = new Date(until).getTime() - Date.now();
-      if (diff <= 0) { setRemaining(""); return; }
-      const s = Math.floor(diff / 1000);
-      if (s < 60) setRemaining(`${s}s`);
-      else if (s < 3600) setRemaining(`${Math.floor(s / 60)}m ${s % 60}s`);
-      else setRemaining(`${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
-    };
-    update();
-    const t = setInterval(update, 1000);
-    return () => clearInterval(t);
-  }, [until]);
-
-  if (!remaining) return null;
-  return <span className="text-xs text-orange-500 font-mono">⏱ {remaining}</span>;
+function watchCooldown(connection, setRemaining) {
+  let until = 0;
+  const stop = () => {
+    if (cooldowns.delete(update) && !cooldowns.size) clearInterval(cooldownInterval);
+  };
+  const update = (now) => {
+    if (until <= now) {
+      until = 0;
+      for (const key in connection) {
+        if (!key.startsWith("modelLock_")) continue;
+        const expires = new Date(connection[key]).getTime();
+        if (expires > now && (!until || expires < until)) until = expires;
+      }
+      if (!until) {
+        setRemaining("");
+        stop();
+        return;
+      }
+    }
+    const s = Math.ceil((until - now) / 1000);
+    if (s < 60) setRemaining(`${s}s`);
+    else if (s < 3600) setRemaining(`${Math.floor(s / 60)}m ${s % 60}s`);
+    else setRemaining(`${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
+  };
+  update(Date.now());
+  if (!until) return;
+  if (!cooldowns.size) {
+    cooldownInterval = setInterval(() => {
+      const now = Date.now();
+      for (const tick of cooldowns) tick(now);
+    }, 1000);
+  }
+  cooldowns.add(update);
+  return stop;
 }
 
-CooldownTimer.propTypes = { until: PropTypes.string.isRequired };
+function ConnectionStatus({ connection }) {
+  const [remaining, setRemaining] = useState("");
+  useEffect(() => {
+    if (connection.isActive !== false) return watchCooldown(connection, setRemaining);
+  }, [connection]);
+
+  const accessRestricted = Boolean(savedClaudeAccessRestriction(connection));
+  const effectiveStatus = connection.testStatus === "unavailable" && !remaining ? "active" : connection.testStatus;
+  return (
+    <>
+      <Badge variant={getConnectionStatusVariant(accessRestricted || connection.isActive, effectiveStatus)} size="sm" dot>
+        {connection.isActive === false && !accessRestricted ? "disabled" : getStatusLabel(effectiveStatus)}
+      </Badge>
+      {remaining && connection.isActive !== false && <span className="text-xs text-orange-500 font-mono">⏱ {remaining}</span>}
+      {connection.lastError && (connection.isActive !== false || accessRestricted) && (
+        <span className="text-xs text-red-500 truncate max-w-[300px]" title={connection.lastError}>{connection.lastError}</span>
+      )}
+    </>
+  );
+}
 
 // ── ConnectionRow ──────────────────────────────────────────────
 function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
-  const [isCooldown, setIsCooldown] = useState(false);
+  const nameId = useId();
   const proxyDropdownRef = useRef(null);
 
-  const proxyPoolMap = new Map((proxyPools || []).map((p) => [p.id, p]));
   const boundProxyPoolId = connection.providerSpecificData?.proxyPoolId || null;
-  const boundProxyPool = boundProxyPoolId ? proxyPoolMap.get(boundProxyPoolId) : null;
+  const boundProxyPool = boundProxyPoolId ? proxyPools.find(pool => pool.id === boundProxyPoolId) : null;
   const hasLegacyProxy = connection.providerSpecificData?.connectionProxyEnabled === true && !!connection.providerSpecificData?.connectionProxyUrl;
   const hasAnyProxy = !!boundProxyPoolId || hasLegacyProxy;
 
@@ -62,22 +100,6 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
   const noProxyText = boundProxyPool?.noProxy || connection.providerSpecificData?.connectionNoProxy || "";
   const proxyBadgeVariant = boundProxyPool?.isActive === true ? "success" : (boundProxyPoolId || hasLegacyProxy) ? "error" : "default";
 
-  const modelLockUntil = Object.entries(connection)
-    .filter(([k]) => k.startsWith("modelLock_"))
-    .map(([, v]) => v).filter(Boolean).sort()[0] || null;
-
-  useEffect(() => {
-    const check = () => {
-      const until = Object.entries(connection)
-        .filter(([k]) => k.startsWith("modelLock_"))
-        .map(([, v]) => v).filter(v => v && new Date(v).getTime() > Date.now()).sort()[0] || null;
-      setIsCooldown(!!until);
-    };
-    check();
-    const t = modelLockUntil ? setInterval(check, 1000) : null;
-    return () => { if (t) clearInterval(t); };
-  }, [modelLockUntil, connection]);
-
   useEffect(() => {
     if (!showProxyDropdown) return;
     const handler = (e) => {
@@ -88,14 +110,7 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
     return () => document.removeEventListener("mousedown", handler);
   }, [showProxyDropdown]);
 
-  const effectiveStatus = connection.testStatus === "unavailable" && !isCooldown ? "active" : connection.testStatus;
-  const accessRestricted = Boolean(savedClaudeAccessRestriction(connection));
-
-  const getStatusVariant = () => getConnectionStatusVariant(accessRestricted || connection.isActive, effectiveStatus);
-
-  const displayName = isOAuth
-    ? connection.name || connection.email || connection.displayName || "OAuth Account"
-    : connection.name;
+  const displayName = connection.name || connection.email || connection.displayName || (isOAuth ? "OAuth Account" : "API Key");
 
   const handleSelectProxy = async (poolId) => {
     setUpdatingProxy(true);
@@ -104,34 +119,24 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
   };
 
   return (
-    <div className={`group flex flex-col gap-3 rounded-lg border border-transparent px-3 py-3 sm:flex-row sm:items-center sm:justify-between hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${connection.isActive === false ? "opacity-60" : ""}`}>
-      <div className="flex w-full min-w-0 flex-1 items-start gap-3 sm:items-center">
-        <div className="flex flex-col">
-          <button onClick={() => onMoveUp(index)} disabled={isFirst} aria-label="Move up" className={`flex h-7 w-8 items-center justify-center rounded ${isFirst ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
-            <span className="material-symbols-outlined text-sm">keyboard_arrow_up</span>
-          </button>
-          <button onClick={() => onMoveDown(index)} disabled={isLast} aria-label="Move down" className={`flex h-7 w-8 items-center justify-center rounded ${isLast ? "text-text-muted/30 cursor-not-allowed" : "hover:bg-sidebar text-text-muted hover:text-primary"}`}>
-            <span className="material-symbols-outlined text-sm">keyboard_arrow_down</span>
-          </button>
+    <div role="group" aria-labelledby={nameId} className={`group flex min-w-0 flex-col gap-3 rounded-lg border border-transparent px-2 py-3 sm:px-3 sm:flex-row sm:items-center sm:justify-between hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${connection.isActive === false ? "opacity-60" : ""}`}>
+      <div className="flex w-full min-w-0 flex-1 items-start gap-2 sm:items-center sm:gap-3">
+        <div className="flex shrink-0 flex-col">
+          <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_up" onClick={() => onMoveUp(index)} disabled={isFirst} aria-label="Move up" className="w-11 sm:w-8" />
+          <Button type="button" variant="ghost" size="sm" icon="keyboard_arrow_down" onClick={() => onMoveDown(index)} disabled={isLast} aria-label="Move down" className="w-11 sm:w-8" />
         </div>
-        <span className="material-symbols-outlined text-base text-text-muted">{isOAuth ? "lock" : "key"}</span>
+        <span aria-hidden="true" className="material-symbols-outlined text-base text-text-muted">{isOAuth ? "lock" : "key"}</span>
         <div className="flex-1 min-w-0">
-          <p className="text-sm font-medium truncate">{displayName}</p>
+          <p id={nameId} data-i18n-skip className="text-sm font-medium truncate">{displayName}</p>
           <div className="flex flex-wrap items-center gap-2 mt-1">
-            <Badge variant={getStatusVariant()} size="sm" dot>
-              {connection.isActive === false && !accessRestricted ? "disabled" : getStatusLabel(effectiveStatus)}
-            </Badge>
+            <ConnectionStatus connection={connection} />
             {hasAnyProxy && <Badge variant={proxyBadgeVariant} size="sm">Proxy</Badge>}
-            {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
-            {connection.lastError && (connection.isActive !== false || accessRestricted) && (
-              <span className="text-xs text-red-500 truncate max-w-[300px]" title={connection.lastError}>{connection.lastError}</span>
-            )}
             <span className="text-xs text-text-muted">#{connection.priority}</span>
           </div>
           {hasAnyProxy && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <span className="text-[11px] text-text-muted truncate max-w-[420px]" title={proxyDisplayText}>{proxyDisplayText}</span>
-              {maskedProxyUrl && <code className="text-[10px] font-mono bg-black/5 dark:bg-white/5 px-1 py-0.5 rounded text-text-muted">{maskedProxyUrl}</code>}
+              {maskedProxyUrl && <code className="truncate text-[10px] font-mono bg-black/5 dark:bg-white/5 px-1 py-0.5 rounded text-text-muted">{maskedProxyUrl}</code>}
               {noProxyText && <span className="text-[11px] text-text-muted truncate max-w-[320px]" title={noProxyText}>no_proxy: {noProxyText}</span>}
             </div>
           )}
@@ -150,7 +155,7 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
                 <span className="text-[10px] leading-tight">Proxy</span>
               </button>
               {showProxyDropdown && (
-                <div className="absolute right-0 top-full mt-1 z-50 bg-bg border border-border rounded-lg shadow-lg py-1 min-w-[160px]">
+                <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 z-50 bg-bg border border-border rounded-lg shadow-lg py-1 w-40 max-h-48 overflow-y-auto break-words">
                   <button onClick={() => handleSelectProxy("__none__")} className={`w-full text-left px-3 py-1.5 text-sm hover:bg-black/5 dark:hover:bg-white/5 ${!boundProxyPoolId ? "text-primary font-medium" : "text-text-main"}`}>None</button>
                   {(proxyPools || []).map((pool) => (
                     <button key={pool.id} onClick={() => handleSelectProxy(pool.id)} className={`w-full text-left px-3 py-1.5 text-sm hover:bg-black/5 dark:hover:bg-white/5 ${boundProxyPoolId === pool.id ? "text-primary font-medium" : "text-text-main"}`}>{pool.name}</button>
@@ -160,15 +165,15 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, index
             </div>
           )}
           <button onClick={() => onEdit(connection)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary">
-            <span className="material-symbols-outlined text-[18px]">edit</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">edit</span>
             <span className="text-[10px] leading-tight">Edit</span>
           </button>
           <button onClick={() => onDelete(connection.id)} className="flex min-h-11 min-w-11 flex-col items-center justify-center rounded-lg px-2 py-1 hover:bg-red-500/10 text-red-500">
-            <span className="material-symbols-outlined text-[18px]">delete</span>
+            <span aria-hidden="true" className="material-symbols-outlined text-[18px]">delete</span>
             <span className="text-[10px] leading-tight">Delete</span>
           </button>
         </div>
-        <Toggle size="sm" checked={connection.isActive ?? true} onChange={(v) => onToggleActive(connection.id, v)} title={(connection.isActive ?? true) ? "Disable" : "Enable"} />
+        <Toggle size="sm" aria-labelledby={nameId} checked={connection.isActive ?? true} onChange={(v) => onToggleActive(connection.id, v)} />
       </div>
     </div>
   );
@@ -321,34 +326,59 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("1");
   const [confirmState, setConfirmState] = useState(null);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [deleteFailed, setDeleteFailed] = useState(false);
+  const headingRef = useRef(null);
+  const rangeRef = useRef(null);
+  const readRef = useRef(null);
 
-  const fetch_ = useCallback(async () => {
-    try {
-      const [connRes, proxyRes, settingsRes] = await Promise.all([
-        fetch("/api/providers", { cache: "no-store" }),
-        fetch("/api/proxy-pools?isActive=true", { cache: "no-store" }),
-        fetch("/api/settings", { cache: "no-store" }),
-      ]);
-      const connData = await connRes.json();
-      const proxyData = await proxyRes.json();
-      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
-      if (connRes.ok) setConnections((connData.connections || []).filter((c) => c.provider === providerId));
-      if (proxyRes.ok) setProxyPools(proxyData.proxyPools || []);
-      const override = (settingsData.providerStrategies || {})[providerId] || {};
-      setProviderStrategy(override.fallbackStrategy || null);
-      setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
-    } catch (e) { console.log("ConnectionsCard fetch error:", e); }
-    finally { setLoading(false); }
+  const fetchConnections = useCallback(() => {
+    readRef.current?.abort();
+    const controller = new AbortController();
+    readRef.current = controller;
+    return fetch("/api/providers", { cache: "no-store", signal: controller.signal })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(data?.connections)) {
+          setLoadFailed(true);
+          return;
+        }
+        const rows = data.connections.filter(c => c.provider === providerId);
+        setConnections(rows);
+        setPageIndex(page => Math.min(page, Math.max(0, Math.ceil(rows.length / CONNECTIONS_PER_PAGE) - 1)));
+        setLoadFailed(false);
+      })
+      .catch(() => { if (!controller.signal.aborted) setLoadFailed(true); });
   }, [providerId]);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await fetch_();
-      if (cancelled) return;
-    })();
-    return () => { cancelled = true; };
-  }, [fetch_]);
+    const controller = new AbortController();
+    const options = { cache: "no-store", signal: controller.signal };
+    const connectionsRead = fetchConnections();
+    const poolsRead = fetch("/api/proxy-pools?isActive=true", options)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => { if (!controller.signal.aborted && data) setProxyPools(data.proxyPools || []); })
+      .catch(error => { if (!controller.signal.aborted) console.log("Error loading proxy pools:", error); });
+    const settingsRead = fetch("/api/settings", options)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (controller.signal.aborted || !data) return;
+        const override = data.providerStrategies?.[providerId] || {};
+        setProviderStrategy(override.fallbackStrategy || null);
+        setProviderStickyLimit(String(override.stickyRoundRobinLimit ?? 1));
+      })
+      .catch(error => { if (!controller.signal.aborted) console.log("Error loading account selection:", error); });
+    // Don't expose editable defaults while the initial settings are in flight.
+    Promise.all([connectionsRead, poolsRead, settingsRead]).then(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => {
+      controller.abort();
+      readRef.current?.abort();
+    };
+  }, [fetchConnections, providerId]);
 
   const saveStrategy = async (strategy, stickyLimit) => {
     try {
@@ -360,31 +390,31 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
     } catch (e) { console.log("saveStrategy error:", e); }
   };
 
-  const handleSwapPriority = useCallback(async (i1, i2) => {
-    const next = [...connections];
-    [next[i1], next[i2]] = [next[i2], next[i1]];
-    setConnections(next);
-    try {
-      await Promise.all([
-        fetch(`/api/providers/${next[i1].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ priority: i1 }) }),
-        fetch(`/api/providers/${next[i2].id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ priority: i2 }) }),
-      ]);
-    } catch { await fetch_(); }
-  }, [connections, fetch_]);
+  const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
+    providerId, connections, setConnections, fetchConnections
+  );
 
-  const handleDelete = useCallback(async (id) => {
+  const handleDelete = useCallback((id) => {
+    const trigger = document.activeElement;
+    setDeleteFailed(false);
     setConfirmState({
       title: "Delete Connection",
       message: "Delete this connection?",
       onConfirm: async () => {
         setConfirmState(null);
         try {
-          const res = await fetch(`/api/providers/${id}`, { method: "DELETE" });
-          if (res.ok) setConnections((prev) => prev.filter((c) => c.id !== id));
-        } catch (e) { console.log("delete error:", e); }
+          const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (!res.ok) {
+            setDeleteFailed(true);
+            return;
+          }
+          if (document.activeElement === trigger) headingRef.current?.focus();
+          // A delete renumbers the provider, including previously tied priorities.
+          await fetchConnections();
+        } catch { setDeleteFailed(true); }
       }
     });
-  }, []);
+  }, [fetchConnections]);
 
   const handleToggleActive = useCallback(async (id, isActive) => {
     try {
@@ -407,7 +437,7 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   const handleSaveApiKey = async (formData) => {
     try {
       const res = await fetch("/api/providers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: providerId, ...formData }) });
-      if (res.ok) { await fetch_(); return true; }
+      if (res.ok) { await fetchConnections(); return true; }
     } catch (e) { console.log("save apikey error:", e); }
     return false;
   };
@@ -415,17 +445,25 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
   const handleUpdateConnection = async (formData) => {
     try {
       const res = await fetch(`/api/providers/${selectedConnection.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formData) });
-      if (res.ok) { await fetch_(); setShowEditModal(false); }
+      if (res.ok) { await fetchConnections(); setShowEditModal(false); }
     } catch (e) { console.log("update connection error:", e); }
   };
 
   if (loading) return <Card><div className="h-20 animate-pulse bg-black/5 rounded-lg" /></Card>;
 
+  const pageStart = pageIndex * CONNECTIONS_PER_PAGE;
+  const lastPage = Math.ceil(connections.length / CONNECTIONS_PER_PAGE) - 1;
+  const goToPage = (page) => {
+    setPageIndex(page);
+    // The button used to reach an edge is about to become disabled.
+    if (page === 0 || page === lastPage) rangeRef.current?.focus();
+  };
+
   return (
     <>
       <Card className="provider-detail-section">
         <div className="provider-detail-toolbar mb-5">
-          <h2 className="text-lg font-semibold">Connections</h2>
+          <h2 ref={headingRef} tabIndex={-1} className="text-lg font-semibold">Connections</h2>
           <div className="flex flex-wrap items-center gap-2">
             <Select
               aria-label="Account selection"
@@ -453,7 +491,13 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           </div>
         </div>
 
-        {connections.length === 0 ? (
+        {(moveFailed || deleteFailed) && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
+        {loadFailed ? (
+          <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-500">
+            Could not load
+            <Button size="sm" variant="secondary" onClick={() => fetchConnections()}>Retry</Button>
+          </div>
+        ) : connections.length === 0 ? (
           <div className="provider-empty-state">
             <span aria-hidden="true" className="material-symbols-outlined text-[28px] text-text-muted/60">link</span>
             <p className="text-sm text-text-muted">No connections yet</p>
@@ -461,16 +505,30 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
           </div>
         ) : (
           <>
-            <div className="flex min-w-0 flex-col divide-y divide-border-subtle">
-              {connections.map((conn, idx) => (
+            {lastPage > 0 && (
+              <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1 pb-2">
+                <span ref={rangeRef} tabIndex={-1} className="text-xs tabular-nums text-text-muted" aria-live="polite" aria-atomic="true">
+                  {pageStart + 1}–{Math.min(pageStart + CONNECTIONS_PER_PAGE, connections.length)} / {connections.length}
+                </span>
+                <div className="flex items-center">
+                  {lastPage > 1 && <Button type="button" variant="ghost" size="sm" icon="first_page" className="w-11" aria-label="First Page" disabled={!pageIndex} onClick={() => goToPage(0)} />}
+                  <Button type="button" variant="ghost" size="sm" icon="chevron_left" className="w-11" aria-label="Previous page" disabled={!pageIndex} onClick={() => goToPage(pageIndex - 1)} />
+                  <Button type="button" variant="ghost" size="sm" icon="chevron_right" className="w-11" aria-label="Next page" disabled={pageIndex === lastPage} onClick={() => goToPage(pageIndex + 1)} />
+                  {lastPage > 1 && <Button type="button" variant="ghost" size="sm" icon="last_page" className="w-11" aria-label="Last Page" disabled={pageIndex === lastPage} onClick={() => goToPage(lastPage)} />}
+                </div>
+              </div>
+            )}
+            <fieldset key={pageIndex} ref={listRef} disabled={moving} aria-busy={moving} aria-label="Connections" tabIndex={-1}
+              className="flex min-w-0 flex-col divide-y divide-border-subtle max-h-[min(500px,65dvh)] overflow-y-auto pr-1">
+              {connections.slice(pageStart, pageStart + CONNECTIONS_PER_PAGE).map((conn, offset) => (
                 <MemoConnectionRow
                   key={conn.id}
                   connection={conn}
                   proxyPools={proxyPools}
                   isOAuth={isOAuth}
-                  isFirst={idx === 0}
-                  isLast={idx === connections.length - 1}
-                  index={idx}
+                  isFirst={pageStart + offset === 0}
+                  isLast={pageStart + offset === connections.length - 1}
+                  index={pageStart + offset}
                   onMoveUp={handleMoveUp}
                   onMoveDown={handleMoveDown}
                   onToggleActive={handleToggleActive}
@@ -479,7 +537,7 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
                   onDelete={handleDelete}
                 />
               ))}
-            </div>
+            </fieldset>
             <div className="mt-4 flex justify-stretch sm:justify-start">
               <Button size="sm" icon="add" onClick={() => setShowAddModal(true)}>Add</Button>
             </div>

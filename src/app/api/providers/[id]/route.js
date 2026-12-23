@@ -1,5 +1,6 @@
 import { supportsQuotaCaps, validQuotaCaps } from "@/shared/utils/quotaCaps.js";
 import { NextResponse } from "next/server";
+import { moveProviderConnection } from "@/lib/db/repos/connectionsRepo.js";
 import {
   getProviderConnectionById,
   getProxyPoolById,
@@ -88,6 +89,25 @@ export async function PUT(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid connection update" }, { status: 400 });
+    }
+    if (Object.hasOwn(body, "move")) {
+      const { move } = body;
+      if (Object.keys(body).length !== 1 || !move || typeof move !== "object" || Array.isArray(move)
+        || Object.keys(move).length !== 3 || !["up", "down"].includes(move.direction)
+        || typeof move.provider !== "string" || !move.provider.trim()
+        || typeof move.neighborId !== "string" || !move.neighborId.trim() || move.neighborId === id) {
+        return NextResponse.json({ error: "Invalid connection move" }, { status: 400 });
+      }
+      const result = await moveProviderConnection(id, move);
+      if (!result) return NextResponse.json({ error: "Connection not found" }, { status: 404 });
+      if (result.stale) {
+        return NextResponse.json({ error: "Connection order changed", code: "STALE_CONNECTION_ORDER" }, { status: 409 });
+      }
+      return NextResponse.json(result);
+    }
+
     const {
       name,
       priority,

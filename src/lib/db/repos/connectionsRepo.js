@@ -142,6 +142,13 @@ function invalidateProviders(db, providers, runtime = false) {
   getScopedCache(db, "connectionViews").invalidate(scopes);
 }
 
+// Preserve the existing fallback for missing/zero priorities. Both reads and
+// moves use rowid as the stable input order for equal priorities, regardless
+// of which provider/activation index SQLite chooses.
+function comparePriority(a, b) {
+  return (a.priority || 999) - (b.priority || 999);
+}
+
 export async function getProviderConnections(filter = {}) {
   const db = await getAdapter();
   const provider = filter.provider || null;
@@ -155,10 +162,8 @@ export async function getProviderConnections(filter = {}) {
       const params = [];
       if (provider) { where.push("provider = ?"); params.push(provider); }
       if (active !== null) { where.push("isActive = ?"); params.push(active ? 1 : 0); }
-      const rows = db.all(`SELECT * FROM providerConnections${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`, params);
-      const list = rows.map(rowToConn);
-      list.sort((a, b) => (a.priority || 999) - (b.priority || 999));
-      return list;
+      const rows = db.all(`SELECT * FROM providerConnections${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY rowid`, params);
+      return rows.map(rowToConn).sort(comparePriority);
     });
     const runtime = db.all(`SELECT connectionId, data, updatedAt FROM connectionRuntime${provider ? " WHERE provider = ?" : ""}`, provider ? [provider] : []);
     const byId = new Map(runtime.map(row => [row.connectionId, row]));
@@ -241,12 +246,45 @@ function reorderInTx(db, providerId) {
     if (pDiff !== 0) return pDiff;
     return new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0);
   });
+  writePriorities(db, list);
+}
+
+function writePriorities(db, list) {
   list.forEach((c, i) => {
     const want = i + 1;
-    if ((c.priority || 0) !== want) {
+    if (c.priority !== want) {
       db.run(`UPDATE providerConnections SET priority = ? WHERE id = ?`, [want, c.id]);
     }
   });
+}
+
+// Check the exact edge the operator saw under the same write lock as the
+// swap. An overlapping move or replay must not move the account a second time.
+export async function moveProviderConnection(id, { provider, direction, neighborId }) {
+  const db = await getAdapter();
+  const result = db.transaction(() => {
+    const owner = db.get("SELECT provider FROM providerConnections WHERE id = ?", [id]);
+    if (!owner) return null;
+    if (owner.provider !== provider) return { stale: true };
+
+    // No credential JSON or runtime state is needed. Only changed ranks are
+    // written (two for a normalized pool; ties/gaps are resolved in GET order).
+    const rows = db.all("SELECT id, priority FROM providerConnections WHERE provider = ? ORDER BY rowid", [provider]);
+    rows.sort(comparePriority);
+    const index = rows.findIndex(row => row.id === id);
+    const target = index + (direction === "up" ? -1 : 1);
+    if (rows[target]?.id !== neighborId) return { stale: true };
+
+    [rows[index], rows[target]] = [rows[target], rows[index]];
+    writePriorities(db, rows);
+    bumpScopeRevisions(db, connectionScopes([provider]));
+    return {
+      connection: { id, priority: target + 1 },
+      neighbor: { id: neighborId, priority: index + 1 },
+    };
+  });
+  if (result?.connection) invalidateProviders(db, [provider]);
+  return result;
 }
 
 export async function createProviderConnection(data) {

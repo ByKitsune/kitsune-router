@@ -143,7 +143,7 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
     vm.runInNewContext(code, {
       module: target, exports: target.exports, fetch, console: { ...console, log() {} }, setTimeout, clearTimeout, URLSearchParams, AbortController,
       require(id) {
-        if (id === "react") return hooks;
+        if (id === "react") return { ...hooks, useLayoutEffect: hooks.useEffect };
         if (id === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
         if (id === "next/navigation") return { useParams: () => ({ id: currentProvider }), useRouter: () => ({ push() {} }) };
         if (id === "next/link") return { __esModule: true, default: "a" };
@@ -151,6 +151,7 @@ function fixture({ provider = "openai", googleEnabled = false, settings = {}, cu
         // Render the actual shared provider composition; styles have no behavior
         // in this deterministic hook/network fixture.
         if (id === "../components/ProviderWorkspace") return load("../components/ProviderWorkspace");
+        if (id === "../useConnectionMove") return load("../useConnectionMove");
         if (id === "@/shared/components/ModelLifecycleBadge") return load("../../../../../shared/components/ModelLifecycleBadge");
         if (id.endsWith(".css")) return {};
         if (id === "@/shared/components") return ui;
@@ -392,6 +393,60 @@ describe("Provider processing speed UI", () => {
     turn("Previous").props.onClick();
     tree = await page.flush();
     expect(rows()[0].props.index).toBe(360);
+  });
+
+  it("moves only the expected neighbor on the other page and reconciles a rejected move (#6100)", async () => {
+    const accounts = Array.from({ length: 41 }, (_, index) => ({
+      id: `pool-${index + 1}`, provider: "openai", priority: 1, name: `Key ${index + 1}`, isActive: false,
+    }));
+    const page = fixture({ accounts });
+    let tree = await page.mount();
+    const rows = () => nodes(tree).filter(node => node.type === "ConnectionRow");
+    const turn = async direction => {
+      nodes(tree).find(node => node.props?.["aria-label"] === `${direction} page`).props.onClick();
+      tree = await page.flush();
+    };
+    await turn("Next");
+    const url = "/api/providers/pool-41";
+    const move = page.hold("PUT", url);
+    const last = rows()[0].props;
+    const pending = last.onMoveUp(last.index);
+    await last.onMoveUp(last.index);
+    move.respond({ connection: { id: "pool-41", priority: 40 }, neighbor: { id: "pool-40", priority: 41 } });
+    await pending;
+    tree = await page.flush();
+    expect(page.requests.filter(request => request.method === "PUT")).toEqual([{
+      method: "PUT", url, body: { move: { provider: "openai", direction: "up", neighborId: "pool-40" } },
+    }]);
+    expect(rows()[0].props.connection).toMatchObject({ id: "pool-40", priority: 41 });
+    await turn("Previous");
+    expect(rows().at(-1).props.connection).toMatchObject({ id: "pool-41", priority: 40 });
+    const conflict = page.hold("PUT", url);
+    const moving = rows().at(-1).props;
+    const rejected = moving.onMoveDown(moving.index);
+    conflict.respond({ code: "STALE_CONNECTION_ORDER" }, 409);
+    await rejected;
+    tree = await page.flush();
+    expect(nodes(tree).some(node => node.props?.role === "alert" && text(node) === "Failed to save")).toBe(true);
+    expect(rows().at(-1).props.connection.id).toBe("pool-40");
+  });
+
+  it("ignores an old provider's failed move after changing providers (#6100)", async () => {
+    const accounts = ["openai", "codex"].flatMap(provider => [1, 2].map(priority => ({
+      provider, id: `${provider}-${priority}`, name: `Key ${priority}`, priority, isActive: false,
+    })));
+    const page = fixture({ accounts });
+    let tree = await page.mount();
+    const rows = () => nodes(tree).filter(node => node.type === "ConnectionRow");
+    const request = page.hold("PUT", "/api/providers/openai-1");
+    const first = rows()[0].props;
+    const pending = first.onMoveDown(first.index);
+    tree = await page.navigate("codex");
+    request.reject();
+    await pending;
+    tree = await page.flush();
+    expect(rows().map(row => row.props.connection.id)).toEqual(["codex-1", "codex-2"]);
+    expect(nodes(tree).some(node => node.props?.role === "alert" && text(node) === "Failed to save")).toBe(false);
   });
 
   it("does not reuse the previous account's speed catalog while the next account is loading", async () => {

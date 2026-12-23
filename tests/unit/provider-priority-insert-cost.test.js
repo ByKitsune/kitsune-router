@@ -99,6 +99,102 @@ describe("provider insertion ordering (#4311)", () => {
   });
 });
 
+describe("single-request adjacent account moves (#6100)", () => {
+  async function put(id, body) {
+    const { PUT } = await import("@/app/api/providers/[id]/route.js");
+    return PUT(new Request(`http://localhost/api/providers/${id}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }), { params: Promise.resolve({ id }) });
+  }
+
+  it("swaps only the selected neighbors across page 40/41 despite ties, preserving paused accounts and runtime data", async () => {
+    const provider = "selfhosted-stt";
+    const ids = [];
+    for (let i = 1; i <= 41; i++) {
+      const row = await createProviderConnection({
+        provider, authType: "apikey", name: `Account ${i}`, apiKey: `synthetic-private-${i}`,
+        priority: 1, isActive: i !== 41,
+      });
+      ids.push(row.id);
+    }
+    const id = ids[40];
+    const neighborId = ids[39];
+    await updateProviderConnection(id, { consecutiveUseCount: 7 });
+    await seed("other", 1);
+    const other = await getProviderConnections({ provider: "other" });
+    expect((await getProviderConnections()).filter(c => c.provider === provider).map(c => c.id)).toEqual(ids);
+    expect((await getProviderConnections({ provider })).map(c => c.id)).toEqual(ids);
+    await getProviderConnections({ provider, isActive: false });
+
+    const move = { provider, neighborId, direction: "up" };
+    const responses = await Promise.all([put(id, { move }), put(id, { move })]);
+    expect(responses.map(r => r.status).sort()).toEqual([200, 409]);
+    expect(await responses.find(r => r.ok).json()).toEqual({
+      connection: { id, priority: 40 }, neighbor: { id: neighborId, priority: 41 },
+    });
+    expect(await responses.find(r => !r.ok).json()).toMatchObject({ code: "STALE_CONNECTION_ORDER" });
+    const ordered = await getProviderConnections({ provider });
+    expect(ordered.map(c => c.id)).toEqual([...ids.slice(0, 39), id, neighborId]);
+    expect(ordered.map(c => c.priority)).toEqual(ids.map((_, i) => i + 1));
+    expect(await getProviderConnections({ provider, isActive: false })).toMatchObject([
+      { id, priority: 40, isActive: false, consecutiveUseCount: 7, apiKey: "synthetic-private-41" },
+    ]);
+    expect(await getProviderConnections({ provider: "other" })).toBe(other);
+
+    const down = await put(id, { move: { ...move, direction: "down" } });
+    expect(down.status).toBe(200);
+    expect(await down.json()).toEqual({
+      connection: { id, priority: 41 }, neighbor: { id: neighborId, priority: 40 },
+    });
+    expect((await getProviderConnections()).filter(c => c.provider === provider).map(c => c.id)).toEqual(ids);
+  });
+
+  it("rejects cross-provider, nonadjacent, wrong-direction and mixed edits without touching the pool", async () => {
+    const provider = "openai";
+    await seed(provider, 3);
+    await seed("other", 1);
+    const before = await getProviderConnections();
+    const [first, second, third] = before.filter(row => row.provider === provider);
+    const foreign = before.find(row => row.provider === "other");
+    const move = { provider, direction: "down", neighborId: second.id };
+    for (const stale of [
+      { ...move, provider: "other" }, { ...move, neighborId: foreign.id },
+      { ...move, direction: "up" }, { ...move, neighborId: third.id }, { ...move, neighborId: "deleted" },
+    ]) {
+      const result = await put(first.id, { move: stale });
+      expect(result.status).toBe(409);
+      expect(await result.json()).toMatchObject({ code: "STALE_CONNECTION_ORDER" });
+    }
+    for (const body of [
+      { move, priority: 9 }, { move, apiKey: "unexpected" }, { move, isActive: false },
+      { move: null }, { move: { ...move, direction: "sideways" } }, { move: { ...move, neighborId: first.id } },
+      { move: { ...move, provider: "" } }, { move: { ...move, neighborId: [second.id] } },
+      { move: { ...move, priority: 42 } },
+    ]) expect((await put(first.id, body)).status).toBe(400);
+    expect((await put("missing", { move })).status).toBe(404);
+    expect(await getProviderConnections()).toBe(before);
+    expect(await getProviderConnections({ provider })).toEqual([first, second, third]);
+  });
+
+  it("rolls back the first changed rank when SQLite rejects the second", async () => {
+    const provider = "openai";
+    await seed(provider, 3);
+    const before = await getProviderConnections({ provider });
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { moveProviderConnection } = await import("@/lib/db/repos/connectionsRepo.js");
+    const db = await getAdapter();
+    db.exec(`CREATE TEMP TRIGGER reject_second_rank BEFORE UPDATE OF priority ON providerConnections
+      WHEN NEW.priority = 2 BEGIN SELECT RAISE(ABORT, 'second rank rejected'); END`);
+    await expect(moveProviderConnection(before[0].id, {
+      provider, direction: "down", neighborId: before[1].id,
+    })).rejects.toThrow("second rank rejected");
+    expect(db.all("SELECT id, priority FROM providerConnections ORDER BY priority")).toEqual(
+      before.map(({ id, priority }) => ({ id, priority }))
+    );
+    expect(await getProviderConnections({ provider })).toBe(before);
+  });
+});
+
 describe("name collision does not destroy a key silently (#4311)", () => {
   it("throws a typed conflict and preserves the key when overwrite is refused", async () => {
     const provider = "openai-compatible-conflict";

@@ -169,7 +169,7 @@ function MediaProviderDetailPage() {
       {!isCustom && provider.noAuth ? (
         <NoAuthProxyCard providerId={id} />
       ) : (
-        <ConnectionsCard providerId={id} isOAuth={false} />
+        <ConnectionsCard key={id} providerId={id} isOAuth={false} />
       )}
 
       </section>

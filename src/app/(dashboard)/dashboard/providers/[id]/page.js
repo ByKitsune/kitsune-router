@@ -9,6 +9,7 @@ import { googleOAuthProfile } from "open-sse/config/googleOAuth.js";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { ProviderLoadingState } from "../components/ProviderWorkspace";
+import { CONNECTIONS_PER_PAGE, useConnectionMove } from "../useConnectionMove";
 import Image from "next/image";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { Card, Button, Badge, Input, Modal, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, IFlowCookieModal, GitLabAuthModal, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
@@ -1027,30 +1028,9 @@ function ProviderDetailPage() {
     }
   }, []);
 
-  const handleSwapPriority = useCallback(async (index1, index2) => {
-    // Optimistic update state
-    const newConnections = [...connections];
-    [newConnections[index1], newConnections[index2]] = [newConnections[index2], newConnections[index1]];
-    setConnections(newConnections);
-
-    try {
-      await Promise.all([
-        fetch(`/api/providers/${newConnections[index1].id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ priority: index1 }),
-        }),
-        fetch(`/api/providers/${newConnections[index2].id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ priority: index2 }),
-        }),
-      ]);
-    } catch (error) {
-      console.log("Error swapping priority:", error);
-      await fetchConnections();
-    }
-  }, [connections, fetchConnections]);
+  const { handleSwapPriority, listRef, moving, moveFailed } = useConnectionMove(
+    providerId, connections, setConnections, fetchConnections
+  );
 
   const selectedConnections = connections.filter((conn) => selectedIds.has(conn.id));
   const allSelected = connections.length > 0 && selectedConnections.length === connections.length;
@@ -1154,7 +1134,7 @@ function ProviderDetailPage() {
 
   // Keep the expensive connection controls bounded. Selection, bulk actions,
   // testing and the move buttons still operate on the full ordered list.
-  const perPage = 40;
+  const perPage = CONNECTIONS_PER_PAGE;
   const pageCount = Math.max(1, Math.ceil(connections.length / perPage));
   const pageIndex = connectionPage?.scope === providerScope
     ? Math.min(connectionPage.index, pageCount - 1) : 0;
@@ -1202,7 +1182,9 @@ function ProviderDetailPage() {
         </button>
       </div>
     )}
-    <div key={pageIndex} className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
+    {moveFailed && <p role="alert" className="pb-2 text-sm text-red-500">Failed to save</p>}
+    <fieldset key={pageIndex} ref={listRef} disabled={moving} aria-busy={moving} aria-label="Connections" tabIndex={-1}
+      className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
       {connections.slice(pageStart, pageStart + perPage)
         .map((conn, offset) => (
           <div key={conn.id} className="flex min-w-0 items-stretch">
@@ -1236,7 +1218,7 @@ function ProviderDetailPage() {
             </div>
           </div>
         ))}
-    </div>
+    </fieldset>
     </>
   );
 
