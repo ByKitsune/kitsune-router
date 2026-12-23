@@ -17,13 +17,17 @@ function emptyCost() {
   return { totalRequests: 0, knownCost: 0, unknownRequests: 0 };
 }
 
-function comparisons(provider, model, timestamp) {
+function comparisons(provider, model, timestamp, rate) {
   const product = canonicalizeProviderId(provider);
+  // An unmodified API equivalent is already the comparison. Overrides carry
+  // separate provenance and must never affect the public card or credits.
   if (product === "codex") return {
-    apiEquivalent: getCodexReferencePricing(provider, model, { timestamp }),
+    apiEquivalent: rate?.provenance?.kind === "codex-api-equivalent" ? rate : getCodexReferencePricing(provider, model, { timestamp }),
     purchasedCredits: getCodexCreditPricing(provider, model, { timestamp }),
   };
-  if (product === "claude") return { apiEquivalent: getClaudeReferencePricing(provider, model, { timestamp }) };
+  if (product === "claude") return {
+    apiEquivalent: rate?.provenance?.kind === "claude-api-equivalent" ? rate : getClaudeReferencePricing(provider, model, { timestamp }),
+  };
   return {};
 }
 
@@ -55,7 +59,9 @@ export async function getCurrentUsagePricing(period, { now = new Date(), signal 
   const pricedAt = now.toISOString();
   const db = await getAdapter();
   const subscriptionApiEstimates = (await getSettings()).subscriptionApiEstimates === true;
-  const resolveQuote = await createCurrentUsagePricingResolver(pricedAt, { includeApiReferences: subscriptionApiEstimates });
+  const resolveQuote = await createCurrentUsagePricingResolver(pricedAt, {
+    includeApiReferences: subscriptionApiEstimates, recordProvenance: subscriptionApiEstimates,
+  });
   const maxId = db.get("SELECT MAX(id) AS id FROM usageHistory")?.id ?? 0;
   const models = new Map();
   const quotes = new Map();
@@ -72,9 +78,10 @@ export async function getCurrentUsagePricing(period, { now = new Date(), signal 
       const { provider, model } = row;
       const key = JSON.stringify([provider, model]);
       if (!quotes.has(key)) {
+        const rate = provider && model ? resolveQuote(provider, model) : null;
         quotes.set(key, {
-          rate: provider && model ? resolveQuote(provider, model) : null,
-          comparisons: provider && model ? Object.entries(comparisons(provider, model, pricedAt)) : [],
+          rate,
+          comparisons: provider && model ? Object.entries(comparisons(provider, model, pricedAt, rate)) : [],
         });
         models.set(key, { provider, model, ...emptyCost() });
       }
@@ -85,7 +92,7 @@ export async function getCurrentUsagePricing(period, { now = new Date(), signal 
       addCost(total, cost);
       addCost(group, cost);
       for (const [unit, rate] of quote.comparisons) {
-        const estimate = tokens && rate ? calculateCostBreakdown(tokens, rate).totalCost : null;
+        const estimate = !tokens || !rate ? null : rate === quote.rate ? cost : calculateCostBreakdown(tokens, rate).totalCost;
         addComparison(total, unit, estimate);
         addComparison(group, unit, estimate);
       }

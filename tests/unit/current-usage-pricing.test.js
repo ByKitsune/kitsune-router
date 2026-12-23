@@ -107,6 +107,90 @@ describe("historical usage at current prices", () => {
     expect(withOverride("codex", "gpt-6-astra").cached).toBeUndefined();
   });
 
+  it("shares one settings read across a subscription burst without sharing dated rates or mutable quotes", async () => {
+    const { getPricingForModel } = await import("@/lib/db/repos/pricingRepo.js");
+    const { updateSettings } = await import("@/lib/db/repos/settingsRepo.js");
+    const { getDbCacheMetrics } = await import("@/lib/db/helpers/scopedCache.js");
+    await updateSettings({ subscriptionApiEstimates: true });
+    const reads = () => {
+      const { hits = 0, misses = 0, coalesced = 0 } = getDbCacheMetrics().settings || {};
+      return hits + misses + coalesced;
+    };
+    const before = reads();
+    const routes = [
+      ["cx", "gpt-6.2-sol-ultrafast", "2027-03-01T07:59:59Z"],
+      ["codex", "gpt-6.2-sol-ultrafast", "2027-03-01T08:00:00Z"],
+      ["cc", "claude-sonnet-5-5", "2026-10-06T23:59:59Z"],
+      ["claude", "claude-sonnet-5-5", "2026-10-07T00:00:00Z"],
+    ];
+    const quotes = await Promise.all(Array.from({ length: 48 }, (_, index) => {
+      const [provider, id, timestamp] = routes[index % routes.length];
+      return getPricingForModel(provider, id, { recordProvenance: true, timestamp });
+    }));
+    expect(reads() - before).toBe(1);
+    for (let index = 0; index < quotes.length; index += routes.length) {
+      expect(quotes[index].service_tiers.ultrafast.input).toBe(6);
+      expect(quotes[index + 1].service_tiers.ultrafast.input).toBe(12);
+      expect(quotes[index + 2].cached).toBe(0.2);
+      expect(quotes[index + 3].cached).toBe(0.1);
+    }
+    quotes[0].service_tiers.ultrafast.input = 99;
+    expect(quotes[4].service_tiers.ultrafast.input).toBe(6);
+    await updateSettings({ subscriptionApiEstimates: false });
+    expect(await getPricingForModel("cc", routes[2][1], { recordProvenance: true, timestamp: routes[2][2] })).toBeNull();
+  });
+
+  it("discards a shared opt-in when the operator disables comparisons before quotes resolve", async () => {
+    const { getPricingForModel } = await import("@/lib/db/repos/pricingRepo.js");
+    const settings = await import("@/lib/db/repos/settingsRepo.js");
+    await settings.updateSettings({ subscriptionApiEstimates: true });
+    const read = settings.getSettings;
+    const stale = vi.spyOn(settings, "getSettings").mockImplementationOnce(async () => {
+      const prior = await read();
+      await settings.updateSettings({ subscriptionApiEstimates: false });
+      return prior;
+    });
+    try {
+      const options = { recordProvenance: true, timestamp: "2026-12-22T18:00:00Z" };
+      const [codex, claude, native] = await Promise.all([
+        getPricingForModel("codex", "gpt-6.3-astra", options),
+        getPricingForModel("claude", "claude-sonnet-5-6", options),
+        getPricingForModel("anthropic", "claude-sonnet-5-6", options),
+      ]);
+      expect(codex).toBeNull();
+      expect(claude).toBeNull();
+      expect(native).toMatchObject({ input: 2, output: 10 });
+    } finally {
+      stale.mockRestore();
+    }
+  });
+
+  it("keeps a delivered-tier override out of the API and purchased-credit comparisons", async () => {
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { getCurrentUsagePricing } = await import("@/lib/db/repos/currentUsagePricingRepo.js");
+    const { updatePricing } = await import("@/lib/db/repos/pricingRepo.js");
+    const { updateSettings } = await import("@/lib/db/repos/settingsRepo.js");
+    const now = new Date("2026-12-22T18:00:00Z");
+    const id = "gpt-6.3-astra-fast";
+    await updateSettings({ subscriptionApiEstimates: true });
+    await updatePricing({ codex: { [id]: { service_tiers: { fast: { tier: { output: 0 } } } } } });
+    const db = await getAdapter();
+    const insert = (provider, model, tier) => db.run("INSERT INTO usageHistory(timestamp, provider, model, tokens) VALUES (?, ?, ?, ?)",
+      [now.toISOString(), provider, model, JSON.stringify({ ...tokens, reasoning_tokens: 1_000_000, ...tier })]);
+    insert("cx", id, { actualServiceTier: "priority" });
+    insert("cx", id, { actualServiceTier: "default" });
+    insert("cx", id, { requestedServiceTier: "fast" });
+    insert("claude", "claude-sonnet-5-6", { actualServiceTier: "default" });
+
+    // The delivered Fast row has $32 of input and no operator output charge,
+    // while the public card still includes $120 for its reasoning tokens.
+    expect(await getCurrentUsagePricing("all", { now })).toMatchObject({
+      totalRequests: 4, totalCost: null, costCoverage: { totalCost: { knownCost: 120, unknownRequests: 1 } },
+      apiEquivalent: { requests: 4, priced: 3, subtotal: 240 },
+      purchasedCredits: { requests: 3, priced: 2, subtotal: 3600 },
+    });
+  });
+
   it("protects the comparison endpoint and rejects unknown periods", async () => {
     const { GET } = await import("../../src/app/api/usage/current-pricing/route.js");
     const request = new Request("http://localhost/api/usage/current-pricing?period=bad");

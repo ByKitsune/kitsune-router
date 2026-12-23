@@ -10,6 +10,7 @@ export const CUSTOM_PRICING_ORIGINS = {
 };
 
 export function getCustomPricingProvider(baseUrl) {
+  if (!baseUrl) return null;
   try {
     const url = new URL(baseUrl);
     if (url.username || url.password || url.search || url.hash) return null;

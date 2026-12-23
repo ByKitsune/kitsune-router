@@ -11,10 +11,10 @@ const pricingKv = makeKv("pricing");
 const CACHE_TTL_MS = 5000;
 const USAGE_IDENTITY_DAY_BATCH_SIZE = 64;
 
-let cache = { value: null, expiresAt: 0, revision: null };
+let pricingGeneration = 0;
 
 export function invalidatePricingCache() {
-  cache = { value: null, expiresAt: 0, revision: null };
+  pricingGeneration++;
 }
 
 export async function getSavedPricing() {
@@ -24,19 +24,27 @@ export async function getSavedPricing() {
 
 // Shared display/billing merge: choose one saved row, exact token first. Missing
 // fields inherit static metadata, not a conflicting row saved under another alias.
-function resolvePricing(userPricing, provider, model, resolveConst, defaultsModel = model, recordOverrideProvenance = false) {
-  const defaults = resolveConst(provider, defaultsModel);
+function savedQuote(userPricing, provider, model, defaultsModel) {
+  let base;
   for (const token of getProviderIdentityTokens(provider)) {
     if (!Object.hasOwn(userPricing, token)) continue;
     const models = userPricing[token];
-    if (models && Object.hasOwn(models, model)) {
-      return mergeQuote(defaults, models[model], recordOverrideProvenance);
-    }
+    if (!models) continue;
+    if (Object.hasOwn(models, model)) return models[model];
+    // A literal effort override under any alias beats a base-model fallback.
+    if (model !== defaultsModel && base === undefined && Object.hasOwn(models, defaultsModel)) base = models[defaultsModel];
   }
-  return defaults;
+  return base;
+}
+
+function resolvePricing(userPricing, provider, model, resolveConst, defaultsModel = model, recordOverrideProvenance = false) {
+  const defaults = resolveConst(provider, defaultsModel);
+  const saved = savedQuote(userPricing, provider, model, defaultsModel);
+  return mergeQuote(defaults, saved, recordOverrideProvenance);
 }
 
 function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
+  if (saved === undefined) return defaults;
   const merged = { ...defaults, ...saved };
   // Imported legacy overrides are not a trusted source of catalog provenance.
   if (saved && Object.hasOwn(saved, "provenance")) delete merged.provenance;
@@ -68,9 +76,10 @@ function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
     }
     // A saved output price also owns output-billed reasoning, including a
     // separately saved tier output. Distinct reasoning tariffs stay intact.
-    if (saved && Object.hasOwn(saved, "output") && !Object.hasOwn(saved, "reasoning") && !Object.hasOwn(savedTier, "reasoning")
+    if (saved && (Object.hasOwn(saved, "output") || Object.hasOwn(savedTier, "output"))
+      && !Object.hasOwn(saved, "reasoning") && !Object.hasOwn(savedTier, "reasoning")
       && defaults?.reasoning === defaults?.output
-      && (defaults?.tier?.reasoning == null || defaults.tier.reasoning === defaults.tier.output)) {
+      && (defaults?.tier?.reasoning === undefined || defaults.tier.reasoning === defaults.tier.output)) {
       tier.reasoning = tier.output;
     }
     merged.tier = tier;
@@ -85,53 +94,66 @@ function mergeQuote(defaults, saved, recordOverrideProvenance = false) {
   return merged;
 }
 
-export async function getPricing() {
-  const db = await getAdapter();
-  const revision = readScopeRevision(db, ["pricing", "nodes"]);
-  const now = Date.now();
-  if (cache.value && cache.expiresAt > now && cache.revision === revision) return cache.value;
-
-  const pendingCache = cache;
-  const userPricing = await getSavedPricing();
-  const { PROVIDER_PRICING, getPricingForModel: resolveConst } = await import("open-sse/providers/pricing.js");
-  // An import or pricing write may have committed while this snapshot loaded.
-  if (cache !== pendingCache || readScopeRevision(db, ["pricing", "nodes"]) !== revision) return getPricing();
-  const providers = new Set([...Object.keys(PROVIDER_PRICING), ...Object.keys(userPricing)]);
-  const entries = [];
+function* pricingModelGroups(providerPricing, userPricing) {
+  const providers = new Set([...Object.keys(providerPricing), ...Object.keys(userPricing)]);
   for (const provider of providers) {
     const models = new Set();
     for (const token of getProviderIdentityTokens(provider)) {
-      for (const source of [PROVIDER_PRICING, userPricing]) {
+      for (const source of [providerPricing, userPricing]) {
         if (Object.hasOwn(source, token)) for (const model of Object.keys(source[token] || {})) models.add(model);
       }
     }
-    entries.push([provider, Object.fromEntries([...models].map(model => [
-      model, resolvePricing(userPricing, provider, model, resolveConst),
-    ]))]);
+    yield [provider, models];
   }
-  const merged = Object.fromEntries(entries);
-  cache = { value: merged, expiresAt: now + CACHE_TTL_MS, revision };
-  return merged;
+}
+
+export async function getPricing() {
+  const db = await getAdapter();
+  return getScopedCache(db, "mergedPricing", { ttlMs: CACHE_TTL_MS }).get(
+    ["pricing", "merged", pricingGeneration], ["pricing", "nodes"], async () => {
+      const [userPricing, { PROVIDER_PRICING, getPricingForModel: resolveConst }] = await Promise.all([
+        getSavedPricing(), import("open-sse/providers/pricing.js"),
+      ]);
+      const merged = Object.create(null);
+      for (const [provider, models] of pricingModelGroups(PROVIDER_PRICING, userPricing)) {
+        const prices = merged[provider] = Object.create(null);
+        for (const model of models) prices[model] = resolvePricing(userPricing, provider, model, resolveConst);
+      }
+      return merged;
+    });
 }
 
 // One burst of requests can arrive while the same immutable pricing inputs
 // are being loaded. Share only the in-flight read, never the final quote:
 // the tariff, timestamp, node identity and provenance are per request.
 const pendingPricingInputs = new WeakMap();
+const pendingSubscriptionInputs = new WeakMap();
 
-async function loadPricingInputs(db) {
-  const revision = readScopeRevision(db, ["pricing", "nodes"]);
-  const [userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING }, { getReviewedModelMetadata }, { stripThinkingSuffix }] = await Promise.all([
-    getSavedPricing(), import("open-sse/providers/pricing.js"), import("open-sse/providers/metadata/reviewed.js"), import("open-sse/translator/concerns/thinkingUnified.js"),
-  ]);
-  return { revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix };
+async function enabledSubscriptionReferences() {
+  const { getSettings } = await import("./settingsRepo.js");
+  return subscriptionReferences((await getSettings()).subscriptionApiEstimates === true);
 }
 
-function pricingInputs(db) {
-  const pending = pendingPricingInputs.get(db);
+async function loadPricingInputs(db, subscription) {
+  const scopes = subscription ? ["pricing", "nodes", "settings"] : ["pricing", "nodes"];
+  const revision = readScopeRevision(db, scopes);
+  const [
+    userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING },
+    { getReviewedModelMetadata }, { stripThinkingSuffix }, references,
+  ] = await Promise.all([
+    getSavedPricing(), import("open-sse/providers/pricing.js"),
+    import("open-sse/providers/metadata/reviewed.js"), import("open-sse/translator/concerns/thinkingUnified.js"),
+    subscription ? enabledSubscriptionReferences() : null,
+  ]);
+  return { scopes, revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix, references };
+}
+
+function pricingInputs(db, subscription) {
+  const loads = subscription ? pendingSubscriptionInputs : pendingPricingInputs;
+  const pending = loads.get(db);
   if (pending) return pending;
-  const read = loadPricingInputs(db).finally(() => pendingPricingInputs.delete(db));
-  pendingPricingInputs.set(db, read);
+  const read = loadPricingInputs(db, subscription).finally(() => loads.delete(db));
+  loads.set(db, read);
   return read;
 }
 
@@ -140,26 +162,20 @@ export async function getPricingForModel(provider, model, options = {}) {
   const db = await getAdapter();
   const subscription = options?.recordProvenance && isSubscriptionProvider(provider);
   for (;;) {
-    const settingsRevision = subscription && readScopeRevision(db, ["settings"]);
-    const { revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix } = await pricingInputs(db);
+    const {
+      scopes, revision, userPricing, resolveConst, PROVIDER_PRICING, getReviewedModelMetadata, stripThinkingSuffix, references,
+    } = await pricingInputs(db, subscription);
     let node;
     if (/^(?:openai|anthropic)-compatible-/.test(provider || "")) {
       const { getProviderNodeById } = await import("./nodesRepo.js");
       node = await getProviderNodeById(provider);
     }
-    let reference;
-    if (subscription) {
-      const { getSettings } = await import("./settingsRepo.js");
-      const enabled = (await getSettings()).subscriptionApiEstimates === true;
-      const references = await subscriptionReferences(enabled);
-      if (readScopeRevision(db, ["settings"]) !== settingsRevision) continue;
-      // A historical Claude Code catalog entry may carry the public API price.
-      // An absent preference must never opt an account into those USD estimates.
-      reference = apiReferenceResolver(references, provider, model, options.timestamp);
-    }
-    if (readScopeRevision(db, ["pricing", "nodes"]) !== revision) continue;
-    const quote = resolveModelPricing(userPricing, provider, model,
-      reference ?? defaultResolver(resolveConst, node, options, getReviewedModelMetadata), stripThinkingSuffix,
+    if (readScopeRevision(db, scopes) !== revision) continue;
+    // Some legacy plan rows carry API rates. With comparisons off, resolve
+    // overrides against null, never against the native discovery catalog.
+    const defaults = subscription ? apiReferenceResolver(references, provider, model, options.timestamp)
+      : defaultResolver(resolveConst, node, options, getReviewedModelMetadata);
+    const quote = resolveModelPricing(userPricing, provider, model, defaults, stripThinkingSuffix,
       (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, node, options), options?.recordProvenance);
     // Distinguish today's built-in unknowns from pre-provenance snapshots
     // whose explicit null rates may reflect an operator choice.
@@ -304,9 +320,10 @@ function defaultResolver(resolveConst, node, options = {}, getReviewedModelMetad
       }
       return base;
     }
+    if (!base || options?.timestamp === undefined) return base;
     const reviewed = getReviewedModelMetadata?.(product, id);
     const next = reviewed?.billing?.nextRates || reviewed?.billing?.promotion?.nextRates;
-    if (!base || !next?.from || options?.timestamp === undefined) return base;
+    if (!next?.from) return base;
     const at = options.timestamp;
     const timestamp = parsePricingTimestamp(at)?.getTime();
     const boundary = /^\d{4}-\d{2}-\d{2}$/.test(next.from) ? `${next.from}T00:00:00Z` : next.from;
@@ -322,22 +339,16 @@ function defaultResolver(resolveConst, node, options = {}, getReviewedModelMetad
   };
 }
 
-function resolveModelPricing(userPricing, provider, model, resolveDefaults, stripThinkingSuffix, hasLiteral, recordOverrideProvenance = false) {
+function pricingModelId(provider, model, stripThinkingSuffix, hasLiteral) {
   const base = stripThinkingSuffix(model);
-  // A user override on the exact (effort-annotated) id always wins.
-  if (hasUserOverride(userPricing, provider, model)) {
-    return resolvePricing(userPricing, provider, model, resolveDefaults, hasLiteral(provider, model) ? model : base, recordOverrideProvenance);
-  }
-  // Usage rows keep the effort-annotated id ("gpt-6.1-sol(xhigh)"); resolving
-  // it as-is missed the base model's exact entry and fell through to a broader
-  // glob or to null ($0). Price the variant at its base model's rate — which
-  // also honors a user override saved on the base id (9router #4635).
-  // An independently quoted literal annotated ID is a different product, not
-  // a synthetic thinking suffix. Preserve it before considering the base ID.
-  if (base === model || hasLiteral(provider, model)) {
-    return resolvePricing(userPricing, provider, model, resolveDefaults, model, recordOverrideProvenance);
-  }
-  return resolvePricing(userPricing, provider, base, resolveDefaults, base, recordOverrideProvenance);
+  // Only synthetic effort suffixes inherit the base quote (#4635). Plain
+  // model IDs need no additional catalog lookup to establish this.
+  return base === model || hasLiteral(provider, model) ? model : base;
+}
+
+function resolveModelPricing(userPricing, provider, model, resolveDefaults, stripThinkingSuffix, hasLiteral, recordOverrideProvenance = false) {
+  const defaultsModel = pricingModelId(provider, model, stripThinkingSuffix, hasLiteral);
+  return resolvePricing(userPricing, provider, model, resolveDefaults, defaultsModel, recordOverrideProvenance);
 }
 
 // Effective editor rows include configured and consumed custom/native IDs, but public
@@ -347,13 +358,14 @@ export async function getConfiguredPricing(options = {}) {
   const [{ getProviderNodes }, { getCustomModels }, { getProviderConnections }, { default: registry }] = await Promise.all([
     import("./nodesRepo.js"), import("./aliasRepo.js"), import("./connectionsRepo.js"), import("open-sse/providers/registry/index.js"),
   ]);
-  const [defaults, nodes, custom, connections] = await Promise.all([
-    getPricing(), getProviderNodes(), getCustomModels(), getProviderConnections(),
+  const [
+    nodes, custom, connections, userPricing,
+    { getPricingForModel: resolveConst, PROVIDER_PRICING }, { stripThinkingSuffix }, { getReviewedModelMetadata },
+  ] = await Promise.all([
+    getProviderNodes(), getCustomModels(), getProviderConnections(), getSavedPricing(),
+    import("open-sse/providers/pricing.js"), import("open-sse/translator/concerns/thinkingUnified.js"), import("open-sse/providers/metadata/reviewed.js"),
   ]);
-  const [userPricing, { getPricingForModel: resolveConst, PROVIDER_PRICING }, { stripThinkingSuffix }, { getReviewedModelMetadata }] = await Promise.all([
-    getSavedPricing(), import("open-sse/providers/pricing.js"), import("open-sse/translator/concerns/thinkingUnified.js"), import("open-sse/providers/metadata/reviewed.js"),
-  ]);
-  const output = { ...defaults };
+  const output = Object.create(null);
   const diagnostics = Object.create(null);
   const summary = { models: 0, priced: 0, partial: 0, unknown: 0, operatorOverrides: 0, catalogEstimates: 0, referenceOnly: 0, expiredCatalog: 0 };
   const identities = new Map(nodes.flatMap(node => [[node.id, node.id], ...(node.prefix ? [[node.prefix, node.id]] : [])]));
@@ -364,12 +376,17 @@ export async function getConfiguredPricing(options = {}) {
     if (typeof provider !== "string" || !provider || typeof model !== "string" || !model) return;
     const id = nativeTokens.has(provider) ? provider : identities.get(provider) || provider;
     rows.set(JSON.stringify([id, model]), [id, model]);
+    return id;
   };
   for (const provider of registry) for (const model of provider.models || []) add(provider.id, model.id);
-  // Saved-only native models also need the same timestamped resolution as
-  // runtime, rather than the untimed getPricing() compatibility snapshot.
-  for (const [provider, models] of Object.entries(defaults)) {
-    for (const model of Object.keys(models || {})) add(provider, model);
+  // Enumerate keys, not untimed prices that would all be recomputed below.
+  for (const [provider, models] of pricingModelGroups(PROVIDER_PRICING, userPricing)) {
+    if (!options.diagnostics) output[provider] = Object.create(null);
+    for (const model of models) {
+      const id = add(provider, model);
+      // Keep a saved prefix row editable independently of the resolved node.
+      if (!options.diagnostics && id !== provider) output[provider][model] = resolvePricing(userPricing, provider, model, resolveConst);
+    }
   }
   for (const row of custom) add(row.providerAlias, row.id);
   for (const connection of connections) {
@@ -409,20 +426,18 @@ export async function getConfiguredPricing(options = {}) {
   const [references, codex] = options.diagnostics ? await Promise.all([
     subscriptionReferences(true), import("open-sse/config/codexPricing.js"),
   ]) : [];
-  const copiedProviders = new Set();
+  const at = { timestamp };
+  const hasLiteral = (provider, model) => hasLiteralQuote(PROVIDER_PRICING, provider, model, nodeById.get(provider), at);
+  const nativeDefaults = defaultResolver(resolveConst, null, at, getReviewedModelMetadata);
   for (const [provider, model] of rows.values()) {
-    const quote = resolveModelPricing(userPricing, provider, model,
-      defaultResolver(resolveConst, nodeById.get(provider), { timestamp }, getReviewedModelMetadata), stripThinkingSuffix,
-      (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, nodeById.get(product), { timestamp }));
-    if (!copiedProviders.has(provider)) { output[provider] = Object.assign(Object.create(null), output[provider]); copiedProviders.add(provider); }
-    // The established pricing API exposes writable rate fields. Provenance is
-    // retained in the runtime/usage quote, not inserted into the PATCH schema.
-    const { provenance: _provenance, ...rates } = quote || {};
-    output[provider][model] = rates;
+    const node = nodeById.get(provider);
+    const defaultsModel = pricingModelId(provider, model, stripThinkingSuffix, hasLiteral);
+    const saved = savedQuote(userPricing, provider, model, defaultsModel);
+    const resolveDefaults = node ? defaultResolver(resolveConst, node, at, getReviewedModelMetadata) : nativeDefaults;
+    const quote = mergeQuote(resolveDefaults(provider, defaultsModel), saved);
     if (options.diagnostics) {
-      const diagnostic = describeConfiguredQuote({ provider, model, quote, userPricing, stripThinkingSuffix,
-        hasLiteral: (product, id) => hasLiteralQuote(PROVIDER_PRICING, product, id, nodeById.get(product), { timestamp }),
-        timestamp, getReviewedModelMetadata, referenceProvider: getCustomPricingProvider(nodeById.get(provider)?.baseUrl) || provider });
+      const diagnostic = describeConfiguredQuote({ provider, model, quote, saved, defaultsModel, timestamp,
+        getReviewedModelMetadata, referenceProvider: getCustomPricingProvider(node?.baseUrl) || provider });
       if (!nodeById.has(provider) && isSubscriptionProvider(provider)) {
         const api = apiReferenceResolver(references, provider, model, timestamp)();
         if (api) diagnostic.apiEquivalent = api;
@@ -440,25 +455,23 @@ export async function getConfiguredPricing(options = {}) {
       if (diagnostic.source === "catalog-estimate") summary.catalogEstimates++;
       if (diagnostic.catalog?.status === "reference-only") summary.referenceOnly++;
       if (diagnostic.catalog?.status === "expired") summary.expiredCatalog++;
+    } else {
+      // Provenance belongs to the runtime quote, not the writable PATCH schema.
+      const { provenance: _provenance, ...rates } = quote || {};
+      (output[provider] ??= Object.create(null))[model] = rates;
     }
   }
   return options.diagnostics ? { generatedAt: timestamp, summary, providers: diagnostics } : output;
 }
 
-function describeConfiguredQuote({ provider, model, quote, userPricing, stripThinkingSuffix, hasLiteral, timestamp, getReviewedModelMetadata, referenceProvider }) {
+function describeConfiguredQuote({ provider, model, quote, saved, defaultsModel, timestamp, getReviewedModelMetadata, referenceProvider }) {
   const fields = PRICING_RATE_FIELDS;
   const knownFields = fields.filter(field => Number.isFinite(quote?.[field]) && quote[field] >= 0);
-  const base = stripThinkingSuffix(model);
-  const savedModel = hasUserOverride(userPricing, provider, model) || hasLiteral(provider, model) ? model : base;
-  let saved;
-  for (const token of getProviderIdentityTokens(provider)) {
-    if (Object.hasOwn(userPricing[token] || {}, savedModel)) { saved = userPricing[token][savedModel]; break; }
-  }
   const overriddenFields = [...fields, "tier", "service_tiers"].filter(field => Object.hasOwn(saved || {}, field));
   const status = knownFields.includes("input") && knownFields.includes("output") ? "priced" : knownFields.length ? "partial" : "unknown";
   let catalogStatus = typeof getModelsDevPricingStatus === "function" ? getModelsDevPricingStatus(referenceProvider, model, { timestamp }) : null;
-  if (catalogStatus?.status === "unmapped" && model !== base && !hasLiteral(provider, model)) {
-    catalogStatus = getModelsDevPricingStatus(referenceProvider, base, { timestamp });
+  if (catalogStatus?.status === "unmapped" && model !== defaultsModel) {
+    catalogStatus = getModelsDevPricingStatus(referenceProvider, defaultsModel, { timestamp });
   }
   const published = quote?.provenance?.kind === "published-provider-tariff" ? quote.provenance : null;
   const billing = published ? { kind: "metered", unit: published.unit, currency: published.currency }
@@ -476,15 +489,6 @@ function describeConfiguredQuote({ provider, model, quote, userPricing, stripThi
       reference: catalogStatus.reference } } : {}),
     ...(billing ? { billing: { kind: billing.kind, unit: billing.unit, currency: billing.currency } } : {}),
   };
-}
-
-function hasUserOverride(userPricing, provider, model) {
-  for (const token of getProviderIdentityTokens(provider)) {
-    if (!Object.hasOwn(userPricing, token)) continue;
-    const models = userPricing[token];
-    if (models && Object.hasOwn(models, model)) return true;
-  }
-  return false;
 }
 
 // Atomic merge inside transaction (per-provider read-modify-write)

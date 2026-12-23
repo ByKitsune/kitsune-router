@@ -63,6 +63,33 @@ describe("saved pricing metadata merge", () => {
     expect(store.write).not.toHaveBeenCalled();
   });
 
+  it("isolates merged quotes across adapters with the same revision and protects later readers from edits", async () => {
+    const repo = await import("../../src/lib/db/repos/pricingRepo.js");
+    store.value = { fixture: { model: { input: 0, service_tiers: { fast: { input: 5 } } } } };
+    const first = await repo.getPricing();
+    expect(() => { first.fixture.model.service_tiers.fast.input = 99; }).toThrow(TypeError);
+
+    const other = { ...store.adapter, close: vi.fn() };
+    store.getAdapter.mockResolvedValue(other);
+    store.value = { fixture: { model: { input: null } } };
+    try {
+      expect((await repo.getPricing()).fixture.model).toEqual({ input: null });
+      store.getAdapter.mockResolvedValue(store.adapter);
+      expect((await repo.getPricing()).fixture.model).toEqual({ input: 0, service_tiers: { fast: { input: 5 } } });
+    } finally {
+      other.close();
+    }
+  });
+
+  it("prefers a literal effort override across aliases before a canonical base override", async () => {
+    const model = "gpt-5.3-codex";
+    store.value = { github: { [model]: { input: 13 } }, gh: { [`${model}(high)`]: { output: 0 } } };
+    const repo = await import("../../src/lib/db/repos/pricingRepo.js");
+    const high = await repo.getPricingForModel("github", `${model}(high)`);
+    expect(high).toMatchObject({ input: price("github", model).input, output: 0, reasoning: 0 });
+    expect(await repo.getPricingForModel("github", `${model}(low)`)).toMatchObject({ input: 13 });
+  });
+
   it("honors the exact saved token over conflicting aliases and inherits only static missing fields", async () => {
     const model = "gpt-5.3-codex";
     store.value = { gh: { [model]: { input: 9, output: 99 } }, github: { [model]: { input: 7 } } };
@@ -125,6 +152,16 @@ describe("saved pricing metadata merge", () => {
     expect(cost.reasoningCost).toBeCloseTo(0.042, 12);
     expect(cost.totalCost).toBeCloseTo(1.69, 12);
     expect(store.value).toEqual(before);
+  });
+
+  it.each([0, null, 7])("uses an output-only tier override for output-billed reasoning (%s)", async output => {
+    const model = "gpt-6.1-sol";
+    store.value = { openai: { [model]: { tier: { output } } } };
+    const repo = await import("../../src/lib/db/repos/pricingRepo.js");
+    const quote = await repo.getPricingForModel("openai", model);
+    const usage = { prompt_tokens: 272001, completion_tokens: 1_000_000, reasoning_tokens: 1_000_000 };
+    expect(calculateCostBreakdown(usage, quote).reasoningCost).toBe(output);
+    expect(calculateCostBreakdown({ ...usage, prompt_tokens: 272000 }, quote).reasoningCost).toBe(10);
   });
 
   it("keeps a saved one-hour write tariff over an inherited long-context tariff", async () => {

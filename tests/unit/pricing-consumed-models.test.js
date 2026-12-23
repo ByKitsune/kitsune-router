@@ -125,6 +125,13 @@ describe("pricing editor includes actually consumed dynamic model identities", (
     expect(effective["custom-history"]).toBeUndefined();
     expect(effective[""]).toBeUndefined();
     expect(effective.bykitsune?.[""]).toBeUndefined();
+
+    // A literal saved prefix stays editable but cannot become the node's
+    // tariff just because that prefix appeared in retained history.
+    await repo.updatePricing({ "custom-history": { [model]: { input: 0, output: null } } });
+    const updated = await repo.getConfiguredPricing();
+    expect(updated["custom-history"][model]).toEqual({ input: 0, output: null });
+    expect(updated[id][model]).toEqual({});
   });
 
   it("retains editable exact identities after raw history retention and supports legacy daily keys", async () => {
