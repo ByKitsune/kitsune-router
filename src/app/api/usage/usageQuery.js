@@ -3,7 +3,7 @@ import { USAGE_PERIODS } from "@/lib/db/helpers/usagePeriod.js";
 
 // Both report types are private. Authenticate before parsing the query or
 // looking up a key so a caller cannot enumerate key IDs without a session.
-export async function usageReport(request, load) {
+export async function usageReport(request, load, loadSummary) {
   const json = (data, status = 200) => Response.json(data, {
     status, headers: { "Cache-Control": "private, no-store" },
   });
@@ -12,14 +12,18 @@ export async function usageReport(request, load) {
       return json({ error: "Unauthorized" }, 401);
     }
     const params = new URL(request.url).searchParams;
-    const period = params.get("period") || "7d";
-    if (!USAGE_PERIODS.has(period)) return json({ error: "Invalid period" }, 400);
+    const period = params.get("period") ?? "7d";
+    if (!USAGE_PERIODS.has(period) || params.getAll("period").length > 1) return json({ error: "Invalid period" }, 400);
+    const summary = params.has("view");
+    if (summary && (!loadSummary || params.get("view") !== "summary" || params.getAll("view").length !== 1 || params.has("period"))) {
+      return json({ error: "Invalid report view" }, 400);
+    }
 
     const keyId = params.get("keyId");
     if (keyId !== null && (!keyId.trim() || params.getAll("keyId").length !== 1)) {
       return json({ error: "Invalid keyId" }, 400);
     }
-    const report = await load(period, keyId);
+    const report = summary ? await loadSummary(keyId) : await load(period, keyId);
     if (report === null) return json({ error: "Unknown keyId" }, 404);
     return json(report);
   } catch {

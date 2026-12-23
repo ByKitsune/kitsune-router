@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildCreateTableSql, TABLES } from "@/lib/db/schema.js";
-import { getKeyUsage, getUsageStats } from "@/lib/db/repos/usageRepo.js";
+import { getKeyUsage, getKeyUsageSummary, getUsageStats } from "@/lib/db/repos/usageRepo.js";
 
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => adapter }));
 
@@ -10,7 +10,7 @@ const n = benchmark ? 100000 : 8192;
 const db = new Database(":memory:");
 const historyReads = [];
 function read(method, sql, params = []) {
-  if (/FROM usageHistory/i.test(sql)) historyReads.push({ sql, params });
+  if (/(?:FROM|JOIN) usageHistory/i.test(sql)) historyReads.push({ sql, params });
   return db.query(sql)[method](...params);
 }
 const adapter = {
@@ -58,6 +58,22 @@ it("seeks within one key for summaries, recent requests, minute buckets, latency
   expect(tail).toContain("USING COVERING INDEX idx_uh_keyid_ts");
   expect(tail).toContain("USING INTEGER PRIMARY KEY");
   for (const plan of plans) expect(plan).toMatch(/SEARCH usageHistory USING (?:COVERING )?INDEX idx_uh_keyid_ts \(apiKeyId=\?/);
+});
+
+it("computes the three Endpoint windows in one indexed query for the whole pool or a single key", async () => {
+  for (const id of [null, "id-0"]) {
+    historyReads.length = 0;
+    const summaries = await getKeyUsageSummary(id);
+    expect(summaries).toHaveLength(id ? 1 : 128);
+    const row = summaries.find(row => row.keyId === "id-0");
+    expect(row.all.requests).toBe(Math.floor(n / 128));
+    expect(row.today.requests).toBe(Math.floor(Math.min(n, 43200) / 128));
+    expect(row["30d"].cost).toBe(row.all.requests * 0.25);
+    expect(historyReads).toHaveLength(1);
+    const [{ sql, params }] = historyReads;
+    const plan = db.query("EXPLAIN QUERY PLAN " + sql).all(...params).map(result => result.detail);
+    expect(plan.some(detail => /SEARCH h USING INDEX idx_uh_keyid_ts .*apiKeyId=/.test(detail))).toBe(true);
+  }
 });
 
 it.runIf(benchmark)("measures repeated single-key reports on the same retained history", async () => {

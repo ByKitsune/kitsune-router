@@ -989,6 +989,38 @@ export async function getKeyUsage(period = "7d", keyId = null) {
   );
 }
 
+// The Endpoint view needs three overlapping windows. Compute them together
+// in one SQLite snapshot instead of scanning history once per key and period.
+export async function getKeyUsageSummary(keyId = null) {
+  const db = await getAdapter();
+  const now = new Date();
+  const params = [usagePeriodStart("today", now), usagePeriodStart("30d", now), now.toISOString()];
+  if (keyId !== null) params.push(keyId);
+  const rows = db.all(`SELECT k.id AS keyId, k.name AS keyName, MAX(h.timestamp) AS lastUsed,
+      COUNT(h.id) AS requests, TOTAL(h.promptTokens) AS prompt, TOTAL(h.completionTokens) AS completion,
+      CASE WHEN COUNT(h.cost) = COUNT(h.id) THEN TOTAL(h.cost) END AS cost,
+      COUNT(*) FILTER (WHERE h.timestamp >= ?1) AS todayRequests,
+      TOTAL(h.promptTokens) FILTER (WHERE h.timestamp >= ?1) AS todayPrompt,
+      TOTAL(h.completionTokens) FILTER (WHERE h.timestamp >= ?1) AS todayCompletion,
+      CASE WHEN COUNT(*) FILTER (WHERE h.timestamp >= ?1 AND h.cost IS NULL) = 0
+        THEN TOTAL(h.cost) FILTER (WHERE h.timestamp >= ?1) END AS todayCost,
+      COUNT(*) FILTER (WHERE h.timestamp >= ?2) AS monthRequests,
+      TOTAL(h.promptTokens) FILTER (WHERE h.timestamp >= ?2) AS monthPrompt,
+      TOTAL(h.completionTokens) FILTER (WHERE h.timestamp >= ?2) AS monthCompletion,
+      CASE WHEN COUNT(*) FILTER (WHERE h.timestamp >= ?2 AND h.cost IS NULL) = 0
+        THEN TOTAL(h.cost) FILTER (WHERE h.timestamp >= ?2) END AS monthCost
+    FROM apiKeys k LEFT JOIN usageHistory h ON h.apiKeyId = k.id
+      AND h.timestamp <= ?3 AND ${CANONICAL_USAGE_TIMESTAMP_SQL}
+    ${keyId === null ? "" : "WHERE k.id = ?4"}
+    GROUP BY k.id ORDER BY k.createdAt, k.id`, params);
+  return rows.map(row => ({
+    keyId: row.keyId, keyName: row.keyName, lastUsed: row.lastUsed,
+    today: { requests: row.todayRequests, promptTokens: row.todayPrompt, completionTokens: row.todayCompletion, cost: row.todayCost },
+    "30d": { requests: row.monthRequests, promptTokens: row.monthPrompt, completionTokens: row.monthCompletion, cost: row.monthCost },
+    all: { requests: row.requests, promptTokens: row.prompt, completionTokens: row.completion, cost: row.cost },
+  }));
+}
+
 function readUsageLatency(db, dateStart, nowIso, keyId = null) {
   try {
     const where = `${dateStart ? "WHERE timestamp >= ? AND timestamp <= ?" : "WHERE timestamp <= ?"} AND ${CANONICAL_USAGE_TIMESTAMP_SQL}${keyId === null ? "" : " AND apiKeyId = ?"}`;
