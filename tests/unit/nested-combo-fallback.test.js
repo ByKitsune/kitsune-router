@@ -225,6 +225,66 @@ describe("nested multimodal fallback (9router #6212 / #6213)", () => {
   });
 });
 
+describe("operator-controlled route metadata (#5313)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("removes unsolicited routing labels and never exposes them on a failed request", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "0");
+    const fake = { "x-kitsune-router-provider": "forged", "x-kitsune-router-attempts": "888", "x-kitsune-router-combo": "forged" };
+    io.chat.mockResolvedValueOnce({ success: true, response: Response.json({ ok: true }, { headers: fake }) });
+    const response = await request();
+    expect(JSON.stringify(Object.fromEntries(response.headers))).not.toContain("x-kitsune-router-");
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
+    io.chat.mockResolvedValueOnce(fail(true));
+    const failure = await request();
+    expect(failure.status).toBe(404);
+    expect(failure.headers.has("x-kitsune-router-attempts")).toBe(false);
+    expect(failure.headers.has("x-kitsune-router-model")).toBe(false);
+  });
+
+  it("identifies the winning nested route independently of simultaneous direct requests", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
+    io.chat.mockImplementation(async ({ modelInfo }) => modelInfo.model === "image-a" ? fail() : {
+      success: true, response: Response.json({ answer: modelInfo.model }, { headers: { "access-control-expose-headers": "x-request-id" } }),
+    });
+    const [nested, direct] = await Promise.all([request(), request("hello", undefined, "openai/direct")]);
+    expect(Object.fromEntries(nested.headers)).toMatchObject({
+      "x-kitsune-router-provider": "openai", "x-kitsune-router-model": "image-b",
+      "x-kitsune-router-combo": "root", "x-kitsune-router-attempts": "2",
+    });
+    expect(nested.headers.get("access-control-expose-headers")).toContain("x-request-id");
+    expect(nested.headers.get("access-control-expose-headers")).toContain("x-kitsune-router-attempts");
+    expect(JSON.stringify(Object.fromEntries(nested.headers))).not.toContain("synthetic-");
+    expect(direct.headers.get("x-kitsune-router-model")).toBe("direct");
+    expect(direct.headers.get("x-kitsune-router-attempts")).toBe("1");
+    expect(direct.headers.has("x-kitsune-router-combo")).toBe(false);
+    expect(await nested.json()).toEqual({ answer: "image-b" });
+  });
+
+  it("counts the complete panel and returns only the judge's route", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
+    io.combos = { root: [primary, backup] };
+    io.settings.comboStrategies = { root: { fallbackStrategy: "fusion", judgeModel: "openai/judge" } };
+    io.chat.mockImplementation(async ({ modelInfo }) => ({
+      success: true, response: Response.json({ choices: [{ message: { content: modelInfo.model } }] }),
+    }));
+    const response = await request("question");
+    expect(response.headers.get("x-kitsune-router-model")).toBe("judge");
+    expect(response.headers.get("x-kitsune-router-attempts")).toBe("3");
+    expect((await response.json()).choices[0].message.content).toBe("judge");
+  });
+
+  it.each(["sk-test-private-key-123", "line\r\nx-not-allowed: value", "x".repeat(257)])("omits unsafe route labels without interrupting the response", async model => {
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
+    io.chat.mockResolvedValueOnce({ success: true, response: Response.json({ answer: "ok" }) });
+    const response = await request("hello", undefined, `openai/${model}`);
+    expect(response.status).toBe(200);
+    expect(response.headers.has("x-kitsune-router-model")).toBe(false);
+    expect(response.headers.has("x-not-allowed")).toBe(false);
+    expect(await response.json()).toEqual({ answer: "ok" });
+  });
+});
+
 describe("account attempt budgets (#6203)", () => {
   const unavailable = status => ({
     success: false, status, error: "temporary failure",

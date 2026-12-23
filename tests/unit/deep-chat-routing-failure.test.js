@@ -341,6 +341,34 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { prompt_tokens: 12, completion_tokens: 3 } });
     noAccountFaults();
   });
+  it("adds opt-in route headers without buffering live SSE or counting HTTP attempts as separate accounts", async () => {
+    vi.stubEnv("KITSUNE_ROUTER_ROUTE_HEADERS", "1");
+    const gate = Promise.withResolvers();
+    respond = async (req, res) => {
+      if (req.headers.authorization === "Bearer old-first") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end('{"error":{"message":"temporary capacity"}}');
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream", "x-kitsune-router-combo": "spoofed" });
+      res.write('data: {"id":"test","choices":[{"index":0,"delta":{"content":"Answer"}}]}\n\n');
+      await gate.promise;
+      res.end('data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    };
+    const streaming = new Request("http://localhost/v1/chat/completions", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, stream: true }) });
+    const response = await chatRoute(streaming);
+    try {
+      expect(response.headers.get("x-kitsune-router-combo")).toBe("fixture-combo");
+      expect(response.headers.get("x-kitsune-router-attempts")).toBe("3");
+      expect(response.headers.get("x-kitsune-router-provider")).toBe("openai");
+      expect(response.headers.get("x-kitsune-router-model")).toBe("gpt-4.1");
+      expect(response.headers.get("x-request-id")).toBeTruthy();
+      expect(wire).toHaveLength(3);
+    } finally { gate.resolve(); }
+    expect(await response.text()).toContain("Answer");
+  });
+
   it("preserves ordinary transient upstream fallback to the next account", async () => {
     respond = (req, res) => {
       res.setHeader("Content-Type", "application/json");

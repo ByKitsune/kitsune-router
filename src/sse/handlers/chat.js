@@ -43,12 +43,30 @@ import { getAccountRoutingPolicy, isAccountRoutingFailure } from "open-sse/utils
 import { verifyGoogleAccess, blockGoogleAccess } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { redactAccountName } from "@/shared/utils/accountRedaction.js";
-import { publicMessage } from "open-sse/utils/clientErrors.js";
+import { publicMessage, redactClientDiagnostic } from "open-sse/utils/clientErrors.js";
 import { consume, rateLimitKey, rateLimitHeaders, rateLimitedResponse } from "@/lib/rateLimit/v1Limiter.js";
 import { getClientIp } from "@/lib/auth/loginLimiter.js";
 import { readRequestJson, RequestBodyError } from "@/shared/utils/requestJson.js";
 import { startRequestPhase } from "open-sse/utils/requestTiming.js";
 import { isShuttingDown } from "@/lib/shutdownLifecycle.js";
+
+// Routing names are operator data. Never derive them from an upstream response,
+// a request header, an account ID or a credential. Only the selected leaf owns
+// its labels, even when multiple Fusion seats resolve concurrently.
+const ROUTE_HEADERS = ["x-kitsune-router-provider", "x-kitsune-router-model", "x-kitsune-router-combo", "x-kitsune-router-attempts"];
+
+function addRouteLabels(headers, route) {
+  const exposed = [];
+  const labels = [route.provider, route.model, route.combo];
+  for (const [index, label] of labels.entries()) {
+    if (typeof label !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.:+/()[\]-]{0,255}$/.test(label)
+      || label.includes("//") || redactClientDiagnostic(label) !== label) continue;
+    headers.set(ROUTE_HEADERS[index], label);
+    exposed.push(ROUTE_HEADERS[index]);
+  }
+  exposed.push(ROUTE_HEADERS[3]);
+  headers.append("access-control-expose-headers", exposed.join(", "));
+}
 
 // Attach the advisory x-ratelimit-* headers to a response.
 //
@@ -56,11 +74,14 @@ import { isShuttingDown } from "@/lib/shutdownLifecycle.js";
 // pure and testable. Copies into a new Response instead of mutating: the body
 // may be a live SSE ReadableStream, and constructing a Response around the same
 // stream preserves it (no buffering, no re-read).
-function withRateLimitHeaders(response, limitInfo) {
-  if (!limitInfo || !(response instanceof Response) || response.bodyUsed) return response;
+function withRateLimitHeaders(response, limitInfo, route = null) {
+  if (!(response instanceof Response) || response.bodyUsed) return response;
+  if (!limitInfo && !route && !ROUTE_HEADERS.some(name => response.headers.has(name))) return response;
   try {
     const headers = new Headers(response.headers);
-    for (const [k, v] of Object.entries(rateLimitHeaders(limitInfo))) headers.set(k, v);
+    for (const name of ROUTE_HEADERS) headers.delete(name);
+    if (route && response.ok) addRouteLabels(headers, route);
+    if (limitInfo) for (const [k, v] of Object.entries(rateLimitHeaders(limitInfo))) headers.set(k, v);
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
@@ -216,6 +237,11 @@ export async function handleChat(request, clientRawRequest = null, serverRequest
       correlationContext.sourceFormat = detectFormatByEndpoint(endpointPath);
     } catch { /* preserve the existing request validation path */ }
     const response = await handleChatInternal(request, clientRawRequest, serverRequestId, options, correlationContext);
+    // Count all admitted panel calls, including seats started after an early
+    // surviving answer. Never count executor-internal transport retries twice.
+    if (correlationContext.attempts && response?.ok) {
+      response.headers.set("x-kitsune-router-attempts", String(correlationContext.attempts));
+    }
     return correlateResponse(response, serverRequestId, correlationContext.sourceFormat);
   } catch (error) {
     // Previously a bare `catch {}`: any unexpected exception anywhere in the
@@ -323,6 +349,10 @@ async function handleChatInternal(request, clientRawRequest = null, serverReques
   // Keep the decoded source for route-specific validation even if a capacity
   // adapter later compacts or reorders a private per-attempt copy.
   const requestContext = { settings, sourceFormat, sourceBody: body };
+  if (process.env.KITSUNE_ROUTER_ROUTE_HEADERS === "1") {
+    correlationContext.attempts = 0;
+    requestContext.trace = correlationContext;
+  }
   if (endpointPath.includes("/chat/completions") && body.stream === undefined) {
     body = { ...body, stream: false };
     if (clientRawRequest?.body) clientRawRequest.body = { ...clientRawRequest.body, stream: false };
@@ -745,6 +775,8 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     const pxpipeTransform = chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null;
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     if (attemptBudget?.expired()) return exhausted();
+    const trace = requestContext?.trace;
+    if (trace) trace.attempts++;
     const result = await handleChatCore({
       attemptBudget,
       onStreamOpen: accountLoad.detach,
@@ -843,7 +875,11 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       log.error("CHAT", "Durable usage acceptance failed after client cancellation");
     }
     if (result.localRoutingFailure === true) return withRateLimitHeaders(result.response, rateLimit);
-    if (result.success) return withRateLimitHeaders(result.response, rateLimit);
+    if (result.success) return withRateLimitHeaders(result.response, rateLimit, trace ? {
+      provider: Object.hasOwn(PROVIDER_ID_TO_ALIAS, provider) ? PROVIDER_ID_TO_ALIAS[provider] : refreshedCredentials.providerSpecificData?.prefix,
+      model,
+      combo: comboScope.ancestors?.[0],
+    } : null);
     if (provider === "claude" && result.diagnostics?.claudeAccessFailure) {
       await recordClaudeAccessFailure(credentials.connectionId, result.diagnostics.claudeAccessFailure, refreshedCredentials._writeFence);
       return withRateLimitHeaders(result.response, rateLimit);
