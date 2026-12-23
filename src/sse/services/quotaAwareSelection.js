@@ -220,13 +220,24 @@ export function createQuotaSnapshotCache({
     values.set(connectionId, snap);
   }
 
+  function getInFlight(connectionId) {
+    syncGeneration();
+    return inflight.get(connectionId)?.promise;
+  }
+
+  function withinAge(snapshot, limit) {
+    if (!snapshot || limit <= 0) return false;
+    const age = now() - snapshot.fetchedAt;
+    return age >= 0 && age < limit;
+  }
+
   async function getOrFetch(connectionId, fetcher) {
     const version = syncGeneration();
-    const t = now();
     const cached = values.get(connectionId);
-    if (cached && t - (cached.fetchedAt || 0) < ttlMs) return cached;
+    if (withinAge(cached, ttlMs)) return cached;
 
-    if (inflight.has(connectionId)) return inflight.get(connectionId).promise;
+    const active = inflight.get(connectionId);
+    if (active) return active.promise;
 
     const pending = {};
     inflight.set(connectionId, pending);
@@ -236,14 +247,15 @@ export function createQuotaSnapshotCache({
         // The fetcher closes over credentials that an import may have replaced.
         // Discard it instead of publishing or retrying with those credentials.
         if (version !== syncGeneration()) return null;
-        const stored = { ...snap, fetchedAt: snap.fetchedAt || now(), stale: false };
+        const stored = { ...snap, fetchedAt: snap.fetchedAt ?? now(), stale: false };
         values.set(connectionId, stored);
         return stored;
       } catch (err) {
         if (version !== syncGeneration()) return null;
-        if (cached && t - (cached.fetchedAt || 0) < staleOkMs) {
-          return { ...cached, stale: true };
-        }
+        // A zero-TTL value is only a witness for overlapping selectors.
+        // A failed recheck invalidates that witness, even after a clock rewind.
+        if (ttlMs === 0) values.delete(connectionId);
+        else if (withinAge(cached, staleOkMs)) return { ...cached, stale: true };
         return {
           remainingFraction: null,
           unknown: true,
@@ -260,5 +272,5 @@ export function createQuotaSnapshotCache({
     return pending.promise;
   }
 
-  return { get, set, getOrFetch };
+  return { get, set, getInFlight, getOrFetch };
 }

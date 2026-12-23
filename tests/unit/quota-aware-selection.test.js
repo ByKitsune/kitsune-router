@@ -162,6 +162,28 @@ describe("createQuotaSnapshotCache", () => {
     expect(b.remainingFraction).toBe(0.5);
   });
 
+  it("never reuses a zero-TTL observation when the clock moves backwards", async () => {
+    let now = 100;
+    const cache = createQuotaSnapshotCache({ ttlMs: 0, now: () => now });
+    await cache.getOrFetch("c1", async () => ({ remainingFraction: 0.9 }));
+    now = 90;
+    await expect(cache.getOrFetch("c1", async () => { throw new Error("offline"); }))
+      .resolves.toMatchObject({ unknown: true, remainingFraction: null });
+    expect(cache.get("c1")).toBeNull();
+  });
+
+  it("checks the stale allowance at failure, not before waiting for the refresh", async () => {
+    let now = 100;
+    const cache = createQuotaSnapshotCache({ ttlMs: 1, staleOkMs: 10, now: () => now });
+    await cache.getOrFetch("c1", async () => ({ remainingFraction: 0.9 }));
+    now++;
+    const refresh = Promise.withResolvers();
+    const result = cache.getOrFetch("c1", () => refresh.promise);
+    now = 110;
+    refresh.reject(new Error("offline"));
+    await expect(result).resolves.toMatchObject({ unknown: true, remainingFraction: null });
+  });
+
   it("returns last good snapshot within staleOkMs after fetcher throws", async () => {
     let now = 1_000_000;
     const cache = createQuotaSnapshotCache({

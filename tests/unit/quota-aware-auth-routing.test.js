@@ -83,6 +83,19 @@ describe("Claude remaining-first routing", () => {
     }), expect.objectContaining({ expected }));
   });
 
+  it("does not disable a replacement Claude account using an earlier transport's denial", async () => {
+    const row = { id: "cl-policy", provider: "claude", isActive: true, accessToken: "synthetic-shared" };
+    const current = { ...row, _writeFence: { connection: row, importRevision: "1" } };
+    mocks.getProviderConnections.mockResolvedValue([row]);
+    mocks.getProviderConnectionById.mockResolvedValue(current);
+    mocks.resolveConnectionProxyConfig.mockResolvedValueOnce({ proxyPoolId: "prior" })
+      .mockResolvedValue({ proxyPoolId: "replacement" });
+    mocks.getClaudeUsage.mockResolvedValue({ claudeAccessFailure: "claude_account_on_hold" });
+    await expect(getProviderCredentials("claude", null, null, { surfaceClaudeAccessFailure: true }))
+      .resolves.toMatchObject({ connectionId: row.id });
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
   it("treats a Claude refusal on the usage endpoint as an unknown quota", async () => {
     const connection = { id: "cl-usage-refused", provider: "claude", isActive: true, accessToken: "usage-refused-token" };
     mocks.getProviderConnections.mockResolvedValue([connection]);
@@ -247,6 +260,37 @@ describe("Claude remaining-first routing", () => {
     expect(mocks.getGlmUsage).toHaveBeenCalledWith("glm-key-dead", "glm", expect.anything());
   });
 
+  it("keeps a timed-out non-cancellable probe single-flight until the transport settles", async () => {
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(new AbortController().signal)
+      .mockReturnValueOnce(deadline.signal);
+    const row = { id: "glm-timeout", provider: "glm", apiKey: "synthetic-glm", isActive: true };
+    mocks.getSettings.mockResolvedValue({ quotaAwareProviders: ["glm"] });
+    mocks.getProviderConnections.mockResolvedValue([row]);
+    mocks.getGlmUsage.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    }).mockResolvedValue({ quotas: { "Session (5h)": { remainingPercentage: 80 } } });
+    try {
+      const first = getProviderCredentials("glm");
+      await started.promise;
+      deadline.abort();
+      await expect(first).resolves.toMatchObject({ connectionId: row.id });
+      await expect(getProviderCredentials("glm")).resolves.toMatchObject({ connectionId: row.id });
+      expect(mocks.getGlmUsage).toHaveBeenCalledOnce();
+
+      pending.resolve({ quotas: { "Session (5h)": { remainingPercentage: 0 } } });
+      await expect(getProviderCredentials("glm")).resolves.toMatchObject({ connectionId: row.id });
+      expect(mocks.getGlmUsage).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve({});
+      timeout.mockRestore();
+    }
+  });
+
   it("surfaces retry metadata when every GLM connection is session-exhausted (#6105)", async () => {
     const resetAt = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
     mocks.getSettings.mockResolvedValue({
@@ -321,6 +365,167 @@ describe("strict per-connection quota caps (#6243)", () => {
     expect(retry?.connectionId).not.toBe(account.id);
     expect(mocks.getCodexUsage).toHaveBeenCalledTimes(2);
   });
+  it.each(["headroom", "failure"])("joins a queued account's overlapping probe before the first wave drains (%s)", async outcome => {
+    const waiting = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const wave = Promise.withResolvers();
+    const full = Promise.withResolvers();
+    const others = Array.from({ length: 4 }, (_, i) => ({ ...account, id: `wait-${i}`, accessToken: `synthetic-wait-${i}` }));
+    mocks.getProviderConnections.mockResolvedValue([...others, account]);
+    let inWave = 0;
+    mocks.getCodexUsage.mockImplementation(token => {
+      if (token === account.accessToken) {
+        started.resolve();
+        return waiting.promise;
+      }
+      if (++inWave === others.length) full.resolve();
+      return wave.promise;
+    });
+
+    const owner = getProviderCredentials("codex", new Set(others.map(row => row.id)));
+    await started.promise;
+    const joined = getProviderCredentials("codex");
+    try {
+      await full.promise;
+      if (outcome === "failure") waiting.reject(new Error("offline"));
+      else waiting.resolve(usage(5, 5));
+      const expected = outcome === "failure" ? { allRateLimited: true, lastErrorCode: 503 } : { connectionId: account.id };
+      await expect(owner).resolves.toMatchObject(expected);
+      wave.resolve(usage(80, 80));
+      await expect(joined).resolves.toMatchObject(expected);
+      expect(mocks.getCodexUsage).toHaveBeenCalledTimes(5);
+    } finally {
+      waiting.resolve({});
+      wave.resolve({});
+      await Promise.allSettled([owner, joined]);
+    }
+  });
+
+  it.each(["exhaustion", "failure"])("does not admit earlier headroom superseded by a newer %s", async state => {
+    const held = Promise.withResolvers();
+    const secondWave = Promise.withResolvers();
+    const others = Array.from({ length: 4 }, (_, i) => ({ ...account, id: `slow-${i}`, accessToken: `synthetic-slow-${i}` }));
+    mocks.getProviderConnections.mockResolvedValue([account, ...others]);
+    let initial = true;
+    mocks.getCodexUsage.mockImplementation(async token => {
+      if (token !== account.accessToken) {
+        // This fifth probe can only start after the fast account's success.
+        if (token === others.at(-1).accessToken) secondWave.resolve();
+        return held.promise;
+      }
+      if (initial) {
+        initial = false;
+        return usage(1, 2);
+      }
+      if (state === "failure") throw new Error("offline");
+      return usage(90, 2);
+    });
+
+    const slow = getProviderCredentials("codex", null, null, { preferredConnectionId: account.id });
+    const expected = { allRateLimited: true, lastErrorCode: state === "failure" ? 503 : 429 };
+    try {
+      await secondWave.promise;
+      await expect(getProviderCredentials("codex", new Set(others.map(row => row.id)))).resolves.toMatchObject(expected);
+      held.resolve(usage(80, 80));
+      await expect(slow).resolves.toMatchObject(expected);
+      expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+    } finally {
+      held.resolve({});
+      await slow;
+    }
+  });
+
+  it("detaches a cancelled caller without interrupting the other selector's strict observation", async () => {
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const parallel = Promise.withResolvers();
+    const cancelled = new AbortController();
+    const peer = { ...account, id: "concurrent", accessToken: "synthetic-peer" };
+    mocks.getProviderConnections.mockResolvedValue([account, peer]);
+    mocks.getCodexUsage.mockImplementation(async (token, _proxy, { signal }) => {
+      if (token === peer.accessToken) {
+        parallel.resolve();
+        return usage(60, 80);
+      }
+      started.resolve(signal);
+      return pending.promise;
+    });
+    const first = getProviderCredentials("codex", new Set([peer.id]), null, { signal: cancelled.signal });
+    const signal = await started.promise;
+    const second = getProviderCredentials("codex");
+    try {
+      await parallel.promise;
+      cancelled.abort();
+      await expect(first).resolves.toBeNull();
+      expect(signal.aborted).toBe(false);
+      pending.resolve(usage(1, 2));
+      await expect(second).resolves.toMatchObject({ connectionId: account.id });
+      expect(mocks.getCodexUsage).toHaveBeenCalledTimes(2);
+    } finally {
+      pending.resolve({});
+      await Promise.allSettled([first, second]);
+    }
+  });
+
+  it.each([
+    ["replaced credential", { accessToken: "synthetic-new" }, 503],
+    ["different workspace", { providerSpecificData: { workspaceId: "replacement" } }, 503],
+    ["tighter cap", { quotaCaps: { session: 10 } }, 429],
+  ])("applies a %s observed during a strict probe", async (_scenario, change, status) => {
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    mocks.getCodexUsage.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const ongoing = getProviderCredentials("codex");
+    await started.promise;
+    mocks.getProviderConnections.mockResolvedValue([{ ...account, ...change }]);
+    pending.resolve(usage(15, 4));
+    await expect(ongoing).resolves.toMatchObject({ allRateLimited: true, lastErrorCode: status });
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
+  it("rejects a late success when the event loop has not yet delivered the timeout", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    mocks.getCodexUsage.mockImplementationOnce(async () => {
+      clock.mockReturnValue(1501);
+      return usage(1, 2);
+    });
+    try {
+      await expect(getProviderCredentials("codex")).resolves.toMatchObject({ allRateLimited: true, lastErrorCode: 503 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not upgrade an advisory reading when a cap is added during the probe", async () => {
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: true });
+    mocks.getProviderConnections.mockResolvedValueOnce([{ ...account, quotaCaps: null }]);
+    mocks.getCodexUsage.mockResolvedValueOnce(usage(2, 3));
+    await expect(getProviderCredentials("codex")).resolves.toMatchObject({ allRateLimited: true, lastErrorCode: 503 });
+    expect(mocks.getCodexUsage).toHaveBeenCalledOnce();
+  });
+
+  it("does not use an API key as evidence for a missing OAuth quota credential", async () => {
+    mocks.getProviderConnections.mockResolvedValue([{ ...account, accessToken: null, apiKey: "synthetic-key" }]);
+    mocks.getCodexUsage.mockResolvedValue(usage(1, 2));
+    await expect(getProviderCredentials("codex")).resolves.toMatchObject({ allRateLimited: true, lastErrorCode: 503 });
+    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not commit rotation when the caller aborts during final scope resolution", async () => {
+    const caller = new AbortController();
+    mocks.getSettings.mockResolvedValue({ quotaAwareSelection: false, fallbackStrategy: "round-robin" });
+    mocks.getCodexUsage.mockResolvedValue(usage(2, 3));
+    mocks.resolveConnectionProxyConfig.mockResolvedValueOnce({}).mockImplementationOnce(async () => {
+      caller.abort();
+      return {};
+    });
+    await expect(getProviderCredentials("codex", null, null, { signal: caller.signal })).resolves.toBeNull();
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
   it("filters only applicable Claude windows and shares an in-flight probe", async () => {
     mocks.getProviderConnections.mockResolvedValue([{ ...account, provider: "claude", quotaCaps: { weekly: 50 } }]);
     mocks.getClaudeUsage.mockImplementation(async () => {

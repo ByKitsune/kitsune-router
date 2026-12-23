@@ -159,14 +159,16 @@ function syncQuotaSnapshotGeneration() {
   return generation;
 }
 
-function getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions) {
+function getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations) {
   const key = createHash("sha256").update(JSON.stringify([
     codexDatabaseScope, syncQuotaSnapshotGeneration(), provider, connection.id,
     codexCredentialIdentity(connection), connection.projectId,
     connection.providerSpecificData, proxy.proxyPoolId ?? null, proxyOptions, ttlMs,
   ])).digest("hex");
-  let cache = quotaSnapshotCaches.get(key);
-  if (!cache) cache = createQuotaSnapshotCache({ ttlMs, ...(ttlMs === 0 ? { staleOkMs: 0 } : {}), getGeneration: getDbImportGeneration });
+  // A large pool can cycle through the bounded cache while a selector waits.
+  // Keep its own witness if no newer cache for this exact scope exists.
+  let cache = quotaSnapshotCaches.get(key) ?? observations?.get(key)?.cache;
+  if (!cache) cache = createQuotaSnapshotCache({ ttlMs, getGeneration: getDbImportGeneration });
   // Each inner cache owns one digest, not an unbounded set of retired tokens or
   // policy generations. Only bounded, hashed scopes remain after requests end.
   setBounded(quotaSnapshotCaches, key, cache, CACHE_LIMITS.usageCache);
@@ -181,33 +183,47 @@ export function getProviderSelectionCacheMetrics() {
 
 // Quota is advisory and must not consume the inference request's whole budget.
 const QUOTA_SELECTION_BUDGET_MS = 1500;
-// GLM/Ollama fetchers take no caller signal; bound them by the same probe
-// budget so a hung usage endpoint cannot stall selection.
-const withQuotaProbeTimeout = async (promise, signal) => {
-  let timer;
-  let abort;
-  try {
-    return await Promise.race([promise, new Promise((_, reject) => {
-      abort = () => reject(signal.reason);
-      if (signal?.aborted) return abort();
-      timer = setTimeout(() => reject(new Error("Quota probe timed out")), QUOTA_SELECTION_BUDGET_MS);
-      signal?.addEventListener("abort", abort, { once: true });
-    })]);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
-  }
-};
+const QUOTA_PROBE_CONCURRENCY = 4;
 const USAGE_FETCHERS = {
   claude: getClaudeUsage,
   codex: getCodexUsage,
-  // API-key providers: the shared probe passes accessToken positionally, so
-  // adapters prefer the connection's apiKey (decolua/9router#6105).
-  glm: (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getGlmUsage(connection?.apiKey || token, "glm", proxyOptions), opts?.signal),
-  "glm-cn": (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getGlmUsage(connection?.apiKey || token, "glm-cn", proxyOptions), opts?.signal),
-  ollama: (token, proxyOptions, opts, connection) => withQuotaProbeTimeout(getOllamaUsage(connection?.apiKey || token, connection?.providerSpecificData || null, proxyOptions), opts?.signal),
+  glm: (token, proxyOptions, _opts, connection) => getGlmUsage(connection.apiKey || token, "glm", proxyOptions),
+  "glm-cn": (token, proxyOptions, _opts, connection) => getGlmUsage(connection.apiKey || token, "glm-cn", proxyOptions),
+  ollama: (token, proxyOptions, _opts, connection) => getOllamaUsage(connection.apiKey || token, connection.providerSpecificData || null, proxyOptions),
 };
-const QUOTA_PROBE_CONCURRENCY = 4;
+
+// Timing out a waiter does not stop a transport that ignores AbortSignal
+// (notably GLM/Ollama). Keep ownership until the actual operation settles,
+// independently of snapshot eviction. A late reply cannot publish headroom.
+const activeQuotaProbes = new Map();
+function fetchQuotaUsage(provider, { key, connection, proxyOptions }, strict) {
+  const active = activeQuotaProbes.get(key);
+  if (active) return active;
+  if (activeQuotaProbes.size >= CACHE_LIMITS.usageCache) throw new Error("Quota probe capacity exceeded");
+
+  const deadline = performance.now() + QUOTA_SELECTION_BUDGET_MS;
+  const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
+  signal.throwIfAborted();
+  const options = strict ? { force: true, strict: true, signal } : { force: false, signal };
+  if (strict && provider === "codex") {
+    const data = connection.providerSpecificData;
+    options.accountId = data?.workspaceId || data?.chatgptAccountId || data?.accountId;
+  }
+  const request = USAGE_FETCHERS[provider](connection.accessToken, proxyOptions, options, connection);
+  const work = Promise.resolve(request).finally(() => activeQuotaProbes.delete(key));
+  const { promise, reject } = Promise.withResolvers();
+  const onAbort = () => reject(signal.reason);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const result = Promise.race([work, promise]).then(usage => {
+    signal.throwIfAborted();
+    // JSON parsing or a busy event loop can postpone the timeout callback.
+    if (performance.now() >= deadline) throw new Error("Quota probe timed out");
+    return usage;
+  }).finally(() => signal.removeEventListener("abort", onAbort));
+  activeQuotaProbes.set(key, result);
+  return result;
+}
 
 function getQuotaTtl(settings, provider) {
   if (!Object.hasOwn(USAGE_FETCHERS, provider) || settings.quotaAwareSelection === false) return null;
@@ -219,7 +235,9 @@ function getQuotaTtl(settings, provider) {
 
 const hasCaps = (provider, connection) => supportsQuotaCaps(provider) && connection.quotaCaps != null;
 
-async function getConnectionQuotaCache(ttlMs, provider, connection) {
+const canProbeQuota = (provider, connection) => connection.accessToken || (!supportsQuotaCaps(provider) && connection.apiKey);
+
+async function getConnectionQuotaCache(ttlMs, provider, connection, observations) {
   // A zero-TTL scope coalesces overlapping probes but cannot reuse a
   // previous selection's observation or a stale fallback on failure.
   if (hasCaps(provider, connection)) ttlMs = 0;
@@ -231,34 +249,30 @@ async function getConnectionQuotaCache(ttlMs, provider, connection) {
     vercelRelayUrl: proxy.vercelRelayUrl || "",
     strictProxy: proxy.strictProxy === true,
   };
-  return { ...getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions), proxy, proxyOptions };
+  return { ...getQuotaCache(ttlMs, provider, connection, proxy, proxyOptions, observations), proxy, proxyOptions };
 }
 
-async function primeQuotaSnapshots(provider, targets, callerSignal, observations) {
+async function primeQuotaSnapshots(provider, targets, callerSignal, observations, ttlMs, generation) {
+  const deadline = performance.now() + QUOTA_SELECTION_BUDGET_MS;
   const budget = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
   const waitSignal = callerSignal ? AbortSignal.any([budget, callerSignal]) : budget;
-  const generation = getDbImportGeneration();
+  const mayWait = () => !waitSignal.aborted && performance.now() < deadline && generation === getDbImportGeneration();
   let claudeAccessFailure = null;
   let nextConnection = 0;
   const probe = async () => {
-    while (nextConnection < targets.length && !waitSignal.aborted) {
-      const { cache, key, proxyOptions, connection } = targets[nextConnection++];
+    while (nextConnection < targets.length && mayWait()) {
+      const target = targets[nextConnection++];
+      const { cache, key, connection, pending } = target;
       const strict = hasCaps(provider, connection);
-      const snapshot = await cache.getOrFetch(key, async () => {
-        // Each shared probe owns its timeout. A caller can stop waiting without
-        // cancelling an observation that another request is already using.
-        const signal = AbortSignal.timeout(QUOTA_SELECTION_BUDGET_MS);
-        const options = strict ? { force: true, strict: true, signal } : { force: false, signal };
-        if (strict && provider === "codex") {
-          const data = connection.providerSpecificData;
-          options.accountId = data?.workspaceId || data?.chatgptAccountId || data?.accountId;
-        }
-        const usage = await USAGE_FETCHERS[provider](connection.accessToken, proxyOptions, options, connection);
-        signal.throwIfAborted();
+      const snapshot = await (pending ?? cache.getOrFetch(key, async () => {
+        const usage = await fetchQuotaUsage(provider, target, strict);
         const reason = provider === "claude" && usage?.claudeAccessFailure;
         if (reason && reason !== CLAUDE_ACCESS.refused) {
           const latest = await getProviderConnectionById(connection.id);
-          if (generation !== getDbImportGeneration() || latest?.accessToken !== connection.accessToken || latest.refreshToken !== connection.refreshToken) {
+          // Do not attach an old denial to a replacement account or transport,
+          // even if an operator retained the same OAuth tokens.
+          const current = latest?.provider === provider && await getConnectionQuotaCache(ttlMs, provider, latest);
+          if (generation !== getDbImportGeneration() || current?.key !== key) {
             throw new Error("Observed credential was superseded");
           }
           claudeAccessFailure ??= reason;
@@ -267,8 +281,8 @@ async function primeQuotaSnapshots(provider, targets, callerSignal, observations
         }
         if (!usage?.quotas) throw new Error("Quota observation unavailable");
         return { usage };
-      });
-      if (strict && snapshot?.usage && !snapshot.stale && !waitSignal.aborted) observations.set(key, snapshot);
+      }));
+      if (strict && snapshot?.usage && !snapshot.stale && mayWait()) observations.set(key, { cache, snapshot });
       claudeAccessFailure ??= snapshot?.claudeAccessFailure ?? null;
     }
   };
@@ -434,6 +448,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       return codexScope ? restrictCodexRequestPool(rows, excludeSet) : rows;
     };
     const readModelLock = createModelLockReader(providerId, model);
+    const quotaGeneration = getDbImportGeneration();
     let connections = await readConnections();
     let selectionSettings;
     let quotaScopes;
@@ -442,7 +457,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       selectionSettings = await getSettings();
       const ttlMs = getQuotaTtl(selectionSettings, providerId);
       const candidates = connections.filter(conn =>
-        (ttlMs !== null || hasCaps(providerId, conn)) && (conn.accessToken || conn.apiKey) && !excludeSet.has(conn.id) && !readModelLock(conn));
+        (ttlMs !== null || hasCaps(providerId, conn)) && canProbeQuota(providerId, conn) && !excludeSet.has(conn.id) && !readModelLock(conn));
       quotaScopes = new Map();
       const targets = [];
       for (const connection of candidates) {
@@ -450,8 +465,12 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         const scope = await getConnectionQuotaCache(ttlMs, providerId, connection);
         quotaScopes.set(connection.id, scope);
         const snapshot = scope.cache.get(scope.key);
-        if (hasCaps(providerId, connection) || !snapshot || Date.now() - snapshot.fetchedAt >= ttlMs) targets.push({ ...scope, connection });
-        else if (snapshot.claudeAccessFailure) {
+        const age = snapshot && Date.now() - snapshot.fetchedAt;
+        if (hasCaps(providerId, connection) || !snapshot || age < 0 || age >= ttlMs) {
+          // Join at discovery, not after the first four workers finish: an
+          // overlapping zero-TTL probe may already have settled by then.
+          targets.push({ ...scope, connection, pending: scope.cache.getInFlight(scope.key) });
+        } else if (snapshot.claudeAccessFailure) {
           return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure: snapshot.claudeAccessFailure } : null;
         }
       }
@@ -460,7 +479,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
         // for upstream I/O. Re-read eligibility and rotation state on return.
         mutex.release();
         mutex = null;
-        const claudeAccessFailure = await primeQuotaSnapshots(providerId, targets, options?.signal, observations);
+        const claudeAccessFailure = await primeQuotaSnapshots(providerId, targets, options?.signal, observations, ttlMs, quotaGeneration);
         if (options?.signal?.aborted) return null;
         if (claudeAccessFailure) return options?.surfaceClaudeAccessFailure === true ? { claudeAccessFailure } : null;
         mutex = queueProviderSelection(providerId);
@@ -554,25 +573,39 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
     const quotaBlockedResets = [];
     let unknownCaps = false;
     if (ttlMs !== null || availableConnections.some(conn => hasCaps(providerId, conn))) {
-      quotaScopes ??= new Map();
+      if (!quotaScopes) {
+        // Resolve current transport scopes before evaluating any evidence;
+        // awaiting a later proxy lookup can let a newer probe supersede it.
+        quotaScopes = new Map();
+        for (const conn of availableConnections) {
+          if ((ttlMs === null && !hasCaps(providerId, conn)) || !canProbeQuota(providerId, conn)) continue;
+          const scope = await getConnectionQuotaCache(ttlMs, providerId, conn, observations);
+          if (options?.signal?.aborted) return null;
+          quotaScopes.set(conn.id, scope);
+        }
+      }
       const annotated = [];
+      const now = Date.now();
       for (const conn of availableConnections) {
-        // Re-resolve the scope from current rows after taking the lock. An
-        // import, credential or proxy change must not reuse an old probe.
         const strict = hasCaps(providerId, conn);
         if (!strict && ttlMs === null) {
           annotated.push(conn);
           continue;
         }
-        let scope = quotaScopes.get(conn.id);
-        if (!scope && (conn.accessToken || conn.apiKey)) {
-          scope = await getConnectionQuotaCache(ttlMs, providerId, conn);
-          quotaScopes.set(conn.id, scope);
-        }
-        const snapshot = strict ? observations.get(scope?.key) : scope?.cache.get(scope.key);
-        const now = Date.now();
+        const scope = quotaScopes.get(conn.id);
+        let snapshot = strict ? observations.get(scope?.key)?.snapshot : scope?.cache.get(scope.key);
         if (strict) {
-          const result = evaluateQuotaCaps(providerId, conn.quotaCaps, snapshot?.usage, model, now);
+          let result = evaluateQuotaCaps(providerId, conn.quotaCaps, snapshot?.usage, model, now);
+          if (!result.blocked) {
+            // Another selector can finish a recheck while this one is still
+            // waiting for other accounts. New evidence can veto, never supply,
+            // this caller's missing, late or failed observation.
+            const latest = scope.cache.get(scope.key);
+            if (latest !== snapshot) {
+              snapshot = latest;
+              result = evaluateQuotaCaps(providerId, conn.quotaCaps, latest?.usage, model, now);
+            }
+          }
           if (result.blocked) {
             if (result.resetAt) quotaBlockedResets.push(result.resetAt);
             if (result.unknown) unknownCaps = true;
@@ -580,7 +613,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
             continue;
           }
         }
-        const snap = snapshot && now - snapshot.fetchedAt < Math.max(ttlMs, DEFAULT_STALE_OK_MS)
+        const snap = snapshot && now >= snapshot.fetchedAt && now - snapshot.fetchedAt < Math.max(ttlMs, DEFAULT_STALE_OK_MS)
           ? normalizeQuotasToSnapshot(providerId, snapshot.usage, model, now) : null;
         if (snap?.blockingExhausted) {
           if (snap.blockingResetAt) quotaBlockedResets.push(snap.blockingResetAt);
@@ -627,6 +660,7 @@ async function selectProviderCredentials(provider, excludeSet, model, options, m
       if (preferred.length > 0 && preferred.length < selectable.length) selectable = preferred;
     }
 
+    if (options?.signal?.aborted) return null;
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "auto";
