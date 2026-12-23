@@ -7,6 +7,112 @@ import "../translator/registerAll.js";
 
 setCatalogSource(null);
 
+describe("native Antigravity thought replay", () => {
+  const claude = "claude-sonnet-5-5-medium";
+  const first = Buffer.from("first synthetic signature").toString("base64");
+  const second = Buffer.from("second synthetic signature").toString("base64");
+
+  async function wire(contents, model = claude, envelopeModel) {
+    const body = { model: envelopeModel, request: { contents } };
+    const before = structuredClone(body);
+    let sent;
+    await new AntigravityExecutor().execute({
+      model, body, stream: true,
+      credentials: { projectId: "offline-project", accessToken: "offline-token" },
+      transport: {
+        async fetch(_url, request) {
+          sent = JSON.parse(request.body);
+          return new Response(null);
+        },
+      },
+    });
+    expect(body).toEqual(before);
+    return sent.request.contents;
+  }
+
+  it("reassembles Claude thoughts through their own signed final fragment without trimming the text", async () => {
+    const contents = [
+      { role: "user", parts: [{ text: " \n " }, { text: "Start" }] },
+      { role: "model", parts: [
+        { text: "" }, { thought: true, text: " First" }, { thought: true, text: " \n " },
+        { thought: true }, { thought: true, text: "step " }, { thought: true, thought_signature: first },
+        { thought: true, text: "Second" }, { thought: true, text: "", thoughtSignature: second },
+        { thought: true, text: "Third " }, { thought: true, text: "step", thoughtSignature: first },
+        { thought: true, thoughtSignature: second }, { text: "Done" }, { text: "\t" }, { thoughtSignature: first },
+      ] },
+      { role: "user", parts: [{ text: "Next" }] },
+    ];
+    expect(await wire(contents, "route-alias", claude)).toEqual([
+      { role: "user", parts: [{ text: "Start" }] },
+      { role: "model", parts: [
+        { thought: true, text: " First \n step ", thoughtSignature: first },
+        { thought: true, text: "Second", thoughtSignature: second },
+        { thought: true, text: "Third step", thoughtSignature: first },
+        { text: "Done" },
+      ] },
+      contents[2],
+    ]);
+  });
+
+  it("keeps tools, media and unrelated signed text in place, even when marked as thoughts", async () => {
+    const unsigned = { thought: true, text: "Unsigned" };
+    const orphan = { thought: true, thoughtSignature: second };
+    const visible = { text: "Visible", thoughtSignature: first };
+    const call = { id: "one", name: "lookup", args: {} };
+    const inline = { thought: true, inline_data: { mime_type: "image/png", data: "AQID" }, thoughtSignature: first };
+    const file = { fileData: { mimeType: "image/png", fileUri: "gs://fixture/image" } };
+    const response = { id: "one", name: "lookup", response: { result: "ok" } };
+    const contents = [
+      { role: "model", parts: [
+        unsigned, visible, orphan, unsigned, { text: "" }, orphan,
+        unsigned, inline, orphan, unsigned, file, orphan,
+        unsigned, { thought: true, function_call: { ...call, thought_signature: first } }, orphan,
+      ] },
+      { role: "user", parts: [{ function_response: response }, { text: " " }, { text: "Next" }] },
+    ];
+    expect(await wire(contents)).toEqual([
+      { role: "model", parts: [
+        unsigned, visible, unsigned, unsigned, inline, unsigned, file,
+        unsigned, { thought: true, functionCall: call, thoughtSignature: first },
+      ] },
+      { role: "user", parts: [{ functionResponse: response }, { text: "Next" }] },
+    ]);
+  });
+
+  it("does not join thoughts across original turns and removes all-blank Claude turns", async () => {
+    const contents = [
+      { role: "model", parts: [{ thought: true, text: "Prior" }] },
+      { role: "model", parts: [{ thought: true, thoughtSignature: first }, { text: "Answer" }] },
+      { role: "user", parts: [{ text: "Again" }] },
+      { role: "model", parts: [{ thought: true, text: " " }, { thought: true, thoughtSignature: second }, { text: null }] },
+      { role: "user", parts: [{ text: "Please" }] },
+    ];
+    expect(await wire(contents)).toEqual([
+      { role: "model", parts: [{ thought: true, text: "Prior" }, { text: "Answer" }] },
+      { role: "user", parts: [{ text: "Again" }, { text: "Please" }] },
+    ]);
+  });
+
+  it("rejects malformed signatures at their original position before dropping empty parts", async () => {
+    await expect(wire([{ role: "model", parts: [
+      { text: "" }, { thought: true, thought_signature: "not*base64" },
+    ] }])).rejects.toMatchObject({ code: "invalid_thought_signature", param: "contents[0].parts[1].thoughtSignature" });
+  });
+
+  it.each(["gemini-3.8-flash-high", "gpt-oss-120b-medium", "gemini-3.1-flash-image"])(
+    "leaves empty signed parts and split fragments intact on %s", async model => {
+      const contents = [
+        { role: "model", parts: [
+          { thought: true, text: "Original" }, { thought: true, thoughtSignature: first },
+          { text: "", thoughtSignature: second }, { text: " \n " },
+        ] },
+        { role: "user", parts: [{ text: "Next" }] },
+      ];
+      expect(await wire(contents, model)).toEqual(contents);
+    },
+  );
+});
+
 describe("Antigravity protocol and capability alignment", () => {
   it("delivers one typed policy denial and retains measured usage on a successful HTTP stream", async () => {
     const complete = vi.fn();

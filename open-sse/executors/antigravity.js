@@ -102,6 +102,41 @@ function stripHarnessTelemetry(value) {
   return changed ? cleaned : value;
 }
 
+function hasClaudeText(part) {
+  return typeof part?.text === "string" && /\S/.test(part.text);
+}
+
+// Cloud Code can send a thought as several text fragments and a final signed
+// fragment. Work on one original turn, after signature/tool alias validation
+// but before empty parts disappear or adjacent same-role turns are combined.
+function normalizeClaudeParts(parts) {
+  const cleaned = [];
+  let start = 0;
+  // The end of the turn also flushes any unsigned fragments, without signing them.
+  for (let i = 0; i <= parts.length; i++) {
+    const part = parts[i];
+    const payload = part?.functionCall || part?.functionResponse ||
+      part?.inlineData || part?.inline_data || part?.fileData || part?.file_data ||
+      part?.executableCode || part?.executable_code || part?.codeExecutionResult || part?.code_execution_result;
+    const thought = !payload && part?.thought === true && (part.text == null || typeof part.text === "string");
+    if (thought && !part.thoughtSignature) continue;
+
+    if (thought && start < i) {
+      const fragments = [];
+      for (let j = start; j <= i; j++) fragments.push(parts[j].text);
+      const text = fragments.join("");
+      if (/\S/.test(text)) cleaned.push({ ...part, text });
+    } else {
+      for (let j = start; j < i; j++) {
+        if (hasClaudeText(parts[j])) cleaned.push(parts[j]);
+      }
+      if (payload || hasClaudeText(part)) cleaned.push(part);
+    }
+    start = i + 1;
+  }
+  return cleaned;
+}
+
 // Image generation model name patterns
 const IMAGE_MODEL_PATTERNS = [
   /image/i,
@@ -267,6 +302,7 @@ export class AntigravityExecutor extends BaseExecutor {
 
     // ─── Standard (non-image) request ───
     const rawContents = validateGoogleThoughtSignatures(body.request?.contents || [], cleanModel);
+    const isClaude = /(?:^|\/)claude(?:-|$)/i.test(body.model || model);
     const cleanedContents = [];
 
     // Google Antigravity wire protocol:
@@ -282,8 +318,9 @@ export class AntigravityExecutor extends BaseExecutor {
         role = functionResponseRole;
       }
 
-      const validParts = (c.parts || [])
-        .filter(part => part && !(part.text === "" && Object.keys(part).length === 1));
+      const validParts = isClaude
+        ? normalizeClaudeParts(c.parts || [])
+        : (c.parts || []).filter(part => part && !(part.text === "" && Object.keys(part).length === 1));
 
       if (validParts.length > 0) {
         cleanedContents.push({ role, parts: validParts });
