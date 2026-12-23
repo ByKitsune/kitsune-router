@@ -16,6 +16,10 @@ const calls = vi.hoisted(() => ({
 vi.mock("open-sse/index.js", () => ({}));
 vi.mock("@/lib/localDb", () => ({
   getSettings: calls.settings, getProviderConnections: calls.connections, updateProviderConnection: calls.updateConnection,
+  getProviderConnectionById: async id => {
+    const row = (await calls.connections()).find(row => row.id === id);
+    return row && { isActive: true, ...row };
+  },
   cleanupProviderConnections: calls.cleanup, updateSettings: calls.updateSettings, getApiKeys: calls.keys,
 }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: calls.proxy }));
@@ -170,7 +174,8 @@ describe("quota producer shutdown", () => {
     const active = global.__quotaAutoPing.activeTick;
     let stopped = false;
     const stop = quota.stopQuotaAutoPing({ drain: true }).then(() => { stopped = true; });
-    expect(vi.getTimerCount()).toBe(0);
+    // The poll interval is gone. Only an admitted POST keeps its body deadline.
+    expect(vi.getTimerCount()).toBe(stage === "fetch" ? 1 : 0);
     quota.startQuotaAutoPing();
     await quota.runQuotaAutoPingTick();
     await vi.advanceTimersByTimeAsync(180000);
@@ -181,6 +186,7 @@ describe("quota producer shutdown", () => {
     await stop;
     expect(calls[next]).not.toHaveBeenCalled();
     expect(global.__quotaAutoPing.activeTick).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("retains the real credential commit barrier across hot reload without aborting it", async () => {
@@ -202,7 +208,8 @@ describe("quota producer shutdown", () => {
     await microtasks();
     expect(events).toEqual(["token-acquired"]);
     expect(calls.close).not.toHaveBeenCalled();
-    expect(calls.refresh.mock.calls[0]).toHaveLength(3);
+    // The admission check closes on shutdown but must not abort the commit.
+    expect(calls.refresh.mock.calls[0][3]({ ...connection, isActive: true })).toBe(false);
     commit.resolve();
     await stop;
     expect(events).toEqual(["token-acquired", "token-committed"]);

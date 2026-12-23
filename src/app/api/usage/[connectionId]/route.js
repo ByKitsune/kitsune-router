@@ -27,13 +27,24 @@ function isAuthExpiredMessage(usage) {
 /**
  * Refresh credentials using executor and update database
  * @param {boolean} force - Skip needsRefresh check and always attempt refresh
+ * @param {object|null} proxyOptions - Egress policy resolved for this connection
+ * @param {((latest: object) => boolean)|null} admit - Optional admission check before acquiring a rotating grant
  * @returns Promise<{ connection, refreshed: boolean }>
  */
-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null) {
+export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, admit = null) {
   // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
-  const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
-  if (latest) connection = latest;
+  const latest = await getProviderConnectionById(connection.id);
+  // A new token for the same account is safe to adopt, but a replacement
+  // connection must not inherit the previous caller's proxy or permissions.
+  if (!latest || latest.provider !== connection.provider || latest.authType !== connection.authType
+      || latest.isActive !== connection.isActive
+      || (connection._writeFence && connection._writeFence.importRevision !== latest._writeFence?.importRevision)
+      || JSON.stringify(latest.providerSpecificData) !== JSON.stringify(connection.providerSpecificData)
+      || (admit && !admit(latest))) {
+    throw Object.assign(new Error("Connection changed before refresh"), { code: "STALE_CONNECTION_WRITE" });
+  }
+  connection = latest;
   const restriction = savedClaudeAccessRestriction(connection);
   if (restriction) throw claudeAccessError(restriction);
 
@@ -125,15 +136,11 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
     };
   }
 
-  // Update database
-  await updateProviderConnection(connection.id, updateData);
-
-  // Return updated connection
-  const updatedConnection = {
-    ...connection,
-    ...updateData,
-    providerSpecificData: updateData.providerSpecificData || connection.providerSpecificData,
-  };
+  // Commit only against the account that actually supplied the grant.
+  const updatedConnection = await updateProviderConnection(connection.id, updateData, { expected: connection._writeFence });
+  if (!updatedConnection) {
+    throw Object.assign(new Error("Connection removed during refresh"), { code: "STALE_CONNECTION_WRITE" });
+  }
 
   return {
     connection: updatedConnection,

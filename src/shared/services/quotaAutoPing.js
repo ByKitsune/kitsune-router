@@ -1,7 +1,9 @@
 // Quota auto-ping scheduler: warms 5h windows by sending tiny opt-in requests right after reset.
 import "open-sse/index.js";
 
-import { getSettings, getProviderConnections, updateProviderConnection } from "@/lib/localDb";
+import { getSettings, getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { UPSTREAM_QUOTA_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
+import { getAttemptBudget } from "open-sse/services/attemptBudget.js";
 import { getClaudeUsage } from "open-sse/services/usage/claude.js";
 import { getCodexUsage } from "open-sse/services/usage/codex.js";
 import { getExecutor } from "open-sse/executors/index.js";
@@ -13,15 +15,23 @@ import { QUOTA_AUTOPING_CONFIG } from "@/shared/constants/config";
 import { isShuttingDown } from "@/lib/shutdownLifecycle.js";
 
 const C = QUOTA_AUTOPING_CONFIG;
+const PROBE_CONCURRENCY = 4;
 const CLAUDE_PING_URL = "https://api.anthropic.com/v1/messages?beta=true";
 
 const providerHandlers = {
   claude: {
-    getUsage: getClaudeUsage,
+    // Claude owns its deadline and shares this read with the dashboard. A
+    // scheduler stop must not cancel another consumer's in-flight observation.
+    getUsage: (connection, proxy) => getClaudeUsage(connection.accessToken, proxy),
     sendPing: sendClaudePing,
   },
   codex: {
-    getUsage: getCodexUsage,
+    getUsage(connection, proxy, state) {
+      const data = connection.providerSpecificData;
+      return withDeadline(UPSTREAM_QUOTA_TIMEOUT_MS, signal => getCodexUsage(connection.accessToken, proxy, {
+        signal, force: true, accountId: data?.workspaceId || data?.chatgptAccountId || data?.accountId,
+      }), state.probes ??= new Set());
+    },
     sendPing: sendCodexPing,
   },
 };
@@ -109,9 +119,26 @@ function buildProxyOptions(cfg) {
   };
 }
 
-async function sendClaudePing(connection, providerConfig, proxyOptions, deps) {
+async function withDeadline(timeoutMs, operation, probes) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException("Auto-ping timed out", "TimeoutError")), timeoutMs);
+  timer.unref?.();
+  probes?.add(controller);
+  try {
+    const result = await operation(controller.signal);
+    controller.signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timer);
+    probes?.delete(controller);
+  }
+}
+
+async function sendClaudePing(connection, providerConfig, proxyOptions, deps, signal) {
   const res = await deps.proxyAwareFetch(CLAUDE_PING_URL, {
     method: "POST",
+    redirect: "error",
+    signal,
     headers: {
       ...CLAUDE_CLI_SPOOF_HEADERS,
       "Authorization": `Bearer ${connection.accessToken}`,
@@ -123,7 +150,7 @@ async function sendClaudePing(connection, providerConfig, proxyOptions, deps) {
       messages: [{ role: "user", content: providerConfig.pingText }],
     }),
   }, proxyOptions);
-  await drainResponseBody(res);
+  await drainResponseBody(res, signal);
   return res.ok;
 }
 
@@ -135,30 +162,40 @@ function buildCodexPingInput(text) {
   }];
 }
 
-async function drainResponseBody(response) {
+async function drainResponseBody(response, signal) {
   const reader = response?.body?.getReader?.();
   if (!reader) {
     if (typeof response?.text === "function") await response.text();
     return;
   }
 
+  let cancellation;
+  const cancel = () => { cancellation ??= reader.cancel(signal.reason).catch(() => {}); };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
   try {
     while (true) {
       const { done } = await reader.read();
       if (done) return;
     }
   } catch (error) {
-    try { await reader.cancel(); } catch { /* best effort */ }
+    cancel();
     throw error;
   } finally {
+    signal.removeEventListener("abort", cancel);
+    if (cancellation) await cancellation;
     reader.releaseLock?.();
   }
 }
 
-async function sendCodexPing(connection, providerConfig, proxyOptions, deps) {
+async function sendCodexPing(connection, providerConfig, proxyOptions, deps, signal) {
   const executor = deps.getExecutor("codex");
   const { response } = await executor.execute({
     model: providerConfig.pingModel,
+    signal,
+    // An opt-in authorizes one tiny request, not HTTP or SSE startup retries.
+    attemptBudget: getAttemptBudget({ settings: { providerAttemptBudget: { codex: { retry: false } } } },
+      "codex", providerConfig.pingModel),
     stream: true,
     credentials: {
       accessToken: connection.accessToken,
@@ -184,7 +221,7 @@ async function sendCodexPing(connection, providerConfig, proxyOptions, deps) {
   }
 
   // Codex only starts the 5h window after the streaming response completes.
-  await drainResponseBody(response);
+  await drainResponseBody(response, signal);
   return response.ok;
 }
 
@@ -193,11 +230,20 @@ function shouldSkipAfterFailure(state, key, nowMs = Date.now()) {
   return failedAt && nowMs - failedAt < C.failureCooldownMs;
 }
 
-async function pingConnection(conn, provider, providerConfig, handler, deps, state, canContinue) {
-  // Auto-pings execute outside the normal selector and consume quota.
-  // A configured cap takes precedence over an earlier opt-in to warm-ups.
-  if (!canContinue() || conn.quotaCaps != null) return;
-  const key = cacheKey(provider, conn.id);
+function eligible(connection, provider, id) {
+  // Auto-pings bypass the selector. Any cap takes precedence over an earlier opt-in.
+  return connection?.id === id && connection.provider === provider && connection.isActive === true
+    && connection.authType === "oauth" && connection.quotaCaps == null;
+}
+
+function sameCredentials(a, b) {
+  return a.accessToken === b.accessToken && a.refreshToken === b.refreshToken && a.idToken === b.idToken;
+}
+
+async function pingConnection(id, provider, deps, state, canContinue) {
+  const providerConfig = C.providers[provider];
+  const handler = providerHandlers[provider];
+  const key = cacheKey(provider, id);
 
   // resetAt is stable for time-based windows; Codex polls every tick because inactive windows slide forward.
   const cachedReset = state.resetCache[key];
@@ -206,29 +252,43 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
   // Avoid hammering provider auth/quota endpoints if a ping failed recently.
   if (shouldSkipAfterFailure(state, key)) return;
 
+  // Queue IDs only. Read the indexed row and opt-in when the worker actually
+  // takes the account, not before it waits behind unrelated network activity.
+  const conn = await deps.getProviderConnectionById(id);
+  if (!canContinue() || !eligible(conn, provider, id) || (!conn.accessToken && !conn.refreshToken)) return;
+  const settings = await deps.getSettings();
+  if (!canContinue() || settings?.[providerConfig.settingsKey]?.connections?.[id] !== true) return;
   const proxyCfg = await deps.resolveConnectionProxyConfig(conn.providerSpecificData);
   if (!canContinue()) return;
   const proxyOptions = buildProxyOptions(proxyCfg);
 
-  let connection = conn;
-  try {
-    const r = await deps.refreshAndUpdateCredentials(connection, false, proxyOptions);
-    if (!canContinue()) return;
-    connection = r.connection;
-    if (connection.quotaCaps != null || connection.id !== conn.id || connection.provider !== provider) return;
-  } catch (e) {
-    state.failureCache[key] = Date.now();
-    console.warn(`[AutoPing] ${provider}:${conn.id}: refresh failed: ${e.message}`);
-    return;
-  }
+  // Recheck the row the refresh helper actually reads after proxy resolution.
+  // Once it acquires a rotating token we must still wait for its commit.
+  const { connection, refreshed } = await deps.refreshAndUpdateCredentials(conn, false, proxyOptions,
+    latest => canContinue() && eligible(latest, provider, id) && sameCredentials(latest, conn));
+  if (!canContinue() || !eligible(connection, provider, id) || !connection.accessToken
+      || (!refreshed && !sameCredentials(connection, conn))
+      || JSON.stringify(connection.providerSpecificData) !== JSON.stringify(conn.providerSpecificData)) return;
 
-  const usage = await handler.getUsage(connection.accessToken, proxyOptions);
+  const usage = await handler.getUsage(connection, proxyOptions, state);
   if (!canContinue()) return;
   const quotas = usage?.quotas || {};
   const quota = quotas?.[providerConfig.quotaKey];
   let resetAt = quota?.resetAt;
   if (!resetAt) return;
 
+  // A quota read can outlive an edit or an import. Check the settings first
+  // so there is no async gap between the final cap check and dispatch.
+  const latestSettings = await deps.getSettings();
+  if (!canContinue() || latestSettings?.[providerConfig.settingsKey]?.connections?.[id] !== true) return;
+  const current = await deps.getProviderConnectionById(id);
+  if (!canContinue()) return;
+  if (!eligible(current, provider, id) || !sameCredentials(current, connection)
+      || current._writeFence?.importRevision !== conn._writeFence?.importRevision
+      || JSON.stringify(current.providerSpecificData) !== JSON.stringify(conn.providerSpecificData)) {
+    delete state.resetCache[key];
+    return;
+  }
   state.resetCache[key] = resetAt;
 
   if (providerConfig.skipWhenBlockingQuotaExhausted && hasExhaustedBlockingQuota(quotas, providerConfig.quotaKey)) return;
@@ -236,7 +296,7 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
 
   const now = Date.now();
   let resetKey = normalizeResetKey(resetAt);
-  const lastPingedResetKey = connection.lastPingedResetKey || normalizeResetKey(connection.lastPingedResetAt);
+  const lastPingedResetKey = current.lastPingedResetKey || normalizeResetKey(current.lastPingedResetAt);
 
   // A minute-long scheduler tick can miss Claude's five-second lead window,
   // after which quota polling already reports the following reset. Catch up
@@ -251,19 +311,15 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
 
   // Claude waits for reset. Codex pings only when resetAt slides, which means the 5h window is inactive.
   if (!shouldPingForReset(providerConfig, cachedReset, resetAt, now)) return;
-  if (wasPingedRecently(connection, providerConfig.minPingIntervalMs, now)) return;
+  if (wasPingedRecently(current, providerConfig.minPingIntervalMs, now)) return;
   if (lastPingedResetKey === resetKey) return;
-
-  // Quota polling can outlive an operator edit. Never warm a replacement
-  // account or use stale proxy settings after the original read.
-  const current = (await deps.getProviderConnections({ provider, isActive: true })).find(row => row.id === conn.id);
-  if (!canContinue() || !current || current.quotaCaps != null || current.authType !== "oauth"
-      || current.accessToken !== connection.accessToken
-      || JSON.stringify(current.providerSpecificData) !== JSON.stringify(conn.providerSpecificData)) return;
 
   const catchingUpReset = resetAt !== quota.resetAt;
   if (catchingUpReset) state.resetCache[key] = resetAt;
-  const ok = await handler.sendPing(connection, providerConfig, proxyOptions, deps);
+  // Already admitted generations drain to EOF on stop; bound a stalled body
+  // separately from cancellable usage probes and rotating credential commits.
+  const ok = await withDeadline(C.tickIntervalMs, signal =>
+    handler.sendPing(current, providerConfig, proxyOptions, deps, signal));
   if (!canContinue()) return;
   if (!ok) {
     // Do not mark reset as pinged unless upstream accepted the tiny request.
@@ -274,19 +330,26 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
 
   if (catchingUpReset) state.resetCache[key] = quota.resetAt;
   delete state.failureCache[key];
-  await deps.updateProviderConnection(connection.id, {
+  const result = await deps.updateProviderConnection(id, {
     lastPingedResetAt: resetAt,
     lastPingedResetKey: resetKey,
     lastPingAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+  }, {
+    expected: current._writeFence,
+    expectedValues: {
+      quotaCaps: current.quotaCaps,
+      lastPingAt: current.lastPingAt,
+      lastPingedResetAt: current.lastPingedResetAt,
+      lastPingedResetKey: current.lastPingedResetKey,
+    },
   });
-  console.log(`[AutoPing] ${provider}:${connection.id}: ping sent (reset ${resetAt})`);
+  if (result) console.log(`[AutoPing] ${provider}:${id}: ping sent (reset ${resetAt})`);
 }
 
 function createDefaultDeps() {
   return {
     getSettings,
-    getProviderConnections,
+    getProviderConnectionById,
     updateProviderConnection,
     resolveConnectionProxyConfig,
     refreshAndUpdateCredentials,
@@ -314,29 +377,35 @@ async function runTick(deps, state, canContinue) {
     const settings = await deps.getSettings();
     if (!canContinue()) return;
 
+    const targets = [];
     for (const [provider, providerConfig] of Object.entries(C.providers)) {
-      if (!canContinue()) return;
-      const handler = providerHandlers[provider];
-      if (!handler) continue;
+      const enabled = settings?.[providerConfig.settingsKey]?.connections;
+      if (!providerHandlers[provider] || !enabled) continue;
+      for (const id of Object.keys(enabled)) {
+        if (enabled[id] === true) targets.push({ provider, id });
+      }
+    }
 
-      const enabledMap = settings?.[providerConfig.settingsKey]?.connections || {};
-      if (Object.keys(enabledMap).length === 0) continue;
-
-      const conns = await deps.getProviderConnections({ provider, isActive: true });
-      if (!canContinue()) return;
-      const targets = conns.filter((conn) => conn.authType === "oauth" && enabledMap[conn.id] === true);
-      for (const conn of targets) {
-        if (!canContinue()) return;
+    // Share one rolling limit across both providers. A worker owns its slot
+    // through body disposal and the final write, not just through headers.
+    let next = 0;
+    async function worker() {
+      while (next < targets.length && canContinue()) {
+        const { provider, id } = targets[next++];
         try {
-          await pingConnection(conn, provider, providerConfig, handler, deps, state, canContinue);
+          await pingConnection(id, provider, deps, state, canContinue);
         } catch (e) {
-          state.failureCache[cacheKey(provider, conn.id)] = Date.now();
-          console.warn(`[AutoPing] ${provider}:${conn.id}: ${e.message}`);
+          if (!canContinue()) return;
+          const key = cacheKey(provider, id);
+          if (e?.code === "STALE_CONNECTION_WRITE") delete state.resetCache[key];
+          else state.failureCache[key] = Date.now();
+          console.warn(`[AutoPing] ${key}: ${e?.message || "probe failed"}`);
         }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, worker));
   } catch (e) {
-    console.warn("[AutoPing] tick error:", e.message);
+    console.warn("[AutoPing] tick error:", e?.message || "settings unavailable");
   }
 }
 
@@ -353,6 +422,7 @@ export function stopQuotaAutoPing({ drain = false } = {}) {
   g.stopped = true;
   if (drain) g.draining = true;
   g.generation = (g.generation || 0) + 1;
+  if (g.probes) for (const probe of g.probes) probe.abort();
   if (g.interval) {
     clearInterval(g.interval);
     g.interval = null;
@@ -363,7 +433,7 @@ export function stopQuotaAutoPing({ drain = false } = {}) {
 
 export function configureQuotaAutoPing(settings) {
   const enabled = Object.values(C.providers).some((providerConfig) =>
-    Object.values(settings?.[providerConfig.settingsKey]?.connections || {}).some(Boolean)
+    Object.values(settings?.[providerConfig.settingsKey]?.connections || {}).some(value => value === true)
   );
   if (enabled) return startQuotaAutoPing();
   return stopQuotaAutoPing();
