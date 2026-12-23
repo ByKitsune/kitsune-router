@@ -79,7 +79,11 @@ export default {
     { id: "hy3", name: "Hy3" },
     { id: "hy3-x", name: "Hy3 (Paid)" },
     { id: "hy4-preview", name: "Hy4-Preview" },
-    { id: "hy4-preview-x", name: "Hy4-Preview (Paid)" },
+    // Reported 11102 (#6194) and replaced in Tencent's 2.191.5 fallback.
+    // Keep the literal ID for saved routes; never switch paid lines implicitly.
+    { id: "hy4-preview-x", name: "Hy4-Preview (Paid)", deprecated: true },
+    { id: "hy4", name: "Hy4", contextLength: 1000000, maxOutputTokens: 64000, capabilities: { vision: true, tools: true, reasoning: true } },
+    { id: "hy4-x", name: "Hy4 (Paid)", contextLength: 1000000, maxOutputTokens: 64000, capabilities: { vision: true, tools: true, reasoning: true } },
     { id: "glm-5.3", name: "GLM-5.3" },
     { id: "glm-5.3-flash", name: "GLM-5.3-Flash" },
     { id: "kimi-k3-1", name: "Kimi-K3" },

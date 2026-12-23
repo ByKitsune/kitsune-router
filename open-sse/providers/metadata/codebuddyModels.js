@@ -1,9 +1,49 @@
-// Exact hosted fallback facts from the integrity-verified CodeBuddy 2.179.0
-// product.json. This client catalog is not authenticated account entitlement.
-// Context budgets follow the bundled resolveModelContextBudget implementation.
-// Separate regions and quoted credit units must not inherit native API prices.
+// Tencent's bundled catalogs describe fallback routes, not account entitlement.
+// The client selects contextWindow.defaultLength before maxInputTokens; neither
+// establishes a separate input ceiling. Credit multipliers are not USD prices.
+const hy4Catalog = {
+  sources: ["https://registry.npmjs.org/@tencent-ai/codebuddy-code/2.191.5"],
+  pricing: { input: null, output: null },
+  billing: { kind: "subscription-credits" },
+};
+const hy4Limits = {
+  scope: "publisher-bundled-fallback-catalog",
+  catalogAsOf: "2026-12-23",
+  authenticatedRouteVerified: false,
+  unverifiedCapabilityFields: ["maxInput"],
+};
+const hy4Capabilities = {
+  maxInput: null, maxOutput: 64000, vision: true, tools: true, reasoning: true,
+  thinkingFormat: "openai", thinkingCanDisable: false, thinkingEfforts: ["high"],
+};
+
+// Both CN IDs have the same capabilities but are distinct wire and billing lines.
+const cnHy4 = {
+  ...hy4Catalog,
+  limits: {
+    ...hy4Limits,
+    bundleMember: "package/product.internal.json",
+    evidenceSha256: "b92ec7e2636fa53a675fde0f0c07dacef2def316d1cba9a7e862ede9b15a6c15",
+  },
+  capabilities: { ...hy4Capabilities, contextWindow: 1000000 },
+};
+
 export default {
+  "codebuddy-cn": {
+    hy4: cnHy4,
+    "hy4-x": cnHy4,
+  },
   "codebuddy-intl": {
+    hy4: {
+      ...hy4Catalog,
+      limits: {
+        ...hy4Limits,
+        bundleMember: "package/product.json",
+        evidenceSha256: "f5283c9d2f69c34ccb5fa4edff8e5bdeae4e0fd8d598ef351e3653f2324bae64",
+        note: "200000 defaultLength; 1M requires a context-window opt-in not sent by this adapter.",
+      },
+      capabilities: { ...hy4Capabilities, contextWindow: 200000 },
+    },
     "hy4-preview": {
       sources: ["https://registry.npmjs.org/@tencent-ai/codebuddy-code/2.179.0"],
       limits: {"scope": "publisher-bundled-fallback-catalog", "catalogAsOf": "2026-10-31", "authenticatedRouteVerified": false, "unverifiedCapabilityFields": ["maxInput"], "note": "product.json; selected context budget follows contextWindow.defaultLength, then maxInputTokens as resolveModelContextBudget does. Authenticated /v3/config can differ."},

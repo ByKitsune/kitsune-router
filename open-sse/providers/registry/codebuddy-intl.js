@@ -89,6 +89,8 @@ export default {
     { id: "balanced-model", name: "Balanced (CodeBuddy)" },
     { id: "primary-model", name: "Primary (CodeBuddy)" },
     { id: "deep-model", name: "Deep (CodeBuddy)" },
+    // 2.191.5 product.json: the 1M option requires a separate opt-in.
+    { id: "hy4", name: "Hy4", contextLength: 200000, maxOutputTokens: 64000, capabilities: { vision: true, tools: true, reasoning: true } },
   ],
   oauth: {
     baseUrl: "https://www.codebuddy.ai",

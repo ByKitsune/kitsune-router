@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
-import { getPricingForModel } from "../../open-sse/providers/pricing.js";
-import { getDefaultModel, getModelUpstreamId, isValidModel } from "../../open-sse/config/providerModels.js";
+import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
+import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
+import { filterAdvertisedModels, getDefaultModel, getModelUpstreamId, getProviderModels, isValidModel } from "../../open-sse/config/providerModels.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 
@@ -41,6 +42,33 @@ describe("published CodeBuddy hosted-route metadata", () => {
     const quote = getPricingForModel("codebuddy-intl", model);
     expect(quote?.input ?? null).toBeNull();
     expect(quote?.output ?? null).toBeNull();
+  });
+
+  it.each([
+    ["cbcn", "codebuddy-cn", "hy4", 1000000],
+    ["cbcn", "codebuddy-cn", "hy4-x", 1000000],
+    ["cbai", "codebuddy-intl", "hy4", 200000],
+  ])("routes %s (%s) model %s with the regional default budget (#6194)", (alias, provider, model, contextWindow) => {
+    expect(isValidModel(alias, model)).toBe(true);
+    expect(getModelUpstreamId(alias, model)).toBe(model);
+    expect(getCapabilitiesForModel(provider, model)).toMatchObject({
+      contextWindow, maxInput: null, maxOutput: 64000, vision: true, tools: true,
+      reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false,
+    });
+    expect(getCapabilitiesForModel(alias, `${model}(high)`)).toMatchObject({ contextWindow, vision: true, maxOutput: 64000 });
+    expect(getThinkingLevels(alias, model)).toEqual(["high"]);
+    expect(getReviewedModelMetadata(alias, model).limits.authenticatedRouteVerified).toBe(false);
+    expect(calculateCostFromTokens({ prompt_tokens: 1000, completion_tokens: 50 }, getPricingForModel(alias, model))).toBeNull();
+  });
+
+  it("keeps CN's paid line distinct and the rejected preview ID explicit-only", () => {
+    const advertised = filterAdvertisedModels("cbcn", getProviderModels("cbcn")).map(row => row.id);
+    expect(advertised).toEqual(expect.arrayContaining(["hy4", "hy4-x", "hy4-preview"]));
+    expect(advertised).not.toContain("hy4-preview-x");
+    expect(isValidModel("cbcn", "hy4-preview-x")).toBe(true);
+    expect(getModelUpstreamId("cbcn", "hy4-preview-x")).toBe("hy4-preview-x");
+    expect(isValidModel("cbai", "hy4-x")).toBe(false);
+    expect(getReviewedModelMetadata("cbai", "hy4-x")).toBeNull();
   });
 
   it("does not substitute CN output/window limits for similarly named INTL routes", () => {
