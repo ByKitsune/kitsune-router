@@ -26,44 +26,40 @@ const TOOL_RESULT_PREFIX = "[Tool result: ";
 // Flatten tool turns into prose so panel models keep the context but can't loop
 // on tools: drop the request's tools, turn tool/function results into assistant
 // text, and inline assistant tool_calls names instead of the structured field.
+function flattenToolMessage(msg) {
+  if (msg.role === "tool" || msg.role === "function") {
+    return { role: "assistant", content: `${TOOL_RESULT_PREFIX}${extractTextContent(msg.content) || String(msg.content ?? "")}]` };
+  }
+  if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
+    const { tool_calls, ...rest } = msg;
+    const names = tool_calls.map((c) => c?.function?.name || c?.name || "tool").join(", ");
+    const base = extractTextContent(rest.content) || (typeof rest.content === "string" ? rest.content : "");
+    return { ...rest, content: `${base}${base ? "\n" : ""}${TOOL_CALL_PREFIX}${names}]` };
+  }
+  if (!Array.isArray(msg.content) || !msg.content.some(c => c.type === "tool_use" || c.type === "tool_result")) return msg;
+  const textParts = [];
+  const toolNames = [];
+  const toolResults = [];
+  for (const block of msg.content) {
+    if (block.type === "text" && block.text) textParts.push(block.text);
+    if (block.type === "tool_use") toolNames.push(block.name || "tool");
+    if (block.type === "tool_result") toolResults.push(extractTextContent(block.content) || String(block.content ?? ""));
+  }
+  if (toolNames.length) textParts.push(`${TOOL_CALL_PREFIX}${toolNames.join(", ")}]`);
+  if (toolResults.length) textParts.push(`${TOOL_RESULT_PREFIX}${toolResults.join("\n")}]`);
+  return { ...msg, content: textParts.join("\n") };
+}
+
+// Keep the original reference when no panel-only rewrite was necessary.
 function flattenToolHistory(messages) {
-  return messages
-    .filter((msg) => msg)
-    .map((msg) => {
-      if (msg.role === "tool" || msg.role === "function") {
-        return { role: "assistant", content: `${TOOL_RESULT_PREFIX}${extractTextContent(msg.content) || String(msg.content ?? "")}]` };
-      }
-      if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
-        const { tool_calls, ...rest } = msg;
-        const names = tool_calls.map((c) => c?.function?.name || c?.name || "tool").join(", ");
-        const base = extractTextContent(rest.content) || (typeof rest.content === "string" ? rest.content : "");
-        return { ...rest, content: `${base}${base ? "\n" : ""}${TOOL_CALL_PREFIX}${names}]` };
-      }
-      if (Array.isArray(msg.content)) {
-        const hasToolUse = msg.content.some((c) => c.type === "tool_use");
-        const hasToolResult = msg.content.some((c) => c.type === "tool_result");
-        if (hasToolUse || hasToolResult) {
-          const textParts = [];
-          const toolNames = [];
-          const toolResults = [];
-          for (const block of msg.content) {
-            if (block.type === "text" && block.text) textParts.push(block.text);
-            if (block.type === "tool_use") toolNames.push(block.name || "tool");
-            if (block.type === "tool_result") toolResults.push(extractTextContent(block.content) || String(block.content ?? ""));
-          }
-          const { ...rest } = msg;
-          let newContent = textParts.join("\n");
-          if (toolNames.length > 0) {
-            newContent = `${newContent}${newContent ? "\n" : ""}${TOOL_CALL_PREFIX}${toolNames.join(", ")}]`;
-          }
-          if (toolResults.length > 0) {
-            newContent = `${newContent}${newContent ? "\n" : ""}${TOOL_RESULT_PREFIX}${toolResults.join("\n")}]`;
-          }
-          return { ...rest, content: newContent };
-        }
-      }
-      return msg;
-    });
+  let flattened;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    const next = msg && flattenToolMessage(msg);
+    if (!next || next !== msg) flattened ??= messages.slice(0, i);
+    if (next && flattened) flattened.push(next);
+  }
+  return flattened ?? messages;
 }
 
 function capabilitiesForMember(id, modelCapabilities) {
@@ -624,6 +620,7 @@ export async function peekStreamForContent(response, timeoutMs = PEEK_TIMEOUT_MS
 export async function handleComboChat({
   body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1,
   autoSwitch = true, modelCapabilities = null, signal = null, deferredAttempts = null, requiredCapabilities = null,
+  panelSeat = false,
 }) {
   if (signal?.aborted) return cancelledResponse();
   const required = autoSwitch ? requiredCapabilities ?? detectRequiredCapabilities(body) : null;
@@ -661,8 +658,11 @@ export async function handleComboChat({
       // don't corrupt the request for subsequent fallback models (#3619).
       const modelBody = cloneRequestBody(body);
       const attempt = Promise.resolve().then(() => signal?.aborted ? CALLER_ABORTED : run(modelBody, modelStr));
-      let result = await waitForCaller(attempt, signal);
+      // A Fusion parent already owns a bounded cancellation barrier. Returning
+      // 499 early here would hide a nested attempt's late accounting failure.
+      let result = await (panelSeat ? attempt : waitForCaller(attempt, signal));
       if (result === CALLER_ABORTED || signal?.aborted) {
+        if (panelSeat && result?.headers?.get("x-should-retry") === "false") return result;
         if (result !== CALLER_ABORTED) discardResponse(result, signal?.reason);
         else void attempt.then(response => discardResponse(response, signal.reason)).catch(() => {});
         return cancelledResponse();
@@ -898,65 +898,108 @@ const FUSION_DEFAULTS = {
   panelSettlementMs: 250,  // bounded wait for a cancelled attempt's already-in-flight accounting acceptance
 };
 
-// A discarded panel owns an abort controller; losing the race must not leave
-// transport/body work running unobserved after its response is no longer used.
-function withTimeout(promise, ms, controller) {
-  return new Promise((resolve) => {
-    const finish = value => {
-      clearTimeout(t);
-      controller.signal.removeEventListener("abort", onAbort);
-      resolve(value);
-    };
-    const onAbort = () => finish({ __timeout: true });
-    const t = setTimeout(() => {
-      controller.abort(new Error("Fusion panel deadline exceeded"));
-      finish({ __timeout: true });
-    }, ms);
-    controller.signal.addEventListener("abort", onAbort, { once: true });
-    if (controller.signal.aborted) onAbort();
-    Promise.resolve(promise)
-      .then(finish)
-      .catch(error => finish({ __error: error }));
-  });
-}
+// Share one fan-out bound through the tree, not a fresh pool per nested
+// combo. A worker passes its share down rather than waiting on its own slot.
+const FUSION_PANEL_SLOTS = 4;
 
-/**
- * Collect panel responses with quorum-grace: as soon as `minPanel` calls succeed,
- * start a short grace timer for the rest, then proceed with whatever arrived. This
- * caps the straggler penalty (the slowest model otherwise dominates wall time) while
- * still preferring a full panel when everyone is fast. Bounded by a hard timeout.
- * Returns a sparse array aligned to `calls` (undefined = not yet / dropped).
- */
-function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs, signal }) {
-  return new Promise((resolve) => {
-    const out = new Array(calls.length);
-    let settled = 0;
-    let ok = 0;
+function collectPanel(panel, panelBody, handleSingleModel, {
+  minPanel, stragglerGraceMs, panelHardTimeoutMs, panelSettlementMs,
+}, signal, slots, canReuse) {
+  return new Promise(resolve => {
+    const settled = new Array(panel.length);
+    const active = new Set();
+    let next = 0;
+    let answers = 0;
+    let survivor = null;
+    let deadline = Date.now() + panelHardTimeoutMs;
+    let closed = false;
     let finished = false;
-    let graceTimer = null;
-    const finish = () => {
-      if (finished) return;
+    let settlementTimer;
+
+    const finish = terminal => {
       finished = true;
-      clearTimeout(hardTimer);
-      if (graceTimer) clearTimeout(graceTimer);
-      signal?.removeEventListener("abort", finish);
-      resolve(out);
+      clearTimeout(settlementTimer);
+      resolve({ settled, survivor, terminal });
     };
-    const hardTimer = setTimeout(finish, panelHardTimeoutMs);
-    signal?.addEventListener("abort", finish, { once: true });
-    if (signal?.aborted) finish();
-    calls.forEach((p, i) => {
-      Promise.resolve(p)
-        .then((v) => { out[i] = v; if (v?.terminalResponse) finish(); })
-        .catch((e) => { out[i] = { __error: e }; })
-        .finally(() => {
-          if (finished) return;
-          settled++;
-          if (out[i] && out[i].ok) ok++;
-          if (settled === calls.length) return finish();
-          if (ok >= minPanel && !graceTimer) graceTimer = setTimeout(finish, stragglerGraceMs);
-        });
-    });
+    const onStop = () => stop();
+    const stop = terminal => {
+      if (finished) {
+        if (terminal) discardResponse(terminal);
+        return;
+      }
+      if (!closed) {
+        closed = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onStop);
+        const reason = signal?.reason || new Error("Fusion panel no longer needed");
+        for (const controller of active) controller.abort(reason);
+      }
+      // A failed acceptance wins immediately, even if another cancelled
+      // sibling never settles. Never wait for seats that didn't start.
+      if (terminal || !active.size) finish(terminal);
+      else settlementTimer ??= setTimeout(finish, panelSettlementMs);
+    };
+    let timer = setTimeout(onStop, panelHardTimeoutMs);
+    signal?.addEventListener("abort", onStop, { once: true });
+    if (signal?.aborted) return stop();
+
+    async function consume(childSlots) {
+      while (!closed && next < panel.length) {
+        if (Date.now() >= deadline) return stop();
+        const index = next++;
+        const controller = new AbortController();
+        active.add(controller);
+        let result;
+        let candidate;
+        try {
+          const body = cloneRequestBody(panelBody);
+          if (!closed && Date.now() < deadline) {
+            const response = await handleSingleModel(body, panel[index], true, controller.signal, childSlots);
+            if (response?.headers?.get("x-should-retry") === "false" && (!response.ok || closed)) {
+              active.delete(controller);
+              return stop(response);
+            }
+            if (closed || Date.now() >= deadline) {
+              discardResponse(response, controller.signal.reason);
+            } else if (!response?.ok) {
+              let modelRetired = false;
+              if (response?.status === HTTP_STATUS.GONE) {
+                modelRetired = (await response.json())?.error?.code === "model_retired";
+              } else discardResponse(response);
+              result = { ok: false, status: response?.status, modelRetired };
+            } else {
+              // Keep at most one complete answer, only when the panel and
+              // final request are equivalent. Never re-bill that generation.
+              const wire = canReuse && !answers && response.body ? await response.text() : null;
+              const text = extractPanelText(wire === null ? await response.json() : JSON.parse(wire));
+              result = { ok: !!text, status: response.status, text };
+              if (text && !answers && wire !== null) candidate = { wire, response };
+            }
+          }
+        } catch (error) {
+          result = { __error: error };
+        }
+        active.delete(controller);
+        if (closed || Date.now() >= deadline) return stop();
+        settled[index] = result;
+        if (!result?.ok) continue;
+        survivor = ++answers === 1 ? candidate : null;
+        if (answers === minPanel) {
+          const graceDeadline = Date.now() + stragglerGraceMs;
+          if (graceDeadline < deadline) {
+            deadline = graceDeadline;
+            clearTimeout(timer);
+            timer = setTimeout(onStop, stragglerGraceMs);
+          }
+        }
+      }
+      if (!active.size) stop();
+    }
+
+    const workers = Math.min(slots, panel.length);
+    for (let i = 0; i < workers && !closed; i++) {
+      void consume(Math.floor(slots / workers) + (i < slots % workers ? 1 : 0));
+    }
   });
 }
 
@@ -1108,7 +1151,7 @@ export function stripMultimodalContent(body) {
 }
 
 /**
- * Handle a fusion combo: fan the prompt out to every panel model in parallel,
+ * Handle a fusion combo: fan the prompt out with bounded parallelism,
  * then a judge model synthesizes one final answer from all panel responses.
  *
  * Panel calls are forced non-streaming with tools stripped (the judge needs
@@ -1132,7 +1175,7 @@ export function stripMultimodalContent(body) {
  */
 export async function handleFusionChat({
   body, models, handleSingleModel, log, comboName, judgeModel, tuning,
-  modelCapabilities = null, signal = null, requiredCapabilities = null,
+  modelCapabilities = null, signal = null, requiredCapabilities = null, panelSlots = FUSION_PANEL_SLOTS,
 }) {
   const cancelled = () => errorResponse(499, "Client closed request", { code: "client_aborted" });
   if (signal?.aborted) return cancelled();
@@ -1180,86 +1223,12 @@ export async function handleFusionChat({
   }
 
   const t0 = Date.now();
-  const controllers = panel.map(() => new AbortController());
-  const completed = new Set();
-  const abortPanel = () => controllers.forEach((controller, index) => {
-    if (!completed.has(index)) controller.abort(signal?.reason || new Error("Fusion panel no longer needed"));
-  });
-  signal?.addEventListener("abort", abortPanel, { once: true });
-  const attempts = panel.map((model, index) => (async () => {
-    const controller = controllers[index];
-    if (signal?.aborted) controller.abort(signal.reason);
-    const response = await handleSingleModel(cloneRequestBody(panelBody), model, true, controller.signal);
-    if (controller.signal.aborted) {
-      // An attempt cancelled during its own accounting acceptance must keep a
-      // terminal no-retry outcome so the bounded barrier does not discard it.
-      if (response?.headers?.get("x-should-retry") === "false") {
-        completed.add(index);
-        return { ok: false, status: response.status, terminalResponse: response };
-      }
-      void response?.body?.cancel().catch(() => {});
-      completed.add(index);
-      return { ok: false, status: response?.status };
-    }
-    if (!response?.ok) {
-      if (response?.headers?.get("x-should-retry") === "false") {
-        completed.add(index);
-        return { ok: false, status: response.status, terminalResponse: response };
-      }
-      if (response?.status === HTTP_STATUS.GONE) {
-        let code;
-        try { code = (await response.json())?.error?.code; } catch {}
-        completed.add(index);
-        return { ok: false, status: response.status, modelRetired: code === "model_retired" };
-      }
-      completed.add(index);
-      void response?.body?.cancel().catch(() => {});
-      return { ok: false, status: response?.status };
-    }
-    // Header arrival is not a usable panel answer. The same deadline covers
-    // JSON/body consumption, so a stalled body cannot win quorum and hang fusion.
-    const text = extractPanelText(await response.json());
-    completed.add(index);
-    return { ok: !!text, status: response.status, text };
-  })());
-  // collectPanel's sparse result can report `__timeout` while the aborted attempt
-  // is still finishing its accounting acceptance, so terminal outcomes are read
-  // from the authoritative settlement of each attempt instead.
-  const settlements = attempts.map(attempt => attempt.then(value => ({ value }), error => ({ error })));
-  const calls = attempts.map((attempt, index) => withTimeout(attempt, cfg.panelHardTimeoutMs, controllers[index]));
-  let settled;
-  try {
-    settled = await collectPanel(calls, { ...cfg, minPanel, signal });
-  } finally {
-    abortPanel();
-    signal?.removeEventListener("abort", abortPanel);
-  }
-  const cancelDeferred = keep => {
-    for (const result of settled) if (result?.terminalResponse && result.terminalResponse !== keep) void result.terminalResponse.body?.cancel().catch(() => {});
-  };
-  const terminalResponse = settled.find(result => result?.terminalResponse)?.terminalResponse;
-  if (terminalResponse) { cancelDeferred(terminalResponse); return terminalResponse; }
-
-  // A cancelled or timed-out attempt may already have measured usage whose
-  // durable acceptance then fails. That failure is terminal (x-should-retry:false)
-  // and must not be discarded by the timeout wrapper, so wait a bounded
-  // accounting barrier before deciding to continue, degrade, or return 499.
-  const unsettled = [];
-  for (let index = 0; index < settled.length; index++) {
-    const result = settled[index];
-    if (result === undefined || result?.__timeout) unsettled.push(index);
-  }
-  if (unsettled.length > 0) {
-    const barrier = unsettled.map(index => settlements[index]);
-    const outcome = await Promise.race([
-      Promise.all(barrier).then(values => ({ values })),
-      new Promise(resolve => { const timer = setTimeout(() => resolve(null), cfg.panelSettlementMs); timer.unref?.(); }),
-    ]);
-    if (outcome) {
-      const late = outcome.values.map(entry => entry?.value?.terminalResponse).find(Boolean);
-      if (late) { cancelDeferred(late); return late; }
-    }
-  }
+  const nonStreaming = body.stream === false || (body.stream == null && (Array.isArray(body.messages) || body.input != null));
+  const canReuse = nonStreaming && tools === undefined && tool_choice === undefined && stream_options === undefined
+    && panelBody.messages === body.messages && panelBody.input === body.input;
+  const { settled, survivor, terminal } = await collectPanel(panel, panelBody, handleSingleModel,
+    { ...cfg, minPanel }, signal, panelSlots, canReuse);
+  if (terminal) return terminal;
   if (signal?.aborted) return cancelled();
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
@@ -1269,20 +1238,10 @@ export async function handleFusionChat({
     const res = settled[i];
     const model = panel[i];
     if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
-    if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); continue; }
     if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
     if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
-    try {
-      const text = res.text;
-      if (text) {
-        answers.push({ model, text });
-        log.info("FUSION", `Panel ${model} ok (${text.length} chars)`);
-      } else {
-        log.warn("FUSION", `Panel ${model} returned empty content`);
-      }
-    } catch (e) {
-      log.warn("FUSION", `Panel ${model} unparseable`, { error: e.message || String(e) });
-    }
+    answers.push({ model, text: res.text });
+    log.info("FUSION", `Panel ${model} ok (${res.text.length} chars)`);
   }
 
   // 3. Degrade gracefully when the panel is too thin to fuse.
@@ -1293,6 +1252,10 @@ export async function handleFusionChat({
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
+    if (survivor) return new Response(survivor.wire, survivor.response);
+    // Streaming, tool declarations and flattened history need a distinct
+    // final turn with the caller's original output contract and conversation.
+    if (signal?.aborted) return cancelled();
     return handleSingleModel(body, answers[0].model, undefined, signal);
   }
 

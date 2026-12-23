@@ -302,6 +302,45 @@ describe("public Chat routing failures are terminal across executor/account/comb
     expect(io.project.mock.calls[0][0].proxyOptions).toBe(selected);
     expect(io.calls).toEqual([]); expect(wire).toEqual([]);
   });
+  it.each([401, 429, 503])("honors HTTP %i no-retry through refresh, account and combo routing", async status => {
+    respond = (_req, res) => {
+      res.writeHead(status, { "Content-Type": "application/json", "x-should-retry": "false" });
+      res.end(JSON.stringify({ error: { message: "Request was refused" } }));
+    };
+    const response = await chatRoute(request());
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect((await response.json()).error).toHaveProperty("code");
+    expect(wire).toHaveLength(1);
+    expect(io.refresh).not.toHaveBeenCalled();
+    noAccountFaults();
+  });
+  it.each(["initial", "after text", "after tool", "after preamble limit"])("retains CommandCode usage exactly once on a buffered %s failure", async stage => {
+    const { COMMANDCODE_PEEK_LIMITS } = await import("../../open-sse/config/runtimeConfig.js");
+    const { CommandCodeExecutor } = await import("../../open-sse/executors/commandcode.js");
+    const executor = new CommandCodeExecutor();
+    executor.buildUrl = () => `${io.origin}/commandcode`;
+    vi.spyOn(io.executor, "execute").mockImplementation(options => executor.execute(options));
+    io.combo.models = ["commandcode/deepseek/deepseek-v4-pro", "commandcode/deepseek/deepseek-v4.1-flash"];
+    io.connections = io.connections.map(({ id }) => ({
+      id, provider: "commandcode", authType: "apikey", apiKey: `synthetic-${id}`, isActive: true, providerSpecificData: {},
+    }));
+    respond = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      if (stage === "after preamble limit") res.write('{"type":"start"}\n'.padEnd(COMMANDCODE_PEEK_LIMITS.bytes, " "));
+      if (stage === "after text") res.write('{"type":"text-delta","text":"partial"}\n');
+      if (stage === "after tool") res.write('{"type":"tool-call","toolCallId":"c1","toolName":"lookup","input":{}}\n');
+      res.end('{"type":"error","error":{"statusCode":503,"message":"Synthetic failure"},"usage":{"inputTokens":12,"outputTokens":3,"totalTokens":15}}\n');
+    };
+    const response = await chatRoute(request());
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    await response.body.cancel();
+    expect(wire).toHaveLength(1);
+    expect(io.enqueue).toHaveBeenCalledOnce();
+    expect(io.enqueue.mock.calls[0][0]).toMatchObject({ status: "error", tokens: { prompt_tokens: 12, completion_tokens: 3 } });
+    noAccountFaults();
+  });
   it("preserves ordinary transient upstream fallback to the next account", async () => {
     respond = (req, res) => {
       res.setHeader("Content-Type", "application/json");

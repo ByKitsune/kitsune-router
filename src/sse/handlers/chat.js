@@ -415,12 +415,13 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
 
   // Parallel panel completions must not reorder deferred branches. Publish
   // one queue per seat, in panel order, when the panel has settled.
-  const seats = fusion && deferred ? new Map(models.map(id => [id, []])) : null;
+  const seats = fusion && deferred ? [] : null;
   try {
     if (fusion) {
       return await handleFusionChat({
         ...options,
-        handleSingleModel: (b, id, isPanel, attemptSignal) => {
+        panelSlots: scope.panelSlots,
+        handleSingleModel: (b, id, isPanel, attemptSignal, panelSlots = scope.panelSlots) => {
           const attemptRequest = attemptSignal ? new Request(request.url, {
             method: request.method || "POST", headers: request.headers, signal: attemptSignal,
           }) : request;
@@ -429,10 +430,10 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
             const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
             raw = { ...clientRawRequest, body: cleanBody };
           }
-          const child = seats?.has(id) ? { ...deferred, attempts: [] } : null;
-          if (child) seats.set(id, child.attempts);
+          const child = seats && (isPanel || !seats.length) ? { ...deferred, attempts: [] } : null;
+          if (child) seats.push(child.attempts);
           return handleSingleModelChat(b, id, raw, attemptRequest, apiKey, rateLimit, requestContext, {
-            ancestors: path, deferred: child, allowAdapter,
+            ancestors: path, deferred: child, allowAdapter, panelSlots,
           });
         },
         judgeModel: config?.judgeModel,
@@ -441,14 +442,15 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
     }
 
     const collect = !deferred && eligible.length > 1 && eligible.some(id => !id.includes("/"));
-    const queue = collect ? { attempts: [], clientRawRequest, request } : deferred;
+    const queue = collect ? { attempts: [], clientRawRequest, request, panelSlots: scope.panelSlots } : deferred;
     const adapterAdded = candidates === members ? [] : candidates.filter(id => !members.includes(id));
     return await handleComboChat({
       ...options,
       deferredAttempts: collect ? queue.attempts : null,
+      panelSeat: scope.panelSlots !== undefined,
       handleSingleModel: withCapacityAdapterStripping(
         (b, id) => handleSingleModelChat(b, id, clientRawRequest, request, apiKey, rateLimit, requestContext, {
-          ancestors: path, deferred: compatible.has(id) ? queue : null, allowAdapter: false,
+          ancestors: path, deferred: compatible.has(id) ? queue : null, allowAdapter: false, panelSlots: scope.panelSlots,
         }),
         adapterAdded, modelCapabilities
       ),
@@ -457,7 +459,7 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
     });
   } finally {
     if (seats) {
-      for (const attempts of seats.values()) deferred.attempts.push(...attempts);
+      for (const attempts of seats) deferred.attempts.push(...attempts);
     }
     if (postpone) {
       const remaining = candidates.filter(id => !compatible.has(id));
@@ -467,7 +469,7 @@ async function dispatchChatCombo(body, name, members, scope, required = detectRe
         model: name,
         run: b => dispatchChatCombo(b, name, remaining, {
           ...scope, request: deferred.request, clientRawRequest: deferred.clientRawRequest,
-          deferred: null, allowAdapter: false,
+          deferred: null, allowAdapter: false, panelSlots: deferred.panelSlots,
         }),
       });
     }
@@ -682,6 +684,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       continue;
     }
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
+    if (attemptBudget?.expired()) return exhausted();
     entitlementContext = captureCodexEntitlementContext(provider, refreshedCredentials, request?.signal, entitlementContext);
 
     let verifiedGoogleModel;
@@ -737,6 +740,9 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
     const chatSettings = settings;
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const providerServiceTier = (chatSettings.providerServiceTier || {})[provider]?.mode || null;
+    // Resolve the optional transform before the last admission check: lazy
+    // module loading can outlive the account window or a cancelled panel.
+    const pxpipeTransform = chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null;
     if (request?.signal?.aborted) return withRateLimitHeaders(errorResponse(499, "Client Closed Request"), rateLimit);
     if (attemptBudget?.expired()) return exhausted();
     const result = await handleChatCore({
@@ -764,8 +770,7 @@ const handleSingleModelChat = withAccountLoad(async (accountLoad, body, modelStr
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
-      // Lazily warms the in-process module on first use; null when not installed (fail-open)
-      pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
+      pxpipeTransform,
       onPxpipeEvent: appendPxpipeEvent,
       sourceBody: requestContext?.sourceBody,
       providerThinking,

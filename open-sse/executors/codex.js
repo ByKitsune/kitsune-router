@@ -363,6 +363,7 @@ export class CodexExecutor extends BaseExecutor {
     while (true) {
       args.signal?.throwIfAborted();
       const result = await super.execute(args);
+      if (result.response.headers?.get("x-should-retry") === "false") return result;
       const peek = await this._peekSseTransientError(result.response, args.signal, nativeResponsesStream);
       if (!peek.matched) {
         // Replace body with re-assembled stream (prefix bytes already read + rest)

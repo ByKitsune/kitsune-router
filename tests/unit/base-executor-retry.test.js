@@ -150,6 +150,29 @@ describe("per-request retry overrides (#6203)", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it.each([429, 503])("does not retry or change URLs after an explicit HTTP %i no-retry decision", async status => {
+    const ex = makeExec({ baseUrls: ["https://first", "https://next"], retry: { [status]: { attempts: 1, delayMs: 0 } } });
+    const response = new Response("terminal", { status, headers: { "x-should-retry": "false" } });
+    fetchMock.mockResolvedValueOnce(response).mockResolvedValueOnce(res(200));
+    const result = await ex.execute({ model: "m", body: {}, credentials: creds });
+    expect(result.response).toBe(response);
+    expect(await result.response.text()).toBe("terminal");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not enter transport when preparing the body consumed the window", async () => {
+    const { getAttemptBudget, AttemptWindowExpired } = await import("../../open-sse/services/attemptBudget.js");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { test: { maxWindowMs: 10 } } } }, "test", "m");
+      const ex = makeExec({ baseUrls: ["https://first", "https://next"] });
+      const body = { toJSON() { vi.setSystemTime(Date.now() + 10); return { messages: [] }; } };
+      fetchMock.mockResolvedValue(res(200));
+      await expect(ex.execute({ model: "m", body, credentials: creds, attemptBudget })).rejects.toBeInstanceOf(AttemptWindowExpired);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("does not leak a disabled retry setting into a shared executor", async () => {
     const { getAttemptBudget } = await import("../../open-sse/services/attemptBudget.js");
     const attemptBudget = getAttemptBudget({ settings: { providerAttemptBudget: { test: { retry: false } } } }, "test", "m");

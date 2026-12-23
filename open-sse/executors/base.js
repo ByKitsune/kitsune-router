@@ -130,6 +130,7 @@ export class BaseExecutor {
     // to the router without a second origin on the same account.
     const tryRetry = async (urlIndex, statusKey, reason, response = null) => {
       if (transport) return false;
+      if (response?.headers?.get?.("x-should-retry") === "false") return DEFER_RETRY_TO_ROUTER;
       if (attemptBudget && (!attemptBudget.canRetry(statusKey) || attemptBudget.expired())) {
         return response ? DEFER_RETRY_TO_ROUTER : false;
       }
@@ -182,6 +183,11 @@ export class BaseExecutor {
 
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
 
+      // Preparing a large request can consume the rest of the admission
+      // window. Local expiry is not a network failure and must not retry.
+      const bodyStr = JSON.stringify(transformedBody);
+      checkAttemptWindow(attemptBudget, signal);
+
       // Abort if upstream doesn't return response headers within connection timeout
       const connectCtrl = new AbortController();
       const timeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
@@ -190,7 +196,6 @@ export class BaseExecutor {
       let response;
 
       try {
-        const bodyStr = JSON.stringify(transformedBody);
         const fetchT0 = Date.now();
         dbg("FETCH", `${this.provider.toUpperCase()} → ${url} | body=${bodyStr.length}B | connectTimeout=${timeoutMs}ms`);
         const request = {

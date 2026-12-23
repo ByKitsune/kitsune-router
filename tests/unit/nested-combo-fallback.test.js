@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Exercise real combo dispatch (including Fusion trees), resolving declared
 // model capabilities at the app boundary. Stop before a provider is contacted.
-const io = vi.hoisted(() => ({ combos: {}, settings: {}, select: vi.fn(), chat: vi.fn(), facts: vi.fn(), network: vi.fn() }));
+const io = vi.hoisted(() => ({ combos: {}, settings: {}, select: vi.fn(), chat: vi.fn(), facts: vi.fn(), network: vi.fn(), health: vi.fn() }));
 vi.mock("open-sse/index.js", () => ({}));
 vi.mock("@/lib/localDb", () => ({
   getComboByName: async name => io.combos[name] ? { name, models: io.combos[name] } : null,
@@ -16,7 +16,7 @@ vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledByProvider: async () => []
 vi.mock("@/sse/services/auth.js", () => ({
   extractApiKey: () => null, isValidApiKey: async () => true,
   getProviderCredentials: io.select,
-  markAccountUnavailable: async () => ({ shouldFallback: true }), clearAccountError: vi.fn(),
+  markAccountUnavailable: io.health, clearAccountError: vi.fn(),
 }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: async (_provider, credentials) => credentials, updateProviderCredentials: vi.fn(),
@@ -53,6 +53,7 @@ beforeEach(() => {
   resetRateLimiter();
   io.combos = { root: ["pool", backup], pool: [primary, text] };
   io.settings = {};
+  io.health.mockReset().mockResolvedValue({ shouldFallback: true });
   io.select.mockReset().mockImplementation(async (_, excluded, model, opts) => ({
     connectionId: opts.retryConnectionId ?? "synthetic-" + excluded.size, apiKey: "synthetic", providerSpecificData: {},
   }));
@@ -229,6 +230,77 @@ describe("account attempt budgets (#6203)", () => {
     success: false, status, error: "temporary failure",
     response: Response.json({ error: "temporary failure" }, { status }),
   });
+  it("shares the last account slot across racing nested Fusion seats without re-billing the winner", async () => {
+    io.settings.providerAttemptBudget = { openai: { maxAttempts: 1 } };
+    io.settings.comboStrategies = { root: { fallbackStrategy: "fusion" } };
+    io.combos = { root: ["left", "right"], left: [primary], right: [primary] };
+    const first = Promise.withResolvers();
+    io.select.mockImplementationOnce(() => first.promise)
+      .mockResolvedValueOnce({ connectionId: "winner" });
+    io.chat.mockImplementation(async ({ connectionId }) => {
+      first.resolve({ connectionId: "late" });
+      return { success: true, response: Response.json({ choices: [{ message: { content: connectionId } }] }) };
+    });
+    const response = await request("hello");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ choices: [{ message: { content: "winner" } }] });
+    expect(seen()).toEqual([primary]);
+    expect(io.health).not.toHaveBeenCalled();
+  });
+
+  it("shares the fan-out limit through ordered wrappers and nested Fusion panels", async () => {
+    const models = Array.from({ length: 8 }, (_, i) => `openai/seat-${i}`);
+    io.combos = { root: ["wrapper", "right"], wrapper: ["left"], left: models.slice(0, 4), right: models.slice(4) };
+    io.settings.comboStrategies = Object.fromEntries(["root", "left", "right"].map(name =>
+      [name, { fallbackStrategy: "fusion", judgeModel: `openai/${name}-judge` }]));
+    const ready = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    let active = 0, peak = 0;
+    io.chat.mockImplementation(async ({ body }) => {
+      peak = Math.max(peak, ++active);
+      if (active === 4) ready.resolve();
+      await gate.promise;
+      active--;
+      return { success: true, response: Response.json({ choices: [{ message: { content: body.model } }] }) };
+    });
+    const pending = request("hello");
+    await ready.promise;
+    gate.resolve();
+    expect((await pending).status).toBe(200);
+    expect(peak).toBe(4);
+    expect(seen().sort()).toEqual([...models, "openai/root-judge", "openai/left-judge", "openai/right-judge"].sort());
+    expect(io.health).not.toHaveBeenCalled();
+  });
+
+  it("keeps a nested ordered attempt's terminal accounting result during Fusion cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      io.settings.comboStrategies = { root: { fallbackStrategy: "fusion", judgeModel: "openai/judge",
+        fusionTuning: { minPanel: 2, stragglerGraceMs: 10, panelHardTimeoutMs: 1000, panelSettlementMs: 100 } } };
+      io.combos = { root: ["pool", backup, text], pool: [primary, "openai/never"] };
+      const acceptance = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      io.chat.mockImplementation(async ({ body, clientSignal }) => {
+        if (body.model !== primary) return { success: true, response: Response.json({ choices: [{ message: { content: body.model } }] }) };
+        started.resolve(clientSignal);
+        await acceptance.promise;
+        const response = Response.json({ error: { code: "usage_acceptance_failed" } }, { status: 503, headers: { "x-should-retry": "false" } });
+        return { success: false, status: 503, diagnostics: { code: "usage_acceptance_failed" }, response };
+      });
+      const pending = request("hello");
+      const signal = await started.promise;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(signal.aborted).toBe(true);
+      acceptance.resolve();
+      const response = await pending;
+      expect(response.status).toBe(503);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect((await response.json()).error.code).toBe("usage_acceptance_failed");
+      expect(seen().sort()).toEqual([primary, backup, text].sort());
+      expect(io.health).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("bounds account fan-out through nested aliases and advances the combo", async () => {
     io.settings.providerAttemptBudget = { openai: { maxAttempts: 2, retry: false } };
     io.combos.pool = [primary];

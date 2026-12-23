@@ -559,6 +559,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   preparationDone();
   if (clientSignal?.aborted) return createErrorResult(499, "Client closed request");
+  if (attemptBudget?.expired()) return attemptWindowFailure();
 
   if (modelInfo.verifiedGoogleModel && translatedBody.model !== modelInfo.verifiedGoogleModel) {
     const failure = createErrorResult(403, "Google model changed after access verification");
@@ -698,7 +699,10 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     errorServiceTier = getServiceTierAccounting(provider, responseServiceTier(), responseBody);
     permanentDenial = permanentDenialEvidence(providerResponse.status, responseBody);
   }, { signal: streamController.signal });
-  if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+  // A terminal upstream response (including a gateway behind a compatible
+  // endpoint) must not be replayed by refresh, account or combo fallback.
+  const upstreamNoRetry = () => providerResponse.headers?.get?.("x-should-retry") === "false";
+  if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN) && !upstreamNoRetry()) {
     providerErrorDiagnostics = await readProviderError();
     // A Google authorization denial is not a request to try another identity.
     // Refresh expired OAuth before dispatch. Do not replay a rejected prompt.
@@ -867,6 +871,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     const result = createErrorResult(statusCode, errMsg, resetsAtMs, anthropicResetAtMs === null
       ? diagnostics : { ...diagnostics, anthropicResetAtMs });
     if (skipAccountRetry) result.skipAccountRetry = true;
+    if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
     if (["antigravity", "gemini-cli", "gemini"].includes(provider) &&
         [HTTP_STATUS.UNAUTHORIZED, HTTP_STATUS.FORBIDDEN].includes(result.status)) {
       result.response.headers.set("x-should-retry", "false");
@@ -884,8 +889,12 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   const sharedCtx = { onActivity: pendingAttempt?.touch, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, serviceTier: responseServiceTier(), usageEventId, usageTimestamp, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-  const finishAcceptedCodexResult = result => {
-    if (provider !== "codex" || result.success !== false) return result;
+  const finishBufferedResult = result => {
+    if (result.success !== false) return result;
+    if (provider !== "codex") {
+      if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+      return result;
+    }
     // An upstream HTTP success with an invalid/failed body may already have
     // incurred work. A buffered client still gets the failure without replay.
     result.response.headers.set("x-should-retry", "false");
@@ -906,7 +915,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   if (!clientWantsStream && providerRequiresStreaming) {
     try {
       const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
-      if (result) { streamController.handleComplete(); return finishAcceptedCodexResult(result); }
+      if (result) { streamController.handleComplete(); return finishBufferedResult(result); }
     } catch (error) {
       streamController.handleComplete();
       if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
@@ -921,7 +930,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
       const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, appendLog, signal: streamController.signal });
       if (result.response?.headers?.get("x-should-retry") === "false") return result;
       if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
-      return finishAcceptedCodexResult(result);
+      return finishBufferedResult(result);
     } catch (error) {
       if (clientSignal?.aborted || streamController.signal?.aborted) return createErrorResult(499, "Client closed request");
       throw error;
@@ -935,6 +944,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     return recordCompletion(...args);
   };
   const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
+  if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.
   if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();

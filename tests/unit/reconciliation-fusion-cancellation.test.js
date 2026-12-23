@@ -73,6 +73,64 @@ describe("fusion owns the cancellation of discarded panel attempts", () => {
     expect(signals.every(signal => signal?.aborted)).toBe(true);
   });
 
+  it("admits new seats as slots free up and numbers answers in panel order", async () => {
+    vi.useFakeTimers();
+    const models = Array.from({ length: 9 }, (_, i) => `fixture/${i}`);
+    const gates = models.map(() => Promise.withResolvers());
+    const launches = [];
+    let prompt;
+    try {
+      const pending = handleFusionChat({ ...base, models, judgeModel: "fixture/judge",
+        tuning: { minPanel: models.length, panelHardTimeoutMs: 1000 },
+        async handleSingleModel(body, model, panel) {
+          if (!panel) {
+            prompt = body.messages.at(-1).content;
+            return answer("judged");
+          }
+          launches.push(model);
+          await gates[models.indexOf(model)].promise;
+          return answer(`from ${model}`);
+        },
+      });
+      expect(launches).toEqual(models.slice(0, 4));
+      let completed = 0;
+      for (const i of [3, 2, 1, 0, 7, 6, 5, 4, 8]) {
+        gates[i].resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(launches).toEqual(models.slice(0, 4 + ++completed));
+      }
+      expect(await (await pending).json()).toMatchObject({ choices: [{ message: { content: "judged" } }] });
+      expect(prompt).toContain(models.map((id, i) => `[Source ${i + 1}]\nfrom ${id}`).join("\n\n"));
+    } finally {
+      for (const gate of gates) gate.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops launching immediately when a seat synchronously aborts the caller", async () => {
+    const caller = new AbortController();
+    const dispatch = vi.fn(() => {
+      caller.abort(new Error("left during dispatch"));
+      return new Response(null, { status: 499 });
+    });
+    const response = await handleFusionChat({ ...base, signal: caller.signal, handleSingleModel: dispatch });
+    expect(response.status).toBe(499);
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
+  it("checks the absolute hard deadline before dispatch even when timers have not run", async () => {
+    vi.useFakeTimers();
+    try {
+      const dispatch = vi.fn(() => {
+        vi.setSystemTime(Date.now() + base.tuning.panelHardTimeoutMs);
+        return answer("too late");
+      });
+      const response = await handleFusionChat({ ...base, handleSingleModel: dispatch });
+      expect(response.status).toBe(503);
+      expect(dispatch).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("does not start even a single-model panel after an already-aborted caller", async () => {
     const caller = new AbortController(); caller.abort(new Error("cancelled"));
     const handleSingleModel = vi.fn();

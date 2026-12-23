@@ -355,6 +355,18 @@ describe("Codex preheader SSE inspection", () => {
     expect(proxyAwareFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves a terminal SSE overload intact rather than entering startup retry", async () => {
+    const wire = frame("error", { error: { code: "server_is_overloaded", message: "Busy" } });
+    const source = upstream(wire);
+    source.response.headers.set("x-should-retry", "false");
+    source.close();
+    vi.mocked(proxyAwareFetch).mockResolvedValueOnce(source.response);
+    const result = await execute();
+    expect(await result.response.text()).toBe(wire);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
   it("retains the existing finite transient retry limit", async () => {
     const sources = [upstream(frame("error", { error: { code: "server_is_overloaded", message: "Busy" } })),
       upstream(frame("error", { error: { code: "server_is_overloaded", message: "Still busy" } }))];
