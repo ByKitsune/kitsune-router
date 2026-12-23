@@ -39,7 +39,7 @@ describe("native API model-list dashboard and public parser parity", () => {
     const [url, options, proxy] = io.fetch.mock.calls[0];
     expect(options.headers[header]).toBe(auth);
     expect(options.redirect).toBe("error");
-    expect(proxy).toBe(io.proxy);
+    expect(proxy).toStrictEqual(io.proxy);
     if (provider === "mistral") expect(options.headers["User-Agent"]).toBeUndefined();
     else expect(options.headers["User-Agent"]).toBe(KITSUNE_API_USER_AGENT);
     expect(new URL(url).searchParams.has("key")).toBe(false);
