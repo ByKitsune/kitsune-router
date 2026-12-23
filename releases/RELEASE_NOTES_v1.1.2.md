@@ -1,6 +1,8 @@
-# Kitsune Router 1.1.2 source candidate
+# Kitsune Router 1.1.2
 
-This source update improves dashboard security, backup and restore, provider protocol handling, and graceful shutdown. Published installer and container availability follow the corresponding release records.
+**Requires Bun 1.4.4 or newer.** Before upgrading, stop all gateway processes and back up your complete private `DATA_DIR`. Keep the existing installation secrets and absolute data path. First startup migrates usage history to SQLite schema 8.
+
+Install the [versioned package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) with `bun add -g @bykitsune/router@1.1.2`, then run `kitsune-router --check-install`. Start locally with `kitsune-router --host 127.0.0.1`. Container publication is separate.
 
 - [SQLite schema 8](../docs/MIGRATION.md#schema-8-client-keys-in-usage-records) replaces raw client keys in usage records with masked labels and stable identities. Stop all writers, back up the complete private data directory and allow disk space for the upgrade. The configuration and old backups still contain credentials.
 - [Optional per-model attempt limits and account quotas](../docs/audit/2026-12-22-reliability.md) are available in Profile and Providers. Model discovery, account checks and Fusion panels can overlap independent calls within limits. The Usage page receives activity separately from period totals.

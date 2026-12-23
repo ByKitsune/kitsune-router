@@ -14,9 +14,9 @@ Kitsune Router connects coding tools, agents and SDKs to the providers **you cho
 
 The dashboard, gateway and SQLite driver run on Bun. Select **Least busy** to rotate equally loaded accounts and distribute overlapping requests. The [December 22 review](docs/audit/2026-12-22-js-router.md) covers provider updates and usage recording. **Google can suspend or permanently ban accounts for third-party Gemini CLI or Antigravity OAuth use.** Both profiles require [explicit opt-in](docs/audit/2026-12-22-js-router.md#google-oauth-risk).
 
-## Version 1.1.1
+## Version 1.1.2
 
-The current source is preparing `1.1.2`. The commands below install the published `1.1.1` artifacts. [1.1.2 source changes](CHANGELOG.md#112)
+The Bun launcher uses [SQLite schema 8](docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Stop all writers, back up the complete private `DATA_DIR` and retain your installation secrets before upgrading. [1.1.2 release notes](releases/RELEASE_NOTES_v1.1.2.md) · [Changelog](CHANGELOG.md#112)
 
 The [December 22 model inventory](docs/audit/2026-12-22-model-pricing.md) includes pricing by provider, model and service. Open **Usage → Update usage estimates** to [preview a history update](docs/audit/2026-12-22-price-history.md). Public API equivalents for Codex and Claude Code are optional. Purchased Codex credits are shown separately. [Client releases](docs/audit/2026-12-12-client-releases.md)
 
@@ -29,10 +29,10 @@ The source container and CI pin Bun **1.4.5**.
 
 ```bash
 # Run the versioned CLI:
-bunx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2
 
 # Or install the launcher globally:
-bun add -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.2
 kitsune-router
 ```
 

@@ -7,7 +7,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 ## [1.1.2]
 
-Source candidate. See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
+See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).
 
 - [Upgrade usage storage to schema 8](docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Replace raw client keys in recorded and pending usage with masked labels and stable identities. Keep separate totals for retired keys with identical labels. Back up the entire private data directory before upgrading.
 - Show [per-key usage](docs/OPERATIONS.md#per-key-usage-reports) on demand in Endpoint and prevent competing first-run tabs from creating extra keys. Make [route response headers](docs/OPERATIONS.md#opt-in-route-headers) optional and keep them off by default.

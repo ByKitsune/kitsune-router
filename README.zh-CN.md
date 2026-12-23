@@ -25,7 +25,7 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 ## 发布状态
 
-**Kitsune Router 1.1.1**. 安装前请核对发布标签、npm 包版本和容器镜像标签。 [GitHub Release v1.1.1](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1) · [@bykitsune/router@1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [ghcr.io/bykitsune/kitsune-router:1.1.1](DOCKER.md#run-111)
+**Kitsune Router 1.1.2**。升级前，请停止所有写入进程并完整备份私有 `DATA_DIR`。首次启动会将 SQLite 数据库迁移至[版本 8](docs/MIGRATION.md#schema-8-client-keys-in-usage-records)。容器镜像单独发布，请核对镜像标签。 [GitHub Release v1.1.2](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2) · [@bykitsune/router@1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [容器安装](DOCKER.md#run-111)
 
 ### 2026 年 11 月发布记录
 
@@ -45,12 +45,12 @@ ByKitsune 在提供商列表中作为首要官方提供商突出显示。在 **P
 
 ## 安装和启动
 
-npm 启动器需要 Node.js 22.19.0 或更高版本。从源码运行时使用 Bun。
+启动器和网关均需要 Bun 1.4.4 或更高版本。软件包通过 npm 注册表分发，使用 Bun 安装和运行。
 
 ```bash
-npx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2
 # 或：
-npm install -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.2
 kitsune-router
 ```
 

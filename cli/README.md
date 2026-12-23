@@ -3,9 +3,9 @@
 **Your models. Your routes.** A provider-neutral AI gateway maintained and
 sponsored by [ByKitsune](https://bykitsune.com/).
 
-The npm package installs the `kitsune-router` executable. [@bykitsune/router 1.1.1](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1)
+The npm package [@bykitsune/router 1.1.2](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) installs the `kitsune-router` executable. Use **Bun >=1.4.4** for installation and the server. This version requires the built-in `bun:sqlite` driver.
 
-Version 1.1.1 prefers Bun for the server and uses its native SQLite driver. Node.js remains available for compatible installations. The launcher keeps existing state in the configured data directory. [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+Before upgrading, stop all writers and back up your entire private `DATA_DIR`. The first startup migrates usage records to [SQLite schema 8](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/MIGRATION.md#schema-8-client-keys-in-usage-records). Preserve the existing data path and installation secrets. [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
 
 ## Historical releases
 
@@ -40,15 +40,15 @@ Historical 0.x packages retain their original ZenRouter identities.
 Install with **Bun >=1.4.4**:
 
 ```sh
-bunx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2
 # Or install once:
-bun add -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.2
 kitsune-router
 ```
 
 Bun runs lifecycle scripts only for trusted packages. Review the package's
 `postinstall` hook (it prepares private state and the managed tray package)
-before approving trust for a global installation. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.1/docs/INSTALLATION.md)
+before approving trust for a global installation. [Installation guide](https://github.com/ByKitsune/kitsune-router/blob/v1.1.2/docs/INSTALLATION.md)
 
 Open `http://localhost:20128/dashboard`, connect the providers you choose, and
 generate a gateway key. No ByKitsune account or hosted API purchase is required.

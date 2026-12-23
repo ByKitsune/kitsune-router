@@ -4,7 +4,7 @@
 
 ## Availability
 
-Version 1.1.1 is distributed as the `@bykitsune/router` package (published to the npm registry, installed with Bun) and the linux/amd64 image `ghcr.io/bykitsune/kitsune-router`. The package includes a production server and requires Bun >=1.4.4. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.1) · [1.1.1 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.1)
+The `@bykitsune/router` 1.1.2 package includes the production server and requires Bun >=1.4.4. The linux/amd64 image `ghcr.io/bykitsune/kitsune-router` has an independent publication workflow. Check its tag and digest separately. [npm package](https://www.npmjs.com/package/@bykitsune/router/v/1.1.2) · [1.1.2 release](https://github.com/ByKitsune/kitsune-router/releases/tag/v1.1.2)
 
 ### Historical distribution records
 
@@ -12,20 +12,20 @@ Version 1.1.1 is distributed as the `@bykitsune/router` package (published to th
 
 `v1.0.1` remains at `745834026a5a9f55dffce40c0ad01bf3106e8237`: its GHCR gate failed before login/push; npm publish failed with cause not yet known and public readback HTTP 404 on 2026-10-27. No canonical GHCR 1.0.1 image was published and no GitHub Release was created. `v1.0.0` remains at `390a65677c06a30084386d2a2adf8b0c48709281`, without npm/GHCR publication after its migration-test failure. Neither tag moves. See [1.0.2 status](../releases/RELEASE_NOTES_v1.0.2.md), not archived attempt commands. Original 0.x artifacts are unchanged.
 
-## Launcher 1.1.1
+## Launcher 1.1.2
 
 Use **Bun >=1.4.4**. Check `bun --version` first. Node.js/npm installation is no
 longer supported; the package is published to the npm registry but installed
 and run with Bun only.
 
 ```bash
-bunx @bykitsune/router@1.1.1
+bunx @bykitsune/router@1.1.2
 ```
 
 Or install globally:
 
 ```bash
-bun add -g @bykitsune/router@1.1.1
+bun add -g @bykitsune/router@1.1.2
 kitsune-router
 ```
 
@@ -33,7 +33,7 @@ Bun runs lifecycle scripts only for trusted packages. The launcher's
 `postinstall` prepares private state and the managed tray package; review
 that hook before approving trust for a global installation.
 
-The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `bunx @bykitsune/router@1.1.1 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
+The launcher can bind to all interfaces by default. For local-only use, run `kitsune-router --host 127.0.0.1`, or `bunx @bykitsune/router@1.1.2 --host 127.0.0.1`. Inspect supported options with `kitsune-router --help`.
 
 The package name and binary differ. Update/uninstall the **scoped package**, not a nonexistent bare `kitsune-router` package:
 
@@ -151,8 +151,7 @@ curl http://localhost:20128/v1/models \
 
 ## State and upgrades
 
-Version 1.1.1 adapts existing SQLite state automatically through
-additive synchronization to schema version 5. It retains the provider/auth/name lookup and adds indexes for pending usage events and retries.
+Version 1.1.2 upgrades existing SQLite state to [schema 8](MIGRATION.md#schema-8-client-keys-in-usage-records). This replaces raw client keys in usage records with masked labels and stable identities. It does not scrub old backups or remove credentials from configuration.
 To move a 1.1.0 managed relay to automatic destinations, deploy a new relay, test it and reassign the provider connections. [Relay upgrade steps](OPERATIONS.md#network-workspace-and-managed-relays)
 
 Keep the same absolute `DATA_DIR`, credentials, installation secrets and mounted
