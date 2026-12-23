@@ -1,5 +1,5 @@
 import { googlePolicyDenial } from "../services/googleEligibility.js";
-import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
@@ -203,6 +203,18 @@ function isCopilotContextOverflow(response, executor, bodyText) {
     /^Your input exceeds the context window of this model\.(?:\s+Please adjust your input and try again\.)?$/i.test(error.message.trim());
 }
 
+// Check the native error before any redaction or clipping. Only an ordinary
+// rejection envelope is safe to promote: usage, policy, parameter or other
+// conflicting evidence must not turn a 400 into a replay on another account.
+function isClaudeExtraUsageDenial(body) {
+  const error = body?.error;
+  return error?.type === ERROR_TYPES[HTTP_STATUS.BAD_REQUEST].type &&
+    typeof error.message === "string" && CLAUDE_EXTRA_USAGE_DENIAL.pattern.test(error.message.trim()) &&
+    (body.type == null || body.type === "error") &&
+    Object.keys(body).every(key => key === "type" || key === "error" || key === "request_id") &&
+    Object.keys(error).every(key => key === "type" || key === "message" || key === "request_id" || error[key] == null);
+}
+
 function isGroqRequestOverTokenBudget({ message, code, type }) {
   if (code !== "rate_limit_exceeded" || type !== "tokens" || typeof message !== "string") return false;
   // This request exceeds a model/tier's entire TPM ceiling. A reset does not
@@ -225,8 +237,10 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
   const bodyText = capture.diagnostic;
   const inspectPolicyDenial = ["antigravity","gemini-cli"].includes(executor?.provider) && response.status === 403 && capture.complete && !capture.truncated && !signal?.aborted;
   const inspectClaudeDenial = executor?.provider === "claude" && [401, 403].includes(response.status) && capture.complete && !capture.truncated && !signal?.aborted;
+  const inspectExtraUsage = executor?.provider === "claude" && response.status === HTTP_STATUS.BAD_REQUEST &&
+    capture.complete && !capture.truncated && capture.body === bodyText && !signal?.aborted;
   let parsed;
-  if (onResponseBody || inspectPolicyDenial || inspectClaudeDenial) {
+  if (onResponseBody || inspectPolicyDenial || inspectClaudeDenial || inspectExtraUsage) {
     try { parsed = JSON.parse(capture.body); } catch {}
   }
   if (onResponseBody) {
@@ -235,6 +249,13 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     onResponseBody(object ? accountingEvidence(parsed) : null, { complete: capture.complete, uncertain });
   }
   const generic = parseUpstreamErrorBody(response, bodyText);
+  if (inspectExtraUsage && isClaudeExtraUsageDenial(parsed)) {
+    return {
+      statusCode: response.status, type: ERROR_TYPES[HTTP_STATUS.PAYMENT_REQUIRED].type,
+      message: CLAUDE_EXTRA_USAGE_DENIAL.message, request_id: generic.request_id,
+      claudeExtraUsageExhausted: true, resetsAtMs: retryAfterDateMs(response.headers.get("retry-after")),
+    };
+  }
   const claudeAccessFailure = inspectClaudeDenial ? classifyClaudeRequestDenial(response.status, parsed) : null;
   if (claudeAccessFailure) {
     const { status, message } = claudeAccessDetails(claudeAccessFailure);

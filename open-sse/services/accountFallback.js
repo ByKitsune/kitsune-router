@@ -285,9 +285,10 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, response
   // restriction merely because its message also mentions a ChatGPT account.
   const applicableRules = availability.kind === "quota" || availability.kind === "billing"
     ? ERROR_RULES.filter(rule => !rule.accountModelRestriction) : ERROR_RULES;
-  // Typed quota/plan codes must agree with their message equivalents, including
-  // providers that report quota on HTTP 400/403/404 instead of 429.
-  if (availability.kind === "quota" && !applicableRules.some(rule => rule.text && lowerError.includes(rule.text))) {
+  // A confirmed Claude extra-usage denial uses the same backoff as insufficient
+  // credit, without matching fragments of arbitrary provider diagnostics.
+  if ((availability.kind === "billing" && errorText?.claudeExtraUsageExhausted === true) ||
+      (availability.kind === "quota" && !applicableRules.some(rule => rule.text && lowerError.includes(rule.text)))) {
     const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
     return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
   }

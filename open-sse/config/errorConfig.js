@@ -88,6 +88,13 @@ export const GOOGLE_QUOTA_RESET_HINTS = {
 
 export const GROQ_REQUEST_TOKEN_BUDGET_CODE = "request_token_budget_exceeded";
 
+// Claude subscription billing returns invalid_request_error, not HTTP 402.
+// Only the complete denial is evidence; extra-usage policy notices are not.
+export const CLAUDE_EXTRA_USAGE_DENIAL = {
+  pattern: /^You['’]re out of extra usage(?:\. Add more at claude\.ai\/(?:admin-)?settings\/usage and keep going)?\.?$/,
+  message: "You're out of extra usage.",
+};
+
 export const ANTIGRAVITY_TOS_DENIAL = {
   domains: new Set([...GOOGLE_QUOTA_RESET_HINTS.domains, "aicode.googleapis.com"]),
   reasons: new Set(["TOS_VIOLATION", "TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"]),
