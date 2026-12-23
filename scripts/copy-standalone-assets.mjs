@@ -10,7 +10,7 @@ export const STANDALONE_RUNTIME_FILES = Object.freeze([
   "cli/hooks/dataDirectory.js",
   "cli/hooks/runtimeSecrets.js",
   "cli/hooks/containerEntrypoint.js",
-  "cli/hooks/nodeFlags.js",
+  "cli/hooks/serverRuntime.js",
   "cli/hooks/sqliteRuntime.js",
   "cli/hooks/trayRuntime.js",
   "branding/identity.mjs",

@@ -34,10 +34,4 @@ describe("stable dependency runtime contract", () => {
     expect(deps).not.toHaveProperty("http-proxy-middleware");
     expect(deps).not.toHaveProperty("socks-proxy-agent");
   });
-
-  it("compiles the MITM bundle for the supported Bun runtime", () => {
-    const source = readFileSync(new URL("../../cli/scripts/buildMitm.js", import.meta.url), "utf8");
-    expect(source).toMatch(/platform:\s*["']bun["']/);
-    expect(source).toMatch(/target:\s*["']bun1\.4\.4["']/);
-  });
 });

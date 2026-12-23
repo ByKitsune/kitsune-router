@@ -42,9 +42,11 @@ async function buildEntry(entry) {
       entryPoints: [path.join(mitmSrc, entry)],
       bundle: true,
       minify: BUILD_CONFIG.minify,
-      platform: "bun",
+      // esbuild's server resolver recognizes the CommonJS built-ins Bun
+      // provides. Runtime selection and the Bun version floor live in the CLI.
+      platform: "node",
       format: "cjs",
-      target: "bun1.4.4",
+      target: "es2022",
       external: EXTERNALS,
       plugins: [buildPlugin],
       outfile: output,

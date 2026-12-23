@@ -12,7 +12,8 @@
     "cli.js",
     "src",
     "hooks",
-    "app",
+    "app/**",
+    "app/node_modules",
     "README.md",
     "LICENSE"
   ],

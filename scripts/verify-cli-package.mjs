@@ -74,7 +74,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
   const sourceCli = manifest("cli");
   const sourceApp = manifest(".");
   assertNoRuntimeState(packageDir);
-  const allowlist = new Set([...sourceCli.files, "package.json"]);
+  const allowlist = new Set([...sourceCli.files.map(entry => entry.split("/", 1)[0]), "package.json"]);
   assert(readdirSync(packageDir).every(name => allowlist.has(name)), "Unexpected files in packed CLI");
   const packagedCli = manifest(packageDir);
   const packagedApp = manifest(app);
@@ -86,6 +86,16 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
     "Bundled Next.js version differs from the release dependency");
   assert(!existsSync(path.join(app, "node_modules/sql.js")), "Packed CLI must not bundle the retired sql.js fallback");
   assert(!existsSync(path.join(app, "node_modules/better-sqlite3")), "Packed CLI must not bundle the retired better-sqlite3 addon");
+  // Parse the shipped worker with Bun. Executing it here would touch the
+  // host trust configuration and bind the HTTPS port. It runs after relocation
+  // without node_modules, so every remaining import must be a built-in.
+  const workerDir = path.join(app, "src", "mitm");
+  assert.deepEqual(readdirSync(workerDir), ["server.js"], "Expected the self-contained MITM worker");
+  const worker = await Bun.build({
+    entrypoints: [path.join(workerDir, "server.js")], target: "bun", format: "cjs", metafile: true, write: false,
+  });
+  assert(worker.success && worker.outputs.length === 1 && worker.outputs[0].size > 0, "Packed MITM worker does not compile for Bun");
+  assert.equal(Object.keys(worker.metafile.inputs).length, 1, "Packed MITM worker depends on adjacent modules");
   const data = path.join(fixture, "data");
   const home = path.join(fixture, "home");
   const runtimeModules = path.join(data, "runtime/node_modules");

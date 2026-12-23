@@ -25,6 +25,27 @@ beforeEach(() => {
 
 afterEach(() => rmSync(fixture, { recursive: true, force: true }));
 
+it("ships the nested Next runtime and its dependencies without leaking the development install", () => {
+  const stage = path.join(fixture, "package");
+  writeFileSync(path.join(stage, "package.json"), JSON.stringify(specs["package.json"]));
+  const keep = [
+    "app/.next-cli-build/server/app/api/health/route.js",
+    "app/node_modules/next/node_modules/required/index.js",
+    "app/public/icons/logo.svg",
+  ];
+  for (const name of [...keep, "node_modules/dev-only/index.js", ".build-home/db/data.sqlite"]) {
+    const file = path.join(stage, name);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "isolated package fixture");
+  }
+  const archive = path.join(fixture, "packed.tgz");
+  execFileSync(process.execPath, ["--no-env-file", "pm", "pack", "--quiet", "--ignore-scripts", "--filename", archive],
+    { cwd: stage, env: { PATH: process.env.PATH, HOME: fixture }, stdio: "pipe" });
+  const names = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).trim().split("\n");
+  for (const name of [...keep, "app/node_modules/next/package.json"]) expect(names).toContain(`package/${name}`);
+  expect(names.some(name => name.startsWith("package/node_modules/") || name.includes(".build-home/"))).toBe(false);
+});
+
 it.each([
   ["package.json", "CLI package version differs from release"],
   ["app/package.json", "Bundled application version differs from release"],

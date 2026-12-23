@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { copyStandaloneRuntimeAssets, STANDALONE_RUNTIME_FILES } from "../../scripts/copy-standalone-assets.mjs";
 
 let testApi;
 try {
@@ -51,6 +53,19 @@ afterEach(() => {
 });
 
 describe("CLI build server artifacts", () => {
+  it("stages every required runtime asset and resolves the Bun SQLite launcher from the isolated bundle", () => {
+    const projectRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const standaloneDir = createTempDir();
+    copyStandaloneRuntimeAssets({ projectRoot, standaloneDir });
+    for (const file of STANDALONE_RUNTIME_FILES) {
+      assert.ok(fs.statSync(path.join(standaloneDir, file)).isFile(), `Missing runtime asset: ${file}`);
+    }
+    const { resolveServerInterpreter } = require(path.join(standaloneDir, "cli/hooks/serverRuntime.js"));
+    const runtime = resolveServerInterpreter();
+    assert.equal(runtime.bun, true);
+    assert.equal(runtime.bunSqlite, true);
+  });
+
   it("checks packed Bun SQLite persistence before publication and ships no SQL.js fallback", () => {
     const ci = fs.readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
     const release = fs.readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8");
