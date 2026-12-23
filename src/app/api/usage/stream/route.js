@@ -4,11 +4,14 @@ import { registerManagementStream } from "@/lib/shutdownLifecycle.js";
 export const dynamic = "force-dynamic";
 
 export async function GET(request) {
+  // The dashboard fetches its chosen period separately. Do not scan, retain or
+  // serialize all-time breakdowns for a subscriber that only needs activity.
+  const activityOnly = request?.url && new URL(request.url).searchParams.get("mode") === "activity";
   const encoder = new TextEncoder();
   const state = {
     closed: false, controller: null, keepalive: null, releaseWatch: null, releaseShutdown: null,
     send: null, sendPending: null, cachedStats: null, refreshing: false, dirty: false,
-    readingActivity: false, activityDirty: false, lastActivity: null,
+    readingActivity: false, activityDirty: false, lastActivity: null, activityVersion: 0,
     deferredUpdate: false, deferredActivity: false,
   };
 
@@ -67,6 +70,7 @@ export async function GET(request) {
       // coalesce recalculations when several committed updates arrive at once.
       const refreshSnapshot = async () => {
         if (state.closed) return;
+        if (activityOnly) return state.sendPending();
         if (state.refreshing) { state.dirty = true; return; }
         state.refreshing = true;
         try {
@@ -74,7 +78,9 @@ export async function GET(request) {
             state.dirty = false;
             if (state.cachedStats) await state.sendPending();
             if (state.closed) return;
-            const priorActivity = state.lastActivity;
+            // Consecutive samples can share an object. Publication order,
+            // not reference equality, decides whether the totals are stale.
+            const priorActivity = state.activityVersion;
             const stats = await getUsageStats();
             if (state.closed) return;
             state.cachedStats = stats;
@@ -85,7 +91,7 @@ export async function GET(request) {
               await state.sendPending();
               continue;
             }
-            const snapshot = priorActivity === state.lastActivity ? stats : { ...stats, ...state.lastActivity };
+            const snapshot = priorActivity === state.activityVersion ? stats : { ...stats, ...state.lastActivity };
             if (!sendSnapshot(snapshot)) return;
           } while (state.dirty && !state.closed);
         } catch {
@@ -119,16 +125,17 @@ export async function GET(request) {
         }
         state.deferredActivity = false;
         state.activityDirty = true;
-        if (!state.cachedStats || state.readingActivity) return;
+        if ((!activityOnly && !state.cachedStats) || state.readingActivity) return;
         state.readingActivity = true;
         try {
           do {
             state.activityDirty = false;
-            const { activeRequests, recentRequests, errorProvider } = await getActiveRequests();
+            const activity = await getActiveRequests();
             if (state.closed) return;
             if (state.activityDirty) continue;
-            state.lastActivity = { activeRequests, recentRequests, errorProvider };
-            const stats = { ...state.cachedStats, ...state.lastActivity };
+            state.lastActivity = activity;
+            state.activityVersion++;
+            const stats = activityOnly ? activity : { ...state.cachedStats, ...activity };
             if (!sendSnapshot(stats)) return;
           } while (state.activityDirty);
         } catch {
@@ -176,7 +183,7 @@ export async function GET(request) {
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "private, no-store",
       Connection: "keep-alive",
     },
   });

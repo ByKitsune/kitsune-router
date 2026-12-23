@@ -106,7 +106,7 @@ function fixturePlugin(state) {
           if (state.streamHandler) {
             const abort = new AbortController();
             res.once("close", () => abort.abort());
-            const response = await state.streamHandler({ signal: abort.signal });
+            const response = await state.streamHandler(new Request(url, { signal: abort.signal }));
             res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
             state.streams.add(res);
             const reader = response.body.getReader();
@@ -495,12 +495,12 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
       };
     });
     const emitter = new EventEmitter();
-    const streamTotal = 999;
+    const allTime = vi.fn(async () => mockData(999));
     vi.doMock("@/lib/usageDb", () => ({
       statsEmitter: emitter,
       watchCommittedUsage: async () => () => {},
-      getUsageStats: async () => mockData(streamTotal),
-      getActiveRequests: async () => ({ activeRequests: [], recentRequests: [], errorProvider: "" }),
+      getUsageStats: allTime,
+      getActiveRequests: async () => ({ activeRequests: [], recentRequests: [], errorProvider: "", pending: { byModel: {}, byAccount: {} } }),
     }));
     const { GET } = await import("@/app/api/usage/stream/route.js");
     state.streamHandler = GET;
@@ -521,6 +521,7 @@ browserDescribe("usage dashboard in a synthetic browser fixture", { timeout: 15_
     await waitForSettled();
     expect(requests("stats", "today")).toBe(before + 1);
     expect(requests("chart", "today")).toBe(chartBefore + 1);
+    expect(allTime).not.toHaveBeenCalled();
     await page.close();
     await expect.poll(() => emitter.listenerCount("update")).toBe(0);
   }, 15000);

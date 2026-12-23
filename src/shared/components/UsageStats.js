@@ -130,7 +130,7 @@ function getGroupKey(item, keyField) {
     case "accountName": return item.connectionId
       ? JSON.stringify(["account", item.connectionId])
       : JSON.stringify(["legacy-account", item.provider || "", item.accountName || ""]);
-    case "keyName": return JSON.stringify(item.keyId ? ["key", item.keyId] : ["legacy-key", item.keyName || ""]);
+    case "keyName": return JSON.stringify(item.keyId ? ["key", item.keyId] : ["legacy-key", item.keyGroupId || item.keyName || ""]);
     case "endpoint": return item.endpoint || "Unknown Endpoint";
     default: return item[keyField] || "Unknown";
   }
@@ -154,7 +154,7 @@ function groupDataByKey(data, keyField, sortBy, sortOrder) {
         groupKey: gk,
         groupLabel: getGroupLabel(item, keyField),
         groupDescription: keyField === "accountName" ? item.connectionId || item.provider || ""
-          : keyField === "keyName" ? item.keyId || "" : "",
+          : keyField === "keyName" ? item.keyId || item.keyGroupId?.slice(0, 13) || "" : "",
         summary: { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cost: 0, totalCost: 0, inputCost: 0, cachedCost: 0, outputCost: 0, lastUsed: null, pending: 0 },
         items: [],
       });
@@ -459,7 +459,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   // Live fields are independent of period totals, so they remain useful even
   // when the stats endpoint fails. Pending-only messages do not trigger a refetch.
   useEffect(() => {
-    const es = new EventSource("/api/usage/stream");
+    const es = new EventSource("/api/usage/stream?mode=activity");
     let supportsNamedUpdates = false;
     let lastStreamSnapshot = null;
     const onUsageUpdated = () => {

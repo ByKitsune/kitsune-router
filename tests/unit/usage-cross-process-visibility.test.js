@@ -66,8 +66,8 @@ async function worker(action, eventIds = []) {
   if (process.versions.bun) expect(child.driver).toBe("bun:sqlite");
 }
 
-async function openStream(GET) {
-  const response = await GET(new Request("http://localhost/api/usage/stream"));
+async function openStream(GET, query = "") {
+  const response = await GET(new Request(`http://localhost/api/usage/stream${query}`));
   const reader = response.body.getReader();
   return {
     cancel: () => reader.cancel(),
@@ -83,11 +83,14 @@ describe("usage visibility across independent native database writers", () => {
     if (process.versions.bun) expect(database.driver).toBe("bun:sqlite");
     await usage.flushUsageQueue({ stop: true });
     const { GET } = await import("@/app/api/usage/stream/route.js");
-    const streams = await Promise.all([openStream(GET), openStream(GET)]);
+    const streams = await Promise.all([openStream(GET), openStream(GET, "?mode=activity")]);
     const updates = vi.fn();
     usage.statsEmitter.on("update", updates);
     try {
-      for (const stream of streams) expect(await stream.read()).toContain('"totalRequests":0');
+      expect(await streams[0].read()).toContain('"totalRequests":0');
+      expect(JSON.parse((await streams[1].read()).slice(6))).toEqual({
+        activeRequests: [], recentRequests: [], errorProvider: "", pending: { byModel: {}, byAccount: {} },
+      });
       await worker("accept", ["worker-accepted-1", "worker-accepted-2"]);
       expect((await usage.getUsageQueueMetrics()).depth).toBe(2);
       expect(await usage.getUsageHistory()).toEqual([]);
@@ -100,12 +103,15 @@ describe("usage visibility across independent native database writers", () => {
         .toEqual(Array(2).fill("event: usage-updated\ndata: {}\n\n"));
       for (const stream of streams) {
         const live = JSON.parse((await stream.read()).slice(6));
-        const snapshot = JSON.parse((await stream.read()).slice(6));
         expect(live.activeRequests).toEqual([]);
-        expect(snapshot).toMatchObject({ totalRequests: 2, activeRequests: [] });
-        expect(snapshot.recentRequests).toHaveLength(2);
-        expect(JSON.stringify(snapshot)).not.toContain("synthetic-worker-key-private-tail");
+        expect(live.recentRequests).toHaveLength(2);
+        expect(JSON.stringify(live)).not.toContain("synthetic-worker-key-private-tail");
+        if (stream === streams[1]) expect(live).not.toHaveProperty("totalRequests");
       }
+      const snapshot = JSON.parse((await streams[0].read()).slice(6));
+      expect(snapshot).toMatchObject({ totalRequests: 2, activeRequests: [] });
+      expect(snapshot.recentRequests).toHaveLength(2);
+      expect(JSON.stringify(snapshot)).not.toContain("synthetic-worker-key-private-tail");
       expect((await usage.getUsageQueueMetrics()).depth).toBe(0);
       expect(updates).toHaveBeenCalledOnce();
     } finally {

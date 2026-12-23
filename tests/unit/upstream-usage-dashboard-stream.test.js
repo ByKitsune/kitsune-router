@@ -20,10 +20,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function openStream() {
+async function openStream(query = "") {
   const { GET } = await import("@/app/api/usage/stream/route.js");
   const abort = new AbortController();
-  const response = await GET({ signal: abort.signal });
+  const response = await GET(new Request(`http://localhost/api/usage/stream${query}`, { signal: abort.signal }));
   const reader = response.body.getReader();
   const read = async () => {
     const result = await reader.read();
@@ -52,6 +52,44 @@ describe("usage dashboard stream", () => {
     expect(emitter.listenerCount("update")).toBe(0);
     expect(emitter.listenerCount("pending")).toBe(0);
     expect(releaseWatch).toHaveBeenCalledOnce();
+  });
+
+  it("sends activity and commit hints without computing all-time statistics, even after a reader stalls", async () => {
+    const activity = { activeRequests: [], recentRequests: [], pending: { byModel: { m: 2 }, byAccount: {} }, errorProvider: "" };
+    getActiveRequests.mockResolvedValue(activity);
+    const stream = await openStream("?mode=activity");
+    try {
+      expect(JSON.parse((await stream.read()).slice(6))).toEqual(activity);
+      for (let i = 0; i < 100; i++) {
+        emitter.emit("pending");
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect(getActiveRequests.mock.calls.length).toBeLessThanOrEqual(4);
+      getActiveRequests.mockResolvedValue({ ...activity, recentRequests: [{ id: 101 }] });
+      emitter.emit("update");
+      for (let i = 0; i < 3; i++) expect(JSON.parse((await stream.read()).slice(6))).toEqual(activity);
+      expect(await stream.read()).toBe("event: usage-updated\ndata: {}\n\n");
+      expect(JSON.parse((await stream.read()).slice(6))).toEqual({ ...activity, recentRequests: [{ id: 101 }] });
+      expect(getUsageStats).not.toHaveBeenCalled();
+    } finally { await stream.reader.cancel(); }
+    expect(emitter.listenerCount("pending")).toBe(0);
+    expect(emitter.listenerCount("update")).toBe(0);
+    expect(releaseWatch).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a late activity sample when an update arrives during subscription", async () => {
+    const initial = Promise.withResolvers();
+    getActiveRequests.mockReturnValueOnce(initial.promise);
+    const stream = await openStream("?mode=activity");
+    try {
+      await vi.waitFor(() => expect(getActiveRequests).toHaveBeenCalledOnce());
+      emitter.emit("update");
+      emitter.emit("pending");
+      initial.resolve({ activeRequests: [{ provider: "stale" }] });
+      expect(await stream.read()).toContain("usage-updated");
+      expect(await stream.read()).toContain('"activeRequests":[]');
+      expect(getUsageStats).not.toHaveBeenCalled();
+    } finally { stream.abort.abort(); }
   });
 
   it("does not miss an update while the initial snapshot is still loading", async () => {

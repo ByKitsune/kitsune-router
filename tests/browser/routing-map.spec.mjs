@@ -10,7 +10,7 @@ async function openRoutingMap(page) {
   await page.route("**/api/providers", route => route.fulfill({ json: {
     connections: providerIds.map(provider => ({ id: `fixture-${provider}`, provider, isActive: true })),
   } }));
-  await page.route("**/api/usage/stream", route => route.fulfill({
+  await page.route("**/api/usage/stream?mode=activity", route => route.fulfill({
     contentType: "text/event-stream",
     body: `data: ${JSON.stringify({
       activeRequests: [{ provider: "openai", model: "synthetic-model" }],

@@ -67,6 +67,32 @@ test("partial recorded costs stay legible and link to pricing without changing s
   await expect(page.getByRole("button", { name: "Edit Pricing", exact: true })).toBeEnabled();
 });
 
+test("separate retired keys with the same mask keep their own totals and expandable models", async ({ page }) => {
+  expect((await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } })).status()).toBe(200);
+  const common = { keyName: "sk-twins***", provider: "fixture", requests: 1, promptTokens: 2, completionTokens: 1, cachedTokens: 0 };
+  const byApiKey = {
+    first: { ...common, keyGroupId: "anon-12345678abcdef", rawModel: "first-model", cost: 0.5 },
+    second: { ...common, keyGroupId: "anon-87654321abcdef", rawModel: "other-model", cost: 0.25 },
+    third: { ...common, keyGroupId: "anon-12345678abcdef", rawModel: "third-model", cost: 1 },
+  };
+  await page.route("**/api/usage/stats?*", route => route.fulfill({ json: {
+    totalRequests: 3, totalPromptTokens: 6, totalCompletionTokens: 3, totalCost: 1.75, byApiKey,
+  } }));
+  await page.route("**/api/usage/chart?*", route => route.fulfill({ json: [] }));
+  await page.goto("/dashboard/usage");
+  await page.getByRole("combobox", { name: "Group usage by" }).selectOption("apiKey");
+  const summaries = page.locator("tr.group-summary");
+  await expect(summaries).toHaveCount(2);
+  const first = summaries.filter({ hasText: "anon-12345678" });
+  await expect(first).toContainText("$1.50");
+  await expect(summaries.filter({ hasText: "anon-87654321" })).toContainText("$0.25");
+  await first.getByRole("button").click();
+  const details = page.locator("tr.group-detail");
+  await expect(details).toHaveCount(2);
+  await expect(details.filter({ hasText: "first-model" })).toHaveCount(1);
+  await expect(details.filter({ hasText: "third-model" })).toHaveCount(1);
+});
+
 test("Codex credits remain separate from USD and history requires a fresh explicit preview", async ({ page }) => {
   const response = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(response.status()).toBe(200);
