@@ -11,6 +11,7 @@ import { RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText, extractResponsesReasoningText } from "../../translator/concerns/reasoning.js";
 import { normalizeTypedContent } from "../../translator/concerns/typedContent.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "../../utils/chatDelta.js";
+import { chatToolSnapshot, createChatToolCollector } from "../../utils/chatToolCalls.js";
 import { translateResponse, initState } from "../../translator/index.js";
 import { openaiResponsesObjectToCompletion } from "../../translator/response/openai-responses.js";
 import { openAIContentToGeminiParts } from "../../translator/concerns/googleResponseParts.js";
@@ -139,6 +140,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
   const requestedChoices = state.requestedChoices || 0;
   let missingChoices = requestedChoices;
   const chatToolIdentities = createChatToolIdentityBuffer();
+  const collectChatTool = createChatToolCollector();
   let first = null;
   let usage = null;
   let incurredUsage = null;
@@ -175,22 +177,26 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       if (collectOrderedParts) appendOrderedGoogleParts(entry, delta);
       normalizeTypedContent(delta);
       if (typeof delta.content === "string") entry.content.push(delta.content);
-      if (typeof delta.refusal === "string") entry.refusal.push(delta.refusal);
+      if (typeof delta.refusal === "string" && delta.refusal) entry.refusal.push(delta.refusal);
+      else if (Array.isArray(delta.content)) {
+        for (const part of delta.content) {
+          if (part?.type !== RESPONSES_ITEM.REFUSAL) continue;
+          const refusal = part.refusal ?? part.text;
+          if (typeof refusal === "string") entry.refusal.push(refusal);
+        }
+      }
       const reasoning = extractReasoningText(delta);
       if (reasoning) entry.reasoning.push(reasoning);
       const details = delta.reasoning_details ?? delta.provider_specific_fields?.reasoning_details;
       if (Array.isArray(details)) entry.details.push(...details);
       if (Array.isArray(delta.images)) entry.images.push(...delta.images);
       if (choice.finish_reason) entry.finishReason = choice.finish_reason;
-      if (["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason)) fail("Upstream generation failed");
+      if (choice.native_finish_reason) entry.nativeFinishReason = choice.native_finish_reason;
+      if (choice.error || delta.error || ["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason)) fail("Upstream generation failed");
       for (const call of delta.tool_calls || []) {
-        const toolIndex = call.index ?? 0;
-        if (!isValidStreamIndex(toolIndex)) throw new RangeError("Invalid upstream tool index");
-        const tool = entry.tools.get(toolIndex) || { id: "", names: [], arguments: [] };
-        entry.tools.set(toolIndex, tool);
-        if (call.id) tool.id = call.id;
-        if (call.function?.name) tool.names.push(call.function.name);
-        if (call.function?.arguments) tool.arguments.push(call.function.arguments);
+        if (!isValidStreamIndex(call.index ?? 0)) throw new RangeError("Invalid upstream tool index");
+        const tool = collectChatTool(entry.tools, call);
+        if (tool.invalid) throw new TypeError("Invalid upstream tool call");
         tool.extraContent = mergeToolExtraContent(tool.extraContent, call.extra_content);
       }
     }
@@ -282,19 +288,20 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       }
       const orderedChoices = [...choices.entries()].sort((a, b) => a[0] - b[0]);
       if (googleClient && sawChat) state.googleChatParts = orderedChoices[0]?.[1].googleParts || [];
-      return {
+      const completion = {
         id: first.id || `chatcmpl-${Date.now()}`, object: "chat.completion", created: first.created || Math.floor(Date.now() / 1000), model: first.model || fallbackModel || "unknown",
         choices: orderedChoices.map(([index, entry]) => ({ index, finish_reason: entry.finishReason,
+          ...(entry.nativeFinishReason ? { native_finish_reason: entry.nativeFinishReason } : {}),
           message: { role: "assistant", content: entry.content.join("") || (entry.tools.size ? null : ""),
             ...(entry.refusal.length ? { refusal: entry.refusal.join("") } : {}), ...(entry.reasoning.length ? { reasoning_content: entry.reasoning.join("") } : {}),
             ...(entry.details.length ? { reasoning_details: entry.details } : {}), ...(entry.images.length ? { images: entry.images } : {}),
-            ...(entry.tools.size ? { tool_calls: [...entry.tools.entries()].sort((a, b) => a[0] - b[0]).map(([, tool]) => ({
-              id: tool.id, type: "function", function: { name: tool.names.join(""), arguments: tool.arguments.join("") },
-              ...(tool.extraContent ? { extra_content: tool.extraContent } : {}),
-            })) } : {}),
+            ...(entry.tools.size ? { tool_calls: [...entry.tools.entries()].sort((a, b) => a[0] - b[0]).map(([, tool]) => chatToolSnapshot(tool)) } : {}),
           },
         })), ...(usage ? { usage } : {}), ...(actualServiceTier ? { service_tier: actualServiceTier } : {}),
       };
+      // The handlers convert their intermediate once, after restoring names.
+      // Standalone callers receive the finished Chat response here.
+      return translationState ? completion : openAICompletionToClient(completion, FORMATS.OPENAI);
     },
   };
 

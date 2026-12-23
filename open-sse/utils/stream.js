@@ -19,7 +19,8 @@ import { geminiFinishReason, responsesSchemaError } from "../translator/concerns
 import { unsupportedResponseMedia } from "../translator/concerns/responseMedia.js";
 import { getResponseServiceTier } from "../providers/serviceTiers.js";
 import { normalizeChatDeltaFields, discardEmptyChatToolDeltas, createChatToolIdentityBuffer } from "./chatDelta.js";
-import { geminiUsageMetadata, reportedUsageCost } from "../translator/concerns/usage.js";
+import { blocksChatToolFinish, chatToolSnapshot, createChatToolCollector, isCompleteChatTool } from "./chatToolCalls.js";
+import { geminiUsageMetadata, reportedUsageCost, toClaudeUsage } from "../translator/concerns/usage.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -56,6 +57,20 @@ export function buildAbortedOpenAITerminalBytes(model) {
   return sharedEncoder.encode(`data: ${JSON.stringify(buildAbortedOpenAITerminal(model))}\n\n${SSE_DONE}`);
 }
 
+
+function hasCompleteChatTools(evidence, sourceFormat) {
+  if (!evidence?.tools?.size || evidence.blocked) return false;
+  if (evidence.complete !== undefined) return evidence.complete;
+  for (const tool of evidence.tools.values()) {
+    const call = chatToolSnapshot(tool);
+    if (tool.invalid || (sourceFormat === FORMATS.CLAUDE && call.custom) || !isCompleteChatTool(call)) {
+      evidence.complete = false;
+      return false;
+    }
+  }
+  evidence.complete = true;
+  return true;
+}
 
 function accumulateToolCalls(store, parsed) {
   if (Array.isArray(parsed?.choices)) {
@@ -171,15 +186,19 @@ export function createSSEStream(options = {}) {
   let deferredTrailerChars = 0;
   let trailerHasInput = false;
   let trailerHasOutput = false;
+  let partialChatUsage = false;
   const finishedChoices = new Set();
   const upstreamFinishedChoices = new Set();
   const generatedChatChoices = new Map();
+  const collectChatTool = targetFormat === FORMATS.OPENAI ? createChatToolCollector() : null;
+  const chatToolDetails = targetFormat === FORMATS.OPENAI && (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE);
   const requestedChoices = Number.isSafeInteger(body?.n) && body.n > 0 ? body.n : 1;
   const recordChatFinish = index => {
     // A sparse extra choice must not stand in for a missing requested index.
-    if (requestedChoices === 1 || index < requestedChoices) upstreamFinishedChoices.add(index);
+    if (index < requestedChoices || (requestedChoices === 1 && sourceFormat !== FORMATS.CLAUDE)) upstreamFinishedChoices.add(index);
   };
   const allChatChoicesFinished = () => upstreamFinishedChoices.size >= requestedChoices;
+  const hasHeldFinish = () => deferredClientTerminals.size > 0 || chatToolIdentities.hasPending();
 
   const discardPendingTools = () => { toolNameDeltas.names.clear(); toolNameDeltas.frames = []; };
   const clearCompletionTimer = () => { clearTimeout(completionTimer); completionTimer = null; };
@@ -190,6 +209,9 @@ export function createSSEStream(options = {}) {
     const extracted = extractUsage(chunk);
     if (!extracted) return false;
     usage = mergeUsageSnapshot(usage, chunk, extracted);
+    if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.OPENAI && chunk.usage) {
+      partialChatUsage = chunk.usage.prompt_tokens === undefined || chunk.usage.completion_tokens === undefined;
+    }
     return true;
   };
   const accumulateContent = (parsed, eventName) => {
@@ -274,6 +296,22 @@ export function createSSEStream(options = {}) {
       ...(actualServiceTier ? { actualServiceTier } : {}), ttftAt,
     };
   };
+  const completedToolCalls = () => {
+    if (!chatToolDetails) return [...toolCallStore.values()].map(call => ({
+      id: call.id, name: call.names.join(""), arguments: call.arguments.join(""),
+    })).filter(call => call.name || call.arguments);
+    const calls = [];
+    for (const [index, evidence] of generatedChatChoices) {
+      if (sourceFormat === FORMATS.CLAUDE && index !== 0) continue;
+      for (const tool of evidence.tools?.values() || []) {
+        const { id, function: fn, custom } = chatToolSnapshot(tool);
+        const name = fn?.name ?? custom.name;
+        const args = fn?.arguments ?? custom.input;
+        if (name || args) calls.push({ id, name: toolNameMap?.get(name) || name, arguments: args });
+      }
+    }
+    return calls;
+  };
   let completionAcceptance = null;
   const finalizeStream = () => {
     clearCompletionTimer();
@@ -285,7 +323,7 @@ export function createSSEStream(options = {}) {
     else if (hasValidUsage(finalUsage)) logUsage(passthrough ? provider : (state?.provider || targetFormat), finalUsage, model, connectionId, apiKey);
     else appendRequestLog({ model, provider, connectionId, tokens: null, status: "200 OK" }).catch(() => {});
     completionAcceptance = onStreamComplete?.({ content: snapshot.content, thinking: snapshot.thinking,
-      toolCalls: [...toolCallStore.values()].map(call => ({ id: call.id, name: call.names.join(""), arguments: call.arguments.join("") })).filter(call => call.name || call.arguments),
+      toolCalls: completedToolCalls(),
     }, finalUsage, ttftAt, { failed: streamFailed, error: streamErrorMessage,
       ...(actualServiceTier ? { actualServiceTier } : {}), ...(streamFailed ? { status: streamErrorStatus } : {}),
       ...(streamErrorCode ? { errorCode: streamErrorCode } : {}), ...(streamErrorResetsAtMs ? { resetsAtMs: streamErrorResetsAtMs } : {}),
@@ -328,7 +366,7 @@ export function createSSEStream(options = {}) {
       }
     }
     if (!hasValuableContent(data, sourceFormat)) return;
-    if (chatInputSeen && sourceFormat === FORMATS.OPENAI && !releaseTerminal && deferredClientTerminals.size &&
+    if (chatInputSeen && sourceFormat === FORMATS.OPENAI && !releaseTerminal && hasHeldFinish() &&
       Array.isArray(data.choices) && data.choices.length === 0 && data.usage && !extractResponseError(data)) {
       // OpenAI order is finish_reason, then the usage-only chunk, then [DONE].
       // Clients that accept usage only after every choice finished would
@@ -382,7 +420,7 @@ export function createSSEStream(options = {}) {
       data.created ||= Math.floor(Date.now() / 1000);
     }
     delete data.prompt_filter_results;
-    accumulateToolCalls(toolCallStore, data);
+    if (onStreamComplete && !chatToolDetails) accumulateToolCalls(toolCallStore, data);
     if (terminal) {
       if (data.type === "response.failed" && responsesSchemaError(data.response?.error?.code)) {
         markFailed(data.response.error.message, extractResponseError(data));
@@ -474,7 +512,20 @@ export function createSSEStream(options = {}) {
         }
       } else await flushTranslation(controller);
       if (disposed || finished) return;
-      const terminals = [...deferredClientTerminals.values()];
+      // A late tool ID can unblock an earlier choice after its siblings
+      // have already reached the client queue. Restore upstream finish order.
+      const terminals = [];
+      if (sourceFormat === FORMATS.OPENAI && upstreamFinishedChoices.size > 1) {
+        for (const index of upstreamFinishedChoices) {
+          const key = `choice:${index}`;
+          const terminal = deferredClientTerminals.get(key);
+          if (terminal) {
+            terminals.push(terminal);
+            deferredClientTerminals.delete(key);
+          }
+        }
+      }
+      for (const terminal of deferredClientTerminals.values()) terminals.push(terminal);
       deferredClientTerminals.clear();
       for (const { item, eventName } of terminals) {
         const data = item.data || item;
@@ -488,7 +539,11 @@ export function createSSEStream(options = {}) {
             ...(actualUsage.cache_write_invalid ? { cache_write_invalid: true } : {}),
             ...(actualUsage.usage_invalid ? { usage_invalid: true } : {}),
           };
-        } else if (actualUsage && sourceFormat === FORMATS.CLAUDE && data.type === "message_delta") data.usage = state?.claudeUsage || state?.usage || data.usage;
+        } else if (actualUsage && sourceFormat === FORMATS.CLAUDE && data.type === "message_delta") {
+          // Messages exposes one trailer. A partial final Chat frame on its
+          // own would erase counters from the preceding frame.
+          data.usage = partialChatUsage ? toClaudeUsage(actualUsage, "openai") : state?.claudeUsage || state?.usage || data.usage;
+        }
         await controller.ready();
         if (disposed || finished) return;
         await emitClientChunk(item, controller, eventName, false, true);
@@ -533,18 +588,18 @@ export function createSSEStream(options = {}) {
         for (let index = 0; index < requestedChoices; index++) {
           if (upstreamFinishedChoices.has(index)) continue;
           const evidence = generatedChatChoices.get(index);
-          if (!evidence || evidence.legacyFunction || (!evidence.hasOutput && !evidence.tools.size) ||
-            [...evidence.tools.values()].some(tool => !tool.ids.join("") || !tool.names.join(""))) {
+          if (!evidence || evidence.legacyFunction ||
+            (evidence.tools ? !hasCompleteChatTools(evidence, sourceFormat) : !evidence.hasOutput)) {
             complete = false;
             break;
           }
         }
         if (complete) {
           for (const [index, evidence] of generatedChatChoices) {
-            if (upstreamFinishedChoices.has(index)) continue;
+            if (upstreamFinishedChoices.has(index) || index >= requestedChoices) continue;
             recordChatFinish(index);
             const terminal = { ...evidence.metadata, choices: [{
-              index, delta: {}, finish_reason: evidence.tools.size ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP,
+              index, delta: {}, finish_reason: evidence.tools ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP,
             }] };
             for (const restored of restoreTools(terminal)) await translate(restored, controller);
           }
@@ -604,38 +659,36 @@ export function createSSEStream(options = {}) {
         }
         if (typedText && firstTokenAt === null) firstTokenAt = lastChunkAt;
       } else normalizeTypedContent(delta);
-      const calls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-      const hasOutput = typedText || hasChatDeltaText(delta) ||
-        typeof delta?.refusal === "string" && delta.refusal.length > 0;
-      if (hasOutput || calls.length || delta?.function_call) {
-        const evidence = generatedChatChoices.get(index) || { hasOutput: false, legacyFunction: false, tools: new Map() };
-        evidence.hasOutput ||= hasOutput;
-        // Legacy calls have no compatible cross-format opener here. Keep explicit
-        // upstream finishes, but never synthesize ordinary success for lost calls.
-        evidence.legacyFunction ||= Boolean(delta?.function_call);
-        evidence.metadata = { id: parsed.id, created: parsed.created, model: parsed.model };
-        for (const call of calls) {
-          const key = call?.index ?? 0;
-          const tool = evidence.tools.get(key) || { ids: [], names: [] };
-          if (typeof call?.id === "string") tool.ids.push(call.id);
-          const name = call?.function?.name ?? call?.custom?.name;
-          if (typeof name === "string") tool.names.push(name);
-          evidence.tools.set(key, tool);
+      if (targetFormat === FORMATS.OPENAI) {
+        const calls = delta?.tool_calls;
+        const hasOutput = typedText || hasChatDeltaText(delta) ||
+          typeof delta?.refusal === "string" && delta.refusal.length > 0;
+        const blocked = blocksChatToolFinish(choice);
+        let evidence = generatedChatChoices.get(index);
+        if (hasOutput || calls?.length || blocked) {
+          if (!evidence) {
+            evidence = { metadata: { id: parsed.id, created: parsed.created, model: parsed.model } };
+            generatedChatChoices.set(index, evidence);
+          }
+          evidence.hasOutput ||= hasOutput;
+          evidence.blocked ||= blocked;
+          evidence.legacyFunction ||= Boolean(delta?.function_call);
+          if (Array.isArray(calls) && calls.length) {
+            evidence.complete = undefined;
+            evidence.tools ??= new Map();
+            for (const call of calls) collectChatTool(evidence.tools, call);
+          }
         }
-        generatedChatChoices.set(index, evidence);
-      }
-      // Some compatible endpoints emit a complete tool turn followed by
-      // "stop". Preserve real failure/truncation reasons and other choices.
-      if (choice.finish_reason === OPENAI_FINISH.STOP && targetFormat === FORMATS.OPENAI) {
-        const calls = generatedChatChoices.get(index)?.tools;
-        if (calls?.size && [...calls.values()].every(tool => tool.ids.join("") && tool.names.join(""))) {
+        // A mislabeled stop is repairable only if *every* call in this
+        // choice is executable. Preserve the upstream deltas verbatim.
+        if (choice.finish_reason === OPENAI_FINISH.STOP && hasCompleteChatTools(evidence, sourceFormat)) {
           choice.finish_reason = OPENAI_FINISH.TOOL_CALLS;
         }
       }
       if (choice.finish_reason) recordChatFinish(index);
     }
     const chatTrailer = chatInput && !parsed.choices.length && parsed.usage;
-    if (chatTrailer && sourceFormat === FORMATS.OPENAI && deferredClientTerminals.size) {
+    if (chatTrailer && sourceFormat === FORMATS.OPENAI && hasHeldFinish()) {
       // A choice can finish long before its siblings. Bound the usage frames
       // waiting behind its finish without serializing them a second time.
       deferredTrailerChars += event.data.length;
@@ -672,9 +725,11 @@ export function createSSEStream(options = {}) {
       if (chatTrailer) {
         trailerHasInput ||= chatTrailer.prompt_tokens !== undefined || chatTrailer.input_tokens !== undefined;
         trailerHasOutput ||= chatTrailer.completion_tokens !== undefined || chatTrailer.output_tokens !== undefined;
+        // Replaying a withheld ID-less call also visits handleEvent. Only the
+        // actual trailer can trigger a flush, never the flush's own replay.
+        if (trailerHasInput && trailerHasOutput && hasHeldFinish()) return flushDeferred(controller);
       }
-      if (trailerHasInput && trailerHasOutput && (deferredClientTerminals.size || chatToolIdentities.hasPending())) await flushDeferred(controller);
-      else armCompletion(controller);
+      armCompletion(controller);
     }
   };
   const dispose = () => {

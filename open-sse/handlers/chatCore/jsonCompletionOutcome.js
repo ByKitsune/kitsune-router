@@ -5,6 +5,7 @@ import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { fromOpenAIFinish, geminiFinishReason, responsesSchemaError } from "../../translator/concerns/finishReason.js";
 import { geminiFunctionCall } from "../../translator/concerns/geminiToolIds.js";
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
+import { blocksChatToolFinish, isCompleteChatTool, parseChatToolInput } from "../../utils/chatToolCalls.js";
 import { toGeminiUsage, toClaudeUsage } from "../../translator/concerns/usage.js";
 import { createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
@@ -90,21 +91,17 @@ export function emptyNonfinalCompletionError(responseBody, usage) {
     undefined, { code: "empty_response" });
 }
 
-function parseToolArguments(value) {
-  if (!value) return {};
-  if (typeof value === "object") return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return {};
-  }
+function mayRepairToolFinish(choice) {
+  return [OPENAI_FINISH.STOP, "other", "", null, undefined].includes(choice.finish_reason) &&
+    !blocksChatToolFinish(choice);
 }
 
 export function openAICompletionToClaudeMessage(responseBody) {
   if (!responseBody?.choices?.[0]) return responseBody;
-  const choice = responseBody.choices[0];
+  const choice = responseBody.choices.find(item => (item.index ?? 0) === 0) || responseBody.choices[0];
   const message = choice.message || {};
   const content = [];
+  let repairFinish = message.tool_calls?.length && mayRepairToolFinish(choice);
 
   const reasoning = extractReasoningText(message);
   if (reasoning) {
@@ -115,12 +112,15 @@ export function openAICompletionToClaudeMessage(responseBody) {
   }
   if (typeof message.refusal === "string" && message.refusal) content.push({ type: CLAUDE_BLOCK.TEXT, text: message.refusal });
   for (const toolCall of message.tool_calls || []) {
+    if (!toolCall) { repairFinish = false; continue; }
     const fn = toolCall.function || {};
+    const input = parseChatToolInput(fn.arguments ?? toolCall.arguments);
+    if (repairFinish && (toolCall.custom || !isCompleteChatTool(toolCall, input))) repairFinish = false;
     content.push({
       type: CLAUDE_BLOCK.TOOL_USE,
       id: toolCall.id || `toolu_${Date.now()}_${content.length}`,
       name: fn.name || toolCall.name || "",
-      input: parseToolArguments(fn.arguments || toolCall.arguments),
+      input: input ?? {},
     });
   }
   if (content.length === 0) content.push({ type: CLAUDE_BLOCK.TEXT, text: "" });
@@ -132,7 +132,7 @@ export function openAICompletionToClaudeMessage(responseBody) {
     role: ROLE.ASSISTANT,
     model: responseBody.model || "unknown",
     content,
-    stop_reason: fromOpenAIFinish(choice.finish_reason, FORMATS.CLAUDE),
+    stop_reason: fromOpenAIFinish(repairFinish ? OPENAI_FINISH.TOOL_CALLS : choice.finish_reason, FORMATS.CLAUDE),
     stop_sequence: null,
     usage: filterUsageForFormat(toClaudeUsage(usage,
       usage.prompt_tokens == null && usage.input_tokens != null ? "responses" : "openai"), FORMATS.CLAUDE),
@@ -164,21 +164,15 @@ export function openAICompletionToGemini(responseBody, sourceFormat = FORMATS.GE
   return nativeGeminiResponseToClient(response, sourceFormat);
 }
 
-// Some compatible providers send "stop" after a preamble and fully identified
-// tool calls (#6196). Correct each completed choice before converting it to
-// Messages, including when the upstream SSE was aggregated for a JSON client.
+// Some compatible providers send "stop" after a preamble and tool calls
+// (#6196). Copy only the affected choices, never their original arguments.
 function normalizeToolFinishes(responseBody) {
   if (!Array.isArray(responseBody?.choices)) return responseBody;
   let choices;
   for (const [index, choice] of responseBody.choices.entries()) {
     const calls = choice?.message?.tool_calls;
     if (!Array.isArray(calls) || !calls.length) continue;
-    if (![OPENAI_FINISH.STOP, "other", "", null, undefined].includes(choice.finish_reason)) continue;
-    if (["network_error", "error", "server_error", "timeout", OPENAI_FINISH.LENGTH, OPENAI_FINISH.CONTENT_FILTER].includes(choice.native_finish_reason)) continue;
-    if (!calls.every(call => {
-      const name = call?.function?.name ?? call?.custom?.name;
-      return typeof call?.id === "string" && call.id.trim() && typeof name === "string" && name.trim();
-    })) continue;
+    if (!mayRepairToolFinish(choice) || !calls.every(call => isCompleteChatTool(call))) continue;
     choices ??= responseBody.choices.slice();
     choices[index] = { ...choice, finish_reason: OPENAI_FINISH.TOOL_CALLS };
   }
@@ -186,7 +180,7 @@ function normalizeToolFinishes(responseBody) {
 }
 
 export function openAICompletionToClient(responseBody, sourceFormat, customToolNames = null, googleChatParts = null) {
-  if (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.CLAUDE) responseBody = normalizeToolFinishes(responseBody);
+  if (sourceFormat === FORMATS.OPENAI) return normalizeToolFinishes(responseBody);
   if (sourceFormat === FORMATS.CLAUDE) return openAICompletionToClaudeMessage(responseBody);
   if (sourceFormat === FORMATS.OPENAI_RESPONSES) return openAICompletionToResponses(responseBody, customToolNames);
   if (isGoogleFormat(sourceFormat)) {

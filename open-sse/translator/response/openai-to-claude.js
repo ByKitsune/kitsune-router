@@ -75,8 +75,10 @@ function startPendingTools(state, results, finishing = false) {
   // Started tools are immutable. Retain only the unresolved opener frontier so
   // fragmented arguments do not rescan every earlier parallel tool.
   for (const [index, tool] of state.pendingClaudeToolStarts || []) {
-    if (!tool.id || !tool.name || (!finishing && !tool.ready)) break;
+    if (!tool.ids.length || !tool.name || (!finishing && !tool.ready)) break;
     tool.started = true;
+    tool.id = tool.ids.join("");
+    tool.ids = null;
     tool.name = state.toolNameMap?.get(tool.name) || tool.name;
     state.pendingClaudeToolStarts.delete(index);
     results.push({ type: "content_block_start", index: tool.blockIndex,
@@ -108,8 +110,10 @@ export function openaiToClaudeResponse(chunk, state) {
     state.claudeUsage = state.usage;
   }
   const completeUsage = chunk.usage?.prompt_tokens !== undefined && chunk.usage?.completion_tokens !== undefined;
-  if (!chunk.choices?.[0]) return completeUsage ? emitClaudeTerminal(state) : null;
-  const choice = chunk.choices[0];
+  // Messages carries one answer. Never splice a multiplexed sibling's tool
+  // deltas or terminal into choice zero when a provider changes frame order.
+  const choice = chunk.choices?.find(item => (item.index ?? 0) === 0);
+  if (!choice) return completeUsage ? emitClaudeTerminal(state) : null;
   const delta = choice.delta;
   if (state.claudeTerminalEmitted) return null;
   // First chunk - ALWAYS send message_start first
@@ -195,12 +199,12 @@ export function openaiToClaudeResponse(chunk, state) {
       if (!tool) {
         stopThinkingBlock(state, results);
         stopTextBlock(state, results);
-        tool = { id: tc.id, name: "", blockIndex: state.nextBlockIndex++, started: false, ready: false };
+        tool = { ids: [], name: "", blockIndex: state.nextBlockIndex++, started: false, ready: false };
         state.toolCalls.set(idx, tool);
         (state.pendingClaudeToolStarts ??= new Map()).set(idx, tool);
       }
       if (!tool.started) {
-        if (tc.id) tool.id = tc.id;
+        if (tc.id) tool.ids.push(tc.id);
         if (tc.function?.name) tool.name += tc.function.name;
         tool.ready = isCompleteToolName(state, tool.name, !!tc.function?.arguments || state.toolArgBuffers?.has(idx));
       }

@@ -123,6 +123,18 @@ describe("Chat placeholder handling while aggregating SSE to JSON", () => {
 });
 
 describe("complete tool turns mislabeled stop by compatible Chat providers (#6196)", () => {
+  async function live(chunks, sourceFormat, n = 1) {
+    const complete = vi.fn();
+    const transform = createSSEStream({
+      mode: sourceFormat === F.OPENAI ? "passthrough" : "translate", sourceFormat, targetFormat: F.OPENAI,
+      model: "wire-model", body: { n }, onStreamComplete: complete,
+    });
+    const raw = await new Response(source(wire(chunks)).pipeThrough(transform)).text();
+    const events = raw.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(complete).toHaveBeenCalledOnce();
+    return { events, raw, status: complete.mock.calls[0][3] };
+  }
+
   async function reply(sourceFormat, transport, finish_reason = "stop", calls = [expectedTool], extra = {}) {
     const content = "Checking now.";
     const message = { role: "assistant", content, tool_calls: calls };
@@ -174,11 +186,145 @@ describe("complete tool turns mislabeled stop by compatible Chat providers (#619
     const chunks = toolChunks();
     chunks[0] = chat({ role: "assistant", content: "Checking now." });
     chunks[4] = chat({}, "stop");
-    const transform = createSSEStream({ mode: "translate", targetFormat: F.OPENAI, sourceFormat: F.CLAUDE, model: "wire-model" });
-    const raw = await new Response(source(wire(chunks)).pipeThrough(transform)).text();
-    const events = raw.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    const { events } = await live(chunks, F.CLAUDE);
     expect(events.filter(event => event.type === "message_delta")).toMatchObject([{ delta: { stop_reason: "tool_use" } }]);
     expect(events.filter(event => event.type === "message_stop")).toHaveLength(1);
+  });
+
+  it("keeps fragmented calls, sibling choices and usage in their own order for live and buffered clients", async () => {
+    const fragments = [
+      { index: 0, id: "call_", type: "function", function: { name: "look", arguments: "" } },
+      { index: 0, id: "real", function: { name: "up", arguments: args.slice(0, 17) } },
+      { index: 0, function: { arguments: args.slice(17) } },
+    ];
+    const chunks = [
+      { choices: [{ index: 1, delta: { content: "Other answer" } }, { index: 0, delta: { content: "Checking now." } }] },
+      { choices: [
+        { index: 2, delta: { tool_calls: [{ index: 0, id: "call_partial", function: { name: "skip", arguments: "{" } }] } },
+        { index: 0, delta: { tool_calls: [fragments[0]] } },
+      ] },
+      chat({ tool_calls: [fragments[1]] }),
+      { choices: [
+        { index: 2, delta: {}, finish_reason: "stop" },
+        { index: 1, delta: {}, finish_reason: "stop" },
+        { index: 0, delta: { tool_calls: [fragments[2]] }, finish_reason: "stop" },
+      ] },
+      { choices: [], usage },
+    ];
+    const { events, raw } = await live(chunks, F.OPENAI, 3);
+    const choices = events.flatMap(event => event.choices);
+    expect(choices.filter(choice => choice.index === 0).flatMap(choice => choice.delta.tool_calls || [])).toEqual(fragments);
+    expect(choices.filter(choice => choice.finish_reason).map(choice => [choice.index, choice.finish_reason]))
+      .toEqual([[2, "stop"], [1, "stop"], [0, "tool_calls"]]);
+    expect(events.at(-1)).toMatchObject({ choices: [], usage });
+    expect(raw.match(/data: \[DONE\]/g)).toHaveLength(1);
+
+    const buffered = parseSSEToOpenAIResponse(wire(chunks), "fallback");
+    expect(buffered.choices.map(choice => [choice.index, choice.finish_reason]))
+      .toEqual([[0, "tool_calls"], [1, "stop"], [2, "stop"]]);
+    expect(buffered.choices[0].message.tool_calls).toEqual([expectedTool]);
+    expect(buffered.choices[2].message.tool_calls[0].function.arguments).toBe("{");
+
+    const messages = await live(chunks, F.CLAUDE, 3);
+    expect(messages.events.filter(event => event.content_block?.type === "tool_use").map(event => event.content_block))
+      .toEqual([{ type: "tool_use", id: "call_real", name: "lookup", input: {} }]);
+    expect(messages.events.filter(event => event.delta?.type === "input_json_delta").map(event => event.delta.partial_json).join("")).toBe(args);
+    expect(messages.events.filter(event => event.delta?.type === "text_delta").map(event => event.delta.text)).toEqual(["Checking now."]);
+    expect(messages.events.filter(event => event.type === "message_delta")).toMatchObject([
+      { delta: { stop_reason: "tool_use" }, usage: { input_tokens: 13, output_tokens: 5 } },
+    ]);
+    expect(messages.events.at(-1).type).toBe("message_stop");
+    expect(messages.raw).not.toContain("[DONE]");
+  });
+
+  it.each([
+    ["truncated JSON", '{"city":'],
+    ["empty arguments", ""],
+    ["non-object input", "[]"],
+    ["trailing garbage", "{}{}"],
+    ["native output limit", "{}", { native_finish_reason: "max_tokens" }],
+    ["native filter", "{}", { native_finish_reason: "content_filter" }],
+    ["refusal text before tools", "{}", {}, "Cannot comply"],
+    ["native refusal", "{}", { native_finish_reason: "refusal" }],
+  ])("does not promote a choice with %s, even alongside a complete call", async (_case, argumentsText, terminal = {}, refusal) => {
+    const calls = [expectedTool, { id: "call_second", type: "function", function: { name: "second", arguments: argumentsText } }];
+    const chunks = [
+      chat({ content: "Checking now.", refusal }),
+      chat({ tool_calls: calls.map((call, index) => ({ ...call, index })) }),
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop", ...terminal }] },
+      { choices: [], usage },
+    ];
+    const chatOutput = await live(chunks, F.OPENAI);
+    expect(chatOutput.events.flatMap(event => event.choices).filter(choice => choice.finish_reason).map(choice => choice.finish_reason))
+      .toEqual(["stop"]);
+    expect(chatOutput.events.at(-1)).toMatchObject({ choices: [], usage });
+    const messages = await live(chunks, F.CLAUDE);
+    expect(messages.events.filter(event => event.type === "message_delta")).toMatchObject([{ delta: { stop_reason: "end_turn" } }]);
+
+    const fromSSE = await convertSSEToOpenAIResponse(source(wire(chunks)), "fallback");
+    expect(fromSSE.choices[0]).toMatchObject({ finish_reason: "stop", message: { tool_calls: calls } });
+    const json = { choices: [{ message: { refusal, tool_calls: calls }, finish_reason: "stop", ...terminal }] };
+    expect(translateNonStreamingResponse(json, F.OPENAI, F.OPENAI).choices[0].finish_reason).toBe("stop");
+    expect(translateNonStreamingResponse(json, F.OPENAI, F.CLAUDE).stop_reason).toBe("end_turn");
+  });
+
+  it("retains a typed refusal across aggregation instead of promoting the following tool", async () => {
+    const chunks = [
+      chat({ content: [{ type: "refusal", refusal: "Cannot comply" }] }),
+      chat({ tool_calls: [{ index: 0, ...expectedTool }] }, "stop"),
+      { choices: [], usage },
+    ];
+    const { events } = await live(chunks, F.OPENAI);
+    expect(events.flatMap(event => event.choices).filter(choice => choice.finish_reason)).toMatchObject([{ finish_reason: "stop" }]);
+    expect(parseSSEToOpenAIResponse(wire(chunks), "fallback").choices[0]).toMatchObject({
+      finish_reason: "stop", message: { refusal: "Cannot comply", tool_calls: [expectedTool] },
+    });
+  });
+
+  it("releases an ID-less tool and its corrected stop before split usage trailers", async () => {
+    const first = { prompt_tokens: 13 };
+    const last = { completion_tokens: 5, total_tokens: 18 };
+    const chunks = [
+      chat({ tool_calls: [{ index: 0, function: { name: "ping", arguments: "{}" } }] }),
+      { choices: [
+        { index: 0, delta: {}, finish_reason: "stop" },
+        { index: 1, delta: { content: "Sibling" }, finish_reason: "stop" },
+      ] },
+      { choices: [], usage: first }, { choices: [], usage: last },
+    ];
+    const { events, raw } = await live(chunks, F.OPENAI, 2);
+    const calls = events.flatMap(event => event.choices).flatMap(choice => choice.delta.tool_calls || []);
+    expect(calls).toEqual([{ index: 0, id: expect.stringMatching(/^call_/), function: { name: "ping", arguments: "{}" } }]);
+    expect(events.slice(-4)).toMatchObject([
+      { choices: [{ index: 0, finish_reason: "tool_calls" }] },
+      { choices: [{ index: 1, finish_reason: "stop" }] },
+      { choices: [], usage: first }, { choices: [], usage: last },
+    ]);
+    expect(raw.match(/data: \[DONE\]/g)).toHaveLength(1);
+
+    const messages = await live(chunks, F.CLAUDE, 2);
+    expect(messages.events.filter(event => event.type === "message_delta")).toMatchObject([
+      { delta: { stop_reason: "tool_use" }, usage: { input_tokens: 13, output_tokens: 5 } },
+    ]);
+  });
+
+  it.each([F.OPENAI, F.CLAUDE])("does not synthesize tool success from a bare sentinel after partial arguments for %s", async format => {
+    const { raw, status } = await live([chat({ tool_calls: [
+      { index: 0, id: "call_partial", function: { name: "lookup", arguments: '{"city":' } },
+    ] })], format);
+    expect(status.failed).toBe(true);
+    expect(raw).toContain(format === F.OPENAI ? "network_error" : "event: error");
+    expect(raw).not.toContain(format === F.OPENAI ? '"finish_reason":"tool_calls"' : '"stop_reason":"tool_use"');
+  });
+
+  it.each([F.OPENAI, F.CLAUDE])("lets a provider error supersede an apparent tool stop for %s", async format => {
+    const { raw, status } = await live([
+      chat({ tool_calls: [{ index: 0, ...expectedTool }] }, "stop"),
+      { error: { message: "Upstream failed", status: 503 }, usage },
+    ], format);
+    expect(status).toMatchObject({ failed: true, status: 503 });
+    expect(raw).toContain("Upstream failed");
+    expect(raw).not.toContain(format === F.OPENAI ? '"finish_reason":"tool_calls"' : '"stop_reason":"tool_use"');
   });
 
   it.each([["length", "max_tokens"], ["content_filter", "refusal"]])("preserves an explicit %s", async (reason, expected) => {
