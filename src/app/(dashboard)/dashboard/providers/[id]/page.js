@@ -56,6 +56,7 @@ function ProviderDetailPage() {
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(true);
   const [providerNode, setProviderNode] = useState(null);
+  const [deniedScope, setDeniedScope] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
   const [oauthScope, setOAuthScope] = useState(null);
   const showOAuthModal = oauthScope === providerScope;
@@ -414,11 +415,16 @@ function ProviderDetailPage() {
         fetch("/api/proxy-pools?isActive=true", { cache: "no-store" }),
         fetch("/api/settings", { cache: "no-store" }),
       ]);
-      const connectionsData = await connectionsRes.json();
-      const nodesData = await nodesRes.json();
-      const proxyPoolsData = await proxyPoolsRes.json();
-      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
       if (!isCurrent()) return;
+      if ([connectionsRes, nodesRes, proxyPoolsRes, settingsRes].some(res => res.status === 401)) {
+        setDeniedScope(providerScope);
+        return;
+      }
+      const [connectionsData, nodesData, proxyPoolsData, settingsData] = await Promise.all([
+        connectionsRes.json(), nodesRes.json(), proxyPoolsRes.json(), settingsRes.ok ? settingsRes.json() : {},
+      ]);
+      if (!isCurrent()) return;
+      setDeniedScope(null);
       if (connectionsRes.ok) {
         const filtered = (connectionsData.connections || []).filter(c => c.provider === providerId);
         setConnections(filtered);
@@ -1586,6 +1592,15 @@ function ProviderDetailPage() {
   };
 
   if (loading) return <ProviderLoadingState detail />;
+
+  if (deniedScope === providerScope) {
+    return (
+      <div role="alert" className="text-center py-20">
+        <p className="text-text-muted">Your dashboard session has expired.</p>
+        <Link href="/login?reauth=1" className="text-primary mt-4 inline-block">Sign in again</Link>
+      </div>
+    );
+  }
 
   if (!providerInfo) {
     return (

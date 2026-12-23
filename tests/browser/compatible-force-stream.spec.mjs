@@ -1,6 +1,15 @@
 import { test, expect } from "@playwright/test";
 import { UI_TEST_PASSWORD } from "./test-settings.mjs";
 
+test("an expired session does not masquerade as a deleted compatible provider", async ({ page }) => {
+  const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
+  expect(login.status()).toBe(200);
+  await page.route("**/api/provider-nodes", route => route.fulfill({ status: 401, json: { error: "Unauthorized" } }));
+  await page.goto("/dashboard/providers/openai-compatible-chat-session-expired");
+  await expect(page.getByRole("link", { name: "Sign in again" })).toHaveAttribute("href", "/login?reauth=1");
+  await expect(page.getByText("Provider not found")).toHaveCount(0);
+});
+
 test("compatible nodes keep the upstream streaming toggle across creation, edits and reloads", async ({ page }) => {
   const login = await page.request.post("/api/auth/login", { data: { password: UI_TEST_PASSWORD } });
   expect(login.status()).toBe(200);
