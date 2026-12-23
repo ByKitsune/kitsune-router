@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as keys } from "@/app/api/usage/keys/route.js";
 import { GET as stats } from "@/app/api/usage/stats/route.js";
 import { buildCreateTableSql, TABLES } from "@/lib/db/schema.js";
+import keyMigration from "@/lib/db/migrations/005-usage-key-identity.js";
 
 vi.mock("@/dashboardGuard", () => ({
   hasValidCliToken: async request => request.headers.get("x-kitsune-router-cli-token") === "fixture-cli",
@@ -11,6 +12,8 @@ vi.mock("@/dashboardGuard", () => ({
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => adapter }));
 const db = new Database(":memory:");
 const adapter = {
+  exec: sql => db.exec(sql),
+  run: (sql, params = []) => db.query(sql).run(...params),
   get: (sql, params = []) => db.query(sql).get(...params),
   all: (sql, params = []) => db.query(sql).all(...params),
   readTransaction: fn => db.transaction(fn)(),
@@ -33,6 +36,7 @@ beforeAll(() => {
   write.run(now, "synthetic-secret-retired", "retired", 1, 1000);
   write.run(now, null, "local", 0, 2000);
   write.run("2027-01-01T00:00:00.000Z", "synthetic-secret-beta", "future", 2, 1000);
+  db.transaction(() => keyMigration.up(adapter))();
 });
 afterAll(() => {
   vi.useRealTimers();
@@ -96,6 +100,7 @@ it.each(["24h", "7d"])("masks unnamed short keys in %s reports, including fallba
       byApiKey[`${apiKey}|${rawModel}|fixture`] = { apiKey, rawModel, provider: "fixture", requests: 1 };
     }
     db.run("INSERT INTO usageDaily(dateKey,data) VALUES(?,?)", [now.slice(0, 10), JSON.stringify({ byApiKey })]);
+    keyMigration.up(adapter);
     const data = await (await stats(request("period=" + period))).json();
     for (const [apiKey, mask] of examples) {
       const row = Object.values(data.byApiKey).find(item => item.rawModel === `fixture-${apiKey.length}`);

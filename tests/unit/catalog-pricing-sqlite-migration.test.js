@@ -37,7 +37,7 @@ describe("SQLite catalog pricing upgrades", () => {
         if (name === "catalogPricingObservations") continue;
         old.exec(buildCreateTableSql(name, definition));
         for (const index of definition.indexes || []) {
-          if (!index.includes("idx_uh_key_ts")) old.exec(index);
+          if (!index.includes("idx_uh_keyid_ts")) old.exec(index);
         }
       }
       old.exec("INSERT INTO _meta VALUES ('schemaVersion','3'),('backupSchemaVersion','5'),('appVersion','1.1.2')");
@@ -59,8 +59,9 @@ describe("SQLite catalog pricing upgrades", () => {
     expect(backup).toHaveLength(1);
     expect(backup[0]).toContain(`schema-5-to-${SCHEMA_VERSION}-`);
     expect(db.get("SELECT value FROM _meta WHERE key='backupSchemaVersion'").value).toBe(String(SCHEMA_VERSION));
-    expect(db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='idx_uh_key_ts'").n).toBe(1);
-    expect(db.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe("4");
+    expect(db.get("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='idx_uh_keyid_ts'").n).toBe(1);
+    const { latestVersion } = await import("../../src/lib/db/migrations/index.js");
+    expect(db.get("SELECT value FROM _meta WHERE key='schemaVersion'").value).toBe(String(latestVersion()));
     expect(db.get("SELECT COUNT(*) as count FROM catalogPricingObservations").count).toBe(1);
     expect(fs.readdirSync(legacy.directory)).toEqual(files);
 

@@ -69,6 +69,17 @@ describe("offline database CLI", () => {
     await expect(databaseCommand("inspect", [file])).rejects.toThrow(/Unsupported database schema/);
   });
 
+  it("recognizes the masked-key snapshot pair without upgrading, and rejects inconsistent layouts", async () => {
+    edit(db => db.exec("UPDATE _meta SET value='8' WHERE key='backupSchemaVersion'; UPDATE _meta SET value='5' WHERE key='schemaVersion'"));
+    const expected = { backupSchemaVersion: 8, schemaVersion: 5 };
+    expect(await databaseCommand("inspect", [file])).toMatchObject(expected);
+    expect(await databaseCommand("copy-snapshot", [file, dest])).toMatchObject(expected);
+    edit(db => db.exec("ALTER TABLE usageHistory DROP COLUMN apiKeyId"));
+    await expect(databaseCommand("inspect", [file])).rejects.toThrow(/Incomplete usage key schema/);
+    edit(db => db.exec("UPDATE _meta SET value='9' WHERE key='backupSchemaVersion'"));
+    await expect(databaseCommand("inspect", [file])).rejects.toThrow(/Unsupported database schema/);
+  });
+
   it("publishes a private copy without granting native projection or overwriting files", async () => {
     edit(db => { native(db); enqueue(db, "event"); });
     const before = readFileSync(file);

@@ -7,65 +7,8 @@ import vm from "node:vm";
 // Resolve repo-root paths relative to this test file (CWD-independent).
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-// ============================================================
-// AUDIT-002 (#1962): API key masking in usage stats
-// ============================================================
-describe("AUDIT-002: API key masking", () => {
-  it("source should contain maskApiKey function", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/db/repos/usageRepo.js"),
-      "utf-8"
-    );
-    expect(source).toContain("function maskApiKey");
-  });
-
-  it("getUsageHistory should use apiKeyMasked instead of apiKey", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/db/repos/usageRepo.js"),
-      "utf-8"
-    );
-    // The REST response should use apiKeyMasked
-    expect(source).toContain("apiKeyMasked: maskApiKey(r.apiKey)");
-    // The return mapping in getUsageHistory should not have raw apiKey
-    // (The internal ring buffer still uses apiKey: r.apiKey for internal state - that's fine)
-    const historyReturn = source.match(/return rows\.map\(\(r\)\s*=>\s*\(\{[\s\S]*?\}\)\);/);
-    expect(historyReturn).not.toBeNull();
-    expect(historyReturn[0]).toContain("apiKeyMasked");
-    expect(historyReturn[0]).not.toContain("apiKey: r.apiKey");
-  });
-
-  it("getUsageStats should use apiKeyMasked in byApiKey entries", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/db/repos/usageRepo.js"),
-      "utf-8"
-    );
-    // Both code paths (daily summary + 24h live) should use apiKeyMasked
-    const maskedCount = (source.match(/apiKeyMasked/g) || []).length;
-    expect(maskedCount).toBeGreaterThanOrEqual(4); // function def + 3 usage sites
-
-    // The byApiKey stats entries should use apiKeyMasked, not raw apiKey
-    // Check the daily summary path
-    const dailyPath = source.match(/stats\.byApiKey\[akKey\] = \{[^}]*apiKeyMasked[^}]*\}/);
-    expect(dailyPath).not.toBeNull();
-    // Check the 24h live path
-    const livePath = source.match(/stats\.byApiKey\[akKey\] = \{[^}]*apiKeyMasked[^}]*\}/g);
-    expect(livePath).not.toBeNull();
-    expect(livePath.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it("byApiKey object keys should never contain the raw key", () => {
-    const source = fs.readFileSync(
-      path.resolve(repoRoot, "src/lib/db/repos/usageRepo.js"),
-      "utf-8"
-    );
-    // Neither aggregation path may name a response bucket after the secret.
-    expect(source).not.toContain("${r.apiKey}|${r.model}|${r.provider");
-    expect(source).not.toContain("${e.apiKey}|${e.model}|${e.provider");
-    // Both derive the bucket name through the shared non-secret identity.
-    expect(source).toContain("function apiKeyIdentity(");
-    expect((source.match(/apiKeyIdentity\(/g) || []).length).toBeGreaterThanOrEqual(4);
-  });
-});
+// AUDIT-002 is exercised against SQLite in usage-outbox-recovery.test.js
+// and via the authenticated handlers in usage-key-report.test.js.
 
 // ============================================================
 // AUDIT-003 (#1961): Proxy URL validation

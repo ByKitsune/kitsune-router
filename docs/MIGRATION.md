@@ -140,6 +140,37 @@ Schema target 6 and migration 4 add `catalogPricingObservations`. On startup, va
 
 Schema target 7 retains migration ledger 4 and adds the partial index `idx_uh_key_ts` for usage reports filtered by API key. The first startup builds the index after creating a verified backup. Plan for additional disk space and startup time proportional to keyed history. No existing usage record or provider credential needs conversion. Before rolling back to an older server that rejects target 7, stop the service and restore the verified pre-upgrade database with its matching installation secrets. Keep a separate copy of newer activity. Restoring an older snapshot excludes later writes. Treat all snapshots as sensitive. [Upgrade tests and measurements](audit/2026-12-22-storage-followup.md)
 
+### Schema 8: client keys in usage records
+
+Stop all writers, including older gateway instances, before the first startup.
+Keep the full private backup and allow space for the SQLite snapshot, WAL and
+replacement index. The upgrade scans history, daily summaries and pending usage
+receipts, so its duration depends on the volume of retained usage. It runs once,
+after the verified snapshot. The migration ledger advances to 5.
+
+- Usage records keep the configured key ID and a masked display label. A key
+  rotation under the same ID retains its usage. Reusing a credential under
+  another ID does not transfer previously recorded events. If the key was
+  already absent during conversion, a digest distinguishes it from other keys
+  with the same mask. This is a grouping identifier, not a new credential.
+- Daily summaries are converted in place, including days with no corresponding
+  retained history. The conversion preserves recorded charges, unknown totals,
+  frozen quotes, pending retries and leases. Invalid summary or receipt JSON
+  stops the upgrade without committing a partial conversion. Preserve the
+  original database and repair it offline before restarting.
+- Check **Usage → Usage by API Key** and your configured key totals after the
+  upgrade. The offline `inspect` command accepts snapshots from schema 6 or 7
+  with ledger 4, and schema 8 with ledger 5. It never upgrades a snapshot.
+
+**This is not secure erasure or database encryption.** The key configuration,
+exports, original legacy JSON and pre-upgrade backups can still contain full
+credentials. Old SQLite pages and WAL files can also retain previous bytes.
+Restrict access to the whole data directory and rotate exposed keys. To roll
+back, stop every writer and restore the verified pre-upgrade copy with its
+matching secrets. Older writers must not open the upgraded database.
+
+### Upgrade consistency
+
 The schema and its version stamps commit in one transaction. Startup checks
 the prepared schema again while holding the SQLite write lock. It can accept
 a completed upgrade by a peer running the same release. An unreadable snapshot,

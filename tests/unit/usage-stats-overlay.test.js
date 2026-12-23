@@ -113,6 +113,29 @@ describe("getUsageStats overlay aggregation", () => {
     }
   });
 
+  it("shares one recent-history read across simultaneous live subscribers without caching finished activity", async () => {
+    const { getAdapter } = await import("../../src/lib/db/driver.js");
+    const { getActiveRequests, trackPendingRequest } = await import("../../src/lib/db/repos/usageRepo.js");
+    const db = await getAdapter();
+    const queries = vi.spyOn(db, "all");
+    const tailReads = () => queries.mock.calls.filter(([sql]) => sql.includes("FROM usageHistory")).length;
+    const load = () => Promise.all(Array.from({ length: 24 }, () => getActiveRequests()));
+    trackPendingRequest("m", "provider", "account", true);
+    try {
+      const first = await load();
+      expect(first.every(row => row.activeRequests[0].count === 1 && row.pending.byAccount.account)).toBe(true);
+      expect(tailReads()).toBe(1);
+      trackPendingRequest("m", "provider", "account", false);
+      await saveRequestUsage({ eventId: "just-completed", model: "m", provider: "provider" });
+      const next = await load();
+      expect(next.every(row => !row.activeRequests.length && row.recentRequests[0].model === "m")).toBe(true);
+      expect(tailReads()).toBe(2);
+    } finally {
+      trackPendingRequest("m", "provider", "account", false);
+      queries.mockRestore();
+    }
+  });
+
   it("starts a new statistics read after the accounting labels change", async () => {
     const { getAdapter } = await import("../../src/lib/db/driver.js");
     const { bumpScopeRevisions } = await import("../../src/lib/db/helpers/cacheRevisions.js");

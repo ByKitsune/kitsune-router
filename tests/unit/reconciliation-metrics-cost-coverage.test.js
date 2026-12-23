@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { migrateUsageDay, usageKeyResolver } from "@/lib/db/migrations/005-usage-key-identity.js";
 
 const fixtureRoot = join(tmpdir(), "kitsune-router-test-fixtures");
 const fixtureGlobals = [
@@ -134,6 +135,7 @@ function legacyDay(dateKey, cost) {
     byApiKey: { [`sk-synthetic-coverage-key|${model}|${provider}`]: { ...bucket } },
     byEndpoint: { [`/v1/chat/completions|${model}|${provider}`]: { ...bucket } },
   };
+  migrateUsageDay(day, usageKeyResolver(db));
   db.run("INSERT INTO usageDaily(dateKey, data) VALUES(?, ?)", [dateKey, JSON.stringify(day)]);
   return day;
 }

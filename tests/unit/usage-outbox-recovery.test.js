@@ -134,6 +134,81 @@ describe("durable usage acceptance and exactly-once projection", () => {
     expect(adapter.get("SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'").value).toBe("1");
   });
 
+  it("freezes key ownership before projection, without copying client credentials into usage or responses", async () => {
+    const keys = ["sk-twins-registered", "sk-twins-other", "sk-twins-retired-a", "sk-twins-retired-b"];
+    for (const [index, key] of keys.slice(0, 2).entries()) {
+      adapter.run("INSERT INTO apiKeys(id,key,name,createdAt) VALUES(?,?,'Team','2026')", [`id-${index}`, key]);
+    }
+    const events = keys.map((apiKey, i) => request({ eventId: `keyed-${i}`, apiKey }));
+    const assertPrivate = value => {
+      const json = JSON.stringify(value);
+      for (const key of keys) expect(json).not.toContain(key);
+    };
+    await Promise.all([...events, events[0]].map(entry => usage.enqueueRequestUsage(entry)));
+    const receipts = adapter.all("SELECT payload,bytes FROM usageOutbox");
+    expect(receipts).toHaveLength(4);
+    assertPrivate(receipts);
+    for (const receipt of receipts) expect(receipt.bytes).toBe(Buffer.byteLength(receipt.payload));
+    expect(events[0].apiKey).toBe(keys[0]);
+
+    // A rotation and then reusing the old credential under a different ID
+    // cannot transfer an already accepted request to the replacement row.
+    await db.updateApiKey("id-0", { key: "rotated-client-key" });
+    await db.deleteApiKey("id-1");
+    adapter.run("INSERT INTO apiKeys(id,key,name,createdAt) VALUES('replacement',?,'New','2026')", [keys[0]]);
+    await usage.flushUsageQueue();
+    await usage.saveRequestUsage(request({ eventId: "rotated", apiKey: "rotated-client-key" }));
+    await usage.saveRequestUsage(events[0]);
+    expect((await usage.getKeyUsage("all", "id-0"))[0].requests).toBe(2);
+    expect((await usage.getKeyUsage("all", "replacement"))[0].requests).toBe(0);
+    expect(await usage.getUsageStats("all", "id-1")).toBeNull();
+    const history = await usage.getUsageHistory();
+    expect(history).toHaveLength(5);
+    expect(history.filter(row => row.apiKeyMasked === "sk-twins***")).toHaveLength(4);
+    expect(history.some(row => Object.hasOwn(row, "apiKey"))).toBe(false);
+    keys.push("rotated-client-key");
+    assertPrivate([history, adapter.all("SELECT * FROM usageHistory"), adapter.all("SELECT * FROM usageDaily")]);
+    for (const period of ["24h", "all"]) {
+      const stats = await usage.getUsageStats(period);
+      assertPrivate(stats);
+      const groups = Object.values(stats.byApiKey);
+      expect(groups).toHaveLength(4);
+      expect(groups.find(row => row.keyId === "id-0")).toMatchObject({ requests: 2, keyName: "Team" });
+      expect(groups.find(row => row.keyId === "id-1")).toMatchObject({ requests: 1, apiKeyMasked: "sk-twins***" });
+      expect(new Set(groups.filter(row => !row.keyId).map(row => row.keyGroupId)).size).toBe(2);
+    }
+  });
+
+  it("keeps imported delimiter IDs, prototype-like names and unkeyed traffic in distinct usage buckets", async () => {
+    for (const [id, key] of [["local-no-key", "key-a"], ["x|y", "key-b"], ["x", "key-c"]]) {
+      adapter.run("INSERT INTO apiKeys(id,key,createdAt) VALUES(?,?,'2026')", [id, key]);
+    }
+    const rows = [["one", "key-a", "m"], ["two", null, "m"], ["three", "key-b", "m"], ["four", "key-c", "y|m"]];
+    for (const [eventId, apiKey, model] of rows) {
+      await usage.saveRequestUsage(request({ eventId, apiKey, model, provider: "constructor" }));
+    }
+    for (const period of ["today", "all"]) {
+      const stats = await usage.getUsageStats(period);
+      expect(Object.values(stats.byApiKey)).toHaveLength(4);
+      expect(Object.values(stats.byApiKey).every(row => row.requests === 1)).toBe(true);
+      expect(stats.byProvider.constructor.requests).toBe(4);
+    }
+    expect(Object).not.toHaveProperty("requests");
+  });
+
+  it("masks credentials supplied directly to either durable receipt path", async () => {
+    const { acceptOutbox, queueOutboxAcceptance } = await import("@/lib/db/helpers/usageOutbox.js");
+    const key = "direct-producer-private-tail";
+    const entry = { ...frozenRequest("direct"), apiKey: key };
+    acceptOutbox(adapter, entry);
+    await queueOutboxAcceptance(adapter, { ...entry, eventId: "queued" });
+    expect(entry.apiKey).toBe(key);
+    expect(JSON.stringify(adapter.all("SELECT payload FROM usageOutbox"))).not.toContain(key);
+    await usage.flushUsageQueue();
+    expect(adapter.all("SELECT apiKey FROM usageHistory")).toEqual([{ apiKey: "direct-p***" }, { apiKey: "direct-p***" }]);
+    expect(Object.values((await usage.getUsageStats("all")).byApiKey)).toMatchObject([{ requests: 2 }]);
+  });
+
   it("never field-deduplicates distinct requests but replays a serialized event once", async () => {
     await usage.saveRequestUsage(request({ eventId: "one" }));
     await usage.saveRequestUsage(request({ eventId: "two" }));

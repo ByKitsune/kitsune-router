@@ -117,6 +117,32 @@ describe("legacy migration recovery without losing credentials", () => {
     expect(fs.readFileSync(source, "utf8")).toBe(bytes);
   });
 
+  it("imports masked usage from legacy JSON without modifying the source or losing rollup-only amounts", async () => {
+    const key = legacy.apiKeys[0].key;
+    const day = {
+      requests: 4, cost: null,
+      byApiKey: {
+        [`${key}|model|openai`]: { rawModel: "model", provider: "openai", requests: 3, cost: 1.5 },
+        previous: { apiKey: key, rawModel: "model", provider: "openai", requests: 1, cost: null },
+      },
+    };
+    const source = JSON.stringify({ history: [{ apiKey: key, timestamp: "2026-01-02T12:00:00Z", cost: 0, meta: { apiKey: key } }],
+      dailySummary: { "2026-01-02": day }, totalRequestsLifetime: 4 });
+    fs.writeFileSync(path.join(directory, "db.json"), JSON.stringify(legacy));
+    fs.writeFileSync(path.join(directory, "usage.json"), source);
+    const db = await (await import("@/lib/db/driver.js")).getAdapter();
+    const history = db.get("SELECT * FROM usageHistory");
+    const stored = db.get("SELECT data FROM usageDaily").data;
+    expect(JSON.stringify([history, stored])).not.toContain(key);
+    expect(history).toMatchObject({ apiKeyId: "retained-client", apiKey: "syntheti***", cost: 0 });
+    expect(Object.values(JSON.parse(stored).byApiKey)).toMatchObject([{
+      apiKeyId: "retained-client", requests: 4, cost: null,
+      costCoverage: { totalCost: { knownCost: null, unknownRequests: null } },
+    }]);
+    expect(db.get("SELECT value FROM _meta WHERE key='totalRequestsLifetime'").value).toBe("4");
+    expect(fs.readFileSync(path.join(directory, "usage.json"), "utf8")).toBe(source);
+  });
+
   it("leaves an active legacy key restriction and its source intact if the policy cannot be migrated", async () => {
     const source = path.join(directory, "db.json");
     const bytes = JSON.stringify({ ...legacy, apiKeys: [{ ...legacy.apiKeys[0], access: { restricted: true, allow: ["combo"] } }] });
@@ -198,9 +224,17 @@ describe("safe additive upgrade and indexed account creation", () => {
     fs.mkdirSync(path.join(directory, "db"));
     const old = new Database(path.join(directory, "db", "data.sqlite"));
     for (const [name, definition] of Object.entries(TABLES)) {
-      old.exec(buildCreateTableSql(name, definition));
+      const columns = { ...definition.columns };
+      if (name === "usageHistory") {
+        delete columns.apiKeyId;
+        delete columns.apiKeyDigest;
+      }
+      old.exec(buildCreateTableSql(name, { ...definition, columns }));
+      if (name === "usageHistory" && target === 7) {
+        old.exec("CREATE INDEX idx_uh_key_ts ON usageHistory(apiKey,timestamp DESC) WHERE apiKey IS NOT NULL");
+      }
       for (const index of definition.indexes || []) {
-        if (index.includes("idx_uh_key_ts")) continue;
+        if (index.includes("idx_uh_keyid_ts")) continue;
         if (target < 5 && (index.includes("idx_uo_fifo") || index.includes("idx_uo_failed"))) continue;
         if (target >= 4 || !index.includes("idx_pc_provider_auth_name")) old.exec(index);
       }
@@ -224,7 +258,7 @@ describe("safe additive upgrade and indexed account creation", () => {
     const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     const db = await getAdapter();
     expect(db.get("SELECT payload FROM usageOutbox").payload).toBe(serialized);
-    expect(db.all("PRAGMA index_info(idx_uh_key_ts)").map(row => row.name)).toEqual(["apiKey", "timestamp"]);
+    expect(db.all("PRAGMA index_info(idx_uh_keyid_ts)").map(row => row.name)).toEqual(["apiKeyId", "timestamp"]);
     expect(db.all("PRAGMA index_list(usageOutbox)").map(row => row.name)).toEqual(expect.arrayContaining(["idx_uo_fifo", "idx_uo_failed"]));
     expect(db.get("SELECT value FROM _meta WHERE key='backupSchemaVersion'").value).toBe(String(SCHEMA_VERSION));
     const { flushUsageQueue } = await import("@/lib/db/repos/usageRepo.js");
@@ -248,6 +282,90 @@ describe("safe additive upgrade and indexed account creation", () => {
     const reopened = await getAdapter();
     expect(reopened.get("SELECT COUNT(*) AS n FROM usageHistory").n).toBe(2);
     expect(fs.readdirSync(path.join(directory, "db", "backups"))).toEqual(backups);
+  });
+
+  it("converts schema 7 history, daily keys and leased receipts together, retaining a recoverable pre-upgrade copy", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-22T12:00:00Z"));
+    const old = await previousDatabase("4", 7);
+    const key = "synthetic-client-key";
+    const deleted = "synthetic-client-removed";
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    old.exec("UPDATE apiKeys SET isActive=0");
+    old.run("UPDATE usageHistory SET meta=?", [JSON.stringify({ apiKey: key, quote: { operator: true } })]);
+    old.run(`WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<501)
+      INSERT INTO usageHistory(timestamp,provider,model,apiKey,cost,promptTokens)
+        SELECT ?, 'openai', 'm', CASE WHEN i=501 THEN ? ELSE ? END, 0.125, 7 FROM ids`, [timestamp, deleted, key]);
+    const group = { provider: "openai", rawModel: "m", requests: 1, promptTokens: 7, cost: 0.125 };
+    const day = { requests: 501, cost: 62.625, byApiKey: {
+      [`${key}|m|openai`]: { ...group, apiKey: key, requests: 500, promptTokens: 3500, cost: 62.5 },
+      [`${deleted}|m|openai`]: { ...group, apiKey: deleted },
+    } };
+    old.run("INSERT INTO usageDaily VALUES('2026-01-01', ?)", [JSON.stringify(day)]);
+    const quote = { timestamp, pricing: { input: 2 }, provenance: "tarif préservé" };
+    const event = { eventId: "queued", model: "m", provider: "openai", apiKey: key, timestamp, dateKey: "2026-01-01",
+      status: "ok", quote, cost: 0.125, tokens: { prompt_tokens: 7 } };
+    const payload = JSON.stringify(event);
+    old.run(`INSERT INTO usageOutbox(eventId,payload,bytes,acceptedAt,attempts,nextAttemptAt,leaseOwner,leaseUntil)
+      VALUES('queued',?,?,1,2,300,'old',?)`, [payload, Buffer.byteLength(payload), Date.now() + 1000]);
+    old.exec("UPDATE _meta SET value='502' WHERE key='totalRequestsLifetime'");
+    old.close();
+    const { getAdapter, closeDb } = await import("@/lib/db/driver.js");
+    const usage = await import("@/lib/db/repos/usageRepo.js");
+    const db = await getAdapter();
+    const migrated = db.get("SELECT * FROM usageOutbox");
+    expect(migrated).toMatchObject({ attempts: 2, nextAttemptAt: 300, leaseOwner: "old", leaseUntil: Date.now() + 1000 });
+    expect(JSON.parse(migrated.payload)).toMatchObject({ apiKeyId: "retained-client", apiKeyMasked: "syntheti***", quote });
+    expect(migrated.bytes).toBe(Buffer.byteLength(migrated.payload));
+    expect(await usage.getUsageQueueMetrics()).toMatchObject({ depth: 1, bytes: migrated.bytes, failedEvents: 1 });
+    const snapshot = () => [db.all("SELECT * FROM usageHistory"), db.all("SELECT * FROM usageDaily"), db.all("SELECT * FROM usageOutbox")];
+    const records = snapshot();
+    expect(JSON.parse(records[0][0].meta)).toEqual({ quote: { operator: true } });
+    expect(JSON.stringify(records)).not.toContain(key);
+    expect(JSON.stringify(records)).not.toContain(deleted);
+    expect(db.all("PRAGMA index_list(usageHistory)").map(row => row.name)).not.toContain("idx_uh_key_ts");
+    const migration = (await import("@/lib/db/migrations/005-usage-key-identity.js")).default;
+    db.transaction(() => migration.up(db));
+    expect(snapshot()).toEqual(records);
+    const backupRoot = path.join(directory, "db", "backups");
+    const [generation] = fs.readdirSync(backupRoot);
+    const backup = new Database(path.join(backupRoot, generation, "data.sqlite"), { readonly: true });
+    try {
+      expect(backup.query("PRAGMA integrity_check").get().integrity_check).toBe("ok");
+      expect(backup.query("SELECT COUNT(*) AS n FROM usageHistory WHERE apiKey=?").get(key).n).toBe(500);
+      expect(backup.query("SELECT payload FROM usageOutbox").get().payload).toBe(payload);
+    } finally { backup.close(); }
+    expect((await usage.getKeyUsage("all", "retained-client"))[0]).toMatchObject({ requests: 500, cost: 62.5 });
+    await closeDb();
+    vi.setSystemTime(Date.now() + 1001);
+    const reopened = await getAdapter();
+    expect(await usage.flushUsageQueue()).toMatchObject({ drained: true, depth: 0, bytes: 0 });
+    expect((await usage.getKeyUsage("all", "retained-client"))[0]).toMatchObject({ requests: 501, cost: 62.625 });
+    const after = JSON.parse(reopened.get("SELECT data FROM usageDaily").data);
+    expect(Object.values(after.byApiKey).map(bucket => bucket.requests).sort((a,b) => a-b)).toEqual([1, 501]);
+    expect(reopened.get("SELECT value FROM _meta WHERE key='totalRequestsLifetime'").value).toBe("503");
+    expect(JSON.parse(reopened.get("SELECT meta FROM usageHistory WHERE eventId='queued'").meta).quote).toEqual(quote);
+    expect(fs.readdirSync(backupRoot)).toEqual([generation]);
+  });
+
+  it("rolls back the whole identity upgrade on malformed pending data without exposing it", async () => {
+    const old = await previousDatabase("4", 7);
+    old.exec("UPDATE usageHistory SET apiKey='synthetic-client-key'");
+    const bytes = '{"apiKey":"do-not-log-this-key"';
+    old.run("INSERT INTO usageOutbox(eventId,payload,bytes,acceptedAt) VALUES('bad',?,?,1)", [bytes, Buffer.byteLength(bytes)]);
+    old.close();
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const error = await getAdapter().then(() => null, reason => reason);
+    expect(error).toMatchObject({ code: "DB_USAGE_KEY_MIGRATION_FAILED" });
+    expect(error.message).not.toContain("do-not-log-this-key");
+    const copy = new Database(path.join(directory, "db", "data.sqlite"));
+    try {
+      expect(copy.query("SELECT apiKey FROM usageHistory").get().apiKey).toBe("synthetic-client-key");
+      expect(copy.query("SELECT value FROM _meta WHERE key='schemaVersion'").get().value).toBe("4");
+      expect(copy.query("SELECT value FROM _meta WHERE key='backupSchemaVersion'").get().value).toBe("7");
+      expect(copy.query("PRAGMA table_info(usageHistory)").all().map(row => row.name)).not.toContain("apiKeyId");
+      expect(copy.query("SELECT payload FROM usageOutbox").get().payload).toBe(bytes);
+    } finally { copy.close(); }
   });
 
   it("retains an old installation after a real SQL migration failure and retries successfully after its cause is repaired", async () => {

@@ -9,6 +9,7 @@ import { getAppVersion } from "./version.js";
 import { stringifyJson } from "./helpers/jsonCol.js";
 import { assertDatabaseIntegrity } from "./integrity.js";
 import durableUsageMigration from "./migrations/002-durable-usage.js";
+import { migrateUsageDay, usageKeyResolver } from "./migrations/005-usage-key-identity.js";
 import { preserveLegacyBrandSettings } from "./helpers/brandSettings.js";
 import { canonicalUsageTimestamp } from "./helpers/usageTimestamp.js";
 
@@ -230,19 +231,22 @@ function importLegacyMain(adapter, data) {
 
 function importLegacyUsage(adapter, data) {
   if (!data || typeof data !== "object") return;
+  const resolve = usageKeyResolver(adapter);
   for (const e of data.history || []) {
+    const key = resolve(e.apiKey);
     const t = e.tokens || {};
     const originalTimestamp = e.timestamp ?? "";
     const canonical = canonicalUsageTimestamp(originalTimestamp);
     const meta = e.meta && typeof e.meta === "object" && !Array.isArray(e.meta) ? { ...e.meta } : {};
+    delete meta.apiKey;
     for (const key of ["inputCost", "cachedCost", "outputCost"]) if (Object.hasOwn(e, key)) meta[key] = e[key];
     if (Object.hasOwn(e, "quote") && !Object.hasOwn(meta, "quote")) meta.quote = e.quote;
     adapter.run(
-      `INSERT INTO usageHistory(timestamp, sourceTimestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO usageHistory(timestamp, sourceTimestamp, provider, model, connectionId, apiKey, apiKeyId, apiKeyDigest, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         canonical ?? originalTimestamp,
         canonical !== null && canonical !== originalTimestamp ? originalTimestamp : null,
-        e.provider || null, e.model || null, e.connectionId || null, e.apiKey || null, e.endpoint || null,
+        e.provider || null, e.model || null, e.connectionId || null, key.apiKeyMasked, key.apiKeyId, key.apiKeyDigest, e.endpoint || null,
         t.prompt_tokens ?? t.input_tokens ?? 0,
         t.completion_tokens ?? t.output_tokens ?? 0,
         e.cost ?? null,
@@ -253,6 +257,7 @@ function importLegacyUsage(adapter, data) {
     );
   }
   for (const [dateKey, day] of Object.entries(data.dailySummary || {})) {
+    migrateUsageDay(day, resolve);
     adapter.run(`INSERT OR REPLACE INTO usageDaily(dateKey, data) VALUES(?, ?)`, [dateKey, stringifyJson(day)]);
   }
   if (typeof data.totalRequestsLifetime === "number") {

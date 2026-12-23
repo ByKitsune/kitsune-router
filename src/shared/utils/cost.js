@@ -14,9 +14,12 @@ export function mergeCostCoverage(target, source) {
       ? { knownCost: value, unknownRequests: 0 }
       : { knownCost: null, unknownRequests: null });
     const current = target.costCoverage[field];
-    target.costCoverage[field] = current ? {
-      knownCost: current.knownCost === null || incoming.knownCost === null ? null : current.knownCost + incoming.knownCost,
-      unknownRequests: current.unknownRequests === null || incoming.unknownRequests === null ? null : current.unknownRequests + incoming.unknownRequests,
-    } : { ...incoming };
+    // Each accumulator owns its counters. Copy once, then update them in
+    // place rather than allocating four objects per grouping per event.
+    if (!current) target.costCoverage[field] = { ...incoming };
+    else {
+      current.knownCost = current.knownCost === null || incoming.knownCost === null ? null : current.knownCost + incoming.knownCost;
+      current.unknownRequests = current.unknownRequests === null || incoming.unknownRequests === null ? null : current.unknownRequests + incoming.unknownRequests;
+    }
   }
 }

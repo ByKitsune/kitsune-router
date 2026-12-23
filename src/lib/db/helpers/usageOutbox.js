@@ -1,3 +1,5 @@
+import { resolveUsageKey } from "./usageKey.js";
+
 const states = globalThis[Symbol.for("kitsunerouter.db.usageOutbox")] ||= new WeakMap();
 const MAX_EVENTS = 100_000;
 const MAX_BYTES = 128 * 1024 * 1024;
@@ -133,9 +135,14 @@ export function hasAcceptedUsage(db, eventId) {
     UNION ALL SELECT 1 FROM usageOutbox WHERE eventId = ? LIMIT 1`, [eventId, eventId]));
 }
 
-function encodeOutboxRecord(state, payload) {
+function encodeOutboxRecord(db, state, payload) {
   if (state.closed) throw closedUsageError(payload?.eventId);
   if (typeof payload?.eventId !== "string" || !payload.eventId || payload.eventId.length > 200) throw new TypeError("Invalid usage eventId");
+  // Direct producers can supply a frozen quote without going through admission.
+  if (payload.apiKey != null) {
+    const { apiKey, ...record } = payload;
+    payload = Object.assign(record, resolveUsageKey(db, apiKey));
+  }
   const serialized = JSON.stringify(payload);
   const bytes = Buffer.byteLength(serialized);
   if (bytes > 256 * 1024) {
@@ -188,7 +195,7 @@ function commitOutboxRecords(db, state, records) {
 
 export function acceptOutbox(db, payload) {
   const state = outboxState(db);
-  const [outcome] = commitOutboxRecords(db, state, [encodeOutboxRecord(state, payload)]);
+  const [outcome] = commitOutboxRecords(db, state, [encodeOutboxRecord(db, state, payload)]);
   if (!outcome.accepted) throw outcome;
   return outcome;
 }
@@ -218,7 +225,7 @@ function commitPendingOutbox(db, state) {
 
 export function queueOutboxAcceptance(db, payload) {
   const state = outboxState(db);
-  const record = encodeOutboxRecord(state, payload);
+  const record = encodeOutboxRecord(db, state, payload);
   // Pricing is already admission-limited. Group records priced in the same
   // turn under one writer lock, but settle receipts only after the commit and
   // any adapter-specific durable flush complete.

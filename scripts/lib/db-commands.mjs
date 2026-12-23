@@ -1,4 +1,4 @@
-// Offline interoperability with the gateway's schema 6 and 7 / migration 4 snapshots.
+// Offline interoperability with reviewed gateway snapshots. Never upgrade in place.
 // Never bootstrap the JS store, migrations or a worker for these commands.
 import { Database, constants } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -55,9 +55,15 @@ function verify(db) {
   check(db.query("PRAGMA quick_check(1)").get().quick_check === "ok", "Database integrity check failed");
   const tables = new Set(db.query("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'").all().map(row => row.name));
   check(tableNames.every(name => tables.has(name)), "Incomplete database schema");
-  // Version 7 only adds a reporting index. Keep the allowlist explicit so
-  // subsequent application upgrades still require interoperability review.
-  check(["6", "7"].includes(meta(db, "backupSchemaVersion")) && meta(db, "schemaVersion") === "4", "Unsupported database schema");
+  // The native projector only writes unkeyed usage. Accept exact reviewed
+  // schema/ledger pairs, never a partial upgrade or an unknown future pair.
+  const version = meta(db, "backupSchemaVersion");
+  const ledger = meta(db, "schemaVersion");
+  check((["6", "7"].includes(version) && ledger === "4") || (version === "8" && ledger === "5"), "Unsupported database schema");
+  if (version === "8") {
+    const fields = new Set(db.query("PRAGMA table_info(usageHistory)").all().map(column => column.name));
+    check(fields.has("apiKeyId") && fields.has("apiKeyDigest"), "Incomplete usage key schema");
+  }
   check(db.query("SELECT 1 FROM pragma_index_list('usageHistory') WHERE name='idx_uh_event' AND [unique]=1 AND partial=0").get()
     && db.query("SELECT count(*)=1 AND min(name)='eventId' AS ok FROM pragma_index_info('idx_uh_event')").get().ok,
   "Missing usage event uniqueness constraint");
@@ -91,7 +97,7 @@ function summary(db, readOnly = true) {
   const settings = JSON.parse(db.query("SELECT data FROM settings WHERE id=1").get()?.data ?? "{}");
   check(object(settings), "Invalid settings JSON");
   const tables = Object.fromEntries(tableNames.map(name => [name, db.query("SELECT count(*) AS n FROM " + name).get().n]));
-  return { readOnly, backupSchemaVersion: Number(meta(db, "backupSchemaVersion")), schemaVersion: 4, tables,
+  return { readOnly, backupSchemaVersion: Number(meta(db, "backupSchemaVersion")), schemaVersion: Number(meta(db, "schemaVersion")), tables,
     requireApiKey: process.env.REQUIRE_API_KEY === "true" || settings.requireApiKey !== false };
 }
 
@@ -298,7 +304,8 @@ function ledgerOwner(db) {
   for (const name of tableNames) {
     if (!ledgerTables.has(name)) check(!db.query("SELECT 1 FROM " + name + " LIMIT 1").get(), "Refusing a database containing non-usage records");
   }
-  check(!db.query("SELECT 1 FROM usageHistory WHERE apiKey IS NOT NULL LIMIT 1").get(), "Refusing a credential-bearing history");
+  const keyFields = meta(db, "backupSchemaVersion") === "8" ? " OR apiKeyId IS NOT NULL OR apiKeyDigest IS NOT NULL" : "";
+  check(!db.query(`SELECT 1 FROM usageHistory WHERE apiKey IS NOT NULL${keyFields} LIMIT 1`).get(), "Refusing a credential-bearing history");
   check(!db.query("SELECT 1 FROM usageOutbox LIMIT 1").get(), "Project pending native events before starting the ledger");
   return owner;
 }

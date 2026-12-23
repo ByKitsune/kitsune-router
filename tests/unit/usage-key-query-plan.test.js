@@ -30,9 +30,9 @@ beforeAll(() => {
     INSERT INTO apiKeys(id,key,name,isActive,createdAt)
       SELECT 'id-' || i, printf('fixture-%042d',i), 'Team', 1, '1' FROM ids`);
   db.run(`WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM ids WHERE i < ?)
-    INSERT INTO usageHistory(timestamp,apiKey,provider,model,connectionId,endpoint,promptTokens,completionTokens,cost,ttftMs,tokens)
+    INSERT INTO usageHistory(timestamp,apiKeyId,apiKey,provider,model,connectionId,endpoint,promptTokens,completionTokens,cost,ttftMs,tokens)
       SELECT strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-20 12:00:00', '-' || i || ' seconds'),
-        printf('fixture-%042d', i % 128), 'p', 'm', 'c', '/chat', 12, 3, 0.25, i % 200,
+        'id-' || (i % 128), 'fixture-***', 'p', 'm', 'c', '/chat', 12, 3, 0.25, i % 200,
         '{"prompt_tokens":12,"completion_tokens":3}' FROM ids`, [n]);
 });
 afterAll(() => {
@@ -55,9 +55,9 @@ it("seeks within one key for summaries, recent requests, minute buckets, latency
     .all(...params).map(row => row.detail).join("\n"));
   expect(plans).toHaveLength(5);
   const tail = plans[historyReads.findIndex(({ sql }) => sql.includes("ORDER BY id DESC"))];
-  expect(tail).toContain("USING COVERING INDEX idx_uh_key_ts");
+  expect(tail).toContain("USING COVERING INDEX idx_uh_keyid_ts");
   expect(tail).toContain("USING INTEGER PRIMARY KEY");
-  for (const plan of plans) expect(plan).toMatch(/SEARCH usageHistory USING (?:COVERING )?INDEX idx_uh_key_ts \(apiKey=\?/);
+  for (const plan of plans) expect(plan).toMatch(/SEARCH usageHistory USING (?:COVERING )?INDEX idx_uh_keyid_ts \(apiKeyId=\?/);
 });
 
 it.runIf(benchmark)("measures repeated single-key reports on the same retained history", async () => {
