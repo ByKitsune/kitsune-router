@@ -44,8 +44,8 @@ exports[`GOLDEN buildUrl (default executor providers) > api-airforce → url (st
 
 exports[`GOLDEN buildUrl (default executor providers) > assemblyai → url (stream + non-stream) 1`] = `
 {
-  "nonStream": "https://api.assemblyai.com/v1/audio/transcriptions",
-  "stream": "https://api.assemblyai.com/v1/audio/transcriptions",
+  "nonStream": "https://api.assemblyai.com/v2/transcript",
+  "stream": "https://api.assemblyai.com/v2/transcript",
 }
 `;
 

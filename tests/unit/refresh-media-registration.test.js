@@ -21,7 +21,7 @@ afterEach(() => { setCatalogSource(null); vi.unstubAllGlobals(); });
 
 describe("media model registration is visible on its supported kind only", () => {
   it.each([
-    ["assemblyai", "universal-3-5-pro", "stt"],
+    ["assemblyai", "assemblyai-stt-3-7", "stt"],
     ["cartesia", "sonic-3.6", "tts"],
     ["cartesia", "sonic-3.6-2026-08-27", "tts"],
     ["fish-audio", "s2.1-pro", "tts"],

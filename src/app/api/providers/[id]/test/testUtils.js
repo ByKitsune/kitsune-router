@@ -5,6 +5,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.js";
+import { validateAssemblyAiKey } from "@/lib/network/assemblyAiValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { claudeAccessDetails, savedClaudeAccessRestriction } from "open-sse/services/claudeAccountPolicy.js";
 import { parseUpstreamError } from "open-sse/utils/error.js";
@@ -766,10 +767,8 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
         const res = await fetchWithConnectionProxy("https://api.deepgram.com/v1/projects", { headers: { Authorization: `Token ${connection.apiKey}` } }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
-      case "assemblyai": {
-        const res = await fetchWithConnectionProxy("https://api.assemblyai.com/v1/account", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
-        return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
-      }
+      case "assemblyai":
+        return validateAssemblyAiKey(connection.apiKey, effectiveProxy);
       case "nanobanana": {
         const res = await fetchWithConnectionProxy("https://api.nanobananaapi.ai/v1/models", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
@@ -985,6 +984,10 @@ export async function testSingleConnection(id) {
   }
 
   const latencyMs = Date.now() - start;
+  if (result.inconclusive) {
+    // A transient probe failure says nothing about the saved credential.
+    return { valid: false, error: result.error, latencyMs, testedAt: new Date().toISOString() };
+  }
   if (result.claudeAccessFailure) {
     await recordClaudeAccessFailure(id, result.claudeAccessFailure, connection._writeFence);
     return { valid: false, error: result.error, latencyMs, testedAt: new Date().toISOString() };

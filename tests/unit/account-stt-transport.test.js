@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { MAX_AUDIO_UPLOAD_BYTES, MAX_TRANSCRIPTION_RESPONSE_BYTES } from "open-sse/config/mediaConfig.js";
+import assembly from "open-sse/providers/registry/assemblyai.js";
+import { PROVIDER_MEDIA } from "open-sse/providers/index.js";
 
 const auth = vi.hoisted(() => ({
   getProviderCredentials: vi.fn(), markAccountUnavailable: vi.fn(),
@@ -88,7 +90,7 @@ function core(format, policy, signal = null) {
   return handleSttCore({
     provider: "offline", model: "fixture-transcriber", formData: inputForm(), signal,
     credentials: credentials(policy),
-    sttConfig: { baseUrl: `${direct}/transcribe`, authType: "bearer", authHeader: "bearer", format },
+    sttConfig: format === "assemblyai" ? assembly.sttConfig : { baseUrl: `${direct}/transcribe`, authType: "bearer", authHeader: "bearer", format },
   });
 }
 
@@ -143,6 +145,25 @@ describe("account STT routing policy", () => {
     }
   });
 
+  it.each([
+    ["selfhosted-stt", true], ["openai", false], ["groq", false],
+  ])("applies a connection address only when the %s registry allows it", async (provider, configurable) => {
+    const targets = [];
+    const relay = await listen(async (request, response) => {
+      await body(request);
+      targets.push(request.headers["x-relay-target"] + request.headers["x-relay-path"]);
+      json(response, { text: "complete" });
+    });
+    const sttConfig = PROVIDER_MEDIA[provider].sttConfig;
+    const result = await handleSttCore({
+      provider, model: "whisper-1", sttConfig, formData: inputForm(),
+      credentials: credentials({ vercelRelayUrl: relay, strictProxy: true, baseUrl: `${direct}/transcribe/` }),
+    });
+    expect(result.success).toBe(true);
+    expect(targets).toEqual([configurable ? `${direct}/transcribe` : sttConfig.baseUrl]);
+    expect(directHits).toBe(0);
+  });
+
   it("uses the same selected relay for AssemblyAI upload, submit and poll", async () => {
     const requests = [];
     const relay = await listen(async (request, response) => {
@@ -153,18 +174,18 @@ describe("account STT routing policy", () => {
       if (request.method === "POST") return json(response, { id: "transcript-fixture" });
       return json(response, { status: "completed", text: "relay transcript" });
     });
-    const result = await core("assemblyai", { vercelRelayUrl: relay, strictProxy: true });
+    const result = await core("assemblyai", { vercelRelayUrl: relay, strictProxy: true, baseUrl: `${direct}/transcribe` });
     expect(result.success).toBe(true);
     expect(await result.response.json()).toEqual({ text: "relay transcript" });
     expect(directHits).toBe(0);
     expect(requests.map(request => [request.method, request.headers["x-relay-target"], request.headers["x-relay-path"]])).toEqual([
       ["POST", "https://api.assemblyai.com", "/v2/upload"],
-      ["POST", direct, "/transcribe"],
-      ["GET", direct, "/transcribe/transcript-fixture"],
+      ["POST", "https://api.assemblyai.com", "/v2/transcript"],
+      ["GET", "https://api.assemblyai.com", "/v2/transcript/transcript-fixture"],
     ]);
     expect(new Uint8Array(requests[0].bytes)).toEqual(audio);
-    expect(JSON.parse(requests[1].bytes)).toEqual({ audio_url: "https://storage.example.test/audio-fixture", speech_models: ["fixture-transcriber"], language_detection: true });
-    for (const request of requests) expect(request.headers.authorization).toBe("Bearer synthetic-stt-credential");
+    expect(JSON.parse(requests[1].bytes)).toEqual({ audio_url: "https://storage.example.test/audio-fixture", speech_models: ["fixture-transcriber"], language_code: "id" });
+    for (const request of requests) expect(request.headers.authorization).toBe("synthetic-stt-credential");
   });
 
   it("fails locally when strict routing has no usable proxy and never contacts the direct target", async () => {
@@ -178,6 +199,24 @@ describe("account STT routing policy", () => {
     const result = await core("deepgram", { vercelRelayUrl: relay, strictProxy: true });
     expect(result).toMatchObject({ success: false, status: 502, localFailure: true });
     expect(directHits).toBe(0);
+  });
+
+  it.each([["best", "assemblyai-stt-3-7", 503], ["nano", "universal-2", 200]])("does not repeat an ambiguous %s job", async (model, native, status) => {
+    const submitted = [];
+    const relay = await listen(async (request, response) => {
+      const bytes = await body(request);
+      if (request.headers["x-relay-path"] === "/v2/upload") return json(response, { upload_url: "https://storage.example.test/audio" });
+      submitted.push(JSON.parse(bytes));
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end('{"id":"../not-a-job"}');
+    });
+    const form = inputForm();
+    form.delete("language");
+    const result = await handleSttCore({ provider: "assemblyai", model, formData: form,
+      credentials: credentials({ vercelRelayUrl: relay, strictProxy: true }), sttConfig: assembly.sttConfig });
+    expect(result).toMatchObject({ success: false, localFailure: true, status: 502 });
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(submitted).toEqual([{ audio_url: "https://storage.example.test/audio", speech_models: [native], language_detection: true }]);
   });
 
   it("aborts AssemblyAI's poll wait without sending another request", async () => {

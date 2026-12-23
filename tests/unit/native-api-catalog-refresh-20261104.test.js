@@ -113,8 +113,8 @@ describe("documented lifecycle advertisements", () => {
   it.each([
     ["xiaomi-mimo", ["mimo-v2.5-pro", "mimo-v2.5"], "llm", true],
     ["groq", ["distil-whisper-large-v3-en"], "stt", true],
-    ["assemblyai", ["best", "nano"], "stt", false],
-  ])("removes %s's retired or deprecated suggestions while retaining explicit history", async (provider, ids, kind, retired) => {
+    ["assemblyai", ["best", "nano", "universal-3-5-pro", "universal-3-pro"], "stt", false, { best: "assemblyai-stt-3-7", nano: "universal-2" }],
+  ])("removes %s's retired or deprecated suggestions while retaining explicit history", async (provider, ids, kind, retired, nativeIds = {}) => {
     const raw = getModelsByProviderId(provider);
     const suggestions = filterAdvertisedModels(provider, raw);
     const published = await buildStaticModelsList([kind]);
@@ -122,7 +122,7 @@ describe("documented lifecycle advertisements", () => {
       expect(raw.find(model => model.id === id)?.deprecated).toBe(true);
       expect(suggestions.some(model => model.id === id)).toBe(false);
       expect(published.some(model => model.id === `${provider}/${id}`)).toBe(false);
-      expect(getModelUpstreamId(provider, id)).toBe(id);
+      expect(getModelUpstreamId(provider, id)).toBe(nativeIds[id] ?? id);
       const custom = { id, isCustom: true };
       expect(filterAdvertisedModels(provider, [custom])).toEqual(retired ? [] : [custom]);
     }

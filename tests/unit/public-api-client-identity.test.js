@@ -148,10 +148,11 @@ describe("OpenAI API-key audio and embedding identity", () => {
     formData.set("file", new File(["audio"], "fixture.wav", { type: "audio/wav" }));
     const result = await handleSttCore({
       provider: "openai", model: "whisper-1", formData,
-      credentials: { apiKey, providerSpecificData: { baseUrl: `${baseUrl}/v1/audio/transcriptions` } },
-      sttConfig: PROVIDER_MEDIA.openai.sttConfig,
+      credentials: { apiKey },
+      sttConfig: { ...PROVIDER_MEDIA.openai.sttConfig, baseUrl: `${baseUrl}/v1/audio/transcriptions` },
     });
     expect(result.success).toBe(true);
+    expect(proxyAwareFetch.mock.calls[0][0]).toBe(`${baseUrl}/v1/audio/transcriptions`);
     expect(new Headers(proxyAwareFetch.mock.calls[0][1].headers).get("user-agent")).toBe(branded ? userAgent : null);
   });
 

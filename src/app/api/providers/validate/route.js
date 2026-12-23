@@ -12,6 +12,7 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
 import { validateFalApiKey } from "open-sse/services/falValidation.js";
 import { validateTokenRouterKey } from "open-sse/services/tokenRouterValidation.js";
+import { validateAssemblyAiKey } from "@/lib/network/assemblyAiValidation.js";
 import { validateOpenCodeKey } from "open-sse/services/opencodeValidation.js";
 import { KITSUNE_API_USER_AGENT, PUBLIC_API_ORIGINS } from "open-sse/config/clientVersions.js";
 
@@ -272,6 +273,11 @@ export async function POST(request) {
         });
       }
 
+      if (provider === "assemblyai") {
+        const { valid, error } = await validateAssemblyAiKey(apiKey, proxyOptions, validationSignal);
+        return NextResponse.json({ valid, error }, { headers: { "Cache-Control": "no-store" } });
+      }
+
       // Generic probe for webSearch/webFetch providers (config-driven)
       const webResult = await probeWebProvider(provider, apiKey, fetch);
       if (webResult !== null) {
@@ -423,7 +429,6 @@ export async function POST(request) {
         case "paraloncloud":
         case "ollama":
         case "ollama-local":
-        case "assemblyai":
         case "nanobanana":
         case "chutes":
         case "xiaomi-mimo":

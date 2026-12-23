@@ -251,7 +251,8 @@ const PROVIDER_MODELS_CONFIG = {
   nanobanana: createOpenAIModelsConfig("https://api.nanobananaapi.ai/v1/models"),
   chutes: createOpenAIModelsConfig("https://llm.chutes.ai/v1/models"),
   nvidia: createOpenAIModelsConfig("https://integrate.api.nvidia.com/v1/models"),
-  assemblyai: createOpenAIModelsConfig("https://api.assemblyai.com/v1/models"),
+  // AssemblyAI's transcript list contains private jobs, not a model catalog.
+  assemblyai: { customResolver: () => ({ models: getStaticProviderModels("assemblyai") }) },
   "vercel-ai-gateway": createOpenAIModelsConfig("https://ai-gateway.vercel.sh/v1/models"),
   kimchi: {
     customResolver: async (connection, proxyOptions, signal) => {

@@ -2175,16 +2175,17 @@ for (const [id, input, maxInput, flexible] of [
   }, { input });
 }
 
-const assemblySources = ["https://www.assemblyai.com/pricing", "https://www.assemblyai.com/llms/models.md"];
-for (const [id, rate] of [["universal-3-5-pro", 0.21], ["universal-2", 0.15], ["best", 0.21], ["nano", 0.15], ["universal-3-pro", null]]) {
+const assemblySources = ["https://www.assemblyai.com/llms/pricing.md", "https://www.assemblyai.com/llms/models.md", "https://www.assemblyai.com/docs/api-reference/transcripts/submit"];
+for (const [id, rate] of [["assemblyai-stt-3-7", 0.21], ["universal-3-5-pro", 0.21], ["universal-2", 0.15], ["best", 0.21], ["nano", 0.15], ["universal-3-pro", null]]) {
   mediaFact("assemblyai", id, "stt", assemblySources, {
-    currency: "USD", unit: "audio_hour", kind: rate === null ? "unverified-pricing" : "api", rates: rate === null ? {} : { rate },
+    asOf: "2026-12-23", currency: "USD", unit: "audio_hour", kind: rate === null ? "unverified-pricing" : "api", rates: rate === null ? {} : { rate },
     note: "Pre-recorded submitted audio, not streaming session duration. Channels multiply duration; add-ons stack. US and EU base prices match. No token rate or free-credit balance inferred.",
     qualifiers: { endpoint: "pre_recorded", billingPerChannel: true, addonsIncluded: false, streamingRateApplies: false },
   }, {
     route: "POST /v2/upload then /v2/transcript; speech_models array; poll transcript id",
-    routeLimitations: ["Current adapter returns text only and drops audio_duration and speech_model_used. No realtime WebSocket support. Authorization header construction needs review before claiming route verification."],
-    ...(id === "best" || id === "nano" ? { lifecycle: { status: "deprecated-alias", replacement: id === "best" ? "universal-3-5-pro" : "universal-2" } } : {}),
+    routeLimitations: ["Pre-recorded audio only. Returns text, not native audio_duration or speech_model_used. No realtime WebSocket support."],
+    ...(id === "best" || id === "nano" ? { lifecycle: { status: "deprecated-alias", replacement: id === "best" ? "assemblyai-stt-3-7" : "universal-2" } } : {}),
+    ...(id === "universal-3-5-pro" || id === "universal-3-pro" ? { lifecycle: { status: "deprecated", replacement: "assemblyai-stt-3-7" } } : {}),
     ...(rate === null ? { note: "No exact universal-3-pro tariff in the current primary rate card; do not transfer the universal-3-5-pro quote or infer retirement from absence." } : {}),
   });
 }

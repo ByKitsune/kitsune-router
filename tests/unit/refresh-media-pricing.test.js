@@ -14,7 +14,7 @@ afterEach(() => { setCatalogSource(null); vi.unstubAllGlobals(); });
 describe("October media native billing reaches public consumers without token conversion", () => {
   // Literals below are from captured provider rate cards, not models.dev zeros.
   it.each([
-    ["assemblyai/universal-3-5-pro", "audio_hour", { rate: 0.21 }],
+    ["assemblyai/assemblyai-stt-3-7", "audio_hour", { rate: 0.21 }],
     ["assemblyai/universal-2", "audio_hour", { rate: 0.15 }],
     ["deepgram/nova-3", "audio_minute", { monolingual: 0.0043, multilingual: 0.0052 }],
     ["deepgram/whisper-large", "audio_minute", { rate: 0.0048 }],
@@ -36,6 +36,13 @@ describe("October media native billing reaches public consumers without token co
     const pricing = getPricingForModel(id.slice(0, slash), id.slice(slash + 1));
     expect(calculateCostFromTokens({ prompt_tokens: 1000000, completion_tokens: 1 }, pricing)).toBeNull();
     expect(row.capabilities).toMatchObject({ tools: false, reasoning: false, contextWindow: null, maxInput: null, maxOutput: null });
+  });
+
+  it("retains the previous pre-recorded AssemblyAI quote without inventing a retirement date", () => {
+    expect(getReviewedModelMetadata("assemblyai", "universal-3-5-pro")).toMatchObject({
+      billing: { unit: "audio_hour", rates: { rate: 0.21 }, tokenPricingSupported: false },
+      limits: { lifecycle: { status: "deprecated", replacement: "assemblyai-stt-3-7" } },
+    });
   });
 
   it("keeps BFL's first/subsequent megapixels and reference billing instead of a flat image price", async () => {

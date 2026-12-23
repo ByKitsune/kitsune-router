@@ -358,6 +358,10 @@ export const DECLARED_UPSTREAM_MODEL_IDS = {
     "gemini-4-argon-low": "gemini-4-argon-low(low)",
     "gemini-4-argon-medium": "gemini-4-argon-medium(medium)"
   },
+  "assemblyai": {
+    "best": "assemblyai-stt-3-7",
+    "nano": "universal-2"
+  },
   "blackbox": {
     "claude-fable-5": "blackboxai/anthropic/claude-fable-5",
     "claude-opus-4.8": "blackboxai/anthropic/claude-opus-4.8",

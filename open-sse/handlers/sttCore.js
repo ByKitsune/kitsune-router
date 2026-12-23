@@ -2,6 +2,8 @@ import { Buffer } from "node:buffer";
 import { FormData as MultipartFormData, Request as MultipartRequest } from "undici/index.js";
 import { createErrorResult, MAX_UPSTREAM_ERROR_BYTES } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { getDeclaredUpstreamModelId } from "../providers/identity.js";
+import REGISTRY from "../providers/registry/index.js";
 import { KITSUNE_API_USER_AGENT, openAIKeyMediaHeaders } from "../config/clientVersions.js";
 import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { AUDIO_RESPONSE_BODY_TIMEOUT_MS, MAX_TRANSCRIPTION_RESPONSE_BYTES, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../config/mediaConfig.js";
@@ -11,6 +13,7 @@ import { MediaBodyError, readMediaBody } from "../utils/mediaBody.js";
 function buildAuthHeaders(cfg, token) {
   if (!token) return {};
   switch (cfg.authHeader) {
+    case "authorization": return { Authorization: token };
     case "bearer":     return { "Authorization": `Bearer ${token}` };
     case "token":      return { "Authorization": `Token ${token}` };
     case "x-api-key":  return { "x-api-key": token };
@@ -85,11 +88,19 @@ async function transcribeDeepgram(cfg, file, model, token, formData, transport) 
   return jsonResponse({ text });
 }
 
-// AssemblyAI: upload → submit → poll (max 120s)
-async function transcribeAssemblyAI(cfg, file, model, token, transport) {
+// Once submitted, a lost response or poll failure is not permission to start
+// a second paid transcription with another account.
+function uncertainTranscript(status, message) {
+  const failure = createErrorResult(status, message);
+  failure.localFailure = true;
+  failure.response.headers.set("x-should-retry", "false");
+  return failure;
+}
+
+async function transcribeAssemblyAI(cfg, file, model, token, formData, transport) {
   const auth = buildAuthHeaders(cfg, token);
   const buf = await file.arrayBuffer();
-  const up = await transport.fetch("https://api.assemblyai.com/v2/upload", {
+  const up = await transport.fetch(cfg.uploadUrl, {
     method: "POST", headers: { ...auth, "Content-Type": "application/octet-stream" }, body: buf,
   });
   if (!up.ok) return upstreamError(up, transport.signal);
@@ -98,27 +109,47 @@ async function transcribeAssemblyAI(cfg, file, model, token, transport) {
     throw new MediaBodyError("invalid_media_body", "Transcription provider returned no audio upload URL");
   }
 
-  const sub = await transport.fetch(cfg.baseUrl, {
-    method: "POST",
-    headers: { ...auth, "Content-Type": "application/json" },
-    body: JSON.stringify({ audio_url: upload_url, speech_models: [model], language_detection: true }),
-  });
-  if (!sub.ok) return upstreamError(sub, transport.signal);
-  const { id } = await readTranscriptJson(sub, transport.signal);
-  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
-    throw new MediaBodyError("invalid_media_body", "Transcription provider returned an invalid job ID");
-  }
-
-  const deadline = AbortSignal.timeout(AUDIO_RESPONSE_BODY_TIMEOUT_MS);
-  const signal = transport.signal ? AbortSignal.any([transport.signal, deadline]) : deadline;
-  for (;;) {
-    await transport.sleep(2000);
+  const language = formData.get("language");
+  const code = typeof language === "string" ? language.trim() : "";
+  const { signal } = transport;
+  try {
+    const sub = await transport.fetch(cfg.baseUrl, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        audio_url: upload_url, speech_models: [getDeclaredUpstreamModelId("assemblyai", model)],
+        ...(code && code !== "auto" ? { language_code: code } : { language_detection: true }),
+      }),
+    });
+    if (!sub.ok) {
+      if ([400, 401, 403, 422, 429].includes(sub.status)) return upstreamError(sub, signal);
+      discardAccountResponse(sub);
+      return uncertainTranscript(502, "Could not confirm transcription submission");
+    }
+    const { id } = await readTranscriptJson(sub, signal);
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
+      return uncertainTranscript(502, "Transcription provider returned an invalid job ID");
+    }
+    for (;;) {
+      await transport.sleep(2000);
+      const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth });
+      if (!poll.ok) {
+        discardAccountResponse(poll);
+        if (poll.status >= 500 || poll.status === 429) continue;
+        return uncertainTranscript(502, "Unable to read submitted transcription");
+      }
+      const result = await readTranscriptJson(poll, signal);
+      if (result.status === "completed" && typeof result.text === "string") return jsonResponse({ text: result.text });
+      if (result.status !== "queued" && result.status !== "processing") {
+        return uncertainTranscript(502, "Transcription did not complete successfully");
+      }
+    }
+  } catch (error) {
+    if (signal.reason?.name === "TimeoutError" || error?.code === "media_body_timeout" || error?.name === "TimeoutError") {
+      return uncertainTranscript(504, "Transcription provider response timed out");
+    }
     signal.throwIfAborted();
-    const poll = await transport.fetch(`${cfg.baseUrl}/${id}`, { headers: auth, signal });
-    if (!poll.ok) { discardAccountResponse(poll); continue; }
-    const r = await readTranscriptJson(poll, signal);
-    if (r.status === "completed") return jsonResponse({ text: r.text || "" });
-    if (r.status === "error") return { ...createErrorResult(500, r.error || "AssemblyAI failed"), localFailure: true };
+    return uncertainTranscript(502, "Could not confirm transcription outcome");
   }
 }
 
@@ -220,13 +251,12 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   let cfg = sttConfig;
   if (!cfg) return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Provider '${provider}' does not support STT`);
 
-  // Per-connection endpoint override. Registry entries carry a fixed baseUrl,
-  // which is right for a named cloud service but useless for a self-hosted one
-  // whose address only the operator knows. Opt-in: absent unless the connection
-  // sets it, so cloud providers are untouched. Mirrors the custom embedding
-  // providers, which already resolve baseUrl the same way.
+  // Only self-hosted adapters expose a configurable endpoint. A stale or
+  // imported baseUrl must never divert a cloud key to another host.
   const overrideUrl = credentials?.providerSpecificData?.baseUrl;
-  if (overrideUrl) cfg = { ...cfg, baseUrl: String(overrideUrl).replace(/\/+$/, "") };
+  if (overrideUrl && REGISTRY.some(entry => entry.id === provider && entry.connectionBaseUrl && entry.sttConfig)) {
+    cfg = { ...cfg, baseUrl: String(overrideUrl).replace(/\/+$/, "") };
+  }
 
   const token = cfg.authType === "none" ? null : (credentials?.apiKey || credentials?.accessToken);
   if (cfg.authType !== "none" && !token) {
@@ -234,11 +264,17 @@ export async function handleSttCore({ provider, model, formData, credentials, st
   }
 
   try {
-    const transport = createAccountTransport(credentials, { signal, proxyOptions });
+    let operation = signal;
+    if (cfg.format === "assemblyai") {
+      // One budget covers upload, submission and all subsequent poll waits.
+      const deadline = AbortSignal.timeout(AUDIO_RESPONSE_BODY_TIMEOUT_MS);
+      operation = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    }
+    const transport = createAccountTransport(credentials, { signal: operation, proxyOptions });
     let result;
     switch (cfg.format) {
       case "deepgram":        result = await transcribeDeepgram(cfg, file, model, token, formData, transport); break;
-      case "assemblyai":      result = await transcribeAssemblyAI(cfg, file, model, token, transport); break;
+      case "assemblyai":      result = await transcribeAssemblyAI(cfg, file, model, token, formData, transport); break;
       case "nvidia-asr":      result = await transcribeNvidia(cfg, file, model, token, transport); break;
       case "huggingface-asr": result = await transcribeHuggingFace(cfg, file, model, token, transport); break;
       case "gemini-stt":      result = await transcribeGemini(cfg, file, model, token, formData, transport); break;
