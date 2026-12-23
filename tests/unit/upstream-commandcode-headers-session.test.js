@@ -4,6 +4,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() 
 
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
 import { CommandCodeExecutor } from "../../open-sse/executors/commandcode.js";
+import { COMMANDCODE_PEEK_LIMITS } from "../../open-sse/config/runtimeConfig.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { openaiToCommandCodeRequest } from "../../open-sse/translator/request/openai-to-commandcode.js";
@@ -74,6 +75,117 @@ describe("CommandCode CLI identity", () => {
     const unauthenticated = new Headers(buildCommandCodeHeaders());
     expect(unauthenticated.has("authorization")).toBe(false);
     expect(unauthenticated.get("x-session-id")).toMatch(UUID_V4);
+  });
+});
+
+describe("CommandCode bounded NDJSON preamble", () => {
+  const encode = value => new TextEncoder().encode(value);
+  const metadata = encode('{"type":"provider-metadata"}\n');
+  const run = (source, signal) => {
+    proxyAwareFetch.mockResolvedValueOnce(new Response(source, { headers: { "content-type": "application/x-ndjson" } }));
+    return new CommandCodeExecutor().execute({ model: MODEL, body: { params: { messages: [] } }, stream: true, credentials: {}, signal });
+  };
+  afterEach(() => vi.useRealTimers());
+
+  it("hands off a pending read at the deadline and preserves split UTF-8, all following lines and usage exactly once", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const waiting = Promise.withResolvers();
+    const packet = encode('{"type":"start"}\r\ndata: {"type":"text-delta","text":"café"}\r\n'
+      + '{"type":"text-delta","text":" next"}\n{"type":"finish","totalUsage":{"inputTokens":7,"outputTokens":2,"totalTokens":9}}');
+    const split = packet.indexOf(0xc3) + 1;
+    let upstream;
+    const source = new ReadableStream({
+      start(controller) { upstream = controller; controller.enqueue(packet.subarray(0, split)); },
+      pull() { waiting.resolve(); },
+    }, { highWaterMark: 0 });
+    const pending = run(source);
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(COMMANDCODE_PEEK_LIMITS.timeoutMs);
+    const { response } = await pending;
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    const output = response.text();
+    upstream.enqueue(packet.subarray(split));
+    upstream.close();
+    const frames = (await output).trim().split("\n\n");
+    expect(frames.pop()).toBe("data: [DONE]");
+    const chunks = frames.map(line => JSON.parse(line.slice(6)));
+    expect(chunks.map(chunk => chunk.choices[0].delta.content)).toEqual(["café", " next", undefined]);
+    expect(chunks.at(-1).usage).toEqual({ prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 });
+    expect(source.locked).toBe(false);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not classify an error extending beyond the byte budget as a retryable initial failure", async () => {
+    const prefix = '{"type":"start"}\n'.padEnd(COMMANDCODE_PEEK_LIMITS.bytes - 9, " ");
+    const { response } = await run(prefix + '{"type":"error","error":{"message":"late overload","statusCode":503}}\n');
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const text = await response.text();
+    expect(text.match(/late overload/g)).toHaveLength(1);
+    expect(text.match(/data: \[DONE\]/g)).toHaveLength(1);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["metadata", "empty"])("bounds endless synchronous %s reads and lets cancellation interrupt a silent stream", async kind => {
+    const caller = new AbortController();
+    const reason = new Error("stop silent stream");
+    const cancel = vi.fn(() => new Promise(() => {}));
+    let pulls = 0;
+    const source = new ReadableStream({
+      pull(controller) {
+        if (++pulls > COMMANDCODE_PEEK_LIMITS.chunks + 2048) throw new Error("synchronous producer starved the event loop");
+        controller.enqueue(kind === "metadata" ? metadata : new Uint8Array(0));
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    const { response } = await run(source, caller.signal);
+    expect(pulls).toBe(COMMANDCODE_PEEK_LIMITS.chunks);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const read = response.body.getReader().read();
+    const rejected = expect(read).rejects.toBe(reason);
+    setImmediate(() => caller.abort(reason));
+    await rejected;
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+    expect(source.locked).toBe(false);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["caller", "downstream"])("releases a stalled reader on %s cancellation even if transport cleanup never settles", async kind => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const caller = new AbortController();
+    const reason = new Error("stop waiting");
+    const waiting = Promise.withResolvers();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const source = new ReadableStream({ pull() { waiting.resolve(); }, cancel }, { highWaterMark: 0 });
+    const pending = run(source, caller.signal);
+    await waiting.promise;
+    if (kind === "caller") {
+      const rejected = expect(pending).rejects.toBe(reason);
+      caller.abort(reason);
+      await rejected;
+    } else {
+      await vi.advanceTimersByTimeAsync(COMMANDCODE_PEEK_LIMITS.timeoutMs);
+      const { response } = await pending;
+      await response.body.cancel(reason);
+      caller.abort(new Error("late abort"));
+    }
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+    expect(source.locked).toBe(false);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it("reports a broken preamble without returning the disturbed response, retrying or disclosing diagnostics", async () => {
+    const source = new ReadableStream({
+      start(controller) { controller.enqueue(metadata); },
+      pull(controller) { controller.error(new Error("private transport detail")); },
+    }, { highWaterMark: 0 });
+    const { response } = await run(source);
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("private transport detail");
+    expect(source.locked).toBe(false);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });
 });
 
@@ -254,6 +366,23 @@ describe("CommandCode actual outbound requests", () => {
       stream: true, credentials: { apiKey: "fixture-key" }, attemptBudget });
     expect(result.response.status).toBe(503);
     expect(result.skipAccountRetry).toBe(true);
+    expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["usage", "header"])("never retries an initial NDJSON error with terminal %s evidence", async evidence => {
+    const measured = { inputTokens: 10, outputTokens: 3, totalTokens: 13 };
+    const failure = { type: "error", error: { statusCode: 503, message: "unavailable" },
+      ...(evidence === "usage" ? { totalUsage: measured } : {}) };
+    proxyAwareFetch.mockResolvedValueOnce(new Response(`${JSON.stringify(failure)}\n`, {
+      headers: evidence === "header" ? { "x-should-retry": "false" } : {},
+    }));
+    const result = await new CommandCodeExecutor().execute({ model: MODEL, body: { params: { messages: [] } },
+      stream: true, credentials: { apiKey: "fixture-key" } });
+    expect(result.response.status).toBe(503);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    const payload = await result.response.json();
+    if (evidence === "usage") expect(payload.usage).toEqual({ prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 });
+    else expect(payload).not.toHaveProperty("usage");
     expect(proxyAwareFetch).toHaveBeenCalledOnce();
   });
 

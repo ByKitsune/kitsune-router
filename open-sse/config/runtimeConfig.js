@@ -91,6 +91,10 @@ export const CODEX_SSE_PEEK_TIMEOUT_MS = 1000;
 export const QODER_SSE_PEEK_TIMEOUT_MS = 1000;
 export const QODER_SSE_PEEK_MAX_BYTES = 256 * 1024;
 
+// A Command Code preamble is not a generation deadline. Hand off an
+// undecided response to the stream watchdog without resubmitting the POST.
+export const COMMANDCODE_PEEK_LIMITS = Object.freeze({ timeoutMs: 1000, bytes: 256 * 1024, chunks: 1024 });
+
 // Gemini native TTS fetch timeout: abort if Google does not return response headers in time.
 export const GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS = envMs("GEMINI_NATIVE_TTS_FETCH_TIMEOUT_MS", 45 * 1000);
 

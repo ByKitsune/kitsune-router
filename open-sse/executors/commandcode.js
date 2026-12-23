@@ -1,11 +1,12 @@
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay, setImmediate as yieldToIO } from "node:timers/promises";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { buildCommandCodeHeaders, COMMAND_CODE_WORKING_DIR, createCommandCodeSessionId } from "../shared/commandCodeHeaders.js";
 import { commandCodeToOpenAIResponse } from "../translator/response/commandcode-to-openai.js";
 import { FORMATS } from "../translator/formats.js";
+import { createSSEParser } from "../utils/sse.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
-import { COMMANDCODE_MAX_OUTPUT_TOKENS } from "../config/runtimeConfig.js";
+import { COMMANDCODE_MAX_OUTPUT_TOKENS, COMMANDCODE_PEEK_LIMITS } from "../config/runtimeConfig.js";
 
 /**
  * CommandCodeExecutor — talks to https://api.commandcode.ai/alpha/generate
@@ -77,9 +78,9 @@ export class CommandCodeExecutor extends BaseExecutor {
       const result = await super.execute(request);
       if (!result?.response?.ok || !result.response.body) return result;
 
-      const wrappedResponse = await inspectAndWrapCommandCodeResponse(result.response, opts.model);
+      const wrappedResponse = await inspectAndWrapCommandCodeResponse(result.response, opts.model, opts.signal);
       opts.signal?.throwIfAborted();
-      if (!wrappedResponse.ok && attempt < maxRetries) {
+      if (!wrappedResponse.ok && wrappedResponse.headers.get("x-should-retry") !== "false" && attempt < maxRetries) {
         const isRetryableStatus = wrappedResponse.status === 502 || wrappedResponse.status === 503 || wrappedResponse.status === 504;
         const waitMs = 1000 * (attempt + 1);
         const budget = opts.attemptBudget;
@@ -133,6 +134,7 @@ export class CommandCodeExecutor extends BaseExecutor {
 export const __test__ = {
   peekFirstCommandCodeFrame: async (response) => {
     const res = await inspectAndWrapCommandCodeResponse(response, "test-model");
+    await res.body?.cancel();
     return { isError: !res.ok, status: res.status };
   }
 };
@@ -197,83 +199,91 @@ export function parseCommandCodeError(event) {
   return { statusCode, message, type };
 }
 
-export async function inspectAndWrapCommandCodeResponse(originalResponse, model) {
-  const reader = originalResponse.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const rawChunks = [];
-  let detectedError = null;
+const ACCEPTED_EVENTS = new Set(["text-delta", "reasoning-delta", "tool-input-start", "tool-call", "finish", "finish-step"]);
 
+function cancelReader(reader, reason) {
+  // The local read settles on cancellation even if transport cleanup hangs.
+  void reader.cancel(reason).catch(() => {});
+  reader.releaseLock();
+}
+
+async function inspectPreamble(reader, cursor, signal) {
+  const { timeoutMs, bytes, chunks } = COMMANDCODE_PEEK_LIMITS;
+  const until = performance.now() + timeoutMs;
+  let timer;
+  let stop;
+  const deadline = new Promise(resolve => {
+    stop = () => resolve(null);
+    timer = setTimeout(stop, timeoutMs);
+  });
+  signal?.addEventListener("abort", stop, { once: true });
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        const trimmed = buffer.trim();
-        if (trimmed) {
-          try {
-            const jsonStr = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-            const parsed = JSON.parse(jsonStr);
-            if (parsed?.type === "error") {
-              detectedError = parsed;
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-        break;
+    signal?.throwIfAborted();
+    let remaining = bytes;
+    for (let i = 0; i < chunks && remaining > 0 && performance.now() < until; i++) {
+      cursor.pendingRead = reader.read();
+      const packet = await Promise.race([cursor.pendingRead, deadline]);
+      signal?.throwIfAborted();
+      if (!packet) return;
+      cursor.pendingRead = null;
+      cursor.eof = packet.done;
+      if (packet.done) {
+        cursor.frames = cursor.parser.end();
+      } else {
+        const { value } = packet;
+        const oversized = value.byteLength > remaining;
+        if (oversized) cursor.tail = value.subarray(remaining);
+        cursor.frames = cursor.parser.feed(oversized ? value.subarray(0, remaining) : value);
+        remaining -= value.byteLength;
       }
 
-      rawChunks.push(value);
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-
-      let stopLoop = false;
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const jsonStr = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-        if (!jsonStr || jsonStr === "[DONE]") {
-          stopLoop = true;
-          break;
-        }
-
+      // Do not close the generator on handoff. Its unconsumed lines, pending
+      // UTF-8 bytes and partial last line all belong to the same decoder.
+      while (performance.now() < until) {
+        const frame = cursor.frames.next();
+        if (frame.done) { cursor.frames = null; break; }
+        const line = frame.value.data.trim();
+        const data = line.startsWith("data:") ? line.slice(5).trim() : line;
+        if (!data || data === "[DONE]") return;
         let event;
-        try {
-          event = JSON.parse(jsonStr);
-        } catch {
-          continue;
-        }
-
-        if (event?.type === "error") {
-          detectedError = event;
-          stopLoop = true;
-          break;
-        }
-
-        if (
-          event?.type === "text-delta" ||
-          event?.type === "reasoning-delta" ||
-          event?.type === "tool-input-start" ||
-          event?.type === "tool-call" ||
-          event?.type === "finish" ||
-          event?.type === "finish-step"
-        ) {
-          stopLoop = true;
-          break;
+        try { event = JSON.parse(data); } catch { continue; }
+        if (event?.type === "error") return event;
+        if (ACCEPTED_EVENTS.has(event?.type)) {
+          cursor.first = event;
+          return;
         }
       }
-
-      if (stopLoop) break;
+      if (cursor.eof || cursor.frames) return;
     }
-  } catch {
-    try { reader.releaseLock(); } catch { /* ignore */ }
-    return originalResponse;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+export async function inspectAndWrapCommandCodeResponse(originalResponse, model, signal) {
+  const reader = originalResponse.body.getReader();
+  const cursor = { parser: createSSEParser({ mode: "ndjson" }), frames: null, first: null, tail: null, pendingRead: null, eof: false };
+  let detectedError;
+  try {
+    detectedError = await inspectPreamble(reader, cursor, signal);
+    signal?.throwIfAborted();
+  } catch (error) {
+    cancelReader(reader, signal?.reason ?? error);
+    signal?.throwIfAborted();
+    // An interrupted successful HTTP response is not an explicit rejection.
+    return Response.json({ error: { type: "server_error", message: "CommandCode stream interrupted" } },
+      { status: 502, headers: { "x-should-retry": "false" } });
   }
 
   if (detectedError) {
-    try { await reader.cancel(); } catch { /* ignore */ }
+    cancelReader(reader);
     const { statusCode, message, type } = parseCommandCodeError(detectedError);
+    // The first error frame can itself report a billable generation. Use
+    // the same measured-counter normalization as a late stream failure.
+    const usage = detectedError.usage || detectedError.totalUsage
+      ? commandCodeToOpenAIResponse(detectedError, { model })?.[0]?.usage : null;
+    const terminal = usage || originalResponse.headers.get("x-should-retry") === "false";
     return new Response(
       JSON.stringify({
         error: {
@@ -281,6 +291,7 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model)
           type,
           code: statusCode,
         },
+        ...(usage ? { usage } : {}),
       }),
       {
         status: statusCode,
@@ -288,93 +299,100 @@ export async function inspectAndWrapCommandCodeResponse(originalResponse, model)
         headers: {
           "Content-Type": "application/json",
           "Access-Control-Allow-Origin": "*",
+          ...(terminal ? { "x-should-retry": "false" } : {}),
         },
       }
     );
   }
 
-  const combinedStream = createRawReplayedStream(rawChunks, reader);
-  return wrapNdjsonAsOpenAISse(combinedStream, model, originalResponse);
-}
-
-function createRawReplayedStream(rawChunks, reader) {
-  let chunkIndex = 0;
-
-  return new ReadableStream({
-    async pull(controller) {
-      if (chunkIndex < rawChunks.length) {
-        controller.enqueue(rawChunks[chunkIndex++]);
-        return;
-      }
-
-      try {
-        const { value, done } = await reader.read();
-        if (done) {
-          controller.close();
-        } else {
-          controller.enqueue(value);
-        }
-      } catch (err) {
-        controller.error(err);
-      }
-    },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } catch {
-        /* ignore */
-      }
-    },
+  const headers = new Headers(originalResponse.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  headers.set("content-type", "text/event-stream");
+  headers.set("cache-control", "no-cache");
+  // A peek limit is neither EOF nor permission to replay a paid generation.
+  if (cursor.first || cursor.frames || !cursor.eof) headers.set("x-should-retry", "false");
+  return new Response(commandCodeStream(reader, cursor, model, signal), {
+    status: originalResponse.status, statusText: originalResponse.statusText, headers,
   });
 }
 
-function wrapNdjsonAsOpenAISse(streamBody, model, originalResponse = null) {
-  const decoder = new TextDecoder();
+function commandCodeStream(reader, cursor, model, signal) {
   const encoder = new TextEncoder();
-  let buffer = "";
   const state = { model };
-
-  const emitChunks = (chunks, controller) => {
-    if (!chunks) return;
-    const list = Array.isArray(chunks) ? chunks : [chunks];
-    for (const c of list) {
-      if (c == null) continue;
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify(c)}\n\n`));
-    }
+  let closed = false;
+  let onAbort;
+  const close = reason => {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener("abort", onAbort);
+    cursor.parser.reset();
+    cursor.first = cursor.tail = cursor.frames = cursor.pendingRead = null;
+    if (cursor.eof) reader.releaseLock();
+    else cancelReader(reader, reason);
   };
 
-  const transform = new TransformStream({
-    transform(chunk, controller) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        emitChunks(commandCodeToOpenAIResponse(trimmed, state), controller);
+  return new ReadableStream({
+    start(controller) {
+      onAbort = () => {
+        controller.error(signal.reason);
+        close(signal.reason);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    },
+    async pull(controller) {
+      try {
+        let silentSteps = 0;
+        while (!closed) {
+          // A synchronous source can produce metadata or zero-byte packets
+          // forever. Give the outer first-token watchdog and abort events a turn.
+          if (++silentSteps > 64) {
+            silentSteps = 0;
+            await yieldToIO();
+            continue;
+          }
+          let event = cursor.first;
+          cursor.first = null;
+          if (!event && cursor.frames) {
+            const frame = cursor.frames.next();
+            if (!frame.done) event = frame.value.data;
+            else cursor.frames = null;
+          }
+          if (event) {
+            const chunks = commandCodeToOpenAIResponse(event, state);
+            if (!chunks) continue;
+            for (const chunk of Array.isArray(chunks) ? chunks : [chunks]) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+            }
+            return;
+          }
+          if (cursor.eof) {
+            close();
+            controller.enqueue(encoder.encode(SSE_DONE));
+            controller.close();
+            return;
+          }
+          if (cursor.tail) {
+            cursor.frames = cursor.parser.feed(cursor.tail);
+            cursor.tail = null;
+            continue;
+          }
+          const read = cursor.pendingRead || reader.read();
+          cursor.pendingRead = null;
+          const packet = await read;
+          if (closed) return;
+          cursor.eof = packet.done;
+          cursor.frames = packet.done ? cursor.parser.end() : cursor.parser.feed(packet.value);
+        }
+      } catch (error) {
+        if (closed) return;
+        close(error);
+        controller.error(error);
       }
     },
-    flush(controller) {
-      const trimmed = buffer.trim();
-      if (trimmed) {
-        emitChunks(commandCodeToOpenAIResponse(trimmed, state), controller);
-      }
-      controller.enqueue(encoder.encode(SSE_DONE));
-    },
-  });
-
-  const newBody = streamBody.pipeThrough(transform);
-  return new Response(newBody, {
-    status: originalResponse?.status || 200,
-    statusText: originalResponse?.statusText || "OK",
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      "Connection": "keep-alive",
-      ...(originalResponse?.headers ? Object.fromEntries(originalResponse.headers.entries()) : {}),
-      "content-type": "text/event-stream",
-    },
-  });
+    cancel: close,
+  }, { highWaterMark: 0 });
 }
 
 export default CommandCodeExecutor;
