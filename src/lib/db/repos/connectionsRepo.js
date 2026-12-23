@@ -3,6 +3,7 @@ import { getAdapter, getAdapterSync } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getScopedCache, readScopeRevision } from "../helpers/scopedCache.js";
 import { bumpScopeRevisions, connectionScopes } from "../helpers/cacheRevisions.js";
+import { isOpenAICompatibleProvider } from "../../../shared/constants/providerNodeTypes.js";
 import { CLAUDE_ACCESS, claudeAccessDetails, savedClaudeAccessRestriction } from "../../../../open-sse/services/claudeAccountPolicy.js";
 
 const RUNTIME_FIELDS = new Set(["lastUsedAt", "consecutiveUseCount"]);
@@ -91,7 +92,17 @@ function connToRow(c) {
   };
 }
 
-function upsert(db, c) {
+function upsert(db, c, previous = null) {
+  // Node policy is not an account override. Resolve it under the write lock,
+  // including when an editor echoes metadata fetched before a node edit.
+  if (isOpenAICompatibleProvider(c.provider) &&
+      (previous?.provider !== c.provider || previous.providerSpecificData !== c.providerSpecificData)) {
+    const row = db.get("SELECT data FROM providerNodes WHERE id = ? AND type = 'openai-compatible'", [c.provider]);
+    const forceStream = parseJson(row?.data)?.forceStream === true;
+    if (c.providerSpecificData?.forceStream !== forceStream) {
+      c.providerSpecificData = { ...c.providerSpecificData, forceStream };
+    }
+  }
   const r = connToRow(c);
   db.run(
     `INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
@@ -407,7 +418,7 @@ export async function updateProviderConnection(id, data, { expected, expectedVal
         [id, merged.provider, stringifyJson(runtime), merged.updatedAt]);
       bumpScopeRevisions(db, connectionScopes(providers, true));
     } else {
-      upsert(db, merged);
+      upsert(db, merged, existing);
       if (data.priority !== undefined) reorderInTx(db, existing.provider);
       if (merged.provider !== existing.provider) bumpScopeRevisions(db, connectionScopes([existing.provider]));
     }

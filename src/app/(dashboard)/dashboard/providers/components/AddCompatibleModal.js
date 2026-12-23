@@ -2,7 +2,8 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Badge, Button, Input, Modal, Select } from "@/shared/components";
+import { Badge, Button, Input, Modal } from "@/shared/components";
+import CompatibleApiOptions from "./CompatibleApiOptions";
 
 const VARIANT_CONFIG = {
   openai: {
@@ -29,17 +30,12 @@ const VARIANT_CONFIG = {
   },
 };
 
-const API_TYPE_OPTIONS = [
-  { value: "chat", label: "Chat Completions" },
-  { value: "responses", label: "Responses API" },
-];
-
 function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
   const config = VARIANT_CONFIG[variant];
   const initialFormData = () => ({
     name: "",
     prefix: "",
-    ...(config.hasApiType ? { apiType: "chat" } : {}),
+    ...(config.hasApiType ? { apiType: "chat", forceStream: false } : {}),
     baseUrl: config.defaultBaseUrl,
   });
 
@@ -93,7 +89,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
         body: JSON.stringify({
           name: formData.name,
           prefix: formData.prefix,
-          ...(config.hasApiType ? { apiType: formData.apiType } : {}),
+          ...(config.hasApiType ? { apiType: formData.apiType, forceStream: formData.forceStream } : {}),
           baseUrl: formData.baseUrl,
           type: config.type,
         }),
@@ -173,11 +169,11 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           hint="Required. Used as the provider prefix for model IDs."
         />
         {config.hasApiType && (
-          <Select
-            label="API Type"
-            options={API_TYPE_OPTIONS}
-            value={formData.apiType}
-            onChange={(e) => setFormData({ ...formData, apiType: e.target.value })}
+          <CompatibleApiOptions
+            apiType={formData.apiType}
+            forceStream={formData.forceStream}
+            onChange={(changes) => setFormData((prev) => ({ ...prev, ...changes }))}
+            disabled={submitting}
           />
         )}
         <Input

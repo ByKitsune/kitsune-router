@@ -76,6 +76,7 @@ export async function createProviderNode(data, { checkPrefix = false } = {}) {
   const node = {
     id: data.id || uuidv4(), type: data.type, name: data.name, prefix: data.prefix,
     apiType: data.apiType, baseUrl: data.baseUrl, createdAt: now, updatedAt: now,
+    ...(data.type === "openai-compatible" ? { forceStream: data.forceStream === true } : {}),
   };
   db.transaction(() => {
     if (checkPrefix) assertPrefixAvailable(db, node.prefix, node.id);
@@ -96,9 +97,11 @@ export async function updateProviderNode(id, data) {
     const current = rowToNode(row);
     if (data?.prefix && data.prefix !== current.prefix) assertPrefixAvailable(db, data.prefix, id);
     result = { ...current, ...data, id, updatedAt: new Date().toISOString() };
+    if (result.type !== "openai-compatible") delete result.forceStream;
+    else if (Object.hasOwn(result, "forceStream")) result.forceStream = result.forceStream === true;
     upsert(db, result);
     scopes = ["nodes"];
-    if (["name", "prefix", "apiType", "baseUrl", "type"].some(key => Object.hasOwn(data || {}, key))) {
+    if (["name", "prefix", "apiType", "baseUrl", "type", "forceStream"].some(key => Object.hasOwn(data || {}, key))) {
       for (const account of db.all(`SELECT id, data FROM providerConnections WHERE provider = ?`, [id])) {
         const extra = parseJson(account.data, {});
         const providerSpecificData = { ...extra.providerSpecificData };
@@ -107,7 +110,11 @@ export async function updateProviderNode(id, data) {
         }
         if (result.type === "openai-compatible") {
           if (result.apiType !== undefined) providerSpecificData.apiType = result.apiType;
-        } else delete providerSpecificData.apiType;
+          providerSpecificData.forceStream = result.forceStream === true;
+        } else {
+          delete providerSpecificData.apiType;
+          delete providerSpecificData.forceStream;
+        }
         // Read and merge each current row inside the same transaction. Preserve
         // rotated tokens, per-account proxy/model policy and runtime overlays.
         db.run(`UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`,

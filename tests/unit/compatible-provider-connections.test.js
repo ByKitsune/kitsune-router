@@ -100,6 +100,7 @@ describe("compatible provider connections API", () => {
       name: "OpenAI Compatible Test Node",
       prefix: "oct",
       apiType: "chat",
+      forceStream: true,
       baseUrl: "https://openai-compatible.test/v1",
     });
     cleanup = ctx.cleanup;
@@ -112,6 +113,7 @@ describe("compatible provider connections API", () => {
     expect(response.status).toBe(201);
     expect(storedConnections).toHaveLength(1);
     expectCompatibleConnection(connection, ctx.node, { apiType: "chat" });
+    expect(connection.providerSpecificData.forceStream).toBe(true);
     expect(storedConnections[0]).toMatchObject({
       provider: ctx.node.id,
       authType: "apikey",
@@ -119,6 +121,7 @@ describe("compatible provider connections API", () => {
       providerSpecificData: {
         prefix: ctx.node.prefix,
         apiType: "chat",
+        forceStream: true,
         baseUrl: ctx.node.baseUrl,
         nodeName: ctx.node.name,
       },
@@ -143,6 +146,7 @@ describe("compatible provider connections API", () => {
     expect(response.status).toBe(201);
     expect(storedConnections).toHaveLength(1);
     expectCompatibleConnection(connection, ctx.node);
+    expect(connection.providerSpecificData).not.toHaveProperty("forceStream");
     expect(storedConnections[0]).toMatchObject({
       provider: ctx.node.id,
       authType: "apikey",
@@ -175,5 +179,6 @@ describe("compatible provider connections API", () => {
     expect(storedConnections).toHaveLength(2);
     expectCompatibleConnection(storedConnections[0], ctx.node, { apiType: "chat" });
     expectCompatibleConnection(storedConnections[1], ctx.node, { apiType: "chat" });
+    expect(storedConnections.map(row => row.providerSpecificData.forceStream)).toEqual([false, false]);
   });
 });

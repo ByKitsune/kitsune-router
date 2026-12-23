@@ -2,13 +2,15 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Button, Badge, Input, Modal, Select } from "@/shared/components";
+import { Button, Badge, Input, Modal } from "@/shared/components";
+import CompatibleApiOptions from "../components/CompatibleApiOptions";
 
 export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose, isAnthropic }) {
   const [formData, setFormData] = useState({
     name: "",
     prefix: "",
     apiType: "chat",
+    forceStream: false,
     baseUrl: "https://api.openai.com/v1",
   });
   const [saving, setSaving] = useState(false);
@@ -28,17 +30,13 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           name: node.name || "",
           prefix: node.prefix || "",
           apiType: node.apiType || "chat",
+          forceStream: node.forceStream === true,
           baseUrl: node.baseUrl || (isAnthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"),
         });
       }
     })();
     return () => { cancelled = true; };
   }, [node, isAnthropic, isOpen]);
-
-  const apiTypeOptions = [
-    { value: "chat", label: "Chat Completions" },
-    { value: "responses", label: "Responses API" },
-  ];
 
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
@@ -52,6 +50,7 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
       };
       if (!isAnthropic) {
         payload.apiType = formData.apiType;
+        payload.forceStream = formData.forceStream;
       }
       setSaveError(await onSave(payload));
     } finally {
@@ -101,11 +100,11 @@ export default function EditCompatibleNodeModal({ isOpen, node, onSave, onClose,
           hint="Required. Used as the provider prefix for model IDs."
         />
         {!isAnthropic && (
-          <Select
-            label="API Type"
-            options={apiTypeOptions}
-            value={formData.apiType}
-            onChange={(e) => setFormData({ ...formData, apiType: e.target.value })}
+          <CompatibleApiOptions
+            apiType={formData.apiType}
+            forceStream={formData.forceStream}
+            onChange={(changes) => setFormData((prev) => ({ ...prev, ...changes }))}
+            disabled={saving}
           />
         )}
         <Input
@@ -162,6 +161,7 @@ EditCompatibleNodeModal.propTypes = {
     name: PropTypes.string,
     prefix: PropTypes.string,
     apiType: PropTypes.string,
+    forceStream: PropTypes.bool,
     baseUrl: PropTypes.string,
   }),
   onSave: PropTypes.func.isRequired,

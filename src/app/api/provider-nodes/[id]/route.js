@@ -1,51 +1,29 @@
-import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { NextResponse } from "next/server";
 import { deleteProviderNode, getProviderNodeById, updateProviderNode } from "@/models";
 import { invalidateDeclaredModelCaps } from "open-sse/providers/declaredCaps.js";
-import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { readNodeInput } from "../nodeInput.js";
 
-// PUT /api/provider-nodes/[id] - Update provider node
-export async function PUT(request, { params }) {
+export function PUT(request, context) {
+  return updateNode(request, context, false);
+}
+
+export function PATCH(request, context) {
+  return updateNode(request, context, true);
+}
+
+async function updateNode(request, { params }, partial) {
   try {
     const { id } = await params;
-    const body = await request.json();
-    const { name, prefix, apiType, baseUrl } = body;
     const node = await getProviderNodeById(id);
 
     if (!node) {
       return NextResponse.json({ error: "Provider node not found" }, { status: 404 });
     }
 
-    if (typeof name !== "string" || !name.trim()) {
-      return NextResponse.json({ error: "Name is required" }, { status: 400 });
-    }
-
-    const issue = providerPrefixError(prefix);
-    if (issue) return NextResponse.json({ error: issue.error }, { status: issue.status });
-
-    // Only validate apiType for OpenAI Compatible nodes
-    if (node.type === "openai-compatible" && (!apiType || !["chat", "responses"].includes(apiType))) {
-      return NextResponse.json({ error: "Invalid OpenAI compatible API type" }, { status: 400 });
-    }
-
-    const suffix = { "anthropic-compatible": "/messages", "custom-embedding": "/embeddings" }[node.type];
-    const sanitizedBaseUrl = normalizeProviderNodeBaseUrl(baseUrl, suffix);
-    if (!sanitizedBaseUrl) {
-      return NextResponse.json({ error: PROVIDER_NODE_URL_ERROR }, { status: 400 });
-    }
-
-    const updates = {
-      name: name.trim(),
-      prefix: prefix.trim(),
-      baseUrl: sanitizedBaseUrl,
-    };
-
-    if (node.type === "openai-compatible") {
-      updates.apiType = apiType;
-    }
-
-    const updated = await updateProviderNode(id, updates);
-
+    const { fields, error, status = 400 } = await readNodeInput(request, node, partial);
+    if (error) return NextResponse.json({ error }, { status });
+    const updated = await updateProviderNode(id, fields);
+    if (!updated) return NextResponse.json({ error: "Provider node not found" }, { status: 404 });
     return NextResponse.json({ node: updated });
   } catch (error) {
     if (error?.code === "PROVIDER_PREFIX_CONFLICT") {

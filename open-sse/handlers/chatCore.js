@@ -258,8 +258,11 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
 
   const clientWantsStream = clientRequestedStreaming(body, sourceFormat);
   const transportConfig = PROVIDERS[provider];
-  const providerRequiresStreaming = transportConfig?.forceStream === true
-    && !transportConfig.honorClientStreamFor?.includes(upstreamModel);
+  const compatibleNode = isOpenAICompatible(provider)
+    && (targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.OPENAI_RESPONSES);
+  const forceNodeStream = compatibleNode && credentials?.providerSpecificData?.forceStream === true;
+  const providerRequiresStreaming = forceNodeStream || (transportConfig?.forceStream === true
+    && !transportConfig.honorClientStreamFor?.includes(upstreamModel));
   // OpenAI Chat Completions defines an omitted `stream` field as false.
   // Providers that only expose SSE still stream upstream and are aggregated
   // back to JSON below when the client did not explicitly request streaming.
@@ -276,7 +279,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   // Non-interactive mode (-p flag) sends without stream and can't parse SSE.
   // Only force non-streaming when client didn't explicitly request it.
   const detectedTool = detectClientTool(clientRawRequest?.headers || {}, body);
-  if (detectedTool === "deepseek-tui" && body.stream !== true) stream = false;
+  if (detectedTool === "deepseek-tui" && body.stream !== true && !forceNodeStream) stream = false;
 
   // Check client Accept header preference for non-streaming requests
   // This fixes AI SDK compatibility where clients send Accept: application/json
@@ -429,6 +432,16 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     delete translatedBody._customToolNames;
     translatedBody.model = stripThinkingSuffix(upstreamModel);
     stripContinuityFields(translatedBody);
+  }
+
+  // Same-format requests can retain the client's stream:false even though
+  // the upstream requires SSE. Native Chat rejects stream_options in JSON mode.
+  if (compatibleNode || (provider === "openai" && targetFormat === FORMATS.OPENAI)) {
+    if (stream || translatedBody.stream !== undefined) translatedBody.stream = stream;
+  }
+  if (compatibleNode) {
+    delete translatedBody.forceStream;
+    delete translatedBody.providerSpecificData;
   }
 
   // Speed is orthogonal to the source format. Claude and other translators
@@ -892,7 +905,9 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
   const finishBufferedResult = result => {
     if (result.success !== false) return result;
     if (provider !== "codex") {
-      if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+      // A failed conversion after HTTP success may already have incurred
+      // generation. Don't replay it through another account or combo seat.
+      if (forceNodeStream || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
       return result;
     }
     // An upstream HTTP success with an invalid/failed body may already have
@@ -944,7 +959,7 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
     return recordCompletion(...args);
   };
   const result = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onStreamAborted, streamDetailId });
-  if (upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
+  if ((forceNodeStream && !result.success) || upstreamNoRetry()) result.response.headers.set("x-should-retry", "false");
   // Transfer ownership only for a live body. Setup errors and a stream
   // which already ended are released by the caller's normal finally path.
   if (result.success && onStreamOpen && streamController.isConnected()) closeAccountStream = onStreamOpen();

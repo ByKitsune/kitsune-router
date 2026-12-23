@@ -219,6 +219,81 @@ describe("provider-node endpoint changes remain atomic across the account pool",
     expect((await api.getProviderConnections({ provider: target.id })).every(account => account.providerSpecificData.baseUrl === changes.baseUrl)).toBe(true);
   });
 
+  it("propagates a flag-only PATCH to the warm pool and fences stale credentials and account metadata", async () => {
+    const { target, accounts } = await pool();
+    const update = await import("@/app/api/provider-nodes/[id]/route.js");
+    const accountRoute = await import("@/app/api/providers/[id]/route.js");
+    const context = { params: Promise.resolve({ id: target.id }) };
+    const request = (method, values) => new Request("http://localhost/api/provider-nodes/owned", {
+      method, body: JSON.stringify(values),
+    });
+    const warm = await api.getProviderConnections({ provider: target.id });
+    const enabled = await update.PATCH(request("PATCH", { forceStream: true }), context);
+    expect(await enabled.json()).toMatchObject({ node: { ...target, updatedAt: expect.any(String), forceStream: true } });
+    const active = await api.getProviderConnections({ provider: target.id });
+    expect(active).not.toBe(warm);
+    for (const before of accounts) {
+      expect(active.find(item => item.id === before.id)).toMatchObject({
+        apiKey: before.apiKey, refreshToken: before.refreshToken, lastUsedAt: before.lastUsedAt, consecutiveUseCount: 2,
+        providerSpecificData: { ...before.providerSpecificData, forceStream: true },
+      });
+      await expect(api.updateProviderConnection(before.id, { accessToken: "stale" }, { expected: before._writeFence }))
+        .rejects.toMatchObject({ code: "STALE_CONNECTION_WRITE" });
+    }
+    const changed = await accountRoute.PUT(request("PUT", { providerSpecificData: { forceStream: false, enabledModels: ["new"] } }),
+      { params: { id: accounts[0].id } });
+    expect(await changed.json()).toMatchObject({ connection: { providerSpecificData: { forceStream: true, enabledModels: ["new"] } } });
+    const added = await api.createProviderConnection({ provider: target.id, name: "late", authType: "apikey", apiKey: "synthetic-late",
+      providerSpecificData: { forceStream: false } });
+    expect(added.providerSpecificData.forceStream).toBe(true);
+    expect((await update.PUT(request("PUT", changes), context)).status).toBe(200);
+    expect((await update.PATCH(request("PATCH", { name: "New label" }), context)).status).toBe(200);
+    expect((await api.getProviderNodeById(target.id))).toMatchObject({ forceStream: true, apiType: "responses", name: "New label" });
+    expect((await update.PUT(request("PUT", { ...changes, forceStream: false }), context)).status).toBe(200);
+    expect((await api.getProviderNodeById(target.id)).forceStream).toBe(false);
+    const stored = (await api.exportDb()).providerConnections;
+    expect(stored.map(item => item.providerSpecificData.forceStream)).toEqual([false, false, false]);
+  });
+
+  it("rolls a flag-only edit and warmed views back if any account rejects the update", async () => {
+    const { target } = await pool();
+    const warmNode = await api.getProviderNodeById(target.id);
+    const warmPool = await api.getProviderConnections({ provider: target.id });
+    db.exec("CREATE TRIGGER synthetic_refuse_flag BEFORE UPDATE ON providerConnections WHEN OLD.name='two' BEGIN SELECT RAISE(ABORT, 'synthetic stream constraint'); END");
+    await expect(api.updateProviderNode(target.id, { forceStream: true })).rejects.toThrow("synthetic stream constraint");
+    expect(await api.getProviderNodeById(target.id)).toBe(warmNode);
+    expect(await api.getProviderConnections({ provider: target.id })).toBe(warmPool);
+    const stored = await api.exportDb();
+    expect(stored.providerNodes[0].forceStream).toBe(false);
+    expect(stored.providerConnections.map(item => item.providerSpecificData.forceStream)).toEqual([false, false]);
+  });
+
+  it("validates forceStream on POST, PUT and PATCH without partial writes or opt-ins for other node types", async () => {
+    const { POST } = await import("@/app/api/provider-nodes/route.js");
+    const { PUT, PATCH } = await import("@/app/api/provider-nodes/[id]/route.js");
+    const request = (method, body) => new Request("http://localhost/api/provider-nodes", { method, body: JSON.stringify(body) });
+    const created = await POST(request("POST", { ...changes, forceStream: true }));
+    expect(created.status).toBe(201);
+    const target = (await created.json()).node;
+    expect(target).toMatchObject({ forceStream: true, apiType: "responses" });
+    const checks = [[target, ["true", "false", 1, 0, null, [], {}]]];
+    for (const type of ["anthropic-compatible", "custom-embedding"]) {
+      checks.push([await node(`${type}-fixture`, type, type), [true, false]]);
+    }
+    for (const [existing, invalid] of checks) {
+      const context = { params: { id: existing.id } };
+      for (const forceStream of invalid) {
+        const fields = { ...changes, prefix: "invalid-flag", type: existing.type, forceStream };
+        expect((await POST(request("POST", fields))).status).toBe(400);
+        expect((await PUT(request("PUT", fields), context)).status).toBe(400);
+        expect((await PATCH(request("PATCH", { name: "partial", forceStream }), context)).status).toBe(400);
+      }
+      expect(await api.getProviderNodeById(existing.id)).toMatchObject(existing);
+    }
+    expect((await PATCH(request("PATCH", {}), { params: { id: target.id } })).status).toBe(400);
+    expect(await api.getProviderNodes()).toHaveLength(3);
+  });
+
   it("does not remove the node or its credentials when a PUT body fails validation", async () => {
     const { target, accounts } = await pool();
     const { PUT } = await import("@/app/api/provider-nodes/[id]/route.js");
