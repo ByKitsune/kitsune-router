@@ -90,9 +90,10 @@ async function inspectJsonStream(response, signal, provider) {
   let prefix = "";
   let prefixBytes = 0;
   let complete = false;
-  let timer;
+  let policyJson = false;
+  let deadlineError;
   let cancelled = false;
-  const inspectPolicy = provider === "antigravity" || provider === "claude";
+  const policyParts = provider === "antigravity" || provider === "claude" ? [] : null;
   const cancelReader = reason => {
     if (cancelled) return;
     cancelled = true;
@@ -103,20 +104,31 @@ async function inspectJsonStream(response, signal, provider) {
   };
   const onAbort = () => cancelReader(signal.reason);
   signal?.addEventListener("abort", onAbort, { once: true });
+  // Cancel the pending read directly. Racing each tiny fragment against one
+  // unresolved promise would retain a reaction per read until the deadline.
+  const timer = setTimeout(() => {
+    deadlineError = new Error("Upstream stream prefix timeout");
+    cancelReader(deadlineError);
+  }, STREAM_FIRST_CHUNK_TIMEOUT_MS);
   try {
-    const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Upstream stream prefix timeout")), STREAM_FIRST_CHUNK_TIMEOUT_MS); });
     const maxPrefixBytes = 65536;
-    while (prefixBytes < maxPrefixBytes) {
+    while (prefixBytes < maxPrefixBytes && !cancelled) {
       signal?.throwIfAborted();
-      const { done, value } = await Promise.race([reader.read(), deadline]);
-      signal?.throwIfAborted();
-      if (done) { complete = true; prefix += decoder.decode(); break; }
-      chunks.push(value);
+      const { done, value } = await reader.read();
+      if (cancelled) break;
+      if (done) { complete = true; break; }
+      if (value.byteLength === 0) {
+        await new Promise(resolve => setImmediate(resolve));
+        continue;
+      }
       const part = value.subarray(0, maxPrefixBytes - prefixBytes);
       prefixBytes += part.byteLength;
-      prefix += decoder.decode(part, { stream: true });
-      const text = prefix.trimStart();
-      if (/^(?:data:|event:|:)/.test(text)) {
+      const text = decoder.decode(part, { stream: true });
+      policyParts?.push(text);
+      if (policyJson) continue;
+      chunks.push(value);
+      prefix = (prefix + text).trimStart();
+      if (/^(?:data:|event:|:)/.test(prefix)) {
         let index = 0;
         return { body: new ReadableStream({
           async pull(controller) {
@@ -130,12 +142,17 @@ async function inspectJsonStream(response, signal, provider) {
           cancel: cancelReader,
         }) };
       }
-      if (text && !["data:", "event:"].some(field => field.startsWith(text))
-          && !(inspectPolicy && text.startsWith("{"))) break;
+      if (policyParts && prefix.startsWith("{")) {
+        policyJson = true;
+        chunks.length = 0;
+      } else if (prefix && !"data:".startsWith(prefix) && !"event:".startsWith(prefix)) break;
     }
-    if (complete && inspectPolicy) {
+    signal?.throwIfAborted();
+    if (deadlineError) throw deadlineError;
+    if (complete && policyJson) {
+      policyParts.push(decoder.decode());
       let payload;
-      try { payload = JSON.parse(prefix); } catch { /* Invalid JSON is not policy evidence. */ }
+      try { payload = JSON.parse(policyParts.join("")); } catch { /* Invalid JSON is not policy evidence. */ }
       const failure = extractResponseError(payload, provider);
       if (failure?.claudeAccessFailure || failure?.error.code === UPSTREAM_ACCOUNT_POLICY_DENIED) {
         reader.releaseLock();

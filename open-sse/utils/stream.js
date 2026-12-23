@@ -5,7 +5,7 @@ import { extractUsage, mergeUsage, mergeUsageSnapshot, hasValidUsage, estimateUs
 import { codexQuotaCode, codexQuotaResetAtMs } from "./codexQuota.js";
 import { hasValuableContent, hasSemanticContent, hasChatDeltaText, normalizeResponseIdentity, formatSSE } from "./streamHelpers.js";
 import { isOpenAIResponsesTerminalEvent } from "./responsesStreamHelpers.js";
-import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS } from "./sse.js";
+import { createSSEParser, parseSSEEvent, streamEventPayload, createEventTransform, SSE_COMPLETION_GRACE_MS, SSE_LIMITS } from "./sse.js";
 import { extractReasoningText, captureResponsesReasoning } from "../translator/concerns/reasoning.js";
 import { captureResponsesText } from "../translator/concerns/responsesText.js";
 import { normalizeTypedContent } from "../translator/concerns/typedContent.js";
@@ -168,10 +168,17 @@ export function createSSEStream(options = {}) {
   let deferredNative = null;
   const deferredClientTerminals = new Map();
   const deferredClientTrailers = [];
+  let deferredTrailerChars = 0;
+  let trailerHasInput = false;
+  let trailerHasOutput = false;
   const finishedChoices = new Set();
   const upstreamFinishedChoices = new Set();
   const generatedChatChoices = new Map();
   const requestedChoices = Number.isSafeInteger(body?.n) && body.n > 0 ? body.n : 1;
+  const recordChatFinish = index => {
+    // A sparse extra choice must not stand in for a missing requested index.
+    if (requestedChoices === 1 || index < requestedChoices) upstreamFinishedChoices.add(index);
+  };
   const allChatChoicesFinished = () => upstreamFinishedChoices.size >= requestedChoices;
 
   const discardPendingTools = () => { toolNameDeltas.names.clear(); toolNameDeltas.frames = []; };
@@ -247,14 +254,17 @@ export function createSSEStream(options = {}) {
   let eventIterator = null;
   let pendingEvent = null;
   const captureEventUsage = event => {
+    if (event.data.trim() === "[DONE]") return false;
     const parsed = streamEventPayload(event, parseSSEEvent(event));
     captureUsage(!parsed.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...parsed, type: event.event } : parsed);
+    return true;
   };
   const getStreamSnapshot = ({ includeBufferedUsage = false } = {}) => {
     if (includeBufferedUsage) {
       try {
-        if (pendingEvent) captureEventUsage(pendingEvent);
-        for (const event of eventIterator || []) captureEventUsage(event);
+        if ((!pendingEvent || captureEventUsage(pendingEvent)) && eventIterator) {
+          for (const event of eventIterator) if (!captureEventUsage(event)) break;
+        }
       } catch {}
       pendingEvent = null;
     }
@@ -484,11 +494,12 @@ export function createSSEStream(options = {}) {
         await emitClientChunk(item, controller, eventName, false, true);
       }
       if (!clientTerminalSeen) return fail("Upstream stream closed without a finish reason", controller);
-      for (const { item, eventName } of deferredClientTrailers.splice(0)) {
+      for (const { item, eventName } of deferredClientTrailers) {
         await controller.ready();
         if (disposed || finished) return;
         await emitClientChunk(item, controller, eventName, false, true);
       }
+      deferredClientTrailers.length = 0;
       await finish(controller);
     })();
     return completionWork;
@@ -508,6 +519,9 @@ export function createSSEStream(options = {}) {
     try { parsed = resolvedChunk || streamEventPayload(event, parseSSEEvent(event)); }
     catch { await fail("Invalid upstream stream event", controller); return; }
     if (event.data.trim() === "[DONE]") {
+      // Cancellation during a backpressured terminal flush must not inspect
+      // bytes beyond this attempt's sentinel.
+      eventIterator?.return();
       if (chatToolIdentities.hasPending() && !inputTerminalSeen) {
         await fail("Upstream tool call closed without a terminal event", controller);
         return;
@@ -528,7 +542,7 @@ export function createSSEStream(options = {}) {
         if (complete) {
           for (const [index, evidence] of generatedChatChoices) {
             if (upstreamFinishedChoices.has(index)) continue;
-            upstreamFinishedChoices.add(index);
+            recordChatFinish(index);
             const terminal = { ...evidence.metadata, choices: [{
               index, delta: {}, finish_reason: evidence.tools.size ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP,
             }] };
@@ -549,7 +563,7 @@ export function createSSEStream(options = {}) {
       !extractResponseError(parsed) && !parsed.choices.some(choice => failedReasons.has(choice?.native_finish_reason || choice?.finish_reason))) {
       // Record the real upstream finish before holding its ID-less tools. This
       // keeps the existing usage/late-ID grace without releasing a client stop.
-      for (const choice of parsed.choices) if (choice.finish_reason) upstreamFinishedChoices.add(choice.index ?? 0);
+      for (const choice of parsed.choices) if (choice.finish_reason) recordChatFinish(choice.index ?? 0);
       if (firstTokenAt === null && hasSemanticContent(parsed, event.event || parsed.type)) firstTokenAt = lastChunkAt;
       for (const chunk of chatToolIdentities.process(parsed)) await handleEvent(event, controller, chunk, true);
       return;
@@ -618,7 +632,17 @@ export function createSSEStream(options = {}) {
           choice.finish_reason = OPENAI_FINISH.TOOL_CALLS;
         }
       }
-      if (choice.finish_reason) upstreamFinishedChoices.add(index);
+      if (choice.finish_reason) recordChatFinish(index);
+    }
+    const chatTrailer = chatInput && !parsed.choices.length && parsed.usage;
+    if (chatTrailer && sourceFormat === FORMATS.OPENAI && deferredClientTerminals.size) {
+      // A choice can finish long before its siblings. Bound the usage frames
+      // waiting behind its finish without serializing them a second time.
+      deferredTrailerChars += event.data.length;
+      if (deferredTrailerChars > SSE_LIMITS.eventChars || deferredClientTrailers.length >= SSE_LIMITS.outputItems) {
+        await fail("Upstream usage trailers exceed limit", controller);
+        return;
+      }
     }
     const nativeTerminal = chatInput ? allChatChoicesFinished() : isTerminalPayload(parsed, targetFormat, eventName);
     if (chatInput || nativeTerminal) inputTerminalSeen = Boolean(nativeTerminal);
@@ -643,11 +667,13 @@ export function createSSEStream(options = {}) {
       if (!clientTerminalSeen) await flushTranslation(controller);
       await finish(controller);
     } else if (inputTerminalSeen) {
-      // Allow the usual bounded grace window when a cost-only trailer
-      // arrives before the frame containing token counters.
-      const trailer = Array.isArray(parsed.choices) && parsed.choices.length === 0 && parsed.usage &&
-        !(Object.keys(parsed.usage).length === 1 && reportedUsageCost(parsed.usage) !== undefined);
-      if (trailer && (deferredClientTerminals.size || chatToolIdentities.hasPending())) await flushDeferred(controller);
+      // Partial reports (including a charge or just one counter) can precede
+      // the final totals. Keep the original grace deadline until both arrive.
+      if (chatTrailer) {
+        trailerHasInput ||= chatTrailer.prompt_tokens !== undefined || chatTrailer.input_tokens !== undefined;
+        trailerHasOutput ||= chatTrailer.completion_tokens !== undefined || chatTrailer.output_tokens !== undefined;
+      }
+      if (trailerHasInput && trailerHasOutput && (deferredClientTerminals.size || chatToolIdentities.hasPending())) await flushDeferred(controller);
       else armCompletion(controller);
     }
   };

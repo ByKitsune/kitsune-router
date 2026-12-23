@@ -158,6 +158,30 @@ describe("locked stream cancellation", () => {
   });
 });
 describe("demand-aware output", () => {
+  it.each([false, true])("keeps the byte watchdog deadline across empty reads (started=%s)", async started => {
+    vi.useFakeTimers();
+    let upstream;
+    const cancel = vi.fn(), onError = vi.fn(), onActivity = vi.fn(), complete = vi.fn();
+    const input = new ReadableStream({ start(controller) { upstream = controller; }, cancel });
+    const controller = createStreamController({ onError, log: { errorLine: vi.fn() } });
+    controller.onActivity = onActivity;
+    const transform = createSSEStream({ onStreamComplete: complete });
+    const output = new Response(pipeWithDisconnect({ body: input }, transform, controller, null, 100, 40, 0)).text();
+    if (started) upstream.enqueue(frame("partial"));
+    await vi.advanceTimersByTimeAsync(started ? 90 : 30);
+    upstream.enqueue(new Uint8Array());
+    await vi.advanceTimersByTimeAsync(10);
+    expect(onActivity).toHaveBeenCalledTimes(started ? 1 : 0);
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError.mock.calls[0][0].message).toBe(started ? "stream stall timeout (100ms)" : "TTFT timeout (40ms)");
+    const wire = await output;
+    expect(wire).toContain('"finish_reason":"network_error"');
+    expect(complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls[0][3].failed).toBe(true);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(input.locked).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it("does not mistake a slow consumer for an upstream stall or read an unbounded number of chunks", async () => {
     let reads = 0;
     const upstream = new ReadableStream({ pull(controller) { controller.enqueue(frame(String(++reads))); } }, { highWaterMark: 0 });

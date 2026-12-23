@@ -8,7 +8,7 @@ import { geminiUsageMetadata, toOpenAIUsage } from "../../translator/concerns/us
 import { filterUsageForFormat } from "../../utils/usageTracking.js";
 import { createClaudeAccessError, createErrorResult } from "../../utils/error.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
-import { convertSSEToOpenAIResponse, createSSEAggregationState, responsesJsonToClaudeMessage } from "./sseToJsonHandler.js";
+import { convertSSEToOpenAIResponse, createSSEAggregationState, forwardedChatChoices, responsesJsonToClaudeMessage } from "./sseToJsonHandler.js";
 import { acceptUsageRecord } from "./streamingHandler.js";
 import { unsupportedResponseMedia } from "../../translator/concerns/responseMedia.js";
 import { convertResponsesStreamToJson } from "../../transformer/streamToJsonConverter.js";
@@ -183,6 +183,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   let googleChatParts = null;
   let errorAccountingUsage;
   let aggregatedClaudeAccessFailure;
+  const requestedChoices = forwardedChatChoices(sourceFormat, targetFormat, body, finalBody || translatedBody || body);
 
   if (contentType.includes("text/event-stream") || (targetFormat === FORMATS.OLLAMA && contentType.includes("application/x-ndjson"))) {
     const onAbort = snapshot => acceptUsageRecord({ provider, model, tokens: extractUsageFromResponse(snapshot), connectionId, apiKey, eventId: usageEventId, timestamp: usageTimestamp, endpoint: clientRawRequest?.endpoint, status: "aborted", silent: true, serviceTier: getServiceTierAccounting(provider, serviceTier || { requestedServiceTier: body?.service_tier }, snapshot) });
@@ -190,7 +191,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
       if (targetFormat === FORMATS.OPENAI_RESPONSES) {
         responseBody = await convertResponsesStreamToJson(providerResponse.body, { signal, onAbort, onActivity });
       } else {
-        const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
+        const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model, requestedChoices);
         const parsed = await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider });
         if (!parsed) {
           appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
@@ -237,9 +238,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     return persist("error", claudeAccessFailure ? createClaudeAccessError(claudeAccessFailure)
       : createErrorResult(failure.status, failure.error.message || "Upstream response failed", null, failure.error));
   }
-  const requestedChoices = body.n;
-  if (sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI && !contentType.includes("text/event-stream")
-    && Number.isSafeInteger(requestedChoices) && requestedChoices > 1 && (finalBody || translatedBody || body).n === requestedChoices) {
+  if (requestedChoices && !contentType.includes("text/event-stream")) {
     const returnedChoices = Array.isArray(responseBody?.choices) ? responseBody.choices.length : 0;
     if (returnedChoices < requestedChoices) {
       appendLog({ tokens: usage, status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });

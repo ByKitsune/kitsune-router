@@ -90,9 +90,15 @@ export function responsesJsonToClaudeMessage(response) {
   };
 }
 
-export function createSSEAggregationState(targetFormat, sourceFormat, model) {
+export function forwardedChatChoices(sourceFormat, targetFormat, body, wireBody) {
+  const n = body?.n;
+  return sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI &&
+    Number.isSafeInteger(n) && n > 1 && wireBody?.n === n ? n : 0;
+}
+
+export function createSSEAggregationState(targetFormat, sourceFormat, model, requestedChoices = 0) {
   return {
-    ...initState(FORMATS.OPENAI), model, targetFormat, sourceFormat: FORMATS.OPENAI, clientFormat: sourceFormat,
+    ...initState(FORMATS.OPENAI), model, targetFormat, sourceFormat: FORMATS.OPENAI, clientFormat: sourceFormat, requestedChoices,
     collectNativeResponse: (targetFormat === FORMATS.CLAUDE && sourceFormat === FORMATS.CLAUDE) ||
       (isGoogleFormat(targetFormat) && isGoogleFormat(sourceFormat)),
   };
@@ -130,6 +136,8 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
   const state = translationState || createSSEAggregationState(targetFormat, FORMATS.OPENAI, fallbackModel);
   const choices = new Map();
   const chatFinished = new Set();
+  const requestedChoices = state.requestedChoices || 0;
+  let missingChoices = requestedChoices;
   const chatToolIdentities = createChatToolIdentityBuffer();
   let first = null;
   let usage = null;
@@ -142,6 +150,12 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
   const googleClient = isGoogleFormat(state.clientFormat);
   let sawChat = false;
   const fail = message => { streamError ||= { type: "stream_error", code: "stream_disconnected", message }; };
+  const failIncomplete = () => {
+    if (sawChat && missingChoices) {
+      streamError ||= { code: "upstream_incomplete_choices",
+        message: `Upstream returned ${requestedChoices - missingChoices} of ${requestedChoices} requested choices.` };
+    } else fail("Upstream stream closed without a terminal event");
+  };
   const append = (chunk, collectOrderedParts = false) => {
     if (chunk == null) return;
     normalizeChatDeltaFields(chunk);
@@ -187,7 +201,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
       const chunk = streamEventPayload(event, parseSSEEvent(event));
       if (event.data.trim() === "[DONE]") {
         stopped = true;
-        if (!terminal) fail("Upstream stream closed without a terminal event");
+        if (!terminal) failIncomplete();
         return false;
       }
       const parsed = !chunk.type && event.event && targetFormat !== FORMATS.OPENAI ? { ...chunk, type: event.event } : chunk;
@@ -210,11 +224,18 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
         sawChat = true;
         normalizeChatDeltaFields(parsed);
         discardEmptyChatToolDeltas(parsed);
-        for (const choice of parsed.choices) if (choice.finish_reason) chatFinished.add(choice.index ?? 0);
+        for (const choice of parsed.choices) {
+          const index = choice.index ?? 0;
+          if (!choice.finish_reason || chatFinished.has(index)) continue;
+          chatFinished.add(index);
+          if (index < requestedChoices) missingChoices--;
+        }
         if (parsed.choices.some(choice => ["network_error", "error", "server_error", "timeout"].includes(choice.native_finish_reason || choice.finish_reason))) append(parsed);
         else for (const converted of chatToolIdentities.process(parsed)) append(converted, googleClient);
       } else for (const converted of translateResponse(targetFormat, FORMATS.OPENAI, parsed, state) || []) append(converted);
-      if (isChat) terminal = choices.size > 0 && [...choices.keys()].every(index => chatFinished.has(index));
+      // Every observed choice gets a map entry, including a withheld tool finish.
+      // Do not start trailer grace before a slower, not-yet-seen choice arrives.
+      if (isChat) terminal = !missingChoices && choices.size > 0 && choices.size === chatFinished.size;
       else if (nativeTerminal) terminal = true;
       if (streamError) { stopped = true; return false; }
       // Google can follow the final candidate with a separate usage frame.
@@ -237,7 +258,7 @@ function createSSEAggregator(fallbackModel, targetFormat, translationState, prov
     result() {
       if (terminal && !streamError) for (const chunk of chatToolIdentities.flushCompleted()) append(chunk, googleClient);
       if (!streamError && targetFormat !== FORMATS.OPENAI) for (const chunk of translateResponse(targetFormat, FORMATS.OPENAI, null, state) || []) append(chunk);
-      if (!terminal && !streamError) fail("Upstream stream closed without a terminal event");
+      if (!terminal && !streamError) failIncomplete();
       if (streamError) return {
         error: streamError,
         ...(usage ? { usage } : {}),
@@ -436,7 +457,8 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
 
   // Standard Chat Completions SSE path
   try {
-    const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model);
+    const requestedChoices = forwardedChatChoices(sourceFormat, targetFormat, body, ctx.providerRequest || body);
+    const aggregationState = createSSEAggregationState(targetFormat, sourceFormat, model, requestedChoices);
     aggregationState.toolNameMap = toolNameMap;
     const parsed = decloakOpenAIChunk(await convertSSEToOpenAIResponse(providerResponse.body, model, targetFormat, aggregationState, { signal, onAbort, onActivity, provider }), toolNameMap);
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");

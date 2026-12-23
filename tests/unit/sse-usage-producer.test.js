@@ -6,6 +6,7 @@ import { buildOnStreamComplete, handleStreamingResponse } from "../../open-sse/h
 import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
 import { createStreamController } from "../../open-sse/utils/streamHandler.js";
+import { SSE_COMPLETION_GRACE_MS } from "../../open-sse/utils/sse.js";
 import { FORMATS as F } from "../../open-sse/translator/formats.js";
 const usage = { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 };
 const encoder = new TextEncoder();
@@ -13,7 +14,7 @@ const frame = value => `data: ${JSON.stringify(value)}\n\n`;
 const ctx = () => ({ provider: "offline", model: "offline", connectionId: "fixture", body: { messages: [] }, stream: true, requestStartTime: Date.now(), usageEventId: "attempt-one", usageTimestamp: "2026-10-26T01:00:00.000Z", sourceFormat: F.OPENAI_RESPONSES, targetFormat: F.OPENAI_RESPONSES, trackDone: vi.fn(), appendLog: vi.fn(), reqLogger: { logProviderResponse: vi.fn(), logConvertedResponse: vi.fn() } });
 let diagnostics;
 beforeEach(() => { diagnostics = captureExpectedDiagnostics(); vi.clearAllMocks(); db.enqueueRequestUsage.mockImplementation(async entry => ({ accepted: true, eventId: entry.eventId })); });
-afterEach(() => diagnostics.verify());
+afterEach(() => { vi.useRealTimers(); diagnostics.verify(); });
 
 describe("chat producers await durable acceptance only", () => {
   it("shares one synchronous terminal claim and stable identity across duplicate completion/abort callbacks", async () => {
@@ -106,15 +107,22 @@ describe("chat producers await durable acceptance only", () => {
     const read = reader.read(); const observed = expect(read).rejects.toMatchObject({ code: "usage_acceptance_failed" }); streamController.handleDisconnect("caller signal"); await observed;
     expect(cancel).toHaveBeenCalledTimes(1); expect(input.locked).toBe(false); expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
   });
-  it("captures complete buffered usage behind backpressure on cancellation without consuming another upstream read", async () => {
+  it("captures only this attempt's buffered usage on cancellation without another upstream read", async () => {
     const context = { ...ctx(), sourceFormat: F.OPENAI_RESPONSES, targetFormat: F.OPENAI }; const cancel = vi.fn(); const pull = vi.fn();
-    const raw = frame({ choices: [{ index: 0, delta: { content: "partial" } }] }) + frame({ choices: [], usage });
+    const raw = frame({ choices: [{ index: 0, delta: { content: "partial" } }] }).repeat(8)
+      + frame({ choices: [], usage }) + "data: [DONE]\n\n"
+      + frame({ choices: [], usage: { prompt_tokens: 70, completion_tokens: 30 } });
     const input = new ReadableStream({ start(controller) { controller.enqueue(encoder.encode(raw)); }, pull, cancel }, { highWaterMark: 0 });
     const result = await handleStreamingResponse({ ...context, ...buildOnStreamComplete(context), streamController: createStreamController(), providerResponse: new Response(input, { headers: { "content-type": "text/event-stream" } }) });
     const reader = result.response.body.getReader(); let text = "";
     while (!text.includes("partial")) text += new TextDecoder().decode((await reader.read()).value);
     await reader.cancel("caller left");
-    expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1); expect(db.enqueueRequestUsage.mock.calls[0][0].tokens).toMatchObject({ prompt_tokens: 7, completion_tokens: 3 }); expect(cancel).toHaveBeenCalledTimes(1); expect(pull).not.toHaveBeenCalled(); expect(input.locked).toBe(false);
+    expect(db.enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      eventId: "attempt-one", status: "aborted", tokens: expect.objectContaining(usage),
+    }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(pull).not.toHaveBeenCalled();
+    expect(input.locked).toBe(false);
   });
   it("cancels a locked upstream before awaiting slow cancel accounting and surfaces rejection", async () => {
     diagnostics.expectError("[USAGE] Persistence failed:", "Error");
@@ -131,6 +139,60 @@ describe("chat producers await durable acceptance only", () => {
     expect(db.enqueueRequestUsage).toHaveBeenCalledTimes(1);
   });
 });
+
+describe.each([["forced", handleForcedSSEToJson], ["nonstream", handleNonStreamingResponse]])(
+  "%s Chat choice aggregation", (_mode, handle) => {
+    const choice = (index, content) => frame({ choices: [{ index, delta: { content }, finish_reason: "stop" }] });
+    const request = (input, options = {}) => handle({
+      ...ctx(), sourceFormat: F.OPENAI, targetFormat: F.OPENAI, body: { n: 2, messages: [] },
+      finalBody: { n: 2 }, stream: false,
+      providerResponse: new Response(input, { headers: { "content-type": "text/event-stream" } }), ...options,
+    });
+
+    it("retains a not-yet-started choice past trailer grace and records the final counters once", async () => {
+      vi.useFakeTimers();
+      let upstream;
+      const cancel = vi.fn();
+      const input = new ReadableStream({ start(controller) { upstream = controller; }, cancel });
+      const pending = request(input);
+      upstream.enqueue(encoder.encode(choice(1, "second") + choice(1, "")));
+      await vi.advanceTimersByTimeAsync(SSE_COMPLETION_GRACE_MS + 1);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(db.enqueueRequestUsage).not.toHaveBeenCalled();
+      upstream.enqueue(encoder.encode(choice(0, "first") + frame({ choices: [], usage }) + "data: [DONE]\n\n"));
+      const result = await pending;
+      expect(result.success).toBe(true);
+      expect(await result.response.json()).toMatchObject({
+        choices: [{ index: 0, message: { content: "first" } }, { index: 1, message: { content: "second" } }], usage,
+      });
+      expect(db.enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        eventId: "attempt-one", status: "ok", tokens: expect.objectContaining(usage),
+      }));
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(input.locked).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(["", "data: [DONE]\n\n"])("rejects incomplete paid choices without replay at tail %j", async tail => {
+      const onRequestSuccess = vi.fn();
+      const wire = choice(0, "first") + choice(2, "unexpected") + frame({ choices: [], usage }) + tail;
+      const result = await request(wire, { onRequestSuccess });
+      expect(result.response.status).toBe(502);
+      expect(result.response.headers.get("x-should-retry")).toBe("false");
+      expect((await result.response.json()).error.code).toBe("upstream_incomplete_choices");
+      expect(onRequestSuccess).not.toHaveBeenCalled();
+      expect(db.enqueueRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        eventId: "attempt-one", status: "error", tokens: expect.objectContaining(usage),
+      }));
+    });
+
+    it("does not demand choices removed before upstream dispatch", async () => {
+      const result = await request(choice(0, "single") + "data: [DONE]\n\n", { finalBody: { stream: true } });
+      expect(result.success).toBe(true);
+      expect((await result.response.json()).choices).toMatchObject([{ index: 0, message: { content: "single" } }]);
+    });
+  },
+);
 
 describe("aborted JSON aggregation retains observed usage", () => {
   it.each([F.OPENAI, F.CLAUDE, F.OPENAI_RESPONSES].flatMap(targetFormat => ["forced", "nonstream"].map(mode => [targetFormat, mode])))("settles %s %s before propagating caller cancellation", async (targetFormat, mode) => {

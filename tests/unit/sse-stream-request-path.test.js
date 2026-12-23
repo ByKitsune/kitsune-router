@@ -36,6 +36,37 @@ describe("actual streaming request path", () => {
   it("retains compatibility with genuine SSE mislabeled application/json", async () => {
     const result = await handleStreamingResponse(context(upstream(frame(chunk("answer", "stop")) + "data: [DONE]\n\n", "application/json", true))); expect(result.success).toBe(true); expect(await result.response.text()).toContain("answer");
   });
+  it("replays only real bytes from a fragmented JSON-labeled SSE prefix", async () => {
+    const prefix = ["", "da", "", "ta", "", ": "];
+    const body = new ReadableStream({ start(controller) {
+      for (const piece of prefix) controller.enqueue(encoder.encode(piece));
+      controller.enqueue(encoder.encode(JSON.stringify(chunk("answer", "stop")) + "\n\ndata: [DONE]\n\n"));
+      controller.close();
+    } });
+    const ctx = context(new Response(body, { headers: { "content-type": "application/json" } }));
+    ctx.streamController.onActivity = vi.fn();
+    const result = await handleStreamingResponse(ctx);
+    const wire = await result.response.text();
+    expect(wire).toContain("answer");
+    expect(wire.match(/data: \[DONE\]/g)).toHaveLength(1);
+    expect(ctx.streamController.onActivity).toHaveBeenCalledTimes(4);
+    expect(body.locked).toBe(false);
+  });
+
+  it("retains the provider denial and usage on a fragmented JSON policy response", async () => {
+    const payload = { error: { status: 403, code: "account_on_hold", message: "private diagnostic" }, usage };
+    const ctx = context(upstream(` \n ${JSON.stringify(payload)}`, "application/json", true), F.CLAUDE, F.CLAUDE);
+    const onStreamComplete = vi.fn();
+    const result = await handleStreamingResponse({ ...ctx, provider: "claude", onStreamComplete });
+    expect(result.status).toBe(403);
+    const error = (await result.response.json()).error;
+    expect(error.code).toBe("upstream_account_restricted");
+    expect(error.message).not.toContain("private diagnostic");
+    expect(onStreamComplete).toHaveBeenCalledOnce();
+    expect(onStreamComplete.mock.calls[0][1]).toMatchObject(usage);
+    expect(onStreamComplete.mock.calls[0][3]).toMatchObject({ preStream: true, failed: true, status: 403 });
+    expect(ctx.providerResponse.body.locked).toBe(false);
+  });
   it.each(["disconnect", "deadline"])("settles JSON stream inspection on %s without waiting for upstream cancellation", async (stop) => {
     if (stop === "deadline") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const cancelAcknowledged = Promise.withResolvers();

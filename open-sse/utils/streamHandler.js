@@ -298,7 +298,7 @@ export function pipeWithDisconnect(
   let stopped = false;
   let upstreamReading = false;
   let demand = true;
-  let demandWaiters = [];
+  let resumeDemand;
   let chunkCount = 0;
   let abortMessage = "upstream connection lost";
   let upstreamCancelled = false;
@@ -309,7 +309,8 @@ export function pipeWithDisconnect(
     if (stallTimer) stallRemaining = Math.max(0, stallRemaining - (Date.now() - stallArmedAt));
     clearTimeout(stallTimer); stallTimer = null;
   };
-  const wakeDemand = () => { const waiters = demandWaiters; demandWaiters = []; for (const resolve of waiters) resolve(); };
+  // The single pump can have at most one blocked read.
+  const wakeDemand = () => { resumeDemand?.(); resumeDemand = undefined; };
   const cancelUpstream = reason => {
     if (upstreamCancelled || upstreamEOF) return;
     upstreamCancelled = true;
@@ -343,17 +344,26 @@ export function pipeWithDisconnect(
     try {
       if (streamController.signal?.aborted) { onSignalAbort(); return; }
       while (!stopped) {
-        while (!demand && !stopped) await new Promise(resolve => demandWaiters.push(resolve));
+        while (!demand && !stopped) await new Promise(resolve => { resumeDemand = resolve; });
         if (stopped) break;
         await writer.ready;
         if (stopped) break;
-        upstreamReading = true;
-        stallRemaining = chunkCount === 0 ? firstChunkTimeoutMs : stallTimeoutMs;
-        armStall();
-        let result;
-        try { result = await upstream.read(); }
-        finally { upstreamReading = false; clearStall(); }
+        if (!demand) continue;
+        if (!upstreamReading) {
+          upstreamReading = true;
+          stallRemaining = chunkCount === 0 ? firstChunkTimeoutMs : stallTimeoutMs;
+          armStall();
+        }
+        const result = await upstream.read();
         if (stopped) break;
+        if (!result.done && result.value.byteLength === 0) {
+          // An empty read is not activity. Keep the same watchdog running
+          // and let timers and sibling requests run even for a synchronous source.
+          await new Promise(resolve => setImmediate(resolve));
+          continue;
+        }
+        upstreamReading = false;
+        clearStall();
         if (result.done) { upstreamEOF = true; await writer.close(); break; }
         chunkCount++;
         streamController.onActivity?.();

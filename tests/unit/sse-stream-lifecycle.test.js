@@ -106,6 +106,56 @@ describe.each(["passthrough", "translate"])("%s terminal lifecycle", mode => {
     await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1)); expect(upstream.locked).toBe(false); expect(transform.writable.locked).toBe(false);
   });
 });
+it("does not count a sparse finish in place of a requested Chat choice", async () => {
+  const complete = vi.fn();
+  const transform = createSSEStream({ body: { n: 2 }, onStreamComplete: complete });
+  const raw = frame(chat({ content: "first" }, "stop", 0)) + frame(chat({}, "stop", 2))
+    + frame({ choices: [], usage }) + "data: [DONE]\n\n";
+  const wire = await new Response(source(raw).pipeThrough(transform)).text();
+  expect(wire).toContain('"finish_reason":"network_error"');
+  expect(wire).not.toContain('"finish_reason":"stop"');
+  expect(wire.match(/data: \[DONE\]/g)).toHaveLength(1);
+  expect(complete).toHaveBeenCalledOnce();
+  expect(complete.mock.calls[0][1]).toMatchObject(usage);
+  expect(complete.mock.calls[0][3]).toMatchObject({ failed: true });
+});
+
+it.each(["success", "failure"])("waits for split Chat counters before committing a delayed %s", async outcome => {
+  vi.useFakeTimers();
+  let upstream;
+  const complete = vi.fn(), cancel = vi.fn();
+  const input = new ReadableStream({ start(controller) { upstream = controller; }, cancel });
+  const transform = createSSEStream({ onStreamComplete: complete });
+  const output = new Response(pipeWithDisconnect({ body: input }, transform, createStreamController(), null, 10000, 10000, 0)).text();
+  upstream.enqueue(encoder.encode(frame(chat({ content: "answer" }, "stop"))
+    + frame({ choices: [], usage: { prompt_tokens: 7 } })));
+  await vi.advanceTimersByTimeAsync(SSE_COMPLETION_GRACE_MS - 1);
+  expect(complete).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
+
+  const last = outcome === "success" ? { choices: [] } : { error: { status: 503, message: "generation failed" } };
+  upstream.enqueue(encoder.encode(frame({ ...last, usage: { completion_tokens: 3, total_tokens: 10 } })));
+  const wire = await output;
+  expect(wire.match(/data: \[DONE\]/g)).toHaveLength(1);
+  if (outcome === "success") {
+    const events = wire.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(events.slice(-3)).toMatchObject([
+      { choices: [{ finish_reason: "stop" }] },
+      { choices: [], usage: { prompt_tokens: 7 } },
+      { choices: [], usage: { completion_tokens: 3 } },
+    ]);
+  } else {
+    expect(wire).toContain("generation failed");
+    expect(wire).not.toContain('"finish_reason":"stop"');
+  }
+  expect(complete).toHaveBeenCalledOnce();
+  expect(complete.mock.calls[0][1]).toMatchObject(usage);
+  expect(complete.mock.calls[0][3].failed).toBe(outcome === "failure");
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(input.locked).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("recognizes Chat-shaped executor terminals even when the provider format is Kiro", async () => {
   const complete = vi.fn();
   const text = await new Response(source(frame(chat({ content: "answer" })) + frame(chat({}, "stop")) + frame({ choices: [], usage }) + "data: [DONE]\n\n").pipeThrough(createSSEStream({ targetFormat: F.KIRO, sourceFormat: F.OPENAI, onStreamComplete: complete }))).text();
