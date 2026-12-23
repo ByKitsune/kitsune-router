@@ -12,6 +12,7 @@ import { readClaudeOAuthError } from "open-sse/utils/oauthDiagnostics.js";
 import { recordClaudeAccessFailure } from "@/sse/services/claudeConnectionState.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { applyCommandCodeProviderSession } from "open-sse/shared/commandCodeHeaders.js";
 import { getDefaultModel, getProviderModels } from "open-sse/config/providerModels.js";
 import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
 import {
@@ -536,16 +537,18 @@ export async function testApiKeyConnection(connection, effectiveProxy = null) {
     try {
       const messagesUrl = `${modelsBase.endsWith("/v1") ? modelsBase : `${modelsBase}/v1`}/messages`;
       const model = connection.defaultModel || getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id;
+      const headers = {
+        "x-api-key": connection.apiKey,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "Authorization": `Bearer ${connection.apiKey}`,
+      };
+      applyCommandCodeProviderSession(headers, messagesUrl);
       const res = await fetchWithConnectionProxy(messagesUrl, {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.timeout(10000),
-        headers: {
-          "x-api-key": connection.apiKey,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json",
-          "Authorization": `Bearer ${connection.apiKey}`,
-        },
+        headers,
         body: JSON.stringify({
           model,
           max_tokens: 1,

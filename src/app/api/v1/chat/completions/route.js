@@ -1,6 +1,6 @@
 import { handleChat } from "@/sse/handlers/chat.js";
 import { initTranslators } from "open-sse/translator/index.js";
-import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
+import { CHAT_CORS_HEADERS } from "@/shared/utils/cors.js";
 
 let initialized = false;
 
@@ -18,13 +18,7 @@ async function ensureInitialized() {
  * Handle CORS preflight
  */
 export async function OPTIONS() {
-  return new Response(null, {
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": API_CORS_HEADERS["Access-Control-Allow-Headers"]
-    }
-  });
+  return new Response(null, { headers: CHAT_CORS_HEADERS });
 }
 
 export async function POST(request) {  

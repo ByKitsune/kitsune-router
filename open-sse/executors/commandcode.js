@@ -34,8 +34,9 @@ export class CommandCodeExecutor extends BaseExecutor {
     return body;
   }
 
-  buildHeaders(credentials, stream = true, url, model, transformedBody) {
+  buildHeaders(credentials, stream = true, url = this.config.baseUrl, model, transformedBody) {
     return buildCommandCodeHeaders({
+      url,
       apiKey: credentials?.apiKey || credentials?.accessToken,
       sessionId: transformedBody?.threadId,
       workingDir: transformedBody?.config?.workingDir,
@@ -57,11 +58,6 @@ export class CommandCodeExecutor extends BaseExecutor {
     if (typeof workingDir !== "string") throw new TypeError("CommandCode workingDir must be a string");
     const threadId = input.threadId == null || input.threadId === ""
       ? createCommandCodeSessionId() : input.threadId;
-    // HTTP normalizes surrounding whitespace; reject values that cannot be sent
-    // verbatim rather than misaligning the session header and body.
-    if (typeof threadId !== "string" || threadId !== threadId.trim() || !/^[\x20-\x7e\x80-\xff]+$/.test(threadId)) {
-      throw new TypeError("CommandCode threadId must be a header-safe string");
-    }
     // BaseExecutor mutates stream and params while preparing an attempt. Work on
     // a request-local envelope, and allocate its fallback ID once for all retries.
     const body = {

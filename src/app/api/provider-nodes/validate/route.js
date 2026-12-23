@@ -3,6 +3,7 @@ import { assertPublicUrl, assertNotCloudMetadata, fetchPublic, fetchTrustedLocal
 import { readJsonResponse } from "@/shared/utils/readJsonResponse.js";
 import { isLocalRequest } from "@/dashboardGuard";
 import { normalizeProviderNodeBaseUrl, PROVIDER_NODE_URL_ERROR } from "open-sse/utils/providerNodeUrl.js";
+import { applyCommandCodeProviderSession } from "open-sse/shared/commandCodeHeaders.js";
 
 const TIMEOUT_MS = 10000;
 const MAX_EMBEDDING_RESPONSE_BYTES = 1024 * 1024;
@@ -74,7 +75,11 @@ export async function POST(request) {
     const controller = new AbortController();
     timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     const signal = AbortSignal.any([request.signal, controller.signal]);
-    const fetchNode = (url, init) => (local ? fetchTrustedLocal : fetchPublic)(url, { ...init, signal });
+    const fetchNode = (url, init) => {
+      const session = init.method === "POST" && applyCommandCodeProviderSession(init.headers, url);
+      // The identity belongs only to this exact route, even on same-origin redirects.
+      return (local ? fetchTrustedLocal : fetchPublic)(url, { ...init, signal }, session ? { maxRedirects: 0 } : undefined);
+    };
 
     // Custom Embedding Validation - test POST /embeddings directly
     if (type === "custom-embedding") {

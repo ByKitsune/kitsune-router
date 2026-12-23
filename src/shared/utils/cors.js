@@ -1,3 +1,5 @@
+import { COMMAND_CODE_SESSION_HEADERS } from "open-sse/config/commandCodeSession.js";
+
 // Shared CORS policy for the client-facing API surface.
 //
 // Previously every route sent `Access-Control-Allow-Headers: *`, which is more
@@ -44,6 +46,14 @@ export const API_CORS_HEADERS = {
   ].join(", "),
   "Access-Control-Max-Age": "86400",
   "Access-Control-Expose-Headers": "x-request-id, x-should-retry, Retry-After",
+};
+
+// Only conversational endpoints accept these additional request headers.
+// This does not expose them on responses or enable cookie credentials.
+export const CHAT_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": API_CORS_HEADERS["Access-Control-Allow-Origin"],
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": [API_CORS_HEADERS["Access-Control-Allow-Headers"], ...COMMAND_CODE_SESSION_HEADERS].join(", "),
 };
 
 export function corsHeaders(extra = {}) {

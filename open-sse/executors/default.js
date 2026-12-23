@@ -5,6 +5,7 @@ import { ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_API_VERSIONS, selectAnthropic
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { OAUTH_ENDPOINTS, buildKimiHeaders } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
+import { applyCommandCodeProviderSession } from "../shared/commandCodeHeaders.js";
 import { discardAccountResponse, fetchWithAccountPolicy, isAccountRoutingFailure } from "../utils/accountTransport.js";
 import { readClaudeOAuthError, safeRefreshErrorType } from "../utils/oauthDiagnostics.js";
 import { isAnthropicMessages } from "../utils/anthropicRateLimits.js";
@@ -121,6 +122,7 @@ const REFRESH_GRANTS = Object.fromEntries(
 export class DefaultExecutor extends BaseExecutor {
   constructor(provider) {
     super(provider, PROVIDERS[provider] || PROVIDERS.openai);
+    this.compatible = provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("anthropic-compatible-");
   }
 
   transformRequest(model, body, stream = false, credentials = null) {
@@ -220,9 +222,7 @@ export class DefaultExecutor extends BaseExecutor {
     if (rt?.baseUrl) {
       return rt.urlSuffix ? `${rt.baseUrl}${rt.urlSuffix}` : rt.baseUrl;
     }
-    if (this.provider?.startsWith?.("openai-compatible-") || this.provider?.startsWith?.("anthropic-compatible-")) {
-      return super.buildUrl(model, stream, urlIndex, credentials);
-    }
+    if (this.compatible) return super.buildUrl(model, stream, urlIndex, credentials);
     // urlSuffix (e.g. ?beta=true) declared per-provider in registry
     if (this.config.urlSuffix) {
       return `${this.config.baseUrl}${this.config.urlSuffix}`;
@@ -256,9 +256,10 @@ export class DefaultExecutor extends BaseExecutor {
     return key ? raw[key] : null;
   }
 
-  buildHeaders(credentials, stream = true, url, model, body = null) {
+  buildHeaders(credentials, stream = true, url, model, body = null, requestContext = null) {
     const rt = credentials?.runtimeTransport;
-    const headers = { "Content-Type": "application/json", ...(rt ? rt.headers : this.config.headers) };
+    const configured = rt ? rt.headers : this.config.headers;
+    const headers = { "Content-Type": "application/json", ...configured };
     const desc = rt?.auth || AUTH_DESCRIPTORS[this.provider] || this.resolveAuthDescriptor();
     // Hooks run BEFORE auth so dynamic overlays can't clobber the token.
     for (const hook of desc.hooks || []) HEADER_HOOKS[hook]?.(headers, credentials);
@@ -268,6 +269,9 @@ export class DefaultExecutor extends BaseExecutor {
     try {
       endpoint = new URL(url || this.buildUrl(model, stream, 0, credentials));
     } catch { /* No valid endpoint: do not forward client identity. */ }
+    if (this.compatible || configured) {
+      applyCommandCodeProviderSession(headers, this.compatible ? endpoint?.href : null, credentials.rawHeaders, requestContext);
+    }
     if (credentials.apiKey && endpoint && endpoint.origin === PUBLIC_API_ORIGINS[this.provider]) {
       // A public API request carries the gateway's identity. Discard SDK and
       // product labels even when a configured transport supplied them.
@@ -395,6 +399,11 @@ export class DefaultExecutor extends BaseExecutor {
   // id (falling back to the API key / access token) so pooled accounts on
   // different subscriptions don't share each other's entitlements.
   async execute(options) {
+    if (this.compatible) {
+      // One context per execution: HTTP retries rebuild headers but keep the
+      // same ID. A later or concurrent request sharing credentials gets its own.
+      return super.execute({ ...options, requestContext: { ...options.requestContext } });
+    }
     const result = await super.execute(options);
     // Native API-key callers own explicit capability betas and their matching
     // body fields. Return rejections unchanged so the client can adapt the pair.

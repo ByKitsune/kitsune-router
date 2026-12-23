@@ -2,7 +2,7 @@ import { handleChat } from "@/sse/handlers/chat.js";
 import { correlateResponse, sanitizeErrorResponse } from "@/sse/utils/requestCorrelation.js";
 import { initTranslators } from "open-sse/translator/index.js";
 import * as log from "@/sse/utils/logger.js";
-import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
+import { CHAT_CORS_HEADERS } from "@/shared/utils/cors.js";
 
 export { sanitizeErrorResponse };
 
@@ -16,13 +16,7 @@ async function ensureInitialized() {
 }
 
 export async function OPTIONS() {
-  return new Response(null, {
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": API_CORS_HEADERS["Access-Control-Allow-Headers"]
-    }
-  });
+  return new Response(null, { headers: CHAT_CORS_HEADERS });
 }
 
 /**

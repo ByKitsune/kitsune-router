@@ -58,14 +58,16 @@ describe("CommandCode translated session isolation", () => {
 
   it("keeps separate clients isolated even when their explicit conversation IDs collide", async () => {
     const body = { messages: [{ role: "user", content: "fixture" }] };
-    const first = translate(body, { authorization: "Bearer fixture-client-a", "x-session-id": CONVERSATION });
-    const second = translate(body, { authorization: "Bearer fixture-client-b", "x-session-id": CONVERSATION });
+    const headers = { "x-session-id": CONVERSATION, "CommandCode-Session-Id": CONVERSATION };
+    const first = translate(body, { authorization: "Bearer fixture-client-a", ...headers });
+    const second = translate(body, { authorization: "Bearer fixture-client-b", ...headers });
     expect(first.credentials._clientSessionId).toBe(second.credentials._clientSessionId);
     expect(first.wire.threadId).not.toBe(second.wire.threadId);
     const executor = new CommandCodeExecutor();
     await Promise.all([send(first, executor), send(second, executor)]);
     for (const call of [outbound(0), outbound(1)]) {
       expect(call.headers.get("x-session-id")).toBe(call.body.threadId);
+      expect(call.headers.get("commandcode-session-id")).toBe(call.body.threadId);
       expect(call.headers.get("authorization")).toBe(`Bearer ${PROVIDER_KEY}`);
       for (const secret of [CONVERSATION, "fixture-client-a", "fixture-client-b", "shared-provider-connection"]) {
         expect(JSON.stringify(call.body)).not.toContain(secret);

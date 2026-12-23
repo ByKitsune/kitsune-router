@@ -4,7 +4,7 @@ import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbe
 import { getDefaultModel, getProviderModels } from "open-sse/config/providerModels.js";
 import { resolveOllamaLocalHost, resolveXiaomiTokenplanBaseUrl, PROVIDERS } from "open-sse/config/providers.js";
 import { openaiToCommandCodeRequest } from "open-sse/translator/request/openai-to-commandcode.js";
-import { buildCommandCodeHeaders } from "open-sse/shared/commandCodeHeaders.js";
+import { applyCommandCodeProviderSession, buildCommandCodeHeaders } from "open-sse/shared/commandCodeHeaders.js";
 import { resolveQoderCredentials, resolveQoderModels } from "open-sse/services/qoderModels.js";
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
@@ -194,14 +194,16 @@ export async function POST(request) {
         const messagesUrl = `${normalizedBase.endsWith("/v1") ? normalizedBase : `${normalizedBase}/v1`}/messages`;
         const model = node.defaultModel || getProviderModels("anthropic").find((model) => model.id.startsWith("claude-haiku-")).id;
 
+        const headers = {
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+          "Authorization": `Bearer ${apiKey}`,
+        };
+        applyCommandCodeProviderSession(headers, messagesUrl);
         const res = await fetch(messagesUrl, {
           method: "POST",
-          headers: {
-            "x-api-key": apiKey,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-            "Authorization": `Bearer ${apiKey}`,
-          },
+          headers,
           body: JSON.stringify({
             model,
             max_tokens: 1,
@@ -465,7 +467,7 @@ export async function POST(request) {
           }, false);
           const res = await fetch(cfg.baseUrl, {
             method: "POST",
-            headers: buildCommandCodeHeaders({ apiKey, sessionId: payload.threadId, workingDir: payload.config?.workingDir, headers: cfg.headers }),
+            headers: buildCommandCodeHeaders({ url: cfg.baseUrl, apiKey, sessionId: payload.threadId, workingDir: payload.config?.workingDir, headers: cfg.headers }),
             body: JSON.stringify(payload),
           });
           isValid = res.status !== 401 && res.status !== 403;

@@ -61,6 +61,7 @@ describe("CommandCode CLI identity", () => {
     expect(Object.fromEntries(headers)).toEqual({
       accept: "application/json",
       authorization: "Bearer fixture-key",
+      "commandcode-session-id": "fixture-thread",
       "content-type": "application/json",
       "user-agent": "cli",
       "x-cli-environment": "production",
@@ -75,6 +76,7 @@ describe("CommandCode CLI identity", () => {
     const unauthenticated = new Headers(buildCommandCodeHeaders());
     expect(unauthenticated.has("authorization")).toBe(false);
     expect(unauthenticated.get("x-session-id")).toMatch(UUID_V4);
+    expect(unauthenticated.get("commandcode-session-id")).toBe(unauthenticated.get("x-session-id"));
   });
 });
 
@@ -239,6 +241,7 @@ describe("CommandCode actual outbound requests", () => {
     expect(headers.get("authorization")).toBe("Bearer fixture-api-secret");
     expect(headers.get("accept")).toBe("text/event-stream");
     expect(headers.get("x-session-id")).toBe(body.threadId);
+    expect(headers.get("commandcode-session-id")).toBe(body.threadId);
     expect(body.threadId).toMatch(UUID_V4);
     expect(headers.get("x-project-slug")).toBe(slugifyPath(body.config.workingDir));
     expect(body.params).toMatchObject({ system: "Compacted context.", model: MODEL, stream: true, max_tokens: 200000, temperature: 0.7, top_p: 0.9 });
@@ -312,6 +315,7 @@ describe("CommandCode actual outbound requests", () => {
     const executor = new CommandCodeExecutor();
     executor.config = { ...executor.config, headers: {
       ...executor.config.headers, "X-Session-Id": "wrong", "X-Project-Slug": "wrong", authorization: "Bearer wrong",
+      "coMMandCode-sessION-id": "wrong", "CommandCode-Session-Id": "wrong", "SESSION_ID": "wrong",
     } };
     const body = Object.freeze({
       threadId: "native-thread",
@@ -321,6 +325,8 @@ describe("CommandCode actual outbound requests", () => {
     const result = await executor.execute({ model: MODEL, body, stream: true, credentials: { apiKey: "fixture-key" } });
     const call = wireCall(0);
     expect(call.headers.get("x-session-id")).toBe(call.body.threadId);
+    expect(call.headers.get("commandcode-session-id")).toBe(call.body.threadId);
+    expect(call.headers.has("session_id")).toBe(false);
     expect(call.headers.get("x-project-slug")).toBe(slugifyPath(call.body.config.workingDir));
     expect(call.headers.get("authorization")).toBe("Bearer fixture-key");
     expect(call.body.params.max_tokens).toBe(200000);
@@ -328,7 +334,7 @@ describe("CommandCode actual outbound requests", () => {
     await result.response.text();
   });
 
-  it.each([" bad-thread", "bad\nthread", 123])("rejects an invalid native thread without emitting it or making a request", async threadId => {
+  it.each([" bad-thread", "bad\nthread", "bad\u007fthread", "café", "x".repeat(257), 123])("rejects an invalid native thread without emitting it or making a request", async threadId => {
     const executor = new CommandCodeExecutor();
     const error = await executor.execute({ model: MODEL, body: { threadId }, stream: true, credentials: {} }).catch(err => err);
     expect(error).toBeInstanceOf(TypeError);
@@ -350,6 +356,7 @@ describe("CommandCode actual outbound requests", () => {
     expect(first.body.config.workingDir).toBe(COMMAND_CODE_WORKING_DIR);
     for (const call of [first, second]) {
       expect(call.headers.get("x-session-id")).toBe(first.body.threadId);
+      expect(call.headers.get("commandcode-session-id")).toBe(first.body.threadId);
       expect(call.body.threadId).toBe(first.body.threadId);
       expect(call.headers.get("x-project-slug")).toBe(slugifyPath(call.body.config.workingDir));
       expect(call.headers.has("authorization")).toBe(false);
@@ -398,6 +405,7 @@ describe("CommandCode actual outbound requests", () => {
     expect(second.body.threadId).toBe(first.body.threadId);
     for (const call of [first, second]) {
       expect(call.headers.get("x-session-id")).toBe(call.body.threadId);
+      expect(call.headers.get("commandcode-session-id")).toBe(call.body.threadId);
       expect(call.headers.get("x-project-slug")).toBe(slugifyPath(call.body.config.workingDir));
       expect(call.headers.get("authorization")).toBe("Bearer fixture-key");
     }
