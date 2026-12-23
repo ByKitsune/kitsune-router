@@ -20,6 +20,7 @@
  *     different model upstream, so a missing entry is a hard error.
  */
 
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { qoderEncodeBody } from "../shared/qoder/encoding.js";
 import { buildCosyHeaders } from "../shared/qoder/cosy.js";
 import { v4 as uuidv4 } from "uuid";
@@ -29,8 +30,16 @@ import { BaseExecutor } from "./base.js";
 import { UpstreamHeadersTimeout } from "../config/accountTransport.js";
 import { PROVIDERS } from "../config/providers.js";
 import { fetchWithAccountPolicy } from "../utils/accountTransport.js";
+import { createSSEParser, sseChunk } from "../utils/sse.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
-import { FETCH_CONNECT_TIMEOUT_MS, HTTP_STATUS, QODER_SSE_PEEK_TIMEOUT_MS, QODER_SSE_PEEK_MAX_BYTES } from "../config/runtimeConfig.js";
+import { normalizeUsage } from "../utils/usageTracking.js";
+import {
+  COMMANDCODE_PEEK_LIMITS,
+  FETCH_CONNECT_TIMEOUT_MS,
+  HTTP_STATUS,
+  QODER_SSE_PEEK_TIMEOUT_MS,
+  QODER_SSE_PEEK_MAX_BYTES,
+} from "../config/runtimeConfig.js";
 import {
   QODER_CHAT_URL_ENCODED,
   QODER_CHAT_BASE_ALT,
@@ -260,127 +269,114 @@ async function buildQoderRequestBody({ model, body, credentials, log, proxyOptio
   };
 }
 
-/** Parse complete SSE events, including CRLF and multiline data fields. */
-function createQoderEventParser(onData) {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let dataLines = [];
-  const line = (value) => {
-    if (value === "") {
-      if (dataLines.length) {
-        const data = dataLines.join("\n");
-        dataLines = [];
-        return onData(data);
-      }
-      return false;
-    }
-    if (value === "data" || value.startsWith("data:")) {
-      let data = value === "data" ? "" : value.slice(5);
-      if (data.startsWith(" ")) data = data.slice(1);
-      dataLines.push(data);
-    }
-    return false;
-  };
-  return (bytes, eof = false) => {
-    buffer += bytes ? decoder.decode(bytes, { stream: true }) : decoder.decode();
-    let offset = 0;
-    const endings = /\r\n|\r|\n/g;
-    let match;
-    while ((match = endings.exec(buffer))) {
-      if (!eof && match[0] === "\r" && match.index === buffer.length - 1) break;
-      const value = buffer.slice(offset, match.index);
-      offset = match.index + match[0].length;
-      if (line(value)) {
-        buffer = buffer.slice(offset);
-        return true;
-      }
-    }
-    buffer = buffer.slice(offset);
-    if (eof) {
-      if (buffer) line(buffer);
-      buffer = "";
-      return line("");
-    }
-    return false;
-  };
-}
-
 function parseQoderBody(body) {
   if (typeof body !== "string") return body;
   try { return JSON.parse(body); } catch { return body; }
 }
 
 /** Queue saturation is retryable, whereas quota/payment blocks keep the 403 policy. */
-function classifyQoderError(envelope) {
-  if (!envelope || typeof envelope !== "object") return null;
-  const body = Object.hasOwn(envelope, "body") ? parseQoderBody(envelope.body) : envelope;
+function classifyQoderError(envelope, body, event) {
   const detail = body?.error && typeof body.error === "object" ? body.error : body;
   const code = detail?.code;
   const queue = String(code) === "10605";
   const billing = String(code) === "110" || String(code) === "112" || !!detail?.pricingUrl;
-  const status = Number(envelope.statusCodeValue);
-  if (!queue && !billing && !(status >= 400 && status <= 599) && !body?.error) return null;
+  const status = Number(envelope?.statusCodeValue);
+  const rejected = status >= 400 && status <= 599;
+  if (!queue && !billing && !rejected && !body?.error && event !== "error" && body?.type !== "error") return null;
   const error = detail && typeof detail === "object" ? { ...detail } : {};
   error.message = typeof error.message === "string" ? error.message
-    : typeof body === "string" && body ? body : `qoder upstream error (${status || 502})`;
-  if (error.code == null && Number.isFinite(status)) error.code = status;
-  const retryAfterSeconds = Number(error.retryAfterSeconds ?? envelope.retryAfterSeconds);
+    : typeof body === "string" && body ? body : `qoder upstream error (${rejected ? status : HTTP_STATUS.BAD_GATEWAY})`;
+  if (error.code == null && rejected) error.code = status;
+  const retryAfterSeconds = Number(error.retryAfterSeconds ?? envelope?.retryAfterSeconds);
+  const usage = normalizeUsage(body?.usage ?? envelope?.usage ?? error.usage);
+  delete error.usage;
   return {
     status: queue ? HTTP_STATUS.RATE_LIMITED : billing ? HTTP_STATUS.FORBIDDEN
-      : status >= 400 && status <= 599 ? status : HTTP_STATUS.BAD_GATEWAY,
-    error,
+      : rejected ? status : HTTP_STATUS.BAD_GATEWAY,
+    payload: usage ? { error, usage } : { error },
     retryAfterSeconds: queue && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? retryAfterSeconds : null,
   };
 }
 
-function qoderErrorResponse(failure) {
+function qoderErrorResponse(failure, noRetry) {
   const headers = { "Content-Type": "application/json" };
   if (failure.retryAfterSeconds != null) headers["Retry-After"] = String(failure.retryAfterSeconds);
-  return new Response(JSON.stringify({ error: failure.error }), { status: failure.status, headers });
+  if (noRetry || failure.payload.usage) headers["x-should-retry"] = "false";
+  return new Response(JSON.stringify(failure.payload), { status: failure.status, headers });
 }
 
-/** Inspect a bounded byte prefix and retain the pending read for lossless handoff. */
-async function peekFirstQoderFrame(reader, signal) {
-  const chunks = [];
-  let bytes = 0;
-  let failure = null;
-  let pendingRead = null;
-  let timer;
-  let onAbort;
-  const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve(null), QODER_SSE_PEEK_TIMEOUT_MS); });
-  const aborted = new Promise((_, reject) => {
-    onAbort = () => reject(signal.reason);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-  const parse = createQoderEventParser((data) => {
-    if (data === "[DONE]") return true;
-    let envelope;
-    try { envelope = JSON.parse(data); } catch { return true; }
-    failure = classifyQoderError(envelope);
-    if (failure) return true;
-    const inner = Object.hasOwn(envelope || {}, "body") ? envelope.body : envelope;
-    return !!inner && (typeof inner === "string" || !!inner.choices);
-  });
-  try {
-    signal?.throwIfAborted();
-    while (bytes < QODER_SSE_PEEK_MAX_BYTES) {
-      pendingRead = reader.read();
-      const result = await Promise.race([pendingRead, deadline, aborted]);
-      if (result === null) return { chunks, pendingRead };
-      pendingRead = null;
-      if (result.done) {
-        parse(null, true);
-        return { chunks, failure, upstreamDone: true };
+function decodeQoderFrame({ data, event }) {
+  if (event !== "error") {
+    if (!data) return null;
+    if (data.trim() === "[DONE]") return { done: true };
+  }
+  const envelope = parseQoderBody(data);
+  const wrapped = envelope != null && Object.hasOwn(envelope, "body");
+  const body = wrapped ? parseQoderBody(envelope.body) : envelope;
+  const failure = classifyQoderError(envelope, body, event);
+  if (failure) return { failure };
+  if (body === "[DONE]") return { done: true };
+  if (typeof body === "string" && body.trimStart().startsWith("{")) {
+    throw new Error("Malformed Qoder SSE event");
+  }
+  if (!body || typeof body !== "object") return null;
+  return { body, metadata: typeof envelope.body !== "string" && !body.choices && !body.usage };
+}
+
+/**
+ * The peek and live stream share one decoder, paused event iterator and read.
+ * Use the same packet ceiling as CommandCode: bytes alone don't bound empty
+ * packets. After handoff, yield between silent batches so watchdogs can run.
+ */
+async function nextQoderFrame(reader, cursor, deadline) {
+  let bytes = QODER_SSE_PEEK_MAX_BYTES;
+  let reads = COMMANDCODE_PEEK_LIMITS.chunks;
+  let events = COMMANDCODE_PEEK_LIMITS.chunks;
+  while (!cursor.closed) {
+    if (deadline && performance.now() >= deadline.until) return;
+    if (cursor.events && events) {
+      const next = cursor.events.next();
+      if (!next.done) {
+        events--;
+        const frame = decodeQoderFrame(next.value);
+        if (!frame) continue;
+        if (!deadline || !frame.metadata) return frame;
+        // Metadata precedes some queue denials. Preserve it only for a live
+        // stream, without committing HTTP success before inspecting the denial.
+        (cursor.prefix ??= []).push(frame);
+        continue;
       }
-      chunks.push(result.value);
-      const remaining = QODER_SSE_PEEK_MAX_BYTES - bytes;
-      bytes += result.value.byteLength;
-      if (parse(result.value.byteLength > remaining ? result.value.subarray(0, remaining) : result.value)) break;
+      cursor.events = null;
     }
-    return { chunks, failure };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    if (!events || !bytes || !reads) {
+      if (deadline) return;
+      await yieldToIO();
+      bytes = QODER_SSE_PEEK_MAX_BYTES;
+      reads = events = COMMANDCODE_PEEK_LIMITS.chunks;
+      continue;
+    }
+    if (cursor.eof) return { done: true };
+    if (!cursor.tail) {
+      const read = cursor.pendingRead ??= reader.read();
+      const packet = deadline ? await Promise.race([read, deadline.expired]) : await read;
+      if (cursor.closed || !packet) return;
+      cursor.pendingRead = null;
+      if (packet.done) {
+        cursor.eof = true;
+        reader.releaseLock();
+        cursor.events = cursor.parser.end();
+        continue;
+      }
+      reads--;
+      if (!packet.value.byteLength) continue;
+      cursor.tail = packet.value;
+    }
+
+    // Don't decode an oversized packet past the inspection or work budget.
+    const chunk = cursor.tail;
+    cursor.tail = chunk.byteLength > bytes ? chunk.subarray(bytes) : null;
+    cursor.events = cursor.parser.feed(cursor.tail ? chunk.subarray(0, bytes) : chunk);
+    bytes -= Math.min(bytes, chunk.byteLength);
   }
 }
 
@@ -390,113 +386,95 @@ async function wrapQoderSSE(response, _model, signal) {
   const contentType = response.headers.get("content-type") || "";
   if (contentType && !contentType.toLowerCase().includes("text/event-stream")) return response;
   const reader = response.body.getReader();
-  let cancellation;
-  const cancelReader = () => {
-    if (!cancellation) cancellation = reader.cancel().catch(() => {});
-    return cancellation;
+  const cursor = { parser: createSSEParser(), events: null, tail: null, pendingRead: null, prefix: null, eof: false, closed: false };
+  let first;
+  let output;
+  const onAbort = () => {
+    output?.error(signal.reason);
+    close(signal.reason);
   };
-  let peek;
-  try {
-    peek = await peekFirstQoderFrame(reader, signal);
-  } catch (error) {
-    await cancelReader();
+  function releaseInput(reason) {
+    cursor.parser.reset();
+    cursor.events = cursor.tail = cursor.pendingRead = null;
+    if (cursor.eof) return;
+    cursor.eof = true;
+    // Local reads settle on cancellation, even if transport cleanup hangs.
+    void reader.cancel(reason).catch(() => {});
     reader.releaseLock();
-    throw error;
   }
-  if (peek.failure) {
-    await cancelReader();
-    reader.releaseLock();
-    return qoderErrorResponse(peek.failure);
+  function close(reason) {
+    if (cursor.closed) return;
+    cursor.closed = true;
+    signal?.removeEventListener("abort", onAbort);
+    first = cursor.prefix = null;
+    releaseInput(reason);
   }
 
+  let timer;
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    first = await nextQoderFrame(reader, cursor, {
+      until: performance.now() + QODER_SSE_PEEK_TIMEOUT_MS,
+      expired: new Promise(resolve => { timer = setTimeout(resolve, QODER_SSE_PEEK_TIMEOUT_MS); }),
+    });
+    signal?.throwIfAborted();
+  } catch (error) {
+    close(signal?.reason ?? error);
+    signal?.throwIfAborted();
+    // Interrupted HTTP success isn't evidence the generation was rejected.
+    return Response.json({ error: { message: "Qoder stream interrupted" } },
+      { status: HTTP_STATUS.BAD_GATEWAY, headers: { "x-should-retry": "false" } });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const noRetry = response.headers.get("x-should-retry") === "false";
+  if (first?.failure) {
+    const { failure } = first;
+    close();
+    return qoderErrorResponse(failure, noRetry);
+  }
+
+  const headers = { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" };
+  if (noRetry || !first?.done) headers["x-should-retry"] = "false";
+  const init = { status: response.status, statusText: response.statusText, headers };
+  // A terminal may already follow buffered metadata. Don't hold its socket
+  // open while waiting for the consumer to drain those frames.
+  if (first?.done) releaseInput();
+
   const encoder = new TextEncoder();
-  let terminal = false;
-  let closed = false;
-  let onAbort;
+  let index = 0;
   const stream = new ReadableStream({
-    start(controller) {
-      const emit = (data) => controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-      const parse = createQoderEventParser((data) => {
-        if (closed || terminal) return true;
-        if (data === "[DONE]") {
-          terminal = true;
-          emit("[DONE]");
-          return true;
+    start(controller) { output = controller; },
+    async pull(controller) {
+      try {
+        let frame;
+        if (cursor.prefix) {
+          frame = cursor.prefix[index++];
+          if (index === cursor.prefix.length) cursor.prefix = null;
+        } else {
+          frame = first ?? await nextQoderFrame(reader, cursor);
+          first = null;
         }
-        let envelope;
-        try { envelope = JSON.parse(data); } catch { return false; }
-        const failure = classifyQoderError(envelope);
-        if (failure) {
-          emit(JSON.stringify({ error: failure.error }));
-          emit("[DONE]");
-          terminal = true;
-          return true;
+        if (cursor.closed) return;
+        if (frame.body) {
+          controller.enqueue(encoder.encode(sseChunk(frame.body)));
+          return;
         }
-        const inner = Object.hasOwn(envelope || {}, "body") ? envelope.body : envelope;
-        if (!inner) return false;
-        if (inner === "[DONE]") {
-          emit("[DONE]");
-          terminal = true;
-          return true;
-        }
-        // Re-encode parsed JSON rather than stripping newlines from the message.
-        const parsed = parseQoderBody(inner);
-        if (parsed && typeof parsed === "object") emit(JSON.stringify(parsed));
-        return false;
-      });
-      onAbort = () => {
-        if (closed) return;
-        closed = true;
-        controller.error(signal.reason);
-        void cancelReader();
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      void (async () => {
-        try {
-          signal?.throwIfAborted();
-          for (const bytes of peek.chunks) {
-            if (parse(bytes)) break;
-          }
-          if (!terminal && peek.upstreamDone) parse(null, true);
-          let pendingRead = peek.pendingRead;
-          while (!terminal && !closed && !peek.upstreamDone) {
-            const { done, value } = await (pendingRead || reader.read());
-            pendingRead = null;
-            if (closed) break;
-            if (done) {
-              parse(null, true);
-              break;
-            }
-            parse(value);
-          }
-          if (!closed) {
-            if (!terminal) controller.enqueue(encoder.encode(SSE_DONE));
-            closed = true;
-            controller.close();
-          }
-        } catch (error) {
-          if (!closed) {
-            closed = true;
-            controller.error(error);
-          }
-        } finally {
-          signal?.removeEventListener("abort", onAbort);
-          await cancelReader();
-          reader.releaseLock();
-        }
-      })();
+        if (frame.failure) controller.enqueue(encoder.encode(sseChunk(frame.failure.payload)));
+        close();
+        controller.enqueue(encoder.encode(SSE_DONE));
+        controller.close();
+      } catch (error) {
+        if (cursor.closed) return;
+        close(error);
+        controller.error(error);
+      }
     },
-    cancel() {
-      closed = true;
-      signal?.removeEventListener("abort", onAbort);
-      return cancelReader();
-    },
-  });
-  return new Response(stream, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
-  });
+    cancel: close,
+  }, { highWaterMark: 0 });
+  return new Response(stream, init);
 }
 
 export class QoderExecutor extends BaseExecutor {
@@ -520,6 +498,7 @@ export class QoderExecutor extends BaseExecutor {
   //   - COSY headers built from the *encoded* body bytes
   //   - response stream re-wrapped from {statusCodeValue, body} to OpenAI SSE
   async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {
+    signal?.throwIfAborted();
     // PAT (pt-...) → exchange for short-lived job token + resolve userId so
     // downstream COSY signing + catalog fetch work. Device tokens (dt-...) and
     // job tokens (jt-...) skip this and are used directly.
@@ -528,6 +507,7 @@ export class QoderExecutor extends BaseExecutor {
       try {
         credentials = await resolveQoderCredentials(credentials, proxyOptions, signal);
       } catch (err) {
+        signal?.throwIfAborted();
         log?.error?.("QODER", `PAT exchange failed: ${err.message}`);
         const fakeResp = new Response(
           JSON.stringify({ error: { message: `qoder PAT exchange failed: ${err.message}` } }),
@@ -563,6 +543,7 @@ export class QoderExecutor extends BaseExecutor {
     try {
       ({ qoderKey, payload } = await buildQoderRequestBody({ model, body, credentials, log, proxyOptions, signal }));
     } catch (err) {
+      signal?.throwIfAborted();
       const fakeResp = new Response(
         JSON.stringify({ error: { message: err.message } }),
         { status: 400, headers: { "Content-Type": "application/json" } },

@@ -146,3 +146,268 @@ describe("Qoder SSE preheader inspection", () => {
     expect(await result.response.json()).toEqual(answer);
   });
 });
+
+describe("Qoder SSE stream ownership", () => {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const usage = { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 };
+  const trailer = { choices: [], usage };
+  const data = body => `data: ${JSON.stringify(body)}\n\n`;
+  const done = "data: [DONE]\n\n";
+
+  it("does not read ahead of demand, even with multiple events per packet and a stalled consumer", async () => {
+    const cleanup = Promise.withResolvers();
+    const cancel = vi.fn(() => cleanup.promise);
+    const packets = [frame(answer) + frame(trailer), frame("[DONE]") + frame({ choices: [{ delta: { content: "late" } }] })];
+    let pulls = 0;
+    const source = new ReadableStream({
+      pull(controller) {
+        if (pulls === packets.length) throw new Error("read past terminal");
+        controller.enqueue(encoder.encode(packets[pulls++]));
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    try {
+      const { response } = await execute(new Response(source));
+      await nextTurn();
+      expect(pulls).toBe(1);
+      const reader = response.body.getReader();
+      for (const event of [answer, trailer]) {
+        const chunk = await reader.read();
+        expect(new TextDecoder().decode(chunk.value)).toBe(data(event));
+        await nextTurn();
+        expect(pulls).toBe(1);
+      }
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(done);
+      expect((await reader.read()).done).toBe(true);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(source.locked).toBe(false);
+      expect(fetchUpstream).toHaveBeenCalledOnce();
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
+  it("releases an observed terminal without waiting for buffered metadata to be consumed", async () => {
+    const metadata = { request_id: "initial" };
+    const cancel = vi.fn();
+    const original = upstream([frame(metadata) + done + frame(answer)], { keepOpen: true, cancel });
+    const { response } = await execute(original);
+    expect(original.body.locked).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await response.text()).toBe(data(metadata) + done);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("stops an active pull on downstream disconnect without waiting on cleanup or a second abort", async () => {
+    const caller = new AbortController();
+    const reason = new Error("downstream disconnected");
+    const waiting = Promise.withResolvers();
+    const cleanup = Promise.withResolvers();
+    const cancel = vi.fn(() => cleanup.promise);
+    const source = new ReadableStream({
+      start(controller) { controller.enqueue(encoder.encode(frame(answer))); },
+      pull() { waiting.resolve(); },
+      cancel,
+    }, { highWaterMark: 0 });
+    try {
+      const { response } = await execute(new Response(source), caller.signal);
+      const reader = response.body.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(data(answer));
+      const next = reader.read();
+      await waiting.promise;
+      const cancelled = reader.cancel(reason).then(() => true);
+      expect(await Promise.race([cancelled, nextTurn()])).toBe(true);
+      expect((await next).done).toBe(true);
+      caller.abort(new Error("late abort"));
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+      expect(source.locked).toBe(false);
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
+  it("returns the initial queue rejection and unlocks while cancellation is still pending", async () => {
+    const cleanup = Promise.withResolvers();
+    const cancel = vi.fn(() => cleanup.promise);
+    const error = { code: 10605, message: "Queue limit", retryAfterSeconds: 17 };
+    const original = upstream([frame({ request_id: "initial" }) + frame(error, 403)], { keepOpen: true, cancel });
+    try {
+      const result = await Promise.race([execute(original), nextTurn()]);
+      expect(result?.response.status).toBe(429);
+      expect(result.response.headers.get("retry-after")).toBe("17");
+      expect(result.response.headers.get("x-should-retry")).toBeNull();
+      expect(await result.response.json()).toEqual({ error });
+      expect(original.body.locked).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetchUpstream).toHaveBeenCalledOnce();
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
+  it.each(["usage", "header"])("preserves terminal %s evidence on an initial provider denial", async evidence => {
+    const error = { code: "112", message: "Quota exhausted" };
+    const payload = evidence === "usage" ? { error, usage } : { error };
+    const original = upstream([frame(JSON.stringify(payload), 403)]);
+    if (evidence === "header") original.headers.set("x-should-retry", "false");
+    const { response } = await execute(original);
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.json()).toEqual(payload);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it.each(["empty", "tiny"])("bounds synchronous %s packets and yields to caller cancellation after handoff", async kind => {
+    const caller = new AbortController();
+    const reason = new Error("stop silent stream");
+    const chunk = encoder.encode(kind === "tiny" ? "\n" : "");
+    const cancel = vi.fn();
+    let pulls = 0;
+    const source = new ReadableStream({
+      pull(controller) {
+        if (++pulls > 4096) throw new Error("silent producer starved cancellation");
+        controller.enqueue(chunk);
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    const { response } = await execute(new Response(source), caller.signal);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(pulls).toBeLessThan(4096);
+    const reader = response.body.getReader();
+    const rejected = expect(reader.read()).rejects.toBe(reason);
+    setImmediate(() => caller.abort(reason));
+    await rejected;
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+    expect(source.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it.each(["peek", "idle", "pull", "downstream"])("releases a stalled %s read without waiting for transport cleanup", async stage => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const caller = new AbortController();
+    const reason = new Error("client left");
+    const waiting = Promise.withResolvers();
+    const cleanup = Promise.withResolvers();
+    const cancel = vi.fn(() => cleanup.promise);
+    const source = new ReadableStream({
+      pull() { waiting.resolve(); },
+      cancel,
+    }, { highWaterMark: 0 });
+
+    try {
+      const pending = execute(new Response(source), caller.signal);
+      await waiting.promise;
+      if (stage === "peek") {
+        const rejected = expect(pending).rejects.toBe(reason);
+        caller.abort(reason);
+        await rejected;
+      } else {
+        await vi.advanceTimersByTimeAsync(QODER_SSE_PEEK_TIMEOUT_MS);
+        const { response } = await pending;
+        const reader = response.body.getReader();
+        if (stage === "downstream") {
+          const settled = reader.cancel(reason).then(() => true);
+          expect(await Promise.race([settled, nextTurn()])).toBe(true);
+          caller.abort(new Error("late abort"));
+        } else {
+          const read = stage === "pull" ? reader.read() : null;
+          caller.abort(reason);
+          await expect(read ?? reader.read()).rejects.toBe(reason);
+        }
+      }
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(reason);
+      expect(source.locked).toBe(false);
+      expect(fetchUpstream).toHaveBeenCalledOnce();
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
+  it("keeps split UTF-8, CRLF, trailing usage and the same pending read across the peek deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const waiting = Promise.withResolvers();
+    const packet = encoder.encode((frame(JSON.stringify(answer)) + frame(trailer) + done + frame(answer)).replaceAll("\n", "\r\n"));
+    const split = packet.indexOf(0xf0) + 1;
+    let upstreamController;
+    let pulls = 0;
+    const source = new ReadableStream({
+      start(controller) { upstreamController = controller; controller.enqueue(packet.subarray(0, split)); },
+      pull() { pulls++; waiting.resolve(); },
+    }, { highWaterMark: 0 });
+    const pending = execute(new Response(source));
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(QODER_SSE_PEEK_TIMEOUT_MS);
+    const { response } = await pending;
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    upstreamController.enqueue(packet.subarray(split));
+    await nextTurn();
+    expect(pulls).toBe(1);
+    expect(await response.text()).toBe(data(answer) + data(trailer) + done);
+    expect(source.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("keeps errors crossing the byte limit in-band, with measured usage but no invented completion", async () => {
+    const prefix = `:${"h".repeat(QODER_SSE_PEEK_MAX_BYTES - 12)}\n\n`;
+    const error = { code: "110", message: "Quota exhausted" };
+    const original = upstream([prefix + frame({ error, usage }, 403) + frame(answer)]);
+    const { response } = await execute(original);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).toBe(data({ error, usage }) + done);
+    expect(original.body.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("stops on a named SSE error after output rather than forwarding a subsequent success", async () => {
+    const error = { message: "Upstream generation failed" };
+    const original = upstream([frame(answer) + "event: error\n" + data(error) + frame(trailer) + done]);
+    const { response } = await execute(original);
+    expect(await response.text()).toBe(data(answer) + data({ error }) + done);
+    expect(original.body.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("does not replace a truncated error envelope with a successful terminal", async () => {
+    const original = upstream([frame(answer) + 'data: {"statusCodeValue":503,"body":']);
+    const { response } = await execute(original);
+    const reader = response.body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(data(answer));
+    await expect(reader.read()).rejects.toThrow("Malformed Qoder SSE event");
+    expect(original.body.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("does not replay or disclose a transport failure during inspection", async () => {
+    const source = new ReadableStream({
+      start(controller) { controller.enqueue(encoder.encode(": keepalive\n\n")); },
+      pull(controller) { controller.error(new Error("private transport detail")); },
+    }, { highWaterMark: 0 });
+    const { response } = await execute(new Response(source));
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("private transport detail");
+    expect(source.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+
+  it("propagates a rejected handed-off read instead of synthesizing a successful terminal", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const waiting = Promise.withResolvers();
+    const failure = new Error("interrupted stream");
+    let upstreamController;
+    const source = new ReadableStream({
+      pull(controller) { upstreamController = controller; waiting.resolve(); },
+    }, { highWaterMark: 0 });
+    const pending = execute(new Response(source));
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(QODER_SSE_PEEK_TIMEOUT_MS);
+    const { response } = await pending;
+    upstreamController.error(failure);
+    await nextTurn();
+    await expect(response.text()).rejects.toBe(failure);
+    expect(source.locked).toBe(false);
+    expect(fetchUpstream).toHaveBeenCalledOnce();
+  });
+});
