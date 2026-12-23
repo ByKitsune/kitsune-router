@@ -28,6 +28,11 @@ For example, these settings rotate ties globally, preserve conversation affinity
 - Each attempt reserves its account during selection, before sending the request. The reservation lasts through processing and streaming. Completion, errors, cancellation and retries release it. A long stream counts as one active request regardless of token volume.
 - Counters are local to one server worker. Restarting or importing a database clears them. Separate processes and hosts schedule independently. Least busy keeps bounded tie history in memory. Automatic and Least busy add no account usage timestamp writes for scheduling. Normal request accounting still applies.
 - Account selection covers chat and responses, embeddings, web search and fetch, image and video generation, speech and transcription. An asynchronous job can keep running at the provider after its HTTP request completes.
+- A Fusion panel admits at most four concurrent model calls across nested panels
+  in one request. Answers retain panel order. An expired deadline, cancellation
+  or terminal failure stops queued calls. A short quorum grace can end before
+  every seat starts. Ordinary ordered fallback does not run competing paid
+  requests in parallel.
 
 ## Reproduce the burst check
 
@@ -42,3 +47,17 @@ The local test with three eligible accounts and Bun 1.4.5 observed the following
 | Round Robin, sticky limit 20 | 8 | 8 | 8 | 24 |
 
 This checks overlapping work and duplicate dispatches. In live traffic, differing completion times, pins and eligibility can produce different totals.
+
+For a loopback check through the actual Chat route with three synthetic
+accounts, run:
+
+```sh
+bun --no-env-file --tsconfig-override jsconfig.json scripts/benchmark-sqlite-usage.mjs chat-mixed 96 96 3
+```
+
+The arguments are request count, concurrency and account count. Requests
+alternate between JSON and SSE. The check validates replies, one upstream
+submission per request and an empty pending set. It reopens a disposable
+SQLite database and compares per-account assignments, key attribution,
+unique events and token totals. It reports the observed distribution rather
+than requiring equal counts under different completion timings.
