@@ -1,37 +1,23 @@
-// Operator-declared model capabilities, read from the kv `customModels` scope.
-//
-// The dashboard lets an operator tick capabilities (vision, reasoning, ...) on a
-// model they added by hand; that declaration is persisted on the model record.
-// Both the /v1/models listing and the request-path modality strip need it, and
-// the request path runs on every chat completion — so this module caches the
-// whole scope in memory and only re-reads when the cache is invalidated or TTLs
-// out.
-//
-// Match the request's provider and full native model ID. The same model name
-// on different gateways (or chat/STT rows) must not share operator overrides.
+// Request admission and model discovery share the repository's immutable
+// custom-model snapshot. Its persisted revisions cover both declarations
+// and node ownership, including changes committed by other SQLite workers.
 
 import { getCustomModels } from "../../src/lib/db/repos/aliasRepo.js";
 import { getDbImportGeneration } from "../../src/lib/db/helpers/importGeneration.js";
 import { canonicalizeProviderId } from "./identity.js";
 import { capabilitiesFromServiceKind } from "./capabilities.js";
 
-/** How long a resolved snapshot stays fresh, in ms. */
-const TTL_MS = 30_000;
-
-/** @type {Map<string, object>} canonical provider/native model ID -> chat caps */
-let cache = new Map();
-let cacheAt = 0;
-let inflight = null;
-let generation = 0;
-let importGeneration = getDbImportGeneration();
+// Index each snapshot once without retaining a closed adapter's data or
+// allowing a late read to replace the index for a newer snapshot.
+let indexes = new WeakMap();
 
 function keyFor(provider, model) {
   return JSON.stringify([canonicalizeProviderId(provider), model]);
 }
 
-async function load(version, importedVersion) {
-  const models = await getCustomModels();
-  if (version !== generation || importedVersion !== getDbImportGeneration()) return;
+function indexFor(models) {
+  const cached = indexes.get(models);
+  if (cached) return cached;
   const next = new Map();
   const imageModels = new Map();
   for (const record of models) {
@@ -40,21 +26,17 @@ async function load(version, importedVersion) {
     if (kind !== "llm" && kind !== "imageToText") continue;
     const key = keyFor(record.providerAlias, record.id);
     const caps = { ...capabilitiesFromServiceKind(kind), ...(record.caps && typeof record.caps === "object" ? record.caps : {}) };
-    if (Object.keys(caps).length) (kind === "llm" ? next : imageModels).set(key, caps);
+    if (Object.keys(caps).length) (kind === "llm" ? next : imageModels).set(key, Object.freeze(caps));
   }
-  for (const [key, caps] of imageModels) next.set(key, { ...caps, ...next.get(key) });
-  cache = next;
-  cacheAt = Date.now();
-  return cache;
+  for (const [key, caps] of imageModels) {
+    next.set(key, next.has(key) ? Object.freeze({ ...caps, ...next.get(key) }) : caps);
+  }
+  indexes.set(models, next);
+  return next;
 }
 
-/** Drop the cache so the next read reflects a fresh write. */
 export function invalidateDeclaredModelCaps() {
-  cache = new Map();
-  cacheAt = 0;
-  inflight = null;
-  generation++;
-  importGeneration = getDbImportGeneration();
+  indexes = new WeakMap();
 }
 
 /**
@@ -66,31 +48,19 @@ export function invalidateDeclaredModelCaps() {
  */
 export async function getDeclaredModelCaps(provider, model) {
   if (!provider || typeof model !== "string" || !model) return undefined;
-  if (importGeneration !== getDbImportGeneration()) invalidateDeclaredModelCaps();
-
-  const fresh = Date.now() - cacheAt < TTL_MS;
-  if (!fresh) {
-    const version = generation;
-    const importedVersion = importGeneration;
-    // Collapse concurrent misses into one query.
-    if (!inflight) {
-      const pending = load(version, importedVersion).finally(() => {
-        if (inflight === pending) inflight = null;
-      });
-      inflight = pending;
-    }
+  let models, before, imported;
+  do {
+    before = indexes;
+    imported = getDbImportGeneration();
     try {
-      await inflight;
+      models = await getCustomModels();
     } catch {
-      // A read failure must not break the request: fall through to the
-      // static-table guess rather than surfacing an error here.
+      // A failed read falls back to static capabilities, never stale overrides.
       return undefined;
     }
-    if (version !== generation || importedVersion !== getDbImportGeneration()) {
-      return getDeclaredModelCaps(provider, model);
-    }
-  }
+  } while (before !== indexes || imported !== getDbImportGeneration());
 
+  const cache = indexFor(models);
   const exact = cache.get(keyFor(provider, model));
   if (exact) return exact;
   // Decorated routing inputs are a fallback only: "nvidia/nvidia/model"

@@ -265,6 +265,60 @@ describe("bounded scoped configuration cache", () => {
     expect(await db.getProviderConnectionById(inserted.id)).toBeNull();
   });
 
+  it("refreshes runtime CodeBuddy overrides after sibling inserts, edits and deletes without a TTL wait (#6194)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { getDeclaredModelCaps } = await import("open-sse/providers/declaredCaps.js");
+    const { getEffectiveModelCapabilities } = await import("@/sse/services/model.js");
+    const id = "deepseek-v4.1-flash";
+    const write = rows => childWrite(`for (const row of ${JSON.stringify(rows)}) await repos.addCustomModel(row);`);
+    expect(await getDeclaredModelCaps("codebuddy-cn", id)).toBeUndefined();
+    expect(await getDeclaredModelCaps("cbai", id)).toBeUndefined();
+    await write([
+      { providerAlias: "cbcn", id, caps: { vision: false, maxInput: 32000 } },
+      { providerAlias: "cbai", id, caps: { vision: true } },
+      { providerAlias: "cbcn", id, type: "stt", caps: { vision: true, audioInput: true } },
+    ]);
+    const [cn, intl] = await Promise.all([
+      getEffectiveModelCapabilities(`codebuddy-cn/${id}`),
+      getEffectiveModelCapabilities(`cbai/${id}`),
+    ]);
+    expect(cn).toMatchObject({ vision: false, maxInput: 32000 });
+    expect(intl.vision).toBe(true);
+    await write([
+      { providerAlias: "cbcn", id, caps: { vision: true } },
+      { providerAlias: "cbai", id, caps: { vision: false } },
+    ]);
+    const reads = await Promise.all([
+      getDeclaredModelCaps("codebuddy-cn", id),
+      getDeclaredModelCaps("cbcn", `cbcn/${id}`),
+      getDeclaredModelCaps("codebuddy-intl", id),
+      getEffectiveModelCapabilities(`cbcn/${id}`),
+      getEffectiveModelCapabilities(`codebuddy-intl/${id}`),
+    ]);
+    expect(reads[0]).toEqual({ vision: true, maxInput: 32000 });
+    expect(reads[1]).toBe(reads[0]);
+    expect(reads[2]).toEqual({ vision: false });
+    expect(reads[3]).toMatchObject({ vision: true, maxInput: 32000 });
+    expect(reads[4].vision).toBe(false);
+    await childWrite(`await repos.deleteCustomModel({ providerAlias: "cbcn", id: ${JSON.stringify(id)} });`);
+    expect(await getDeclaredModelCaps("codebuddy-cn", id)).toBeUndefined();
+    expect(await getDeclaredModelCaps("cbai", id)).toEqual({ vision: false });
+  });
+
+  it("rechecks ownership when a sibling restores or removes a node without republishing its declarations", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { getDeclaredModelCaps } = await import("open-sse/providers/declaredCaps.js");
+    const providerAlias = "openai-compatible-chat-restored";
+    const id = "vendor/tenant-vision";
+    await db.addCustomModel({ providerAlias, id, caps: { vision: true } });
+    const read = () => getDeclaredModelCaps(providerAlias, id);
+    expect(await read()).toBeUndefined();
+    await childWrite(`await repos.createProviderNode({ id: ${JSON.stringify(providerAlias)}, type: "openai-compatible", name: "test", prefix: "restored" });`);
+    expect(await read()).toEqual({ vision: true });
+    await childWrite(`await repos.deleteProviderNode(${JSON.stringify(providerAlias)});`);
+    expect(await read()).toBeUndefined();
+  });
+
   it("invalidates settings, pricing and alias-derived model snapshots across processes without a TTL wait", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const { getCachedModelsResponse } = await import("@/lib/modelsResponseCache.js");
@@ -299,19 +353,26 @@ describe("bounded scoped configuration cache", () => {
     await db.updateSettings({ stickyRoundRobinLimit: 2 });
     await db.updatePricing({ "import-fixture": { model: { input: 1, output: 2 } } });
     await db.setModelAlias("import-alias", "provider/old");
+    const { getDeclaredModelCaps } = await import("open-sse/providers/declaredCaps.js");
+    await db.addCustomModel({ providerAlias: "cbcn", id: "vendor/vision", caps: { vision: true } });
+    const readCaps = () => getDeclaredModelCaps("codebuddy-cn", "vendor/vision");
+    const beforeImport = await readCaps();
+    expect(beforeImport).toEqual({ vision: true });
     const warm = { nodes: await db.getProviderNodes(), combo: await db.getComboById(combo.id), connections: await db.getProviderConnections(), settings: await db.exportSettings(), pricing: await db.getPricing() };
     const { getCachedModelsResponse } = await import("@/lib/modelsResponseCache.js");
     const options = { dataset: "import-proof", access: "public" };
     const catalog = await getCachedModelsResponse(() => db.getModelAliases(), options);
     const failed = await childWrite(`const next = structuredClone(await repos.exportDb()); next.settings.stickyRoundRobinLimit = 9; next.providerNodes[0].prefix = "rolled-back"; next.providerConnections[0].apiKey = "rolled-back"; next.combos = [{ id: "invalid", name: null }]; try { await repos.importDb(next); throw new Error("Expected constraint failure"); } catch (error) { if (!/NOT NULL constraint failed: combos.name/.test(error.message)) throw error; return true; }`);
     expect(failed).toBe(true);
+    expect(await readCaps()).toBe(beforeImport);
     expect(await db.getProviderNodes()).toBe(warm.nodes);
     expect(await db.getComboById(combo.id)).toBe(warm.combo);
     expect(await db.getProviderConnections()).toBe(warm.connections);
     expect(await db.exportSettings()).toBe(warm.settings);
     expect(await db.getPricing()).toBe(warm.pricing);
     expect(await getCachedModelsResponse(() => db.getModelAliases(), options)).toBe(catalog);
-    await childWrite('const next = structuredClone(await repos.exportDb()); next.settings.stickyRoundRobinLimit = 9; next.providerNodes[0].prefix = "committed"; next.providerConnections[0].apiKey = "committed-key"; next.combos[0].models = ["provider/committed"]; next.modelAliases = { "import-alias": "provider/committed" }; next.pricing = { "import-fixture": { model: { input: 4, output: 8 } } }; await repos.importDb(next);');
+    await childWrite('const next = structuredClone(await repos.exportDb()); next.settings.stickyRoundRobinLimit = 9; next.providerNodes[0].prefix = "committed"; next.providerConnections[0].apiKey = "committed-key"; next.combos[0].models = ["provider/committed"]; next.modelAliases = { "import-alias": "provider/committed" }; next.pricing = { "import-fixture": { model: { input: 4, output: 8 } } }; next.customModels[0].caps.vision = false; await repos.importDb(next);');
+    expect(await readCaps()).toEqual({ vision: false });
     expect(await db.getProviderNodeById(node.id)).toMatchObject({ prefix: "committed" });
     expect(await db.getComboById(combo.id)).toMatchObject({ models: ["provider/committed"] });
     expect(await db.getProviderConnections()).toMatchObject([{ apiKey: "committed-key" }]);

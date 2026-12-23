@@ -2,10 +2,12 @@ import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { makeKv } from "../helpers/kvStore.js";
 import { isProviderNodeId } from "../helpers/nodeOwnership.js";
+import { getScopedCache } from "../helpers/scopedCache.js";
+import { invalidateCommittedScopes } from "../helpers/cacheRevisions.js";
 
 const aliasKv = makeKv("modelAliases");
-const customKv = makeKv("customModels");
 const mitmKv = makeKv("mitmAlias");
+const CUSTOM_MODEL_SCOPES = ["customModels", "nodes"];
 
 // modelAliases: key=alias, value=modelString
 export async function getModelAliases() {
@@ -25,15 +27,20 @@ function customKey(providerAlias, id, type) {
   return `${providerAlias}|${id}|${type}`;
 }
 
-export async function getCustomModels() {
-  const all = await customKv.getAll();
-  const models = Object.values(all);
+function readCustomModels(db) {
+  const models = db.all("SELECT value FROM kv WHERE scope = 'customModels'").map(row => parseJson(row.value));
   if (!models.some(model => isProviderNodeId(model?.providerAlias))) return models;
-  const db = await getAdapter();
-  const nodes = new Set(db.all(`SELECT id FROM providerNodes`).map(node => node.id));
+  const nodes = new Set(db.all("SELECT id FROM providerNodes").map(node => node.id));
   // Prior versions left declarations behind on node removal. Hide only this
   // reserved ID namespace; retain the underlying KV/export data for recovery.
   return models.filter(model => !isProviderNodeId(model?.providerAlias) || nodes.has(model.providerAlias));
+}
+
+// A node restoration can make a saved declaration visible without changing
+// the KV row. SQLite triggers revision both scopes in the writer's transaction.
+export async function getCustomModels() {
+  const db = await getAdapter();
+  return getScopedCache(db, "customModels").get(["customModels", "internal", "list"], CUSTOM_MODEL_SCOPES, () => readCustomModels(db));
 }
 
 // Atomic upsert inside transaction to prevent duplicate races.
@@ -55,11 +62,14 @@ export async function addCustomModel({ providerAlias, id, type = "llm", name, ca
     db.run(`INSERT INTO kv(scope, key, value) VALUES('customModels', ?, ?)`, [k, value]);
     added = true;
   });
+  invalidateCommittedScopes(db, ["customModels"]);
   return added;
 }
 
 export async function deleteCustomModel({ providerAlias, id, type = "llm" }) {
-  await customKv.remove(customKey(providerAlias, id, type));
+  const db = await getAdapter();
+  const result = db.run("DELETE FROM kv WHERE scope = 'customModels' AND key = ?", [customKey(providerAlias, id, type)]);
+  if (result.changes) invalidateCommittedScopes(db, ["customModels"]);
 }
 
 // mitmAlias: key=toolName, value=mappings object
