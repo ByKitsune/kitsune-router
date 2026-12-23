@@ -1,9 +1,11 @@
 // Antigravity image adapter - delegates to the executor for correct request
 // envelope (project, model, requestType, sessionId) and auth headers.
-import { nowSec, parseMediaError, sizeToAspectRatio } from "./_base.js";
+import { invalidImageReference, nowSec, parseMediaError, readImageProviderJson, resolveImageReferences, sizeToAspectRatio } from "./_base.js";
 import { getExecutor } from "../../executors/index.js";
-import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
-import { createAccountTransport, hasAccountProxyPolicy, isAccountRoutingFailure } from "../../utils/accountTransport.js";
+import { detectImageMime, parseDataUri } from "../../translator/concerns/image.js";
+import { createAccountTransport, discardAccountResponse, isAccountRoutingFailure } from "../../utils/accountTransport.js";
+import { redactClientDiagnostic } from "../../utils/clientErrors.js";
+import { ANTIGRAVITY_REFERENCE_TIMEOUT_MS, MAX_IMAGE_REFERENCES } from "../../config/mediaConfig.js";
 import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 
 import { verifyGoogleAccess, blockGoogleAccess } from "../../services/projectId.js";
@@ -16,34 +18,19 @@ function accessFailure(status = 503) {
   });
 }
 
-// Convert image input (data URI, remote URL, or raw base64) to Gemini inlineData.
-async function resolveImageInput(input, signal, transport) {
-  if (!input || typeof input !== "string") return null;
+function imageReference(input) {
+  if (typeof input !== "string" || !input) throw invalidImageReference();
+  if (/^https?:\/\//i.test(input)) return input;
 
-  let parsed = parseDataUri(input);
-
-  if (!parsed && /^https?:\/\//i.test(input)) {
-    // This public-IP-pinned loader cannot delegate DNS validation to a proxy.
-    // Never silently download outside an explicitly selected account route.
-    if (hasAccountProxyPolicy(transport?.proxyOptions)) {
-      throw new Error("[ProxyFetch] Remote image references require inline data when an account proxy is configured");
-    }
-    const fetched = await fetchImageAsBase64(input, { timeoutMs: 15000, signal });
-    signal?.throwIfAborted();
-    parsed = fetched ? parseDataUri(fetched.url) : null;
+  const parsed = parseDataUri(input);
+  if (parsed?.mimeType.startsWith("image/")) {
+    const detected = detectImageMime(Buffer.from(parsed.base64.slice(0, 32), "base64"));
+    return { mimeType: detected || parsed.mimeType, base64: parsed.base64 };
   }
-
-  if (parsed?.mimeType?.startsWith("image/")) {
-    const detectedMime = detectImageMime(Buffer.from(parsed.base64.slice(0, 32), "base64"));
-    return { inlineData: { mimeType: detectedMime || parsed.mimeType, data: parsed.base64 } };
+  if (input.length > 100 && /^[A-Za-z0-9+/]/.test(input)) {
+    return { mimeType: "image/png", base64: input };
   }
-
-  // Raw base64 string (assume PNG)
-  if (/^[A-Za-z0-9+/]/.test(input) && input.length > 100 && !input.startsWith("http")) {
-    return { inlineData: { mimeType: "image/png", data: input } };
-  }
-
-  return null;
+  throw invalidImageReference();
 }
 
 function buildImagePrompt(prompt, referenceCount) {
@@ -111,26 +98,16 @@ export default {
     const executor = getExecutor("antigravity");
     if (!executor) throw new Error("Antigravity executor not found");
 
-    // Collect all image inputs (single image or array of images)
-    const imageInputs = [];
-    if (Array.isArray(body.images)) imageInputs.push(...body.images);
-    if (Array.isArray(body.image)) imageInputs.push(...body.image);
-    else if (body.image) imageInputs.push(body.image);
-
-    const parts = [];
-    for (const input of imageInputs) {
-      const inlineData = await resolveImageInput(input, clientSignal, transport);
-      clientSignal?.throwIfAborted();
-      if (!inlineData) {
-        const error = new Error("Invalid reference image. Use a data URL, HTTP(S) URL, or raw base64 image.");
-        error.status = 400;
-        error.retryable = false;
-        throw error;
-      }
-      parts.push(inlineData);
-    }
-
-    parts.push({ text: buildImagePrompt(body.prompt, imageInputs.length) });
+    const images = body.images ?? [];
+    if (!Array.isArray(images)) throw invalidImageReference("images must be an array");
+    const additional = body.image == null ? [] : Array.isArray(body.image) ? body.image : [body.image];
+    if (images.length + additional.length > MAX_IMAGE_REFERENCES) throw invalidImageReference("Too many reference images");
+    const slots = images.map(imageReference);
+    for (const input of additional) slots.push(imageReference(input));
+    if (slots.length) await resolveImageReferences(slots, clientSignal, transport, ANTIGRAVITY_REFERENCE_TIMEOUT_MS);
+    clientSignal?.throwIfAborted();
+    const parts = slots.map(({ mimeType, base64 }) => ({ inlineData: { mimeType, data: base64 } }));
+    parts.push({ text: buildImagePrompt(body.prompt, slots.length) });
 
     const chatBody = {
       contents: [{ role: "user", parts }],
@@ -148,7 +125,7 @@ export default {
     });
 
     if (clientSignal?.aborted) {
-      await result.response.body?.cancel().catch(() => {});
+      discardAccountResponse(result.response);
       clientSignal.throwIfAborted();
     }
     if (!result.response.ok) {
@@ -172,7 +149,7 @@ export default {
       throw error;
     }
 
-    const responseBody = await result.response.json();
+    const responseBody = await readImageProviderJson(result.response, clientSignal);
     observeUsage?.(responseBody);
     clientSignal?.throwIfAborted();
     if (googlePolicyDenial("antigravity", result.response.status, responseBody)) {
@@ -191,7 +168,7 @@ export default {
       .map((inlineData) => ({ b64_json: inlineData.data }));
 
     if (images.length === 0) {
-      const text = parts.map((p) => p.text).filter(Boolean).join(" ").trim();
+      const text = redactClientDiagnostic(parts.find(p => typeof p.text === "string" && p.text.trim())?.text);
       throw new Error(
         text
           ? `Antigravity returned text instead of an image: ${text}`

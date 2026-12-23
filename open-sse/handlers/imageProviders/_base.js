@@ -2,10 +2,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalizeUsage, extractUsage } from "../../utils/usageTracking.js";
 import { MAX_UPSTREAM_ERROR_BYTES, parseUpstreamError } from "../../utils/error.js";
+import { mediaBodyChunks, readMediaBody } from "../../utils/mediaBody.js";
 import { detectImageMime, fetchImageAsBase64, parseDataUri } from "../../translator/concerns/image.js";
 import { hasAccountProxyPolicy } from "../../utils/accountTransport.js";
 import { IMAGE_POLLING_ORIGINS } from "../../config/imagePolling.js";
-import { IMAGE_BASE64_PATTERN, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH, MEDIA_ERROR_BODY_TIMEOUT_MS } from "../../config/mediaConfig.js";
+import {
+  IMAGE_BASE64_PATTERN, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, IMAGE_RESPONSE_CHUNK_BATCH,
+  MEDIA_ERROR_BODY_TIMEOUT_MS, IMAGE_REFERENCE_CONCURRENCY, MAX_IMAGE_BYTES, MAX_IMAGE_REFERENCE_BYTES,
+} from "../../config/mediaConfig.js";
 
 export function decodeImageBase64(value, maxBytes = MAX_IMAGE_RESPONSE_BYTES) {
   if (typeof value !== "string" || !value || value.length > 4 * Math.ceil(maxBytes / 3) || !IMAGE_BASE64_PATTERN.test(value)) return null;
@@ -69,47 +73,72 @@ export function reportedImageUsage(value) {
   return { ...structuredClone(raw), ...tokens, ...(typeof tier === "string" && tier ? { actualServiceTier: tier } : {}) };
 }
 
-export async function parseMediaError(response, observeUsage, clientSignal) {
-  const deadline = AbortSignal.timeout(MEDIA_ERROR_BODY_TIMEOUT_MS);
-  const signal = clientSignal ? AbortSignal.any([clientSignal, deadline]) : deadline;
-  const reader = response.body?.getReader();
-  const decoder = new TextDecoder();
-  const chunks = [];
-  let length = 0;
-  let complete = !reader;
-  const onAbort = () => { void reader?.cancel(signal.reason).catch(() => {}); };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    if (signal?.aborted) onAbort();
-    while (reader && length < MAX_UPSTREAM_ERROR_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) { complete = true; break; }
-      const piece = value.subarray(0, MAX_UPSTREAM_ERROR_BYTES - length);
-      chunks.push(decoder.decode(piece, { stream: true }));
-      length += piece.byteLength;
-    }
-  } catch {} finally {
-    chunks.push(decoder.decode());
-    signal?.removeEventListener("abort", onAbort);
-    if (reader) {
-      try { void reader.cancel().catch(() => {}); } catch {}
-      reader.releaseLock();
-    }
+function checkImageBodyLength(response, size) {
+  const encoding = response.headers?.get("content-encoding");
+  const declared = response.headers?.get("content-length");
+  // Fetch returns decoded bytes, not the advertised compressed wire length.
+  if ((!encoding || encoding === "identity") && declared != null && Number(declared) !== size) {
+    throw new Error("Incomplete image provider response");
   }
-  const text = chunks.join("");
-  let validJson = false;
+}
+
+export async function readImageProviderBytes(response, signal, maxBytes = MAX_IMAGE_RESPONSE_BYTES, timeoutMs = IMAGE_RESPONSE_BODY_TIMEOUT_MS) {
+  let bytes;
   try {
-    const value = JSON.parse(text);
-    validJson = !!value && typeof value === "object" && !Array.isArray(value);
-    observeUsage?.(value);
-  } catch {}
-  const diagnostics = await parseUpstreamError(new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers }));
-  return { ...diagnostics, bodyComplete: complete && validJson };
+    bytes = await readMediaBody(response, { signal, maxBytes, timeoutMs });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error.code === "media_body_timeout") throw new DOMException("Image provider response timed out", "TimeoutError");
+    throw error;
+  }
+  checkImageBodyLength(response, bytes.length);
+  return bytes;
+}
+
+async function readImageErrorText(response, signal) {
+  const bytes = Buffer.allocUnsafe(MAX_UPSTREAM_ERROR_BYTES);
+  let used = 0;
+  try {
+    for await (const chunk of mediaBodyChunks(response, {
+      signal, maxBytes: MAX_UPSTREAM_ERROR_BYTES, timeoutMs: MEDIA_ERROR_BODY_TIMEOUT_MS,
+    })) {
+      bytes.set(chunk, used);
+      used += chunk.byteLength;
+    }
+  } catch (error) {
+    // A client can leave after a full usage object arrived but before EOF.
+    // Only that cancellation may retain bytes for accounting. Never accept
+    // a prefix after overflow, transport failure or the provider deadline.
+    if (!signal?.aborted || error !== signal.reason) throw error;
+  }
+  checkImageBodyLength(response, used);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used));
+}
+
+export async function parseMediaError(response, observeUsage, clientSignal) {
+  let text = "";
+  let value;
+  try {
+    text = await readImageErrorText(response, clientSignal);
+    value = JSON.parse(text);
+  } catch {
+    // Keep the status, headers and any complete plain-text diagnostic.
+  }
+  const bodyComplete = !!value && typeof value === "object" && !Array.isArray(value);
+  if (bodyComplete) observeUsage?.(value);
+  // Observed usage survives a disconnect, but it cannot authorize replay.
+  clientSignal?.throwIfAborted();
+  const diagnostics = await parseUpstreamError(new Response(text, { status: response.status, headers: response.headers }));
+  clientSignal?.throwIfAborted();
+  return { ...diagnostics, bodyComplete };
 }
 
 // Bound successful provider JSON as carefully as error bodies. Cancellation
 // never depends on an upstream source acknowledging its cleanup promise.
-export async function readImageProviderJson(response, callerSignal, maxBytes = MAX_IMAGE_RESPONSE_BYTES, timeoutMs = IMAGE_RESPONSE_BODY_TIMEOUT_MS) {
+export async function readImageProviderJson(
+  response, callerSignal, maxBytes = MAX_IMAGE_RESPONSE_BYTES, timeoutMs = IMAGE_RESPONSE_BODY_TIMEOUT_MS,
+  { allowString = false } = {},
+) {
   if (callerSignal?.aborted) {
     try { void response.body?.cancel(callerSignal.reason).catch(() => {}); } catch {}
   }
@@ -144,6 +173,7 @@ export async function readImageProviderJson(response, callerSignal, maxBytes = M
       rejectRead = null;
       signal?.throwIfAborted();
       if (done) { complete = true; break; }
+      if (!value.byteLength) continue;
       bytes += value.byteLength;
       if (bytes > maxBytes) throw new RangeError("Image provider response exceeds size limit");
       chunks.push(decoder.decode(value, { stream: true }));
@@ -152,11 +182,13 @@ export async function readImageProviderJson(response, callerSignal, maxBytes = M
         chunks.length = 0;
       }
     }
+    checkImageBodyLength(response, bytes);
     chunks.push(decoder.decode());
     let result;
     blocks.push(chunks.join(""));
     try { result = JSON.parse(blocks.join("")); }
     catch { throw new Error("Invalid image provider JSON response"); }
+    if (allowString && typeof result === "string") return result;
     if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("Invalid image provider response");
     return result;
   } finally {
@@ -183,21 +215,74 @@ export function sizeToAspectRatio(size) {
 
 // Keep arbitrary image URLs behind the same pinned public-IP, byte-budget and
 // image-signature policy used by chat media. A proxy cannot replace that guard.
-export async function readImageUrl(url, signal, transport) {
+export async function readImageUrl(url, signal, transport, timeoutMs) {
   signal?.throwIfAborted();
   if (hasAccountProxyPolicy(transport?.proxyOptions)) {
     throw new Error("[ProxyFetch] Remote image downloads require inline data when an account proxy is configured");
   }
-  const image = await fetchImageAsBase64(url, { signal });
+  const image = await fetchImageAsBase64(url, { signal, timeoutMs });
   signal?.throwIfAborted();
   const parsed = image && parseDataUri(image.url);
   if (!parsed) throw Object.assign(new Error("Remote image download rejected or unavailable"), { code: "unsafe_image_asset" });
-  return { base64: parsed.base64, mimeType: image.mimeType };
+  return { base64: parsed.base64, mimeType: image.mimeType || parsed.mimeType };
 }
 
-// Base64-only consumers (provider reference images) do not relabel the bytes.
-export async function urlToBase64(url, signal, transport) {
-  return (await readImageUrl(url, signal, transport)).base64;
+export function invalidImageReference(message = "Invalid reference image. Use a data URL, HTTP(S) URL, or raw base64 image.") {
+  return Object.assign(new Error(message), { status: 400, retryable: false });
+}
+
+// Only mutate the adapters' private slots, never the incoming body. Validate
+// inline references first; reserve a worker only for a pinned HTTP(S) download.
+export async function resolveImageReferences(slots, clientSignal, transport, timeoutMs) {
+  clientSignal?.throwIfAborted();
+  let remaining = MAX_IMAGE_REFERENCE_BYTES;
+  let remote = 0;
+  function account(image) {
+    const bytes = Buffer.byteLength(image.base64, "base64");
+    if (!bytes) throw invalidImageReference();
+    if (bytes > MAX_IMAGE_BYTES || bytes > remaining) throw invalidImageReference("Reference images exceed size limit");
+    remaining -= bytes;
+  }
+  for (const image of slots) {
+    if (typeof image === "string") remote++;
+    else if (image) {
+      account(image);
+      if (!image.bytes && !/^[A-Za-z0-9+/_-]+={0,2}$/.test(image.base64)) throw invalidImageReference();
+    }
+  }
+  if (!remote) return slots;
+
+  const stop = new AbortController();
+  const signal = clientSignal ? AbortSignal.any([clientSignal, stop.signal]) : stop.signal;
+  let next = 0;
+  async function download() {
+    try {
+      while (next < slots.length) {
+        signal.throwIfAborted();
+        const index = next++;
+        if (typeof slots[index] !== "string") continue;
+        const image = await readImageUrl(slots[index], signal, transport, timeoutMs);
+        account(image);
+        slots[index] = image;
+      }
+    } catch (error) {
+      const failure = error?.code === "unsafe_image_asset" ? invalidImageReference(error.message) : error;
+      stop.abort(failure);
+      throw failure;
+    }
+  }
+  const count = Math.min(remote, IMAGE_REFERENCE_CONCURRENCY);
+  // A source may not acknowledge cancellation promptly. Keep observing all
+  // workers but release the caller and stop admitting queued references.
+  const aborted = Promise.withResolvers();
+  const onAbort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([Promise.all(Array.from({ length: count }, download)), aborted.promise]);
+    return slots;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 export function nowSec() {

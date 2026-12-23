@@ -274,6 +274,25 @@ describe("image core cancellation and exact provider usage", () => {
     else expect(result.usage).toBeNull();
   });
 
+  it.each(["invalid-json", "short-transfer"])("never infers image usage from %s on disconnect", async kind => {
+    const caller = new AbortController();
+    const data = JSON.stringify({ usage: tokens, error: { message: "quota" } });
+    const upstream = openEmbeddingResponse(kind === "invalid-json" ? data.slice(0, -1) : data, 429);
+    if (kind === "short-transfer") upstream.response.headers.set("content-length", String(data.length + 1));
+    vi.stubGlobal("fetch", vi.fn(async () => upstream.response));
+    const onUsage = vi.fn();
+    const pending = handleImageGenerationCore(imageOptions({
+      modelInfo: { provider: "openai", model: "fixture" }, clientSignal: caller.signal, onUsage,
+    }));
+    await upstream.waiting;
+    caller.abort(new Error("client left"));
+    expect((await pending).status).toBe(499);
+    expect(upstream.cancel).toHaveBeenCalledOnce();
+    expect(upstream.stream.locked).toBe(false);
+    expect(onUsage).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("cancels a Cloudflare reference download before provider dispatch", async () => {
     const caller = new AbortController(); let began;
     const entered = new Promise(resolve => { began = resolve; });

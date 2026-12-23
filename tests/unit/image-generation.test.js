@@ -476,8 +476,7 @@ describe("handleImageGenerationCore", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(download).toHaveBeenNthCalledWith(1, "https://example.com/source.png", { signal: undefined });
-    expect(download).toHaveBeenNthCalledWith(2, "https://example.com/mask.png", { signal: undefined });
+    expect(download.mock.calls.map(([url]) => url)).toEqual(["https://example.com/source.png", "https://example.com/mask.png"]);
     expect(global.fetch).toHaveBeenCalledOnce();
 
     const providerCall = global.fetch.mock.calls[0];

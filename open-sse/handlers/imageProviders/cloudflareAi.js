@@ -1,4 +1,5 @@
-import { nowSec, urlToBase64 } from "./_base.js";
+import { invalidImageReference, nowSec, readImageProviderBytes, readImageProviderJson, resolveImageReferences } from "./_base.js";
+import { IMAGE_RESPONSE_BODY_TIMEOUT_MS, MAX_IMAGE_BYTES, MAX_IMAGE_RESPONSE_BYTES } from "../../config/mediaConfig.js";
 import { PROVIDER_MEDIA } from "../../providers/index.js";
 
 const BASE_URL = PROVIDER_MEDIA["cloudflare-ai"]?.imageConfig?.baseUrl;
@@ -35,28 +36,19 @@ function getDimensions(body) {
   };
 }
 
-async function resolveImageInput(value, signal, transport) {
+function imageReference(value) {
+  if (value == null) return null;
   if (Array.isArray(value)) {
-    return { bytes: value, b64: Buffer.from(value).toString("base64") };
+    if (value.length > MAX_IMAGE_BYTES) throw invalidImageReference("Reference image exceeds size limit");
+    if (!value.length || value.some(byte => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
+      throw invalidImageReference("Expected an image byte array");
+    }
+    return { bytes: value, base64: Buffer.from(value).toString("base64") };
   }
-  if (typeof value !== "string") return null;
+  if (typeof value !== "string") throw invalidImageReference();
   const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (/^https?:\/\//i.test(trimmed)) {
-    const b64 = await urlToBase64(trimmed, signal, transport);
-    return { bytes: base64ToBytes(b64), b64 };
-  }
-  const match = /^data:image\/[^;]+;base64,(.+)$/i.exec(trimmed);
-  const b64 = match ? match[1] : trimmed;
-  return { bytes: base64ToBytes(b64), b64 };
-}
-
-function base64ToBytes(value) {
-  try {
-    return Array.from(Buffer.from(value, "base64"));
-  } catch {
-    return value;
-  }
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return { base64: trimmed.replace(/^data:image\/[^;]+;base64,/i, "") };
 }
 
 function addOptionalFields(target, body, append) {
@@ -74,23 +66,30 @@ async function buildJsonBody(body, signal, transport) {
     target[key] = value;
   });
 
-  const imageData = await resolveImageInput(body.image, signal, transport);
+  const mask = body.mask_image || body.maskImage || body.mask;
+  if (body.image == null && mask == null) return req;
+  const [imageData, maskData] = await resolveImageReferences(
+    [imageReference(body.image), imageReference(mask)], signal, transport,
+  );
+  signal?.throwIfAborted();
+  // Expand to the provider's byte arrays only after every download succeeds.
   if (imageData) {
-    req.image_b64 = imageData.b64;
-    req.image = imageData.bytes;
+    req.image_b64 = imageData.base64;
+    req.image = imageData.bytes ?? Array.from(Buffer.from(imageData.base64, "base64"));
   }
-
-  const maskData = await resolveImageInput(body.mask_image || body.maskImage || body.mask, signal, transport);
   if (maskData) {
-    req.mask_b64 = maskData.b64;
-    req.mask = maskData.bytes;
-    req.mask_image = maskData.bytes;
+    req.mask_b64 = maskData.base64;
+    req.mask = maskData.bytes ?? Array.from(Buffer.from(maskData.base64, "base64"));
+    req.mask_image = req.mask;
   }
 
   return req;
 }
 
 function buildMultipartBody(body) {
+  if (body.image != null || body.mask_image != null || body.maskImage != null || body.mask != null) {
+    throw invalidImageReference("Reference images are not supported for this multipart image model");
+  }
   const form = new FormData();
   form.append("prompt", body.prompt);
 
@@ -164,15 +163,19 @@ export default {
   async parseResponse(response, { observeUsage, clientSignal } = {}) {
     const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
     if (contentType.startsWith("image/")) {
-      const buf = await response.arrayBuffer();
+      const buf = await readImageProviderBytes(response, clientSignal);
       clientSignal?.throwIfAborted();
+      if (!buf.length) throw new Error("Image provider returned an empty response");
       return {
         created: nowSec(),
-        data: [{ b64_json: Buffer.from(buf).toString("base64") }],
+        data: [{ b64_json: buf.toString("base64") }],
       };
     }
 
-    const json = await response.json();
+    // Workers AI also returns bare JSON strings containing base64 or a URL.
+    const json = await readImageProviderJson(
+      response, clientSignal, MAX_IMAGE_RESPONSE_BYTES, IMAGE_RESPONSE_BODY_TIMEOUT_MS, { allowString: true },
+    );
     observeUsage?.(json);
     observeUsage?.(json.result);
     clientSignal?.throwIfAborted();

@@ -2,6 +2,12 @@
 
 // Max bytes accepted from a remote image fetch (reject larger to prevent memory DoS).
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB
+// Per generation: bound both live downloads and the decoded references retained
+// until submission. These are gateway resource limits, not model entitlements.
+export const IMAGE_REFERENCE_CONCURRENCY = 3;
+export const MAX_IMAGE_REFERENCES = 16;
+export const MAX_IMAGE_REFERENCE_BYTES = 32 * 1024 * 1024;
+export const ANTIGRAVITY_REFERENCE_TIMEOUT_MS = 15000;
 export const MAX_INLINE_TEXT_BYTES = 1024 * 1024;
 // Includes base64 JSON for a multi-image response; individual remote assets
 // still use the smaller MAX_IMAGE_BYTES guard.

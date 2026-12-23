@@ -4,10 +4,11 @@ vi.mock("../../open-sse/services/projectId.js", () => ({
   blockGoogleAccess: vi.fn(),
 }));
 import antigravityAdapter from "../../open-sse/handlers/imageProviders/antigravity.js";
-import { getExecutor } from "../../open-sse/executors/index.js";
 
 describe("Antigravity Image Adapter & Generation", () => {
   let mockExecutor;
+
+  afterEach(() => vi.restoreAllMocks());
 
   beforeEach(() => {
     mockExecutor = {
@@ -27,11 +28,7 @@ describe("Antigravity Image Adapter & Generation", () => {
     };
 
     mockExecutor.execute.mockResolvedValueOnce({
-      response: {
-        ok: true,
-        status: 200,
-        json: async () => fakeApiResponse,
-      },
+      response: Response.json(fakeApiResponse),
     });
 
     vi.spyOn(await import("../../open-sse/executors/index.js"), "getExecutor").mockReturnValue(mockExecutor);
@@ -71,13 +68,9 @@ describe("Antigravity Image Adapter & Generation", () => {
 
   it("supports explicit aspect_ratio parameter", async () => {
     mockExecutor.execute.mockResolvedValueOnce({
-      response: {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          candidates: [{ content: { parts: [{ inlineData: { data: "img_data" } }] } }],
-        }),
-      },
+      response: Response.json({
+        candidates: [{ content: { parts: [{ inlineData: { data: "img_data" } }] } }],
+      }),
     });
 
     vi.spyOn(await import("../../open-sse/executors/index.js"), "getExecutor").mockReturnValue(mockExecutor);
@@ -95,13 +88,9 @@ describe("Antigravity Image Adapter & Generation", () => {
 
   it("handles multi-reference images via body.images array", async () => {
     mockExecutor.execute.mockResolvedValueOnce({
-      response: {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          candidates: [{ content: { parts: [{ inline_data: { data: "edited_result" } }] } }],
-        }),
-      },
+      response: Response.json({
+        candidates: [{ content: { parts: [{ inline_data: { data: "edited_result" } }] } }],
+      }),
     });
 
     vi.spyOn(await import("../../open-sse/executors/index.js"), "getExecutor").mockReturnValue(mockExecutor);
