@@ -26,7 +26,7 @@ const CODEX_SOURCE_TO_TARGET = {
 /**
  * Determine which SSE transform stream to use based on provider/format.
  */
-function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, onStreamComplete, apiKey, responseModel }) {
+function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel }) {
   // The requested endpoint, not the caller's user-agent, owns response framing.
   const isResponsesProvider = PROVIDERS[provider]?.format === FORMATS.OPENAI_RESPONSES;
   const needsCodexTranslation = isResponsesProvider && targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -40,7 +40,11 @@ function buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger,
     return createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider, reqLogger, toolNameMap, model, connectionId, body, onStreamComplete, apiKey, customToolNames, responseModel, wireToolNames);
   }
 
-  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, targetFormat, wireToolNames, responseModel);
+  // An accounting-only request for OpenAI's usage trailer must not add an
+  // empty choices array to a client's stream unless the client asked for it.
+  const privateUsageTrailer = provider === "openai" && targetFormat === FORMATS.OPENAI
+    && wireBody?.stream_options?.include_usage === true && body?.stream_options?.include_usage !== true;
+  return createPassthroughStreamWithLogger(provider, reqLogger, model, connectionId, body, onStreamComplete, apiKey, toolNameMap, targetFormat, wireToolNames, responseModel, privateUsageTrailer);
 }
 
 export async function acceptUsageRecord(options) {
@@ -220,7 +224,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const wireToolNames = toolNameMap?.size > 0
     ? new Set((wireBody?.tools || []).flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) || [tool.function?.name || tool.name]).filter(Boolean))
     : null;
-  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, onStreamComplete, apiKey, responseModel: clientRawRequest?.body?.model });
+  const transformStream = buildTransformStream({ provider, sourceFormat, targetFormat, reqLogger, toolNameMap, wireToolNames, customToolNames, model, connectionId, body, wireBody, onStreamComplete, apiKey, responseModel: clientRawRequest?.body?.model });
 
   const onAbortTerminal = transformStream.abortTerminalBytes;
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;

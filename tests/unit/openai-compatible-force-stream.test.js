@@ -118,6 +118,41 @@ async function expectOneGeneration(endpoint, status = "ok") {
   }]);
 }
 
+describe("native Chat accounting with media and a late usage frame (#4664)", () => {
+  it.each([[true, false], [true, true], [false, false]])("keeps measured cache usage without adding an unsolicited trailer (stream=%s, request usage=%s)", async (stream, ask) => {
+    const pool = await db.createProxyPool({ name: "native-chat", type: "vercel", proxyUrl: upstream.url.origin + chatPath, strictProxy: true });
+    const account = await db.createProviderConnection({ provider: "openai", name: "native-chat", authType: "apikey",
+      apiKey: "synthetic-local", providerSpecificData: { proxyPoolId: pool.id, strictProxy: true } });
+    try {
+      const url = "data:image/png;base64," + "AQID".repeat(16384);
+      const response = await post(chatPath, {
+        model: "openai/gpt-4.1", stream, ...(ask ? { stream_options: { include_usage: true } } : {}),
+        messages: [{ role: "user", content: [{ type: "text", text: "Read this." }, { type: "image_url", image_url: { url } }] }],
+      }, { accept: stream ? "text/event-stream" : "application/json" });
+      expect(response.status).toBe(200);
+      if (stream) {
+        const lines = (await response.text()).split("\n").filter(line => line.startsWith("data: "));
+        expect(lines.pop()).toBe("data: [DONE]");
+        const frames = lines.map(line => JSON.parse(line.slice(6)));
+        expect(frames.flatMap(frame => frame.choices).filter(choice => choice.finish_reason)).toMatchObject([{ finish_reason: "stop" }]);
+        expect(frames.filter(frame => !frame.choices.length)).toMatchObject(ask ? [{ usage }] : []);
+      } else {
+        expect(await response.json()).toMatchObject({ choices: [{ message: { content: "two parts" } }], usage });
+      }
+      expect(calls).toHaveLength(1);
+      expect(calls[0].body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+      expect(calls[0].body.messages[0].content[1].image_url.url).toBe(url);
+      await db.flushUsageQueue();
+      const rows = (await db.getUsageHistory({ provider: "openai" })).filter(row => row.connectionId === account.id);
+      expect(rows).toMatchObject([{ status: "ok", tokens: { prompt_tokens: 19, completion_tokens: 2, cached_tokens: 7 } }]);
+      expect(rows[0].tokens).not.toHaveProperty("estimated");
+    } finally {
+      await db.deleteProviderConnection(account.id);
+      await db.deleteProxyPool(pool.id);
+    }
+  });
+});
+
 describe("OpenAI-compatible per-node streaming over loopback HTTP (#6191)", () => {
   it.each(["chat", "responses"])("returns JSON with terminal usage for an omitted stream field on %s", async apiType => {
     await createNode(apiType, true);

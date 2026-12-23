@@ -135,6 +135,7 @@ export function createSSEStream(options = {}) {
     body = null,
     onStreamComplete = null,
     apiKey = null,
+    privateUsageTrailer = false,
     responseModel = null
   } = options;
 
@@ -359,6 +360,12 @@ export function createSSEStream(options = {}) {
     if (sourceFormat === FORMATS.OPENAI) {
       normalizeChatDeltaFields(data);
       discardEmptyChatToolDeltas(data);
+      // captureUsage already observed this frame. Errors and normal choices
+      // must still reach the caller, even if the provider also reports usage.
+      if (privateUsageTrailer) {
+        if (data.usage && data.choices?.length === 0 && !extractResponseError(data)) return;
+        if (data.usage === null) delete data.usage;
+      }
       if (data.usage && typeof data.usage === "object" && !Array.isArray(data.usage)) {
         const cost = usage?.cost ?? reportedUsageCost(data.usage);
         if (cost !== undefined) data.usage.cost = cost;
@@ -832,9 +839,10 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, format = FORMATS.OPENAI, wireToolNames = null, responseModel = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, format = FORMATS.OPENAI, wireToolNames = null, responseModel = null, privateUsageTrailer = false) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
+    privateUsageTrailer,
     sourceFormat: format,
     targetFormat: format,
     toolNameMap,

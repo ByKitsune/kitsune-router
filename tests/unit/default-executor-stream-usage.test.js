@@ -41,11 +41,16 @@ describe("DefaultExecutor stream_options injection (#4633)", () => {
     expect(out.stream_options).toEqual({ include_usage: false });
   });
 
-  it("does not inject for non openai-compatible providers", async () => {
+  it("requests measured counts only on native OpenAI Chat SSE and honors an explicit opt-out", async () => {
     const { DefaultExecutor } = await import("../../open-sse/executors/default.js");
     const ex = new DefaultExecutor("openai");
-    const body = { model: "gpt-6-sol", messages: [{ role: "user", content: "hi" }] };
-    const out = ex.transformRequest("gpt-6-sol", body, true, null);
-    expect(out.stream_options).toBeUndefined();
+    const options = Object.freeze({ include_obfuscation: false });
+    const body = Object.freeze({ model: "gpt-6-sol", messages: [{ role: "user", content: "hi" }], stream_options: options });
+    const send = (stream, format, input = body) => ex.transformRequest(body.model, input, stream, { runtimeTransport: { format } });
+    expect(send(true, "openai").stream_options).toEqual({ include_obfuscation: false, include_usage: true });
+    expect(send(false, "openai").stream_options).toBe(options);
+    expect(send(true, "openai-responses").stream_options).toBe(options);
+    expect(send(true, "openai", { ...body, stream_options: { include_usage: false } }).stream_options.include_usage).toBe(false);
+    expect(new DefaultExecutor("groq").transformRequest(body.model, body, true).stream_options).toBe(options);
   });
 });

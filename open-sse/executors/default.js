@@ -155,17 +155,13 @@ export class DefaultExecutor extends BaseExecutor {
           && template?.force_nonempty_content === undefined) {
         transformed = { ...transformed, chat_template_kwargs: { ...template, force_nonempty_content: true } };
       }
-      // Ask the upstream for usage on SSE. Without include_usage OpenAI-compatible
-      // gateways (Alibaba MaaS etc.) omit the final usage chunk, and the stream
-      // path falls back to chars/4 estimation — inflating prompt_tokens and
-      // dropping cached_tokens entirely, so cache hits get billed at full rate
-      // (9router #4633, verified live on kimi-k3: estimated {prompt 50116, no
-      // cache} became real {prompt 34349, cached 32256}). Custom executors that
-      // reject the field (codex, grok-cli, antigravity) delete it themselves;
-      // only the OpenAI-compatible chat path is touched.
-      if (stream === true && this.provider?.startsWith?.("openai-compatible-")
-        && resolveOpenAICompatibleApiType(this.provider, credentials) === "chat"
-        && Array.isArray(transformed.messages)) {
+      // Native Chat and compatible nodes omit measured usage and cache hits
+      // unless requested. Responses and other providers have distinct wires.
+      if (stream === true && Array.isArray(transformed.messages)
+          && (this.provider === "openai"
+            ? (credentials?.runtimeTransport?.format ?? FORMATS.OPENAI) === FORMATS.OPENAI
+            : this.provider?.startsWith?.("openai-compatible-")
+              && resolveOpenAICompatibleApiType(this.provider, credentials) === "chat")) {
         const options = transformed.stream_options;
         if (options == null || (typeof options === "object" && !Array.isArray(options)
             && options.include_usage === undefined)) {

@@ -275,11 +275,14 @@ async function consume(wire, providerFormat, clientFormat, { toolNameMap = null,
 }
 
 describe("real same-format stream consumer wiring", () => {
+  const chatWithUsage = (names, prompt) => ({
+    ...clientBody(F.OPENAI, names, prompt), stream_options: { include_usage: true },
+  });
   it.each([false, true])("restores long parallel Chat tool names with fragmented=%s deltas", async fragmented => {
     const expected = CALLS.map((call, index) => ({ ...call, name: index === 0 ? LONG_A : LONG_B }));
     const upstream = CALLS.map((call, index) => ({ ...call, name: index === 0 ? SHORT_A : SHORT_B }));
     socket.reply = { sse: true, body: chatWire(upstream, fragmented) };
-    const result = await dispatch("openai", "gpt-5.5", F.OPENAI, clientBody(F.OPENAI, [LONG_A, LONG_B]));
+    const result = await dispatch("openai", "gpt-5.5", F.OPENAI, chatWithUsage([LONG_A, LONG_B]));
     expect(result.success).toBe(true);
     const wire = await result.response.text();
     assertChat(wire, expected);
@@ -293,14 +296,14 @@ describe("real same-format stream consumer wiring", () => {
       { ...CALLS[0], name: body.messages[0].content === "request-one" ? SHORT_A : SHORT_B },
     ], true) });
     const [one, two] = await Promise.all([
-      dispatch("openai", "gpt-5.5", F.OPENAI, clientBody(F.OPENAI, [LONG_A], "request-one")),
-      dispatch("openai", "gpt-5.5", F.OPENAI, clientBody(F.OPENAI, [LONG_B], "request-two")),
+      dispatch("openai", "gpt-5.5", F.OPENAI, chatWithUsage([LONG_A], "request-one")),
+      dispatch("openai", "gpt-5.5", F.OPENAI, chatWithUsage([LONG_B], "request-two")),
     ]);
     const [wireOne, wireTwo] = await Promise.all([one.response.text(), two.response.text()]);
     assertChat(wireOne, [{ ...CALLS[0], name: LONG_A }]);
     assertChat(wireTwo, [{ ...CALLS[0], name: LONG_B }]);
     socket.reply = { sse: true, body: chatWire([{ ...CALLS[0], name: SHORT_A }]) };
-    const later = await dispatch("openai", "gpt-5.5", F.OPENAI, clientBody(F.OPENAI, [SHORT_A]));
+    const later = await dispatch("openai", "gpt-5.5", F.OPENAI, chatWithUsage([SHORT_A]));
     assertChat(await later.response.text(), [{ ...CALLS[0], name: SHORT_A }]);
   });
 
