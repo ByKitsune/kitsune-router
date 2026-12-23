@@ -14,8 +14,9 @@ import { readOutputTokenCap } from "../translator/formats/maxTokens.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { refreshGoogleToken } from "../services/tokenRefresh/providers.js";
 import { readCloudCodeProjectId, requireCloudCodeProjectId } from "../utils/cloudCodeProject.js";
-import { cleanJSONSchemaForAntigravity, normalizeGeminiContents } from "../translator/formats/gemini.js";
+import { cleanJSONSchemaForAntigravity, normalizeAntigravityToolAliases, normalizeGeminiContents } from "../translator/formats/gemini.js";
 import { FORMATS } from "../translator/formats.js";
+import { GEMINI_ROLE } from "../translator/schema/index.js";
 import { applyThinking, captureThinking } from "../translator/concerns/thinkingUnified.js";
 import { getThinkingContext, setThinkingContext, thinkingBudgetError } from "../translator/concerns/thinking.js";
 import { validateSupportedParams } from "../translator/concerns/paramSupport.js";
@@ -27,7 +28,6 @@ import { readMediaBody } from "../utils/mediaBody.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
 function sanitizeFunctionName(name) {
-  if (!name) return "_unknown";
   let s = name.replace(/[^a-zA-Z0-9_.:\-]/g, "_");
   if (!/^[a-zA-Z_]/.test(s)) s = "_" + s;
   return s.substring(0, 64);
@@ -240,10 +240,6 @@ export class AntigravityExecutor extends BaseExecutor {
     const cleanModel = String(model || "").replace(/-(\d+)x(\d+)$/, "");
     validateSupportedParams(this.provider, cleanModel, body, FORMATS.ANTIGRAVITY);
 
-    // OpenAI clients may include stream_options even for non-streaming calls.
-    // Google generateContent rejects that combination before processing the request.
-    if (stream !== true) delete body.stream_options;
-
     // ─── Image generation: completely different request structure ───
     if (isImageModel(model)) {
       const imageConfig = parseImageConfig(model);
@@ -300,8 +296,10 @@ export class AntigravityExecutor extends BaseExecutor {
       };
     }
 
-    // ─── Standard (non-image) request ───
-    const rawContents = validateGoogleThoughtSignatures(body.request?.contents || [], cleanModel);
+    // A native Google passthrough can be a bare GenerateContent request or
+    // a Cloud Code envelope. Only the latter has fields outside `request`.
+    const source = body.request || body;
+    const rawContents = validateGoogleThoughtSignatures(source.contents || [], cleanModel);
     const isClaude = /(?:^|\/)claude(?:-|$)/i.test(body.model || model);
     const cleanedContents = [];
 
@@ -310,12 +308,13 @@ export class AntigravityExecutor extends BaseExecutor {
     //   - functionResponse turns MUST use role: "user". Setting role: "model" collapses
     //     multi-turn tool histories and causes Google to reject with:
     //     "Requests ending with a model turn are not supported." (INVALID_ARGUMENT 400).
-    const functionResponseRole = "user";
-
     for (const c of rawContents) {
       let role = c.role;
       if (c.parts?.some(p => p?.functionResponse)) {
-        role = functionResponseRole;
+        role = GEMINI_ROLE.USER;
+      } else if (!role) {
+        // Bare GenerateContent prompts may omit the role.
+        role = c.parts?.some(p => p?.functionCall || p?.thought === true) ? GEMINI_ROLE.MODEL : GEMINI_ROLE.USER;
       }
 
       const validParts = isClaude
@@ -354,42 +353,43 @@ export class AntigravityExecutor extends BaseExecutor {
 
     const contents = mergedContents;
 
-    // Sanitize tool schemas and function names before sending to Antigravity.
-    let tools = body.request?.tools;
-
-    if (tools && tools.length > 0) {
-      // Merge all groups into a single functionDeclarations group (Gemini expects 1 group)
+    // Keep one declaration per group for Antigravity's prefix cache.
+    const groups = normalizeAntigravityToolAliases(source.tools);
+    const tools = groups?.length ? [] : groups;
+    if (groups?.length) {
       const seenToolNames = new Map();
-      const allDeclarations = [];
-      for (const group of tools) {
+      for (const group of groups) {
         for (const fn of group.functionDeclarations || []) {
           const name = sanitizeFunctionName(fn.name);
-          if (typeof fn.name !== "string" || !fn.name.trim()) {
-            throw Object.assign(new Error("Function name is required"), { code: "unsupported_parameter", param: "tools" });
-          }
-          if (seenToolNames.has(name)) {
-            if (seenToolNames.get(name) === JSON.stringify(fn)) continue;
+          const previous = seenToolNames.get(name);
+          if (previous) {
+            if (previous === fn || JSON.stringify(previous) === JSON.stringify(fn)) continue;
             throw Object.assign(new Error("Ambiguous Google function declarations"), { code: "unsupported_parameter", param: "tools" });
           }
-          seenToolNames.set(name, JSON.stringify(fn));
-          allDeclarations.push({
-            ...fn,
-            name,
-            parameters: fn.parameters
-              ? cleanJSONSchemaForAntigravity(structuredClone(fn.parameters))
-              : { type: "object", properties: {} }
-          });
+          seenToolNames.set(name, fn);
+          // As on the Google → Chat bridge, a JSON Schema supersedes a
+          // shadowed legacy schema. Cloud Code only gets the projected field.
+          const { parametersJsonSchema, parameters, ...declaration } = fn;
+          const schema = parametersJsonSchema ?? parameters;
+          declaration.name = name;
+          declaration.parameters = schema == null
+            ? { type: "object", properties: {} }
+            : cleanJSONSchemaForAntigravity(structuredClone(schema));
+          tools.push({ functionDeclarations: [declaration] });
         }
       }
-      // Google Antigravity TPU prefix cache: slices into individual { functionDeclarations: [decl] }
-      // objects rather than merging all declarations into one array (HAR_NATIVE_PROTOCOL_ALIGNMENT: 100%).
-      tools = allDeclarations.length > 0
-        ? allDeclarations.map((decl) => ({ functionDeclarations: [decl] }))
-        : [];
     }
 
     // Strip tools/toolConfig (handled separately) and blacklisted fields that Google rejects
-    const { tools: _originalTools, toolConfig: _originalToolConfig, ...requestWithoutTools } = body.request || {};
+    const { tools: _originalTools, toolConfig: _originalToolConfig, ...requestWithoutTools } = source;
+    const outboundBody = body.request ? { ...body } : {};
+    if (!body.request) {
+      for (const key of ["model", "project", "userAgent", "requestType", "requestId", "stream", "stream_options"]) {
+        if (!Object.hasOwn(requestWithoutTools, key)) continue;
+        outboundBody[key] = requestWithoutTools[key];
+        delete requestWithoutTools[key];
+      }
+    }
     stripBlacklisted(requestWithoutTools);
 
     const systemParts = requestWithoutTools.systemInstruction?.parts;
@@ -402,14 +402,19 @@ export class AntigravityExecutor extends BaseExecutor {
     // Rewrite competing-client branding in system prompts (e.g. Zed's Claude prompt,
     // OpenCode naming) so Antigravity doesn't flag the request with a 429 Quota Exhausted.
     if (systemParts) {
-      for (const part of systemParts) {
+      let rewritten = systemParts;
+      for (let i = 0; i < systemParts.length; i++) {
+        const part = systemParts[i];
         if (typeof part.text !== "string") continue;
-        for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) {
-          part.text = part.text.replaceAll(from, to);
-        }
-        if (typeof part.text === "string") {
-          part.text = sanitizeAntigravitySystemPrompt(part.text);
-        }
+        let text = part.text;
+        for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) text = text.replaceAll(from, to);
+        text = sanitizeAntigravitySystemPrompt(text);
+        if (text === part.text) continue;
+        if (rewritten === systemParts) rewritten = systemParts.slice();
+        rewritten[i] = { ...part, text };
+      }
+      if (rewritten !== systemParts) {
+        requestWithoutTools.systemInstruction = { ...requestWithoutTools.systemInstruction, parts: rewritten };
       }
     }
 
@@ -481,13 +486,14 @@ export class AntigravityExecutor extends BaseExecutor {
       generationConfig,
       ...(contents && { contents }),
       ...(tools && { tools }),
-      sessionId: body.request?.sessionId || resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId: credentials?.email || credentials?.connectionId, scope: "antigravity" }),
+      sessionId: source.sessionId || resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId: credentials?.email || credentials?.connectionId, scope: "antigravity" }),
       safetySettings: undefined,
       ...(tools?.length > 0 && { toolConfig: { functionCallingConfig: { mode: "VALIDATED" } } })
     };
 
     // Strip outbound-only fields without erasing intent reused on retries/refresh.
-    const outboundBody = { ...body };
+    delete outboundBody.tools;
+    if (stream !== true) delete outboundBody.stream_options;
     // Native chat envelopes may carry a legacy bucket; image/search use separate paths.
     delete outboundBody.requestType;
     stripBlacklisted(outboundBody);

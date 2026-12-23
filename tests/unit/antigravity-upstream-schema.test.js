@@ -516,6 +516,141 @@ describe("selected Antigravity upstream tool-schema fixes", () => {
     expect(schema).toEqual(original);
   });
 
+  describe("Google function JSON Schema → Antigravity (#6225)", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        count: { type: "integer", default: "12", minimum: 0, maximum: 40 },
+        default: { type: "string", enum: ["12", "other"] },
+        parametersJsonSchema: { type: "array", items: { type: "integer", enum: ["12"] } },
+        parameters_json_schema: { type: "integer", enum: [12], minimum: 1, maximum: 10 },
+      },
+      required: ["count", "default", "parametersJsonSchema", "parameters_json_schema"],
+      examples: [{ items: [1, 2], parameters_json_schema: { default: "12" } }],
+    };
+    const projected = {
+      type: "object",
+      properties: {
+        count: { type: "integer", minimum: 0, maximum: 40 },
+        default: { type: "string", enum: ["12", "other"] },
+        parametersJsonSchema: { type: "array", items: { type: "integer", minimum: 12, maximum: 12 } },
+        parameters_json_schema: { type: "integer", minimum: 1, maximum: 10 },
+      },
+      required: ["count", "default", "parametersJsonSchema", "parameters_json_schema"],
+    };
+    const prompt = { role: "user", parts: [{ text: "Update steps." }] };
+
+    it("serializes one projected carrier per tool and leaves literal call and result data alone", async () => {
+      const literal = { parametersJsonSchema: { type: "integer", default: "12" }, function_declarations: ["data"] };
+      const output = { type: "object", properties: { done: { type: "boolean", default: false } }, additionalProperties: false };
+      const body = { request: {
+        systemInstruction: { parts: [Object.freeze({ text: "Keep the answer short." })] },
+        contents: [
+          prompt,
+          { role: "model", parts: [{ functionCall: { name: "update_steps", args: literal } }] },
+          { role: "user", parts: [{ functionResponse: { name: "update_steps", response: literal } }] },
+        ],
+        tools: [
+          { functionDeclarations: [{ name: "update_steps", description: "Set count", parametersJsonSchema: schema, responseJsonSchema: output }] },
+          { functionDeclarations: null, function_declarations: [
+            { name: "update/other", parametersJsonSchema: null, parameters_json_schema: schema, parameters: {} },
+            { name: "legacy", parameters_json_schema: null, parameters: { type: "OBJECT", properties: { id: { type: "INTEGER", default: "12" } } } },
+            { name: "no_args" },
+          ] },
+        ],
+        generationConfig: { maxOutputTokens: 90000 },
+      } };
+      const before = structuredClone(body);
+      let wire;
+      await new AntigravityExecutor().execute({
+        model: "gpt-oss-120b-medium", stream: true, body, credentials,
+        transport: { async fetch(_url, init) { wire = JSON.parse(init.body); return new Response(null); } },
+      });
+      expect(wire.request.tools).toEqual([
+        { functionDeclarations: [{ name: "update_steps", description: "Set count", parameters: projected, responseJsonSchema: output }] },
+        { functionDeclarations: [{ name: "update_other", parameters: projected }] },
+        { functionDeclarations: [{ name: "legacy", parameters: { type: "object", properties: { id: { type: "integer" } } } }] },
+        { functionDeclarations: [{ name: "no_args", parameters: { type: "object", properties: {} } }] },
+      ]);
+      expect(wire.request.contents).toEqual(before.request.contents);
+      expect(wire.request.generationConfig.maxOutputTokens).toBe(65536);
+      expect(body).toEqual(before);
+    });
+
+    it.each([
+      [FORMATS.ANTIGRAVITY, true, true, "functionDeclarations", "parametersJsonSchema", model],
+      [FORMATS.GEMINI, true, false, "function_declarations", "parameters_json_schema", model],
+      [FORMATS.GEMINI, false, false, "functionDeclarations", "parameters_json_schema", model],
+      [FORMATS.GEMINI_CLI, false, true, "function_declarations", "parametersJsonSchema", "claude-sonnet-4-6"],
+    ])("keeps %s parameters on the final Core wire (native=%s, wrapped=%s)", async (source, native, wrapped, list, key, target) => {
+      const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
+      const request = {
+        contents: [wrapped ? prompt : { parts: prompt.parts }], generationConfig: { maxOutputTokens: 73 },
+        tools: [{ [list]: [{ name: "update_steps", description: "Set count", [key]: schema, parameters: { minItems: "invalid" } }] }],
+      };
+      const body = { ...(wrapped ? { request } : request), ...(native && { userAgent: "antigravity" }), stream: false };
+      const before = structuredClone(body);
+      const debug = vi.fn();
+      io.fetch.mockClear();
+      io.fetch.mockResolvedValueOnce(Response.json({ response: {
+        candidates: [{ content: { role: "model", parts: [{ text: "Updated." }] }, finishReason: "STOP" }],
+      } }));
+      try {
+        const result = await handleChatCore({
+          body, modelInfo: { provider: "antigravity", model: target }, credentials: { ...credentials },
+          sourceFormatOverride: source, connectionId: credentials.connectionId, log: { debug, info() {}, warn() {} },
+        });
+        expect(result.success).toBe(true);
+        await result.response.text();
+        expect(debug.mock.calls.some(([tag]) => tag === "PASSTHROUGH")).toBe(native);
+        expect(io.fetch).toHaveBeenCalledOnce();
+        const wire = JSON.parse(io.fetch.mock.calls[0][1].body);
+        expect(wire).not.toHaveProperty("tools");
+        expect(wire).not.toHaveProperty("contents");
+        expect(wire.request.contents).toEqual([prompt]);
+        expect(wire.request.tools).toEqual([{ functionDeclarations: [
+          { name: "update_steps", description: "Set count", parameters: projected },
+        ] }]);
+        expect(wire.request.generationConfig.maxOutputTokens).toBe(73);
+        expect(body).toEqual(before);
+      } finally {
+        io.fetch.mockReset();
+      }
+    });
+
+    it.each([
+      { functionDeclarations: [{ name: "bad", parametersJsonSchema: false, parameters: {} }] },
+      { function_declarations: [{ name: "bad", parameters_json_schema: [] }] },
+      { functionDeclarations: [{ name: "bad", parametersJsonSchema: schema, parameters_json_schema: {} }] },
+      { functionDeclarations: [], function_declarations: [{ name: "ambiguous", parameters_json_schema: schema }] },
+      { function_declarations: [{ name: "tuple", parameters: {}, parameters_json_schema: {
+        type: "object", properties: { pair: { type: "array", items: ["integer", "string"] } },
+      } }] },
+    ])("rejects unrepresentable or ambiguous declarations before dispatch: %j", async tool => {
+      const request = { contents: [prompt], tools: [tool] };
+      const before = structuredClone(request);
+      const diagnostic = { code: "unsupported_parameter", status: 400, param: "tools" };
+      io.fetch.mockClear();
+      await expect(new AntigravityExecutor().execute({ model, body: { request }, credentials, stream: false }))
+        .rejects.toMatchObject(diagnostic);
+      expect(() => translateRequest(FORMATS.GEMINI, FORMATS.ANTIGRAVITY, model, request, false))
+        .toThrow(expect.objectContaining(diagnostic));
+      expect(io.fetch).not.toHaveBeenCalled();
+      expect(request).toEqual(before);
+    });
+
+    it("does not project native tool schemas on the public Gemini route", () => {
+      const request = { contents: [prompt], tools: [
+        { functionDeclarations: [{ name: "update_steps", parametersJsonSchema: schema }] },
+        { function_declarations: [{ name: "other", parameters_json_schema: schema }] },
+      ] };
+      const before = structuredClone(request);
+      const wire = translateRequest(FORMATS.GEMINI, FORMATS.GEMINI, model, request, false, null, "gemini");
+      expect(wire.tools).toEqual(before.tools);
+      expect(request).toEqual(before);
+    });
+  });
+
   it("retains explicit zero/false types and cleans nested anyOf/allOf schemas", () => {
     const schema = {
       type: "object",

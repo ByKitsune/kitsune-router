@@ -641,6 +641,46 @@ const LEGACY_SCHEMA_FIELDS = new Set([
 const LEGACY_SCHEMA_TYPES = new Set(["string", "integer", "number", "boolean", "array", "object"]);
 const isSchemaObject = value => value && typeof value === "object" && !Array.isArray(value);
 
+// ProtoJSON accepts the original field names too. Resolve aliases before
+// the Chat pivot (which only reads camelCase), and on native bypass. Copy
+// only changed containers; the schema itself is still borrowed here.
+export function normalizeAntigravityToolAliases(tools) {
+  if (tools == null) return tools;
+  if (!Array.isArray(tools)) throw invalidSchemaBound("Google tools must be an array.", "tools");
+  let result = tools;
+  for (let i = 0; i < tools.length; i++) {
+    const group = tools[i];
+    if (!isSchemaObject(group)) throw invalidSchemaBound("Each Google tool must be an object.", "tools");
+    const declarations = group.functionDeclarations ?? group.function_declarations;
+    if (declarations == null) continue;
+    if (!Array.isArray(declarations) || (group.functionDeclarations != null && group.function_declarations != null)) {
+      throw invalidSchemaBound("Supply a single functionDeclarations or function_declarations array.", "tools");
+    }
+
+    let normalized = declarations;
+    for (let j = 0; j < declarations.length; j++) {
+      const fn = declarations[j];
+      if (typeof fn?.name !== "string" || !fn.name.trim()) throw invalidSchemaBound("Function name is required.", "tools");
+      const schema = fn.parametersJsonSchema ?? fn.parameters_json_schema ?? fn.parameters;
+      if ((fn.parametersJsonSchema != null && fn.parameters_json_schema != null) ||
+          (schema != null && !isSchemaObject(schema))) {
+        throw invalidSchemaBound("Supply a single object schema for the function parameters.", "tools");
+      }
+      if (fn.parameters_json_schema === undefined) continue;
+      if (normalized === declarations) normalized = declarations.slice();
+      const { parameters_json_schema, ...declaration } = fn;
+      if (parameters_json_schema != null) declaration.parametersJsonSchema = parameters_json_schema;
+      normalized[j] = declaration;
+    }
+    if (normalized === group.functionDeclarations && group.function_declarations === undefined) continue;
+    if (result === tools) result = tools.slice();
+    const { function_declarations: _alias, ...canonical } = group;
+    canonical.functionDeclarations = normalized;
+    result[i] = canonical;
+  }
+  return result;
+}
+
 function finalizeLegacySchema(schema) {
   if (!isSchemaObject(schema)) return;
   for (const key of Object.keys(schema)) {

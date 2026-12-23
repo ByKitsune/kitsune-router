@@ -19,6 +19,7 @@ import { captureGatewayReasoning, restoreGatewayReasoning } from "./concerns/gat
 import { rejectUnsupportedTranslationMedia } from "./concerns/requestMedia.js";
 import { unsupportedResponseMedia } from "./concerns/responseMedia.js";
 import { compressGeminiToolNames } from "./concerns/geminiToolNames.js";
+import { normalizeAntigravityToolAliases } from "./formats/gemini.js";
 import { getModelUpstreamId } from "../config/providerModels.js";
 import { canonicalizeProviderId } from "../providers/identity.js";
 import { assertClaudeAllowlist, hasClaudeToolAllowlist, narrowClaudeToolAllowlist } from "./concerns/claudeToolAllowlist.js";
@@ -174,6 +175,10 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
 
   // Compress tool names > 64 chars to prevent provider INVALID_ARGUMENT rejection (#3622)
   const googleSource = [FORMATS.GEMINI, FORMATS.GEMINI_CLI, FORMATS.VERTEX, FORMATS.ANTIGRAVITY].includes(sourceFormat);
+  if (googleSource && targetFormat === FORMATS.ANTIGRAVITY) {
+    const request = result.request || result;
+    if (request.tools != null) request.tools = normalizeAntigravityToolAliases(request.tools);
+  }
   const { body: compressedBody, toolNameMap: compressedMap } = googleSource
     ? compressGeminiToolNames(result) : compressToolNames(sourceFormat, result);
   result = compressedBody;
