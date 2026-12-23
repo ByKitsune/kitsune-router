@@ -4,12 +4,7 @@ import { getCapabilitiesForModel, setCatalogSource } from "../../open-sse/provid
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 
-vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => [],
-  getCustomModels: async () => [], getModelAliases: async () => ({}),
-}));
-vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+import { buildStaticModelsList } from "@/app/api/v1/models/route.js";
 
 beforeEach(() => {
   setCatalogSource(null);
@@ -27,7 +22,7 @@ const documentedIds = {
 
 describe("provider-owned November catalog refresh", () => {
   it.each(Object.entries(documentedIds))("publishes %s's exact new native IDs with scoped provenance", async (provider, ids) => {
-    const published = await buildModelsList(["llm"]);
+    const published = await buildStaticModelsList(["llm"]);
     const registry = getModelsByProviderId(provider);
     for (const id of ids) {
       expect(registry.some(model => model.id === id)).toBe(true);
@@ -75,7 +70,7 @@ describe("provider-owned November catalog refresh", () => {
   });
 
   it("does not expose decision-only or unready models as ordinary chat", async () => {
-    const published = await buildModelsList(["llm"]);
+    const published = await buildStaticModelsList(["llm"]);
     for (const id of ["ollama/clef:27b", "morph/reflex"]) expect(published.some(model => model.id === id)).toBe(false);
     expect(getModelsByProviderId("ollama").some(model => model.id === "clef:27b")).toBe(false);
   });
@@ -122,7 +117,7 @@ describe("documented lifecycle advertisements", () => {
   ])("removes %s's retired or deprecated suggestions while retaining explicit history", async (provider, ids, kind, retired) => {
     const raw = getModelsByProviderId(provider);
     const suggestions = filterAdvertisedModels(provider, raw);
-    const published = await buildModelsList([kind]);
+    const published = await buildStaticModelsList([kind]);
     for (const id of ids) {
       expect(raw.find(model => model.id === id)?.deprecated).toBe(true);
       expect(suggestions.some(model => model.id === id)).toBe(false);

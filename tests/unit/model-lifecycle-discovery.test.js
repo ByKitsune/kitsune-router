@@ -3,16 +3,24 @@ import { getModelLifecycle, getModelLifecycleRevision, isModelRetired } from "..
 
 const state = vi.hoisted(() => ({ custom: [], combos: [], aliases: {} }));
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => state.combos,
+  getProviderConnections: async () => [{ provider: "openai", isActive: true }], getCombos: async () => state.combos,
   getCustomModels: async () => state.custom, getModelAliases: async () => state.aliases,
 }));
+vi.mock("@/lib/db/index.js", () => ({
+  getProviderConnections: async () => [{ provider: "vertex", isActive: true }],
+  getCustomModels: async () => [],
+}));
+vi.mock("@/lib/db/driver.js", () => {
+  const adapter = { all: () => [], close: () => {} };
+  return { getAdapter: async () => adapter };
+});
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async () => ({ provider: null }) }));
 
 import { buildModelsList } from "../../src/app/api/v1/models/route.js";
 import { GET as modelLookup } from "../../src/app/api/v1/models/[...model]/route.js";
 import { GET as modelInfo } from "../../src/app/api/v1/models/info/route.js";
-import { getGeminiModel, listGeminiModels } from "../../src/app/api/v1beta/models/catalog.js";
+import { geminiModelsResponse } from "../../src/app/api/v1beta/models/catalog.js";
 import { getModelsCacheControl } from "../../src/lib/modelsResponseCache.js";
 
 afterEach(() => {
@@ -53,14 +61,15 @@ describe("scoped model lifecycle discovery", () => {
     expect(isModelRetired("openai", "gpt-5.3-codex-unverified", now, "llm")).toBe(false);
   });
 
-  it("rebuilds a warm native discovery catalog across the retirement boundary", () => {
+  it("rebuilds a warm native discovery catalog across the retirement boundary", async () => {
     const cutoff = Date.parse("2027-01-29T12:00:00Z");
     const now = vi.spyOn(Date, "now").mockReturnValue(cutoff - 1);
     const id = "vertex/gemini-3.7-flash";
-    expect(getGeminiModel(id)).toBeDefined();
+    expect((await geminiModelsResponse(id)).status).toBe(200);
     now.mockReturnValue(cutoff);
-    expect(getGeminiModel(id)).toBeUndefined();
-    expect(listGeminiModels().some(row => row.name === `models/${id}`)).toBe(false);
+    expect((await geminiModelsResponse(id)).status).toBe(404);
+    const { models } = await (await geminiModelsResponse()).json();
+    expect(models.some(row => row.name === `models/${id}`)).toBe(false);
   });
 
   it("hides retired public IDs, explicit overrides and fully retired combos while preserving stored choices", async () => {

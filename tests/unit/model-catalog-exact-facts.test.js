@@ -53,8 +53,8 @@ describe("exact provider catalog facts at the live capability reader", () => {
       capabilityVerification: { maxInput: { kind: "catalog-reference" } },
       capabilityCatalog: { asOf: new Date(observed).toISOString().slice(0, 10) },
     });
-    const { buildModelsList } = await import("../../src/app/api/v1/models/route.js");
-    const list = await buildModelsList(["llm"]);
+    const { buildStaticModelsList } = await import("../../src/app/api/v1/models/route.js");
+    const list = await buildStaticModelsList(["llm"]);
     const listed = list.find(row => row.id === "cerebras/gpt-oss-120b");
     expect(listed).toMatchObject({ context_length: 222222, max_input_tokens: 200000, max_completion_tokens: 22222 });
 

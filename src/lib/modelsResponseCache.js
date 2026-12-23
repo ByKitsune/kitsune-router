@@ -18,6 +18,16 @@ export async function getCachedModelsResponse(load, { access = "public", params 
   return (await modelsResponseCache()).get([dataset, access, params, getModelLifecycleRevision(now)], CONFIG_SCOPES, load);
 }
 
+// Both discovery protocols must recheck the retirement boundary when a
+// read or an account catalog request spans the cutoff.
+export async function getCurrentModelsResponse(dataset, load) {
+  const readAt = now => getCachedModelsResponse(() => load(now), { dataset, now });
+  const started = Date.now();
+  const data = await readAt(started);
+  const completed = Date.now();
+  return getModelLifecycleRevision(completed) === getModelLifecycleRevision(started) ? data : readAt(completed);
+}
+
 export function getModelsCacheControl(now = Date.now()) {
   const cutoff = getNextModelRetirement(now);
   const seconds = cutoff === null ? 90 : Math.floor((cutoff - now) / 1000);

@@ -2,7 +2,10 @@ import { getModelsByProviderId, PROVIDER_MODELS } from "open-sse/config/provider
 import { AI_PROVIDERS, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getModelKind } from "@/shared/constants/models";
 import { getModelInfo } from "@/sse/services/model.js";
-import { getCustomModels } from "@/lib/localDb";
+import { getCustomModels, getProviderConnections } from "@/lib/localDb";
+import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
+import { activeProviderConnections } from "../providerScope.js";
 import { getCapabilitiesForModel, withDeclaredCapabilities } from "open-sse/providers/capabilities.js";
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
@@ -81,23 +84,25 @@ async function lookup(fullId, requestedKind) {
   let providerId = ALIAS_TO_ID[alias] || alias;
   if (!Object.hasOwn(PROVIDER_IDENTITIES, alias)) {
     // Resolve operator-defined prefixes the same way as the inference route.
-    try { providerId = (await getModelInfo(fullId)).provider || providerId; } catch { /* retain literal declarations */ }
+    providerId = (await getModelInfo(fullId)).provider || providerId;
   }
+  providerId = canonicalizeProviderId(providerId);
   const providerInfo = AI_PROVIDERS[providerId];
+  const disabled = disabledModelIdsByProvider(await getDisabledModels(), providerId, alias);
+  if (createDisabledModelMatcher(providerId, disabled)(modelId)) return null;
 
   const list = PROVIDER_MODELS[alias] || getModelsByProviderId(providerId);
   const now = Date.now();
   const m = requestedKind
     ? list.find((x) => x.id === modelId && getModelKind(x, "llm") === requestedKind)
     : list.find((x) => x.id === modelId && !isModelRetired(providerId, modelId, now, getModelKind(x, "llm")));
-  let custom;
-  try {
-    custom = (await getCustomModels()).find(row => row.id === modelId
-      && (row.providerAlias === alias || canonicalizeProviderId(row.providerAlias) === canonicalizeProviderId(providerId))
-      && getModelKind(row, "llm") === (requestedKind || (m ? getModelKind(m, "llm") : getModelKind(row, "llm"))));
-  } catch {
-    // A missing declaration cannot override a known rejected built-in route.
-  }
+  // Keep passive built-in pricing/metadata lookup available before setup,
+  // but a saved declaration must not resurrect a disconnected provider.
+  let custom = (await getCustomModels()).find(row => row.id === modelId
+    && (row.providerAlias === alias || canonicalizeProviderId(row.providerAlias) === providerId)
+    && getModelKind(row, "llm") === (requestedKind || (m ? getModelKind(m, "llm") : getModelKind(row, "llm"))));
+  if (custom?.caps?.unlisted === true || custom?.unlisted === true) return null;
+  if (custom && !activeProviderConnections(await getProviderConnections()).has(providerId)) custom = null;
   if (m || custom) {
     const kind = requestedKind || getModelKind(m || custom, "llm");
     if (isModelRetired(providerId, modelId, now, kind)) return null;
@@ -136,7 +141,12 @@ export async function GET(request) {
   if (!id) {
     return errorResponse(400, "Missing required query param: id (e.g. ?id=openai/dall-e-3)", { code: "missing_model_id" });
   }
-  const info = await lookup(id, kind);
+  let info;
+  try {
+    info = await lookup(id, kind);
+  } catch {
+    return errorResponse(500, "Model discovery is temporarily unavailable. Try again shortly.", { code: "model_discovery_unavailable" });
+  }
   if (!info) {
     return errorResponse(404, "The requested model is not advertised. Select a model from /v1/models or check your custom declaration.", { code: "model_not_found" });
   }

@@ -18,6 +18,7 @@ beforeEach(() => {
 
 describe("media model lists", () => {
   it("includes Grok generators in image lists and excludes them from chat lists", async () => {
+    mocks.getProviderConnections.mockResolvedValue([{ provider: "xai" }, { provider: "openrouter" }]);
     const images = (await buildModelsList(["image"])).map((m) => m.id);
     const chats = (await buildModelsList(["llm"])).map((m) => m.id);
     expect(images).toContain("xai/grok-imagine-image-2.0");
@@ -41,13 +42,15 @@ describe("media model lists", () => {
   it("corrects incorrectly saved custom generator rows without modifying storage", async () => {
     mocks.getCustomModels.mockResolvedValue([{ providerAlias: "xai", id: "grok-imagine-image", type: "llm" }]);
     expect((await buildModelsList(["llm"])).some((m) => m.id === "xai/grok-imagine-image")).toBe(false);
-    expect((await buildModelsList(["image"])).some((m) => m.id === "xai/grok-imagine-image")).toBe(true);
+    expect((await buildModelsList(["image"])).some((m) => m.id === "xai/grok-imagine-image")).toBe(false);
     mocks.getProviderConnections.mockResolvedValue([{ provider: "xai", isActive: true }]);
+    expect((await buildModelsList(["image"])).some((m) => m.id === "xai/grok-imagine-image")).toBe(true);
     expect((await buildModelsList(["llm"])).some((m) => m.id === "xai/grok-imagine-image")).toBe(false);
   });
 });
 
 it("publishes all 54 OpenRouter speech models only on the audio route and keeps the voice picker in sync (#6049)", async () => {
+  mocks.getProviderConnections.mockResolvedValue([{ provider: "openrouter", isActive: true }]);
   const { openRouterSpeech } = await import("open-sse/providers/metadata/openrouterSpeech.js");
   const { TTS_MODELS_CONFIG, getTtsVoicesForModel } = await import("open-sse/config/ttsModels.js");
   const tts = new Set((await buildModelsList(["tts"])).map(row => row.id));

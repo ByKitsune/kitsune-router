@@ -25,6 +25,13 @@ vi.mock("@/lib/localDb", () => ({
   isApiKeyRequired: (s) => s?.requireApiKey === true,
 }));
 
+vi.mock("@/lib/db/index.js", () => ({
+  getProviderConnections: async () => [{ provider: "gemini", isActive: true }],
+  getCustomModels: async () => [],
+}));
+vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
+vi.mock("@/lib/modelsResponseCache.js", () => ({ getCurrentModelsResponse: (_dataset, load) => load(Date.now()) }));
+
 const { GET } = await import("../../src/app/api/v1beta/models/route.js");
 const { GET: getModel, POST } = await import("../../src/app/api/v1beta/models/[...path]/route.js");
 

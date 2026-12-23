@@ -7,18 +7,18 @@ import openaiTts from "../../open-sse/handlers/ttsProviders/openai.js";
 
 const fixture = vi.hoisted(() => ({ customModels: [] }));
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => [],
+  getProviderConnections: async () => [{ provider: "openai", isActive: true }], getCombos: async () => [],
   getCustomModels: async () => fixture.customModels, getModelAliases: async () => ({}),
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+const { buildModelsList, buildStaticModelsList } = await import("@/app/api/v1/models/route.js");
 
 beforeEach(() => { fixture.customModels = []; setCatalogSource(null); });
 afterEach(() => { setCatalogSource(null); vi.unstubAllGlobals(); });
 
 describe("publisher model lifecycle reaches advertisements without removing stored routes", () => {
   it("suppresses past and announced future deprecations on the exact provider", async () => {
-    const ids = new Set((await buildModelsList(["llm", "tts", "stt", "embedding", "image"])).map((model) => model.id));
+    const ids = new Set((await buildStaticModelsList(["llm", "tts", "stt", "embedding", "image"])).map((model) => model.id));
     for (const id of ["openai/gpt-4-turbo", "openai/gpt-5.3-codex", "openai/tts-1", "openai/gpt-4o-mini-tts", "openai/gpt-image-2", "anthropic/claude-opus-4-5", "anthropic/claude-opus-4-5-20251101", "gemini/gemini-2.5-pro", "gemini/gemini-embedding-2-preview", "xai/grok-imagine-image-quality", "qd/lite", "xiaomi-tokenplan/mimo-v2.5-pro-claude"]) {
       expect(ids.has(id), id).toBe(false);
     }
@@ -53,7 +53,7 @@ describe("publisher model lifecycle reaches advertisements without removing stor
       ["gemini-2.5-flash-image", "2027-03-15"],
       ["gemini-embedding-001", "2028-05-14"],
     ];
-    const ids = new Set((await buildModelsList(["llm", "image", "embedding"])).map(model => model.id));
+    const ids = new Set((await buildStaticModelsList(["llm", "image", "embedding"])).map(model => model.id));
     for (const [id, deprecationDate] of cases) {
       expect(PROVIDER_MODELS.gemini.find(model => model.id === id)).toMatchObject({ deprecationDate });
       expect(ids.has(`gemini/${id}`)).toBe(true);

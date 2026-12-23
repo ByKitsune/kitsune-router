@@ -42,7 +42,7 @@ function activeConnection(provider, enabledModels, extra = {}) {
 describe("combo entries expose token limits (#3486, #4096)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getProviderConnections.mockResolvedValue([]);
+    mocks.getProviderConnections.mockResolvedValue([activeConnection("opencode-go", ["deepseek-v4.1-flash"])]);
     mocks.getCustomModels.mockResolvedValue([]);
     mocks.getModelAliases.mockResolvedValue({});
     mocks.getDisabledModels.mockResolvedValue({});

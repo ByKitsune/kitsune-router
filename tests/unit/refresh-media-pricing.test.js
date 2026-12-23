@@ -3,16 +3,7 @@ import { setCatalogSource, getCapabilitiesForModel } from "../../open-sse/provid
 import { calculateCostBreakdown, calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/reviewed.js";
 
-// Only persistence is replaced: exercise the real public catalog builder,
-// provider identity/kind registration, capability overlay and pricing resolver.
-vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [],
-  getCombos: async () => [],
-  getCustomModels: async () => [],
-  getModelAliases: async () => ({}),
-}));
-vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+import { buildStaticModelsList } from "@/app/api/v1/models/route.js";
 
 beforeEach(() => {
   setCatalogSource(null);
@@ -39,7 +30,7 @@ describe("October media native billing reaches public consumers without token co
     ["fal-ai/fal-ai/flux-2", "output_megapixel", { rate: 0.012 }],
     ["fal-ai/fal-ai/ideogram/v3", "image_by_quality", { TURBO: 0.03, BALANCED: 0.06, QUALITY: 0.09 }],
   ])("publishes %s in its quoted %s unit, never as USD/token", async (id, unit, rates) => {
-    const row = (await buildModelsList(["image", "tts", "stt"])).find(model => model.id === id);
+    const row = (await buildStaticModelsList(["image", "tts", "stt"])).find(model => model.id === id);
     expect(row).toMatchObject({ metadata: { billing: { currency: "USD", unit, rates, tokenPricingSupported: false } } });
     const slash = id.indexOf("/");
     const pricing = getPricingForModel(id.slice(0, slash), id.slice(slash + 1));
@@ -48,7 +39,7 @@ describe("October media native billing reaches public consumers without token co
   });
 
   it("keeps BFL's first/subsequent megapixels and reference billing instead of a flat image price", async () => {
-    const row = (await buildModelsList(["image"])).find(model => model.id === "black-forest-labs/flux-2-pro");
+    const row = (await buildStaticModelsList(["image"])).find(model => model.id === "black-forest-labs/flux-2-pro");
     expect(row).toMatchObject({ metadata: { billing: {
       currency: "USD", unit: "megapixel", tokenPricingSupported: false,
       rates: { first_output_megapixel: 0.03, additional_output_megapixel: 0.015, reference_megapixel: 0.015 },
@@ -58,7 +49,7 @@ describe("October media native billing reaches public consumers without token co
   });
 
   it("retains subscription accounting alongside the separately published ElevenAPI character quote", async () => {
-    const row = (await buildModelsList(["tts"])).find(model => model.id === "elevenlabs/eleven_v4");
+    const row = (await buildStaticModelsList(["tts"])).find(model => model.id === "elevenlabs/eleven_v4");
     expect(row).toMatchObject({ metadata: { billing: {
       kind: "subscription", unit: "subscription_credits_per_character", rates: {},
       apiReference: { currency: "USD", unit: "thousand_characters", rates: { rate: 0.08 } },
@@ -76,7 +67,7 @@ describe("October media native billing reaches public consumers without token co
     const pricing = getPricingForModel("voyage", id);
     expect(calculateCostFromTokens({ prompt_tokens: 1000000 }, pricing)).toBeCloseTo(rate, 12);
     expect(calculateCostBreakdown({ prompt_tokens: 1000000, completion_tokens: 1 }, pricing)).toMatchObject({ inputCost: rate, outputCost: null, totalCost: null });
-    const row = (await buildModelsList(["embedding"])).find(model => model.id === `voyage-ai/${id}`);
+    const row = (await buildStaticModelsList(["embedding"])).find(model => model.id === `voyage-ai/${id}`);
     expect(row).toMatchObject({ capabilities: { maxInput, contextWindow: null, maxOutput: null }, metadata: { billing: { unit: "million_input_tokens" } } });
   });
 
@@ -97,7 +88,7 @@ describe("October media native billing reaches public consumers without token co
   });
 
   it("keeps Inworld's paid-plan character prices separate from the on-demand tariff", async () => {
-    const row = (await buildModelsList(["tts"])).find(model => model.id === "inworld/inworld-tts-2-flash");
+    const row = (await buildStaticModelsList(["tts"])).find(model => model.id === "inworld/inworld-tts-2-flash");
     expect(row).toMatchObject({ metadata: { billing: {
       currency: "USD", unit: "million_characters", rates: { rate: 15 }, tokenPricingSupported: false,
       qualifiers: { paidPlanRates: { Creator: 10, Builder: 9, Developer: 8, Growth: 7 }, overage: "same_as_plan_rate" },
@@ -106,7 +97,7 @@ describe("October media native billing reaches public consumers without token co
   });
 
   it("identifies the exact Inworld native usage counter and its UTF-16 billing unit", async () => {
-    const row = (await buildModelsList(["tts"])).find(model => model.id === "inworld/inworld-tts-2");
+    const row = (await buildStaticModelsList(["tts"])).find(model => model.id === "inworld/inworld-tts-2");
     expect(row).toMatchObject({ metadata: { billing: { qualifiers: {
       billingCharacterUnit: "utf16_code_units",
       nativeUsageFields: { characters: "usage.processedCharactersCount", model: "usage.modelId" },
@@ -142,7 +133,7 @@ describe("October media native billing reaches public consumers without token co
   });
 
   it.each(["km", "mk"])("keeps Google Translate %s language selectors distinct from a free Cloud TTS model", async id => {
-    const row = (await buildModelsList(["tts"])).find(model => model.id === `google-tts/${id}`);
+    const row = (await buildStaticModelsList(["tts"])).find(model => model.id === `google-tts/${id}`);
     expect(row).toMatchObject({ metadata: { billing: { kind: "unofficial-service", tokenPricingSupported: false } } });
     expect(calculateCostFromTokens({ prompt_tokens: 1000 }, getPricingForModel("google-tts", id))).toBeNull();
   });

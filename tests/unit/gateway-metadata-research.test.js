@@ -2,14 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCatalogSource } from "../../open-sse/providers/capabilities.js";
 import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 
-vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [],
-  getCombos: async () => [],
-  getCustomModels: async () => [],
-  getModelAliases: async () => ({}),
-}));
-vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+import { buildStaticModelsList } from "@/app/api/v1/models/route.js";
 
 beforeEach(() => {
   setCatalogSource(null);
@@ -24,7 +17,7 @@ describe("hosted billing contracts", () => {
   ])("labels %s/%s as subscription quota rather than a cash token tariff", async (provider, id, expected, unknownCash) => {
     // https://opencode.ai/v2/docs/console/go/ and
     // https://docs.cline.bot/getting-started/clinepass
-    const row = (await buildModelsList(["llm"])).find(model => model.id === `${provider}/${id}`);
+    const row = (await buildStaticModelsList(["llm"])).find(model => model.id === `${provider}/${id}`);
     expect(row).toMatchObject({ metadata: { billing: {
       currency: "USD", unit: "per_1000000_tokens", kind: "subscription-reference",
       referenceUnit: "USD_quota_reference_per_1000000_tokens", invoiceVerified: false,

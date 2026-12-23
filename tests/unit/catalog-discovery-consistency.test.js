@@ -315,8 +315,10 @@ describe("catalog live and declared metadata", () => {
     expect((await buildModelsList(["llm"])).find(m => m.id.endsWith("/fixture-shared"))?.capabilities).toMatchObject({ vision: false, contextWindow: 11111 });
     expect((await buildModelsList(["stt"])).find(m => m.id.endsWith("/fixture-shared"))?.capabilities).toMatchObject({ audioInput: true, contextWindow: 22222 });
   });
-  it("applies built-in custom overrides without connections", async () => {
+  it("applies built-in custom overrides only once their provider is connected", async () => {
     mocks.getCustomModels.mockResolvedValue([{ providerAlias: "codex", id: "gpt-6.1-sol", caps: { vision: false, contextWindow: 333333 } }]);
+    expect((await buildModelsList(["llm"])).some(m => m.id === "cx/gpt-6.1-sol")).toBe(false);
+    connect("codex", { enabledModels: ["gpt-6.1-sol"] });
     expect((await buildModelsList(["llm"])).find(m => m.id === "cx/gpt-6.1-sol")).toMatchObject({ context_length: 333333, capabilities: { vision: false } });
   });
   it("preserves service capability floors under architecture-only live rows", async () => {

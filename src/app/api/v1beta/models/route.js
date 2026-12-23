@@ -1,5 +1,5 @@
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
-import { listGeminiModels } from "./catalog.js";
+import { geminiModelsResponse } from "./catalog.js";
 
 /**
  * Handle CORS preflight
@@ -19,5 +19,5 @@ export async function OPTIONS() {
  * Returns models in Gemini API format
  */
 export async function GET() {
-  return Response.json({ models: listGeminiModels() }, { headers: { "Access-Control-Allow-Origin": "*" } });
+  return geminiModelsResponse();
 }

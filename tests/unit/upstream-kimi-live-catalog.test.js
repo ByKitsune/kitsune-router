@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({ connection: null, proxy: null, fetch: vi.fn() }));
+const state = vi.hoisted(() => ({ connection: null, proxy: null, fetch: vi.fn(), adapter: null }));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: state.fetch }));
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => state.connection ? [state.connection] : [],
@@ -9,9 +9,7 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/models", () => ({ getProviderConnectionById: async () => state.connection }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-vi.mock("@/lib/modelsResponseCache.js", async importOriginal => ({
-  ...await importOriginal(), getCachedModelsResponse: work => work(),
-}));
+vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => state.adapter }));
 vi.mock("@/dashboardGuard", () => ({ hasValidCliToken: async () => true, isAuthenticated: async () => false }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: async () => state.proxy }));
 vi.mock("@/sse/services/tokenRefresh", () => ({
@@ -32,6 +30,9 @@ const dashboard = signal => dashboardModels({
 }, { params: Promise.resolve({ id: "kimi-account" }) });
 
 beforeEach(() => {
+  // Storage is synthetic. Give each case its own adapter so the real public
+  // response cache and dashboard invalidation share only that case's state.
+  state.adapter = { all: () => [], close: vi.fn() };
   clearProviderLiveModelsCache();
   vi.clearAllMocks();
   state.connection = { id: "kimi-account", provider: "kimi", isActive: true, accessToken: "synthetic-oauth", providerSpecificData: {} };
@@ -40,6 +41,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", () => { throw new Error("Unexpected live provider traffic"); });
 });
 afterEach(() => {
+  state.adapter.close();
   clearProviderLiveModelsCache();
   vi.unstubAllGlobals();
 });
@@ -104,6 +106,8 @@ describe("Kimi Code native account catalog instead of guessed static model limit
   });
 
   it("does not revive static suggestions when the authenticated account catalog is complete and empty", async () => {
+    const warm = (await (await publicModels()).json()).data;
+    expect(warm.some(row => row.id === "kimi/synthetic-kimi-new-model")).toBe(true);
     state.fetch.mockImplementation(async () => catalog([]));
     const response = await dashboard();
     expect(response.status).toBe(200);

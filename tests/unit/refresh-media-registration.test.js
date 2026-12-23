@@ -5,7 +5,9 @@ import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/revi
 import { PROVIDER_MEDIA } from "../../open-sse/providers/index.js";
 
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => [],
+  getProviderConnections: async () => ["assemblyai", "cartesia", "fish-audio", "elevenlabs", "runwayml"]
+    .map(provider => ({ provider, isActive: true })),
+  getCombos: async () => [],
   getCustomModels: async () => [], getModelAliases: async () => ({}),
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));

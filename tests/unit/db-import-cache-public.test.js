@@ -7,7 +7,10 @@ import { NextRequest } from "next/server";
 
 const shutdownEvents = ["beforeExit", "exit", "SIGINT", "SIGTERM"];
 const globalKeys = [
+  // The catalog survives module reloads. Reset it with its import counter so
+  // a preceding fixture's generation and credential cannot satisfy a new read.
   Symbol.for("kitsunerouter.db.importState"),
+  Symbol.for("kitsunerouter.providerLiveModels.v1"),
   "fetch", "__mitmBypassCooldown", "_dbAdapter", "_pendingRequests", "_lastErrorProvider",
   "_statsEmitter", "_pendingTimers", "_recentRing", "_connectionMapCache", "_statsEmitTimers",
   "__mitmSudoPassword",

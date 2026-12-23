@@ -5,7 +5,8 @@ import { getReviewedModelMetadata } from "../../open-sse/providers/metadata/revi
 
 const fixture = vi.hoisted(() => ({ customModels: [] }));
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [],
+  getProviderConnections: async () => ["gemini", "openai", "anthropic", "together", "alicode", "alicode-intl"]
+    .map(provider => ({ provider, isActive: true })),
   getCombos: async () => [],
   getCustomModels: async () => fixture.customModels,
   getModelAliases: async () => ({}),

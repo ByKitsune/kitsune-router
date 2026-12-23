@@ -10,7 +10,7 @@ vi.mock("@/lib/localDb", () => ({
   getModelAliases: async () => ({}),
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
-const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+const { buildModelsList, buildStaticModelsList } = await import("@/app/api/v1/models/route.js");
 
 beforeEach(() => {
   setCatalogSource(null);
@@ -63,7 +63,7 @@ describe("media billing units and independent limits", () => {
     ["inworld/inworld-tts-2-flash", "million_characters", 15],
   ])("exposes %s's native tariff without relabelling its unit", async (id, unit, rate) => {
     // https://www.recraft.ai/docs/api-reference/pricing and https://inworld.ai/pricing
-    const row = (await buildModelsList(["image", "tts"])).find(model => model.id === id);
+    const row = (await buildStaticModelsList(["image", "tts"])).find(model => model.id === id);
     expect(row).toMatchObject({ metadata: { billing: { currency: "USD", unit, rates: { rate } } } });
   });
 
@@ -71,7 +71,7 @@ describe("media billing units and independent limits", () => {
     ["mistral", "codestral-embed-2505", "8k"],
     ["fireworks", "fireworks/qwen3-embedding-8b", "40k"],
   ])("does not round %s/%s's %s input label into an exact token ceiling", async (provider, id, label) => {
-    const row = (await buildModelsList(["embedding"])).find(model => model.id === `${provider}/${id}`);
+    const row = (await buildStaticModelsList(["embedding"])).find(model => model.id === `${provider}/${id}`);
     expect(row).toMatchObject({
       metadata: { limits: { providerContextLabel: label } },
       capabilities: { maxInput: null, contextWindow: null, maxOutput: null },
@@ -84,7 +84,7 @@ describe("media billing units and independent limits", () => {
     ["jina-ai/jina-embeddings-v5-text-nano", 8192, 768],
   ])("keeps %s's vector dimensions separate from input and completion limits", async (id, maxInput, dimensions) => {
     // https://docs.voyageai.com/docs/embeddings.md and https://jina.ai/embeddings
-    const row = (await buildModelsList(["embedding"])).find(model => model.id === id);
+    const row = (await buildStaticModelsList(["embedding"])).find(model => model.id === id);
     expect(row).toMatchObject({
       capabilities: { maxInput, contextWindow: null, maxOutput: null },
       metadata: { limits: { dimensions } },
@@ -94,7 +94,7 @@ describe("media billing units and independent limits", () => {
   it("does not treat character or UTF-16 limits as token input ceilings", async () => {
     // https://elevenlabs.io/docs/overview/models.md
     // https://docs.inworld.ai/tts/tts-models
-    const rows = await buildModelsList(["tts"]);
+    const rows = await buildStaticModelsList(["tts"]);
     for (const [id, limits] of [
       ["elevenlabs/eleven_v4", { characters: 10000 }],
       ["inworld/inworld-tts-2", { utf16CodeUnits: 2000 }],
@@ -108,7 +108,7 @@ describe("media billing units and independent limits", () => {
 
   it("preserves the speech promotion's expiry and later native rates without inventing a generic output price", async () => {
     // https://ai.google.dev/gemini-api/docs/pricing
-    const row = (await buildModelsList(["tts"])).find(model => model.id === "gemini/gemini-3.8-flash-tts");
+    const row = (await buildStaticModelsList(["tts"])).find(model => model.id === "gemini/gemini-3.8-flash-tts");
     expect(row).toMatchObject({ metadata: { billing: {
       unit: "million_tokens_by_modality",
       rates: {

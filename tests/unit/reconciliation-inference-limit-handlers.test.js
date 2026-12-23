@@ -39,7 +39,9 @@ vi.mock("@/lib/localDb", () => ({
   getComboByName: mocks.getComboByName,
   getModelAliases: async () => ({}),
   getProviderNodes: async () => [],
+  getCustomModels: async () => [],
 }));
+vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/sse/services/auth.js", () => ({
   extractApiKey: (request) => {
     const authorization = request.headers.get("authorization");

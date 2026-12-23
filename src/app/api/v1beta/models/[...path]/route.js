@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { enqueueRequestUsage } from "@/lib/usageDb.js";
 import { canonicalizeUsage, extractUsage } from "open-sse/utils/usageTracking.js";
 import { geminiUsageMetadata } from "open-sse/translator/concerns/usage.js";
-import { getGeminiModel } from "../catalog.js";
+import { geminiModelsResponse } from "../catalog.js";
 
 let initialized = false;
 const GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -64,10 +64,7 @@ export async function OPTIONS() {
 
 export async function GET(_request, { params }) {
   const { path } = await params;
-  const model = getGeminiModel(path.join("/"));
-  const headers = { "Access-Control-Allow-Origin": "*" };
-  if (model) return Response.json(model, { headers });
-  return Response.json({ error: { code: 404, message: "Model not found", status: "NOT_FOUND" } }, { status: 404, headers });
+  return geminiModelsResponse(path.join("/"));
 }
 
 /**

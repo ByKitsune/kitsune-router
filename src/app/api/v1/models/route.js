@@ -29,10 +29,11 @@ import { canonicalizeProviderId as resolveProviderAlias, PROVIDER_IDENTITIES } f
 import { applyReviewedCapabilities, getReviewedModelMetadata } from "open-sse/providers/metadata/reviewed.js";
 import { getPublicModelMetadata } from "@/lib/modelCatalog/publicMetadata.js";
 import { inferModelKind } from "open-sse/providers/models/schema.js";
-import { getModelLifecycleRevision, isModelRetired } from "open-sse/providers/modelLifecycle.js";
+import { isModelRetired } from "open-sse/providers/modelLifecycle.js";
 import { API_CORS_HEADERS } from "@/shared/utils/cors.js";
 import { getComboTokenLimits, isComboFullyRetired } from "./comboLimits.js";
-import { getCachedModelsResponse, getModelsCacheControl } from "@/lib/modelsResponseCache.js";
+import { activeProviderConnections, addEnabledModels, stripRoutingPrefix } from "./providerScope.js";
+import { getCurrentModelsResponse, getModelsCacheControl } from "@/lib/modelsResponseCache.js";
 import { errorResponse } from "open-sse/utils/error.js";
 
 // Per-provider live model resolvers. Each receives a connection record and
@@ -295,11 +296,13 @@ function indexModelRows(rows, staticRows) {
   return index;
 }
 
-function stripRoutingPrefix(value, { outputAlias, staticAlias, providerId }) {
-  if (value.startsWith(`${outputAlias}/`)) return value.slice(outputAlias.length + 1);
-  if (value.startsWith(`${staticAlias}/`)) return value.slice(staticAlias.length + 1);
-  if (value.startsWith(`${providerId}/`)) return value.slice(providerId.length + 1);
-  return null;
+function addWebRoutes(addModel, kindFilter, provider, alias, isDisabled) {
+  if (kindFilter.includes("webSearch") && (provider?.searchConfig || provider?.searchViaChat) && !isDisabled("search")) {
+    addModel({ id: `${alias}/search`, object: "model", kind: "webSearch", owned_by: alias });
+  }
+  if (kindFilter.includes("webFetch") && provider?.fetchConfig && !isDisabled("fetch")) {
+    addModel({ id: `${alias}/fetch`, object: "model", kind: "webFetch", owned_by: alias });
+  }
 }
 
 // Dispatch declarations and alias targets once in configuration order. A
@@ -352,76 +355,34 @@ function indexOverlays(providers, customModels, modelAliases, resolveComboProvid
  * @param {string[]} kindFilter - List of service kinds to include (e.g. ["llm"], ["webSearch","webFetch"]).
  */
 export async function buildModelsList(kindFilter, now = Date.now()) {
-  const generation = getDbImportGeneration();
-  let connections = [];
-  let hasConfiguredConnections = false;
-  try {
-    connections = await getProviderConnections();
-    hasConfiguredConnections = connections.length > 0;
-    connections = connections.filter(c => c.isActive !== false);
-  } catch (e) {
-    console.log("Could not fetch providers, returning all models");
-  }
-
-  let combos = [];
-  try {
-    combos = await getCombos();
-  } catch (e) {
-    console.log("Could not fetch combos");
-  }
-
-  let customModels = [];
-  try {
-    customModels = await getCustomModels();
-  } catch (e) {
-    console.log("Could not fetch custom models");
-  }
-
-  let modelAliases = {};
-  try {
-    modelAliases = await getModelAliases();
-  } catch (e) {
-    console.log("Could not fetch model aliases");
-  }
-
-  let disabledByAlias = {};
-  try {
-    disabledByAlias = await getDisabledModels();
-  } catch (e) {
-    console.log("Could not fetch disabled models");
-  }
-
+  // A failed configuration read must not publish or cache an unfiltered list.
+  // Only upstream metadata is optional, after a provider has been selected.
   return listModelsFromState(kindFilter, {
-    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now, generation,
+    generation: getDbImportGeneration(), now,
+    connections: await getProviderConnections(),
+    combos: await getCombos(),
+    customModels: await getCustomModels(),
+    modelAliases: await getModelAliases(),
+    disabledByAlias: await getDisabledModels(),
   });
 }
 
-// The inventory uses the same discovery rules against an explicitly empty
-// configuration. It never loads persisted credentials, aliases or operator data.
+// Only the explicit inventory export projects all providers. It never loads
+// persisted credentials, aliases or operator data.
 export function buildStaticModelsList(kindFilter) {
   return listModelsFromState(kindFilter, {
-    connections: [], hasConfiguredConnections: false, combos: [], customModels: [], modelAliases: {}, disabledByAlias: {},
+    inventory: true, connections: [], combos: [], customModels: [], modelAliases: {}, disabledByAlias: {},
   });
 }
 
 async function listModelsFromState(kindFilter, {
-  connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias,
+  connections, inventory = false, combos, customModels, modelAliases, disabledByAlias,
   now = Date.now(), generation = getDbImportGeneration(),
 }) {
-  const activeConnectionByProvider = new Map();
-  for (const conn of connections) {
-    const providerId = resolveProviderAlias(conn.provider);
-    if (!activeConnectionByProvider.has(providerId)) activeConnectionByProvider.set(providerId, conn);
-  }
-
-  let providerNodes = [];
-  if (connections.some((conn) => isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider) || isCustomEmbeddingProvider(conn.provider))) {
-    try {
-      providerNodes = await getProviderNodes();
-    } catch {
-      console.log("Could not fetch provider prefixes, using connection metadata");
-    }
-  }
+  const activeConnectionByProvider = activeProviderConnections(connections);
+  const hasNodes = connections.some(conn => conn.isActive !== false &&
+    (isOpenAICompatibleProvider(conn.provider) || isAnthropicCompatibleProvider(conn.provider) || isCustomEmbeddingProvider(conn.provider)));
+  const providerNodes = hasNodes ? await getProviderNodes() : [];
   const nodesByProvider = new Map(providerNodes.map((node) => [node.id, node]));
   const ambiguous = new Set();
   const prefixOwner = new Map();
@@ -484,23 +445,8 @@ async function listModelsFromState(kindFilter, {
     addModel(entry);
   }
 
-  // Static fallback and credential-free providers share the same overlays and filters.
-  if (!hasConfiguredConnections) {
-    for (const alias of Object.keys(PROVIDER_MODELS)) {
-      const providerId = resolveProviderAlias(alias);
-      activeConnectionByProvider.set(providerId, null);
-    }
-    for (const row of customModels) {
-      if (row?.providerAlias) activeConnectionByProvider.set(resolveProviderAlias(row.providerAlias), null);
-    }
-  }
-  for (const [providerId, provider] of Object.entries(AI_PROVIDERS)) {
-    // Search-only providers have no model rows to seed the static fallback.
-    // Once a connection exists, retain the normal account visibility rules.
-    const staticWeb = !hasConfiguredConnections &&
-      ((kindFilter.includes("webSearch") && (provider.searchConfig || provider.searchViaChat)) ||
-       (kindFilter.includes("webFetch") && provider.fetchConfig));
-    if ((provider.noAuth || staticWeb) && !activeConnectionByProvider.has(providerId)) activeConnectionByProvider.set(providerId, null);
+  if (inventory) {
+    for (const alias of Object.keys(PROVIDER_MODELS)) activeConnectionByProvider.set(resolveProviderAlias(alias), null);
   }
   const providers = new Map();
   for (const [providerId, conn] of activeConnectionByProvider.entries()) {
@@ -509,7 +455,7 @@ async function listModelsFromState(kindFilter, {
     const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
     const outputAlias = (
       advertisedPrefix.get(providerId)
-      || (!hasConfiguredConnections ? staticAlias : getProviderAlias(providerId))
+      || (inventory ? staticAlias : getProviderAlias(providerId))
       || staticAlias
     ).trim();
     const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
@@ -547,13 +493,7 @@ async function listModelsFromState(kindFilter, {
     }
     if (!compatible && !live?.replace) {
       if (enabledModels) {
-        for (const value of enabledModels) {
-          if (typeof value !== "string") continue;
-          // Only configured values can carry a router prefix. Exact native
-          // names win, even if their namespace looks like a provider alias.
-          const id = staticRows.has(value) ? value : stripRoutingPrefix(value, provider) ?? value;
-          if (id.trim()) mergedModelIds.add(id);
-        }
+        addEnabledModels(mergedModelIds, enabledModels, staticRows, provider);
       } else if (live?.dropFallback) {
         for (const row of providerModels) if (!row.catalogFallback) mergedModelIds.add(row.id);
       } else {
@@ -665,24 +605,20 @@ async function listModelsFromState(kindFilter, {
       if (visible) addModel(model);
     }
 
-    // Web search/fetch — provider IS the model, expose as {alias}/search and/or {alias}/fetch with explicit kind
-    if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled("search")) {
-      addModel({
-        id: `${outputAlias}/search`,
-        object: "model",
-        kind: "webSearch",
-        owned_by: outputAlias,
-      });
-    }
-    if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled("fetch")) {
-      addModel({
-        id: `${outputAlias}/fetch`,
-        object: "model",
-        kind: "webFetch",
-        owned_by: outputAlias,
-      });
-    }
+    addWebRoutes(addModel, kindFilter, providerInfo, outputAlias, isDisabled);
   });
+
+  // Before setup, show the virtual web services only. Never admit their
+  // providers to chat/media discovery, including a cross-kind model lookup.
+  if (!connections.length && (kindFilter.includes("webSearch") || kindFilter.includes("webFetch"))) {
+    for (const [providerId, provider] of Object.entries(AI_PROVIDERS)) {
+      if (activeConnectionByProvider.has(providerId) || !providerMatchesKinds(providerId, kindFilter)
+        || !(provider.searchConfig || provider.searchViaChat || provider.fetchConfig)) continue;
+      const alias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
+      const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, alias));
+      addWebRoutes(addModel, kindFilter, provider, alias, isDisabled);
+    }
+  }
 
   const comboContext = {
     combosByName,
@@ -691,8 +627,8 @@ async function listModelsFromState(kindFilter, {
       const slash = memberId.indexOf("/");
       const providerId = resolveComboProvider(memberId.slice(0, slash));
       const modelId = memberId.slice(slash + 1);
-      if (!modelId || isModelRetired(providerId, modelId, now, LLM_KIND)
-        || (hasConfiguredConnections && !activeConnectionByProvider.has(providerId) && !AI_PROVIDERS[providerId]?.noAuth)) return null;
+      const provider = providers.get(providerId);
+      if (!provider || !modelId || provider.isDisabled(modelId) || isModelRetired(providerId, modelId, now, LLM_KIND)) return null;
       const key = `${providerId}/${modelId}`;
       const listed = catalogModels.get(key);
       if (listed) return {
@@ -736,12 +672,7 @@ export async function OPTIONS() {
  */
 export async function GET() {
   try {
-    const now = Date.now();
-    let data = await getCachedModelsResponse(() => buildModelsList([LLM_KIND], now), { now });
-    const completedAt = Date.now();
-    if (getModelLifecycleRevision(completedAt) !== getModelLifecycleRevision(now)) {
-      data = await getCachedModelsResponse(() => buildModelsList([LLM_KIND], completedAt), { now: completedAt });
-    }
+    const data = await getCurrentModelsResponse("v1-models", now => buildModelsList([LLM_KIND], now));
     return Response.json({ object: "list", data }, {
       headers: {
         "Access-Control-Allow-Origin": "*",

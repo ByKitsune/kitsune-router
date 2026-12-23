@@ -5,7 +5,8 @@ import { getCapabilitiesForModel, setCatalogSource } from "../../open-sse/provid
 import { isValidModel } from "../../open-sse/config/providerModels.js";
 
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => [],
+  getProviderConnections: async () => ["openai", "gemini", "mistral"].map(provider => ({ provider, isActive: true })),
+  getCombos: async () => [],
   getCustomModels: async () => [], getModelAliases: async () => ({}),
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));

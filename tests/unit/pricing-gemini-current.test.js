@@ -7,7 +7,7 @@ import { calculateCostFromTokens, getDefaultPricing, getPricingForModel } from "
 import { applyThinking } from "../../open-sse/translator/concerns/thinkingUnified.js";
 
 vi.mock("@/lib/localDb", () => ({
-  getProviderConnections: async () => [], getCombos: async () => [],
+  getProviderConnections: async () => [{ provider: "gemini", isActive: true }], getCombos: async () => [],
   getCustomModels: async () => [], getModelAliases: async () => ({}),
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
