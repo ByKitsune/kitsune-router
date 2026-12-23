@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getProviderConnections: vi.fn(), getCombos: vi.fn(), getCustomModels: vi.fn(),
-  getModelAliases: vi.fn(), getDisabledModels: vi.fn(), live: vi.fn(),
+  getModelAliases: vi.fn(), getDisabledModels: vi.fn(), getProviderNodes: vi.fn(),
+  live: vi.fn(), proxy: vi.fn(),
 }));
 vi.mock("@/lib/localDb", () => mocks);
 vi.mock("@/lib/disabledModelsDb", () => mocks);
 vi.mock("@/sse/services/tokenRefresh", () => ({ updateProviderCredentials: vi.fn() }));
-vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn() }));
+vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: mocks.proxy }));
 vi.mock("@/shared/utils/providerLiveModels", () => ({ fetchProviderLiveModels: mocks.live }));
 vi.mock("open-sse/services/kiroModels.js", () => ({ resolveKiroModels: mocks.live }));
 vi.mock("open-sse/services/kimchiModels.js", () => ({ resolveKimchiModels: mocks.live }));
@@ -18,6 +19,7 @@ vi.mock("open-sse/services/grokCliModels.js", () => ({ resolveGrokCliModels: moc
 vi.mock("open-sse/services/cursorModels.js", () => ({ resolveCursorModels: mocks.live }));
 vi.mock("open-sse/shared/zedAuth.js", () => ({ resolveZedModels: mocks.live }));
 const { buildModelsList } = await import("@/app/api/v1/models/route.js");
+const { advanceDbImportGeneration } = await import("@/lib/db/helpers/importGeneration.js");
 const { parseModel } = await import("open-sse/services/model.js");
 const { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelUpstreamId } = await import("open-sse/config/providerModels.js");
 const { getReviewedModelMetadata } = await import("open-sse/providers/metadata/reviewed.js");
@@ -29,6 +31,8 @@ beforeEach(() => {
   mocks.getCustomModels.mockResolvedValue([]);
   mocks.getModelAliases.mockResolvedValue({});
   mocks.getDisabledModels.mockResolvedValue({});
+  mocks.getProviderNodes.mockResolvedValue([]);
+  mocks.proxy.mockResolvedValue(null);
   mocks.live.mockResolvedValue(null);
 });
 
@@ -106,6 +110,137 @@ it("applies imageToText declarations as chat-input overrides before vision filte
   mocks.getCustomModels.mockResolvedValue([{ providerAlias: "anthropic", id: "claude-sonnet-4-6", type: "imageToText", caps: { vision: false, contextWindow: 333333 } }]);
   expect((await buildModelsList(["llm"])).find(m => m.id === "anthropic/claude-sonnet-4-6").capabilities).toMatchObject({ vision: false, contextWindow: 333333 });
   expect((await buildModelsList(["imageToText"])).some(m => m.id === "anthropic/claude-sonnet-4-6")).toBe(false);
+});
+
+describe("bounded live catalog discovery", () => {
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const account = (provider, options = {}) => ({
+    provider, isActive: true, apiKey: `key-${provider}`, providerSpecificData: { proxyPoolId: provider, ...options },
+  });
+
+  it("overlaps native and generic catalogs but keeps the first account, collision, alias and combo order", async () => {
+    const live = ["kimi", "tokenrouter", "claude", "groq", "openai", "mistral"];
+    mocks.getProviderConnections.mockResolvedValue([
+      { ...account("kimi"), isActive: false, apiKey: "inactive" },
+      account("kimi", { prefix: "shared" }),
+      { ...account("kimi"), apiKey: "second" },
+      account("openai-compatible-local", { prefix: "node" }),
+      account("tokenrouter", { prefix: "shared" }),
+      account("deepseek", { enabledModels: ["chosen"] }),
+      account("anthropic"),
+      account("claude"), account("groq"), account("openai"), account("mistral"),
+    ]);
+    mocks.getDisabledModels.mockResolvedValue({ anthropic: ["*"] });
+    mocks.getCombos.mockResolvedValue([{ name: "combo", models: ["kimi/same"] }]);
+    mocks.getCustomModels.mockResolvedValue([
+      { providerAlias: "node", id: "custom" },
+      { providerAlias: "openai-compatible-local", id: "custom", caps: { contextWindow: 333 } },
+    ]);
+    mocks.getModelAliases.mockResolvedValue({
+      a: "node/first", b: "openai-compatible-local/second", c: "node/third", d: "node/first",
+    });
+    mocks.proxy.mockImplementation(async ({ proxyPoolId }) => ({ strictProxy: true, proxyPoolId }));
+    const gates = new Map(live.map(id => [id, Promise.withResolvers()]));
+    const started = [];
+    const finished = [];
+    let peak = 0;
+    mocks.live.mockImplementation(async (provider, key, options) => {
+      started.push([provider, key, options.proxyOptions]);
+      peak = Math.max(peak, started.length - finished.length);
+      await gates.get(provider).promise;
+      finished.push(provider);
+      if (provider === "claude") throw new Error("synthetic lookup failure");
+      if (provider === "kimi" || provider === "tokenrouter") {
+        return [{ id: "same", contextWindow: provider === "kimi" ? 111 : 222 }, { id: provider }];
+      }
+      return [{ id: `live-${provider}` }];
+    });
+    const building = buildModelsList(["llm"]);
+    let rows;
+    try {
+      await turn();
+      expect(started.map(call => call[0])).toEqual(live.slice(0, 4));
+      for (const id of ["claude", "groq", "mistral", "openai", "tokenrouter", "kimi"]) {
+        gates.get(id).resolve();
+        await turn();
+      }
+      expect(finished).toEqual(["claude", "groq", "mistral", "openai", "tokenrouter", "kimi"]);
+    } finally {
+      for (const gate of gates.values()) gate.resolve();
+      rows = await building;
+    }
+    expect(peak).toBe(4);
+    expect(started).toEqual(live.map(id => [id, `key-${id}`, { strictProxy: true, proxyPoolId: id }]));
+    expect(mocks.proxy).toHaveBeenCalledTimes(live.length);
+    expect(rows[0]).toMatchObject({ id: "combo", context_length: 111 });
+    expect(rows.filter(row => row.id === "shared/same")).toMatchObject([{ context_length: 111 }]);
+    expect(rows.find(row => row.id === "node/custom")).toMatchObject({ context_length: 333 });
+    const ordered = [
+      "shared/kimi", "node/custom", "node/first", "node/second", "node/third", "shared/tokenrouter",
+      "ds/chosen", "groq/live-groq", "openai/live-openai", "mistral/live-mistral",
+    ];
+    expect(rows.map(row => row.id).filter(id => ordered.includes(id))).toEqual(ordered);
+    expect(rows.some(row => row.owned_by === "cc")).toBe(true);
+    expect(rows.some(row => row.owned_by === "anthropic")).toBe(false);
+    expect(await buildModelsList(["llm"])).toEqual(rows);
+  });
+
+  it("bounds read-ahead behind a stalled first account and never retries a missing proxy directly", async () => {
+    const providers = ["kimi", "tokenrouter", "groq", "openai", "mistral", "cerebras", "xai", "together", "chutes"];
+    const gate = Promise.withResolvers();
+    const prepared = [];
+    mocks.getProviderConnections.mockResolvedValue(providers.map(id => account(id)));
+    mocks.proxy.mockImplementation(async ({ proxyPoolId }) => {
+      prepared.push(proxyPoolId);
+      if (proxyPoolId === "mistral") throw new Error("synthetic unavailable pool");
+      return { strictProxy: true, proxyPoolId };
+    });
+    mocks.live.mockImplementation(async provider => {
+      if (provider === "kimi") await gate.promise;
+      return [{ id: `from-${provider}` }];
+    });
+    const building = buildModelsList(["llm"]);
+    try {
+      await turn();
+      expect(prepared).toEqual(providers.slice(0, 8));
+    } finally {
+      gate.resolve();
+    }
+    const rows = await building;
+    expect(prepared).toEqual(providers);
+    expect(mocks.live.mock.calls.map(call => call[0])).toEqual(providers.filter(id => id !== "mistral"));
+    expect(rows.some(row => row.owned_by === "mistral")).toBe(true);
+    expect(rows.some(row => row.id.endsWith("/from-chutes"))).toBe(true);
+  });
+
+  it("shares the probe cap across builders and discards queued credentials after an import", async () => {
+    const gate = Promise.withResolvers();
+    const started = [];
+    mocks.getProviderConnections.mockResolvedValue([account("kimi"), account("claude")]);
+    mocks.live.mockImplementation(async (provider, key) => {
+      started.push(key);
+      await gate.promise;
+      return [{ id: `pre-import-${provider}` }];
+    });
+    const building = Promise.allSettled(Array.from({ length: 17 }, () => buildModelsList(["llm"])));
+    try {
+      await turn();
+      expect(started).toHaveLength(4);
+      advanceDbImportGeneration();
+      mocks.getProviderConnections.mockResolvedValue([{ ...account("kimi"), apiKey: "replacement" }]);
+    } finally {
+      gate.resolve();
+    }
+    const outcomes = await building;
+    expect(outcomes.filter(result => result.status === "rejected" && /imported/.test(result.reason.message))).toHaveLength(16);
+    expect(outcomes.filter(result => result.status === "rejected" && /capacity/.test(result.reason.message))).toHaveLength(1);
+    expect(started).toHaveLength(4);
+    mocks.live.mockResolvedValue([{ id: "new-model" }]);
+    const fresh = await buildModelsList(["llm"]);
+    expect(fresh.some(row => row.id.endsWith("/new-model"))).toBe(true);
+    expect(fresh.some(row => row.id.includes("pre-import-"))).toBe(false);
+    expect(mocks.live).toHaveBeenLastCalledWith("kimi", "replacement", expect.anything());
+  });
 });
 
 describe("catalog discovery identity", () => {

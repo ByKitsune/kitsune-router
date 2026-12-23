@@ -121,7 +121,8 @@ describe("model discovery under load", () => {
     expect(list).toContainEqual(expect.objectContaining({
       id: "tokenrouter/vendor/new-model", context_length: 65536, max_completion_tokens: 8192,
     }));
-    expect(lists.every(rows => rows.length === list.length)).toBe(true);
+    const ids = list.map(row => row.id);
+    for (const rows of lists) expect(rows.map(row => row.id)).toEqual(ids);
     expect(stats).toBe(1);
     expect(coldFetches).toBe(1);
     expect(fetch).toHaveBeenCalledTimes(1);

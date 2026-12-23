@@ -8,6 +8,7 @@ import {
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getProviderNodes } from "@/lib/localDb";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
+import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { providerPrefixError } from "@/shared/utils/providerNodePrefix";
 import { createDisabledModelMatcher, disabledModelIdsByProvider } from "@/shared/utils/disabledModels.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
@@ -98,7 +99,7 @@ const LIVE_MODEL_RESOLVERS = {
           copilotToken: refreshed.copilotToken,
           copilotTokenExpiresAt: refreshed.copilotTokenExpiresAt,
           existingProviderSpecificData: conn.providerSpecificData || {},
-        });
+        }, { expected: conn._writeFence });
       },
     });
     return result?.models?.length ? { models: result.models } : null;
@@ -150,6 +151,86 @@ const LIVE_MODEL_RESOLVERS = {
   },
 };
 
+// The public list, kind and single-model routes can run in different Next
+// bundles. Bound their aggregate I/O, not just the fanout of one rebuild.
+const CATALOG_CONCURRENCY = 4;
+const MAX_LIVE_BUILDERS = 16;
+const catalogPool = globalThis[Symbol.for("kitsunerouter.models.discovery")] ||= {
+  active: 0, builders: 0, waiting: [],
+};
+
+async function readLiveCatalog({ providerId, connection, resolver, providerModels }, generation) {
+  if (catalogPool.active < CATALOG_CONCURRENCY) catalogPool.active++;
+  else await new Promise(resolve => catalogPool.waiting.push(resolve));
+
+  try {
+    // A queued account must never be combined with a replacement database's
+    // proxy policy. A failed proxy lookup must not retry via direct transport.
+    if (generation !== getDbImportGeneration()) return null;
+    const proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    if (generation !== getDbImportGeneration()) return null;
+
+    if (resolver) {
+      const live = await resolver(connection, proxyOptions);
+      // Only an explicitly complete empty catalog hides every static candidate.
+      if (!Array.isArray(live?.models) || (!live.models.length && live.complete !== true)) return null;
+      return { models: live.models, replace: true };
+    }
+
+    // A complete API-key catalog supersedes offline additions, but not curated
+    // seeds for service kinds the provider does not enumerate.
+    const dropFallback = providerModels.some(model => model.catalogFallback);
+    const models = await fetchProviderLiveModels(providerId, connection.apiKey, {
+      proxyOptions, ...(dropFallback && { allowEmptyCatalog: true }),
+    });
+    return Array.isArray(models) ? { models, dropFallback } : null;
+  } catch (err) {
+    console.log(`${resolver ? "Live" : "Generic live"} model fetch failed for ${providerId}: ${err?.message || err}`);
+    return null;
+  } finally {
+    const next = catalogPool.waiting.shift();
+    if (next) next();
+    else catalogPool.active--;
+  }
+}
+
+// Read ahead by at most two waves, even when the first provider stalls. Only
+// the ordered consumer projects rows, so completion order cannot win a prefix
+// collision, reorder aliases or overwrite combo metadata.
+async function visitCatalogs(providers, generation, visit) {
+  const ahead = providers.values();
+  const pending = [];
+  let admitted = false;
+  const prefetch = () => {
+    while (pending.length < 2 * CATALOG_CONCURRENCY) {
+      const { value, done } = ahead.next();
+      if (done) break;
+      if (!value.connection) continue;
+      if (!admitted) {
+        // Bound waiters across concurrent uncached lookups. Do not publish a
+        // partial, static-only catalog as if a saturated rebuild succeeded.
+        if (catalogPool.builders >= MAX_LIVE_BUILDERS) throw new Error("Model discovery capacity exceeded");
+        catalogPool.builders++;
+        admitted = true;
+      }
+      pending.push(readLiveCatalog(value, generation));
+    }
+  };
+
+  try {
+    prefetch();
+    for (const provider of providers.values()) {
+      const live = provider.connection ? await pending.shift() : null;
+      if (generation !== getDbImportGeneration()) throw new Error("Database imported during model discovery");
+      if (provider.connection) prefetch();
+      visit(provider, live);
+    }
+  } finally {
+    if (pending.length) await Promise.allSettled(pending);
+    if (admitted) catalogPool.builders--;
+  }
+}
+
 // LLM kind sentinel — combos/models with no explicit kind default to LLM
 const LLM_KIND = "llm";
 
@@ -182,34 +263,88 @@ function comboMatchesKinds(combo, kindFilter) {
 
 // Known typed catalog fields only; absent values must not erase capability floors.
 function modelMetadata(row) {
-  if (!row) return {};
+  if (!row) return null;
   const caps = {};
   const inputs = row.architecture?.input_modalities || row.input_modalities;
   if (Array.isArray(inputs)) {
     caps.vision = inputs.includes("image");
     if (inputs.includes("audio")) caps.audioInput = true;
   }
-  for (const [key, value] of Object.entries({
-    contextWindow: row.contextWindow ?? row.contextLength ?? row.context_length ?? row.context_window,
-    maxInput: row.maxInput ?? row.maxInputTokens ?? row.max_input_tokens,
-    maxOutput: row.maxOutput ?? row.maxOutputTokens ?? row.max_completion_tokens ?? row.max_output_tokens,
-  })) {
-    if (Number.isFinite(value) && value > 0) caps[key] = value;
-  }
+  const contextWindow = row.contextWindow ?? row.contextLength ?? row.context_length ?? row.context_window;
+  const maxInput = row.maxInput ?? row.maxInputTokens ?? row.max_input_tokens;
+  const maxOutput = row.maxOutput ?? row.maxOutputTokens ?? row.max_completion_tokens ?? row.max_output_tokens;
+  if (Number.isFinite(contextWindow) && contextWindow > 0) caps.contextWindow = contextWindow;
+  if (Number.isFinite(maxInput) && maxInput > 0) caps.maxInput = maxInput;
+  if (Number.isFinite(maxOutput) && maxOutput > 0) caps.maxOutput = maxOutput;
   return { ...caps, ...row.capabilities, ...row.caps };
 }
 
-function indexModelRows(rows, staticRows = new Map()) {
+function indexModelRow(index, row, staticRows) {
+  if (!row?.id) return;
+  let kinds = index.get(row.id);
+  if (!kinds) index.set(row.id, kinds = new Map());
+  const knownKinds = staticRows?.get(row.id);
+  const kind = row.kind || row.type || inferModelKind(row)
+    || (knownKinds?.size === 1 ? knownKinds.keys().next().value : LLM_KIND);
+  kinds.set(kind, row);
+}
+
+function indexModelRows(rows, staticRows) {
   const index = new Map();
-  for (const row of rows) {
-    if (!row?.id) continue;
-    if (!index.has(row.id)) index.set(row.id, new Map());
-    const knownKinds = staticRows.get(row.id);
-    const kind = row.kind || row.type || inferModelKind(row)
-      || (knownKinds?.size === 1 ? knownKinds.keys().next().value : LLM_KIND);
-    index.get(row.id).set(kind, row);
-  }
+  for (const row of rows) indexModelRow(index, row, staticRows);
   return index;
+}
+
+function stripRoutingPrefix(value, { outputAlias, staticAlias, providerId }) {
+  if (value.startsWith(`${outputAlias}/`)) return value.slice(outputAlias.length + 1);
+  if (value.startsWith(`${staticAlias}/`)) return value.slice(staticAlias.length + 1);
+  if (value.startsWith(`${providerId}/`)) return value.slice(providerId.length + 1);
+  return null;
+}
+
+// Dispatch declarations and alias targets once in configuration order. A
+// canonical ID and an advertised prefix can both refer to the same provider.
+function indexOverlays(providers, customModels, modelAliases, resolveComboProvider, declaredModels) {
+  const targets = Object.values(modelAliases || {});
+  if (!customModels.length && !targets.length) return;
+  const byPrefix = new Map();
+  for (const provider of providers.values()) {
+    const { providerId, staticAlias, outputAlias } = provider;
+    const prefixes = new Set([providerId, staticAlias, outputAlias]);
+    // Existing connection labels can contain a namespace. Look up alias
+    // targets by their first segment, then check the exact full prefix.
+    const slash = outputAlias.indexOf("/");
+    if (slash >= 0) prefixes.add(outputAlias.slice(0, slash));
+    for (const prefix of prefixes) {
+      let matches = byPrefix.get(prefix);
+      if (!matches) byPrefix.set(prefix, matches = []);
+      matches.push(provider);
+    }
+  }
+  for (const row of customModels) {
+    if (!row?.id) continue;
+    const kind = getModelKind(row) || LLM_KIND;
+    const id = String(row.id).trim();
+    const declaration = { ...row, kind, id };
+    const canonical = providers.get(resolveProviderAlias(row.providerAlias));
+    if (canonical) indexModelRow(canonical.customRows, declaration);
+    for (const provider of byPrefix.get(row.providerAlias) || []) {
+      if (provider !== canonical && provider.outputAlias === row.providerAlias) indexModelRow(provider.customRows, declaration);
+    }
+    if (declaredModels && row.providerAlias && typeof row.id === "string" && (kind === LLM_KIND || kind === "imageToText")) {
+      const key = `${resolveComboProvider(row.providerAlias)}/${id}`;
+      if (kind === LLM_KIND || !declaredModels.has(key)) declaredModels.set(key, row);
+    }
+  }
+  for (const target of targets) {
+    if (typeof target !== "string") continue;
+    const slash = target.indexOf("/");
+    if (slash < 0) continue;
+    for (const provider of byPrefix.get(target.slice(0, slash)) || []) {
+      const id = stripRoutingPrefix(target, provider);
+      if (id?.trim()) provider.aliasModelIds.push(id);
+    }
+  }
 }
 
 /**
@@ -217,6 +352,7 @@ function indexModelRows(rows, staticRows = new Map()) {
  * @param {string[]} kindFilter - List of service kinds to include (e.g. ["llm"], ["webSearch","webFetch"]).
  */
 export async function buildModelsList(kindFilter, now = Date.now()) {
+  const generation = getDbImportGeneration();
   let connections = [];
   let hasConfiguredConnections = false;
   try {
@@ -256,7 +392,7 @@ export async function buildModelsList(kindFilter, now = Date.now()) {
   }
 
   return listModelsFromState(kindFilter, {
-    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now,
+    connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now, generation,
   });
 }
 
@@ -268,7 +404,10 @@ export function buildStaticModelsList(kindFilter) {
   });
 }
 
-async function listModelsFromState(kindFilter, { connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias, now = Date.now() }) {
+async function listModelsFromState(kindFilter, {
+  connections, hasConfiguredConnections, combos, customModels, modelAliases, disabledByAlias,
+  now = Date.now(), generation = getDbImportGeneration(),
+}) {
   const activeConnectionByProvider = new Map();
   for (const conn of connections) {
     const providerId = resolveProviderAlias(conn.provider);
@@ -322,7 +461,12 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
   };
 
   const models = [];
-  const catalogModels = new Map();
+  const seenModelIds = new Set();
+  const addModel = model => {
+    if (!model.id || seenModelIds.has(model.id)) return;
+    seenModelIds.add(model.id);
+    models.push(model);
+  };
   const llmCombos = [];
 
   // Combos first (filtered by kind). Web combos expose `kind` so AI knows search vs fetch.
@@ -337,7 +481,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       entry.kind = combo.kind;
     }
     if (!combo.kind || combo.kind === LLM_KIND) llmCombos.push({ combo, entry });
-    models.push(entry);
+    addModel(entry);
   }
 
   // Static fallback and credential-free providers share the same overlays and filters.
@@ -358,6 +502,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
        (kindFilter.includes("webFetch") && provider.fetchConfig));
     if ((provider.noAuth || staticWeb) && !activeConnectionByProvider.has(providerId)) activeConnectionByProvider.set(providerId, null);
   }
+  const providers = new Map();
   for (const [providerId, conn] of activeConnectionByProvider.entries()) {
     if (!providerMatchesKinds(providerId, kindFilter) && !(kindFilter.includes("imageToText") && providerMatchesKinds(providerId, [LLM_KIND]))) continue;
 
@@ -370,166 +515,94 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
     const isDisabled = createDisabledModelMatcher(providerId, disabledModelIdsByProvider(disabledByAlias, providerId, staticAlias, outputAlias));
     // A disabled provider must not trigger a catalog probe or token refresh.
     if (isDisabled("*")) continue;
-    const providerModels = [...getModelsByProviderId(providerId)];
-    // Ollama's TTS candidates are stored under ttsConfig, not the unfiltered
-    // general model table used by chat pickers. Keep their kind in this index,
-    // and still apply an operator's enabledModels whitelist below. As with
-    // other static catalogs, a listed tag is not proof that it is installed.
-    if (AI_PROVIDERS[providerId]?.noAuth || providerId === "ollama-local") {
-      for (const row of AI_PROVIDERS[providerId]?.ttsConfig?.models || []) {
-        if (!providerModels.some((m) => m.id === row.id)) providerModels.push({ ...row, kind: "tts" });
-      }
-    }
-    const enabledModels = conn?.providerSpecificData?.enabledModels;
-    const hasExplicitEnabledModels =
-      Array.isArray(enabledModels) && enabledModels.length > 0;
-    const isCompatibleProvider =
-      isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
+    const selected = conn?.providerSpecificData?.enabledModels;
+    const enabledModels = Array.isArray(selected) && selected.length ? selected : null;
+    const compatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
+    const resolver = LIVE_MODEL_RESOLVERS[providerId];
+    const connection = !enabledModels && (resolver || (!compatible && conn?.apiKey)) ? conn : null;
+    providers.set(providerId, {
+      providerId, outputAlias, staticAlias, isDisabled, enabledModels, compatible, resolver, connection,
+      providerModels: getModelsByProviderId(providerId), customRows: new Map(), aliasModelIds: [],
+    });
+  }
 
+  const catalogModels = llmCombos.length ? new Map() : null;
+  const declaredModels = llmCombos.length ? new Map() : null;
+  indexOverlays(providers, customModels, modelAliases, resolveComboProvider, declaredModels);
+  await visitCatalogs(providers, generation, (provider, live) => {
+    const { providerId, outputAlias, isDisabled, enabledModels, compatible, providerModels, customRows, aliasModelIds } = provider;
     const staticRows = indexModelRows(providerModels);
-    let liveRows = new Map();
-
-    let rawModelIds = isCompatibleProvider
-      ? []
-      : (hasExplicitEnabledModels
-          ? Array.from(
-              new Set(
-                enabledModels.filter(
-                  (modelId) => typeof modelId === "string" && modelId.trim() !== "",
-                ),
-              ),
-            )
-          : providerModels.map((model) => model.id));
-
-    // Config-driven live catalog override (e.g. Kiro returns dynamic
-    // -thinking/-agentic variants per account). On failure, fall back to
-    // whatever rawModelIds already holds.
-    const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
-    const proxyOptions = conn && !hasExplicitEnabledModels && (liveResolver || (!isCompatibleProvider && conn?.apiKey))
-      ? await resolveConnectionProxyConfig(conn.providerSpecificData || {})
-      : null;
-    if (conn && liveResolver && !hasExplicitEnabledModels) {
-      try {
-        const live = await liveResolver(conn, proxyOptions);
-        // New native resolvers explicitly distinguish a complete empty account
-        // catalog from a failed/unknown lookup. Do not revive static models the
-        // account's complete response hid; older empty/null resolvers keep their
-        // established fallback policy. Explicit operator whitelists skip this.
-        if (Array.isArray(live?.models) && (live.models.length > 0 || live.complete === true)) {
-          rawModelIds = live.models.map((m) => m.id);
-          liveRows = indexModelRows(live.models, staticRows);
-        }
-      } catch (err) {
-        console.log(`Live model fetch failed for ${providerId}: ${err?.message || err}`);
+    const providerInfo = AI_PROVIDERS[providerId];
+    // Ollama and no-auth speech candidates are not always in the general
+    // table. Use the same index to keep their kind and deduplicate by ID.
+    if (providerInfo?.noAuth || providerId === "ollama-local") {
+      for (const row of providerInfo?.ttsConfig?.models || []) {
+        if (!staticRows.has(row.id)) indexModelRow(staticRows, { ...row, kind: "tts" });
       }
     }
-
-    // Generic live catalog for built-in API-key providers (nvidia, openrouter,
-    // groq, ...): fetch the provider's /models endpoint and UNION it with the
-    // static list so newly released models appear immediately. Skipped when the
-    // user configured an explicit model whitelist (enabledModels), for
-    // compatible nodes (they have their own /models fetch above), or for
-    // providers with a dedicated live resolver.
-    if (
-      !liveResolver &&
-      !isCompatibleProvider &&
-      !hasExplicitEnabledModels &&
-      conn?.apiKey
-    ) {
-      try {
-        const hasCatalogFallback = providerModels.some(model => model.catalogFallback);
-        const live = await fetchProviderLiveModels(providerId, conn.apiKey, { proxyOptions, ...(hasCatalogFallback && { allowEmptyCatalog: true }) });
-        if (Array.isArray(live)) {
-          // A complete provider list supersedes offline catalog additions. Keep
-          // curated seeds for service kinds the provider does not enumerate.
-          const seeds = hasCatalogFallback ? providerModels.filter(model => !model.catalogFallback).map(model => model.id) : rawModelIds;
-          rawModelIds = Array.from(new Set([...live.map((m) => m.id), ...seeds]));
-          liveRows = indexModelRows(live, staticRows);
+    const liveRows = live ? indexModelRows(live.models, staticRows) : null;
+    const mergedModelIds = new Set();
+    if (liveRows) {
+      for (const id of liveRows.keys()) if (typeof id === "string" && id.trim()) mergedModelIds.add(id);
+    }
+    if (!compatible && !live?.replace) {
+      if (enabledModels) {
+        for (const value of enabledModels) {
+          if (typeof value !== "string") continue;
+          // Only configured values can carry a router prefix. Exact native
+          // names win, even if their namespace looks like a provider alias.
+          const id = staticRows.has(value) ? value : stripRoutingPrefix(value, provider) ?? value;
+          if (id.trim()) mergedModelIds.add(id);
         }
-      } catch (err) {
-        console.log(`Generic live model fetch failed for ${providerId}: ${err?.message || err}`);
+      } else if (live?.dropFallback) {
+        for (const row of providerModels) if (!row.catalogFallback) mergedModelIds.add(row.id);
+      } else {
+        for (const id of staticRows.keys()) mergedModelIds.add(id);
       }
     }
-
-    const modelIds = rawModelIds
-      .map((modelId) => {
-        // Registry/live rows are native wire IDs. Only configured whitelist
-        // values may carry a router prefix; an exact native match wins.
-        if (typeof modelId !== "string" || !hasExplicitEnabledModels || staticRows.has(modelId)) return modelId;
-        if (modelId.startsWith(`${outputAlias}/`)) {
-          return modelId.slice(outputAlias.length + 1);
-        }
-        if (modelId.startsWith(`${staticAlias}/`)) {
-          return modelId.slice(staticAlias.length + 1);
-        }
-        if (modelId.startsWith(`${providerId}/`)) {
-          return modelId.slice(providerId.length + 1);
-        }
-        return modelId;
-      })
-      .filter((modelId) => typeof modelId === "string" && modelId.trim() !== "");
-
-    // Index ALL declarations before filtering; provider and service kind form identity.
-    const customRows = indexModelRows(customModels.filter((m) =>
-      m?.id && (m.providerAlias === outputAlias || resolveProviderAlias(m.providerAlias) === providerId)
-    ).map((m) => ({ ...m, kind: getModelKind(m) || LLM_KIND, id: String(m.id).trim() })));
-    const customModelIds = [...customRows.keys()];
-
-    const aliasModelIds = Object.values(modelAliases || {})
-      .filter((fullModel) => {
-        if (typeof fullModel !== "string" || !fullModel.includes("/")) return false;
-        return (
-          fullModel.startsWith(`${outputAlias}/`) ||
-          fullModel.startsWith(`${staticAlias}/`) ||
-          fullModel.startsWith(`${providerId}/`)
-        );
-      })
-      .map((fullModel) => {
-        if (fullModel.startsWith(`${outputAlias}/`)) {
-          return fullModel.slice(outputAlias.length + 1);
-        }
-        if (fullModel.startsWith(`${staticAlias}/`)) {
-          return fullModel.slice(staticAlias.length + 1);
-        }
-        if (fullModel.startsWith(`${providerId}/`)) {
-          return fullModel.slice(providerId.length + 1);
-        }
-        return fullModel;
-      })
-      .filter((modelId) => typeof modelId === "string" && modelId.trim() !== "");
-
-    const mergedModelIds = Array.from(new Set([...modelIds, ...customModelIds, ...aliasModelIds]));
+    for (const id of customRows.keys()) mergedModelIds.add(id);
+    for (const id of aliasModelIds) mergedModelIds.add(id);
 
     for (const modelId of mergedModelIds) {
-      const kinds = new Set([
-        ...(staticRows.get(modelId)?.keys() || []),
-        ...(liveRows.get(modelId)?.keys() || []),
-        ...(customRows.get(modelId)?.keys() || []),
-      ]);
+      const registered = staticRows.get(modelId);
+      const discovered = liveRows?.get(modelId);
+      const custom = customRows.get(modelId);
+      const kinds = new Set(registered?.keys());
+      if (discovered) for (const kind of discovered.keys()) kinds.add(kind);
+      if (custom) for (const kind of custom.keys()) kinds.add(kind);
       if (!kinds.size) kinds.add(isCustomEmbeddingProvider(providerId) ? "embedding" : inferKindFromUnknownModelId(modelId));
-      const kind = [...kinds].find((k) => !isModelRetired(providerId, modelId, now, k) && (kindFilter.includes(k)
-        || (k === "imageToText" && kindFilter.includes(LLM_KIND))
-        || (k === LLM_KIND && kindFilter.includes("imageToText"))));
-      if (!kind) continue;
+      let kind;
+      for (const candidate of kinds) {
+        if (!kindFilter.includes(candidate)
+          && !(candidate === "imageToText" && kindFilter.includes(LLM_KIND))
+          && !(candidate === LLM_KIND && kindFilter.includes("imageToText"))) continue;
+        // With one kind, isAdvertisedModel already checks retirement. For a
+        // multi-kind ID, a retired candidate must not mask the next kind.
+        if (kinds.size > 1 && isModelRetired(providerId, modelId, now, candidate)) continue;
+        kind = candidate;
+        break;
+      }
+      if (!kind || isDisabled(modelId)) continue;
       const allowAsLlm = kind === "imageToText" && kindFilter.includes(LLM_KIND);
-      if (isDisabled(modelId)) continue;
 
       // Do not advertise a model its own registry entry marks deprecated.
       // Without this the flag was UI-only and the id still reached clients (e.g.
       // deepseek/deepseek-v4-flash, a compatibility alias). A custom declaration
       // may expose a deprecated model up to its verified shutdown.
-      const customRow = customRows.get(modelId)?.get(kind)
-        || (kind === LLM_KIND ? customRows.get(modelId)?.get("imageToText") : null);
-      const isCustomDeclared = Boolean(customRow);
-      const listing = liveRows.get(modelId)?.get(kind) || staticRows.get(modelId)?.get(kind) || { id: modelId };
-      if (!isCustomDeclared && !isAdvertisedModel(providerId, listing, now, kind)) continue;
-      const reviewed = getReviewedModelMetadata(providerId, modelId);
+      const customRow = custom?.get(kind) || (kind === LLM_KIND ? custom?.get("imageToText") : null);
+      const staticRow = registered?.get(kind);
+      const liveRow = discovered?.get(kind);
+      if (customRow) {
+        if (kinds.size === 1 && isModelRetired(providerId, modelId, now, kind)) continue;
+      } else if (!isAdvertisedModel(providerId, liveRow || staticRow || { id: modelId }, now, kind)) continue;
 
-      const model = {
-        id: `${outputAlias}/${modelId}`,
-        object: "model",
-        owned_by: outputAlias,
-      };
+      // Unlisted models and prefix collisions can still supply a combo's
+      // token limits, but need no public capability/price projection.
+      const id = `${outputAlias}/${modelId}`;
+      const visible = customRow?.caps?.unlisted !== true && customRow?.unlisted !== true && !seenModelIds.has(id);
+      const comboMember = catalogModels && (kind === LLM_KIND || allowAsLlm);
+      if (!visible && !comboMember) continue;
+      const model = { id, object: "model", owned_by: outputAlias };
       // Live-catalog resolvers (kiro/qoder/github/clinepass) mostly only return
       // { id, name } — no per-model capability data. Fall back to the same
       // pattern-matched capabilities the dashboard uses (useModelCaps.js) so
@@ -541,28 +614,31 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
             // Explicit unknowns also block chat defaults in the declaration overlay.
             // Static, reviewed, live and operator numeric limits still take precedence.
             ?? { tools: false, reasoning: false, search: false, contextWindow: null, maxInput: null, maxOutput: null }),
-          ...modelMetadata(staticRows.get(modelId)?.get(kind)),
+          ...modelMetadata(staticRow),
           ...capabilitiesFromServiceKind(kind),
         }, providerId, modelId),
-        ...modelMetadata(liveRows.get(modelId)?.get(kind)),
+        ...modelMetadata(liveRow),
       };
       // The Codex catalog's context_window is the CLI default. Keep the
       // model-specification reference in discovery before applying operator declarations.
+      const reviewed = liveRow && getReviewedModelMetadata(providerId, modelId);
       if (reviewed?.limits?.tokenLimitsReference) {
         const { contextWindow, maxInput, maxOutput } = reviewed.capabilities;
         Object.assign(baseCaps, { contextWindow, maxInput, maxOutput });
       }
-      const declared = {
-        ...(customRow?.kind === "imageToText" ? capabilitiesFromServiceKind("imageToText") : {}),
+      const declared = customRow && {
+        ...(customRow.kind === "imageToText" ? capabilitiesFromServiceKind("imageToText") : {}),
         ...modelMetadata(customRow),
       };
       const caps = withDeclaredCapabilities(baseCaps, declared, providerId, modelId);
-      if (Number.isFinite(declared.maxInput) && declared.maxInput > 0) caps.maxInput = declared.maxInput;
-      const metadata = getPublicModelMetadata(providerId, modelId, caps, declared);
-      if (metadata) model.metadata = metadata;
+      if (Number.isFinite(declared?.maxInput) && declared.maxInput > 0) caps.maxInput = declared.maxInput;
       if (kindFilter.includes("imageToText") && !kindFilter.includes(LLM_KIND)
         && (kind === LLM_KIND || kind === "imageToText") && !caps?.vision) continue;
-      if (caps) model.capabilities = caps;
+      if (visible) {
+        const metadata = getPublicModelMetadata(providerId, modelId, caps, declared);
+        if (metadata) model.metadata = metadata;
+        if (caps) model.capabilities = caps;
+      }
       // Token limits under the snake_case names the OpenAI/OpenRouter
       // convention uses. `capabilities.contextWindow` is camelCase and nested,
       // so clients matching context_length find nothing, fall back to guessing
@@ -577,7 +653,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
         // (often just { tools: true }), so fill the gaps from the static
         // table rather than emitting null and leaving clients to guess.
         if (!Number.isFinite(contextWindow) || !Number.isFinite(maxOutput)) {
-          const kimiLiveModel = providerId === "kimi" && liveRows.has(modelId);
+          const kimiLiveModel = providerId === "kimi" && discovered;
           if (!Number.isFinite(contextWindow) && !(kimiLiveModel && contextWindow === null)) contextWindow = staticCaps.contextWindow;
           if (!Number.isFinite(maxOutput) && !(kimiLiveModel && maxOutput === null)) maxOutput = staticCaps.maxOutput;
         }
@@ -585,19 +661,13 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
         if (Number.isFinite(caps?.maxInput) && caps.maxInput > 0) model.max_input_tokens = caps.maxInput;
         if (Number.isFinite(maxOutput)) model.max_completion_tokens = maxOutput;
       }
-      if (kind === LLM_KIND || allowAsLlm) catalogModels.set(`${providerId}/${modelId}`, model);
-      // Operator-declared listing-only visibility (router-for-me/CLIProxyAPI#8945):
-      // hidden from /v1/models and single-model lookup, but still registered
-      // above for combo resolution and routable by exact name. Unlike the
-      // disabled list, unlisted never blocks routing.
-      const isUnlisted = customRow?.caps?.unlisted === true || customRow?.unlisted === true;
-      if (!isUnlisted) models.push(model);
+      if (comboMember) catalogModels.set(`${providerId}/${modelId}`, model);
+      if (visible) addModel(model);
     }
 
     // Web search/fetch — provider IS the model, expose as {alias}/search and/or {alias}/fetch with explicit kind
-    const providerInfo = AI_PROVIDERS[providerId];
     if (kindFilter.includes("webSearch") && (providerInfo?.searchConfig || providerInfo?.searchViaChat) && !isDisabled("search")) {
-      models.push({
+      addModel({
         id: `${outputAlias}/search`,
         object: "model",
         kind: "webSearch",
@@ -605,24 +675,15 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
       });
     }
     if (kindFilter.includes("webFetch") && providerInfo?.fetchConfig && !isDisabled("fetch")) {
-      models.push({
+      addModel({
         id: `${outputAlias}/fetch`,
         object: "model",
         kind: "webFetch",
         owned_by: outputAlias,
       });
     }
+  });
 
-  }
-
-  const declaredModels = new Map();
-  for (const row of customModels) {
-    if (!row?.providerAlias || typeof row.id !== "string") continue;
-    const kind = getModelKind(row) || LLM_KIND;
-    if (kind !== LLM_KIND && kind !== "imageToText") continue;
-    const key = `${resolveComboProvider(row.providerAlias)}/${row.id.trim()}`;
-    if (kind === LLM_KIND || !declaredModels.has(key)) declaredModels.set(key, row);
-  }
   const comboContext = {
     combosByName,
     modelAliases,
@@ -653,15 +714,7 @@ async function listModelsFromState(kindFilter, { connections, hasConfiguredConne
     if (Number.isFinite(limits.maxOutput)) entry.max_completion_tokens = limits.maxOutput;
   }
 
-  const dedupedModels = [];
-  const seenModelIds = new Set();
-  for (const model of models) {
-    if (!model?.id || seenModelIds.has(model.id)) continue;
-    seenModelIds.add(model.id);
-    dedupedModels.push(model);
-  }
-
-  return dedupedModels;
+  return models;
 }
 
 /**
