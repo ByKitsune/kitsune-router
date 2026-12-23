@@ -3,12 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Stub network so handlers don't hit real APIs; each call resolves an empty 200.
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
-  proxyAwareFetch: vi.fn(async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({}),
-    text: async () => "{}",
-  })),
+  proxyAwareFetch: vi.fn(async () => Response.json({})),
 }));
 
 const load = () => import("../../open-sse/services/usage.js");

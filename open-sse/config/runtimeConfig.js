@@ -66,6 +66,7 @@ export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 60 * 1
 
 // Bounds a full provider usage probe, including response bodies and legacy fallback.
 export const UPSTREAM_QUOTA_TIMEOUT_MS = 8_000;
+export const UPSTREAM_QUOTA_MAX_RESPONSE_BYTES = 256 * 1024;
 
 export const UPSTREAM_TRANSPORT_CONFIG = {
   connectionsPerOrigin: envMs("UPSTREAM_CONNECTIONS_PER_ORIGIN", 50),

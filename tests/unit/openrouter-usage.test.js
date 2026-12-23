@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { UPSTREAM_QUOTA_MAX_RESPONSE_BYTES, UPSTREAM_QUOTA_TIMEOUT_MS } from "open-sse/config/runtimeConfig.js";
 const { fetchUsage } = vi.hoisted(() => ({ fetchUsage: vi.fn() }));
 vi.mock("../../open-sse/utils/proxyFetch.js", async original => ({ ...await original(), proxyAwareFetch: fetchUsage }));
 
@@ -53,6 +54,28 @@ describe("OpenRouter quota (#6230)", () => {
         .mockResolvedValueOnce(credits());
       expect(Object.keys((await read()).quotas)).toEqual(["budget"]);
     });
+
+  it("never looks up credits for a partial key response", async () => {
+    fetchUsage.mockResolvedValueOnce(Response.json({ data: { is_free_tier: false, effective_budget: budget } }, { status: 206 }));
+    expect(await read()).not.toHaveProperty("quotas");
+    expect(fetchUsage).toHaveBeenCalledOnce();
+  });
+
+  it.each(["oversized", "stalled", "denied"])("keeps key counters and releases an %s credit body", async issue => {
+    vi.useFakeTimers();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const stream = new ReadableStream({ cancel });
+    const init = issue === "oversized" ? { headers: { "content-length": String(UPSTREAM_QUOTA_MAX_RESPONSE_BYTES + 1) } }
+      : { status: issue === "denied" ? 403 : 200 };
+    fetchUsage.mockResolvedValueOnce(json({ is_free_tier: false, effective_budget: budget }))
+      .mockResolvedValueOnce(new Response(stream, init));
+    const pending = read();
+    await vi.advanceTimersByTimeAsync(UPSTREAM_QUOTA_TIMEOUT_MS);
+    expect((await pending).quotas).toEqual({ budget: expect.objectContaining({ used: 1.2, total: 13 }) });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+    expect(fetchUsage.mock.calls[1][1].signal).toBe(fetchUsage.mock.calls[0][1].signal);
+  });
 
   it("keeps a zero budget distinct from a missing limit", async () => {
     fetchUsage.mockResolvedValueOnce(json({ effective_budget: { limit_usd: 0, spend_usd: 0 } }));

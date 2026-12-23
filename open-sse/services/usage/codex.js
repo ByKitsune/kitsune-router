@@ -4,7 +4,7 @@
 
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { U, parseResetTime, toFiniteNumber } from "./shared.js";
+import { U, fetchQuotaJson, parseResetTime, toFiniteNumber } from "./shared.js";
 
 // Codex (OpenAI) API config
 const CODEX_CONFIG = {
@@ -137,10 +137,8 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
   const accountId = recoveryAccountId || (strict && options.accountId);
   if (accountId && (typeof accountId !== "string" || !/^[\w-]{1,256}$/.test(accountId))) return {};
   try {
-    const response = await proxyAwareFetch(CODEX_CONFIG.usageUrl, {
-      method: "GET",
+    const { status, data } = await fetchQuotaJson(CODEX_CONFIG.usageUrl, {
       signal,
-      ...(recoveryAccountId || strict ? { redirect: "error" } : {}),
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Accept": "application/json",
@@ -148,13 +146,7 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
       },
     }, proxyOptions);
 
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {});
-      return { message: `Codex connected. Usage API temporarily unavailable (${response.status}).` };
-    }
-
-    const data = await response.json();
-    signal.throwIfAborted();
+    if (!data) return { message: `Codex connected. Usage API temporarily unavailable (${status}).` };
     if (strict && accountId && [data.account_id, data.chatgpt_account_id].some(id => id != null && id !== accountId)) return {};
     const normalRateLimit = data.rate_limit || data.rate_limits || data.rate_limits_by_limit_id?.codex || {};
     const reviewRateLimit = getCodexReviewRateLimit(data);
@@ -175,8 +167,9 @@ export async function getCodexUsage(accessToken, proxyOptions = null, options = 
       quotas,
       ...(recoveryAccountId ? { recoveryEvidence: codexQuotaRecoveryEvidence(data, recoveryAccountId) } : {}),
     };
-  } catch (error) {
-    throw new Error(`Failed to fetch Codex usage: ${error.message}`);
+  } catch {
+    signal.throwIfAborted();
+    throw new Error("Failed to fetch Codex usage.");
   }
 }
 
@@ -194,22 +187,9 @@ export async function getCodexRateLimitResetCredits(accessToken, proxyOptions = 
   };
   if (accountId) headers["ChatGPT-Account-ID"] = accountId;
 
-  const response = await proxyAwareFetch(CODEX_CONFIG.resetCreditsUrl, {
-    method: "GET",
-    headers,
-  }, proxyOptions);
-
-  let data = null;
-  try {
-    data = await response.json();
-  } catch {
-    data = null;
-  }
-
-  if (!response.ok) {
-    const message = data?.message || data?.error || data?.detail || `Codex reset credits API unavailable (${response.status}).`;
-    throw new Error(message);
-  }
+  const signal = AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS);
+  const { status, data } = await fetchQuotaJson(CODEX_CONFIG.resetCreditsUrl, { headers, signal }, proxyOptions);
+  if (!data) throw new Error(`Codex reset credits API unavailable (${status}).`);
 
   const credits = Array.isArray(data?.credits) ? data.credits : [];
   return {

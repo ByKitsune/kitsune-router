@@ -40,26 +40,22 @@ describe("Codex reset credits", () => {
   });
 
   it("returns normalized reset credit expiry details", async () => {
-    mocks.proxyAwareFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        available_count: 2,
-        credits: [
-          {
-            id: "credit-early",
-            status: "available",
-            granted_at: "2026-06-18T00:25:18Z",
-            expires_at: "2026-07-18T00:25:18Z",
-          },
-          {
-            status: "redeemed",
-            granted_at: "bad-date",
-            expires_at: null,
-          },
-        ],
-      }),
-    });
+    mocks.proxyAwareFetch.mockResolvedValue(Response.json({
+      available_count: 2,
+      credits: [
+        {
+          id: "credit-early",
+          status: "available",
+          granted_at: "2026-06-18T00:25:18Z",
+          expires_at: "2026-07-18T00:25:18Z",
+        },
+        {
+          status: "redeemed",
+          granted_at: "bad-date",
+          expires_at: null,
+        },
+      ],
+    }));
 
     const { getCodexRateLimitResetCredits } = await import("../../open-sse/services/usage/codex.js");
     const result = await getCodexRateLimitResetCredits("token", { strictProxy: false }, { workspaceId: "acct_123" });
@@ -68,6 +64,8 @@ describe("Codex reset credits", () => {
       expect.stringContaining("/rate-limit-reset-credits"),
       expect.objectContaining({
         method: "GET",
+        redirect: "error",
+        signal: expect.any(AbortSignal),
         headers: expect.objectContaining({
           Authorization: "Bearer token",
           "ChatGPT-Account-ID": "acct_123",
@@ -92,6 +90,14 @@ describe("Codex reset credits", () => {
         },
       ],
     });
+  });
+
+  it("keeps the refreshable status without exposing a private listing error", async () => {
+    const { getCodexRateLimitResetCredits } = await import("../../open-sse/services/usage/codex.js");
+    mocks.proxyAwareFetch.mockResolvedValueOnce(Response.json({ message: "private-token" }, { status: 401 }))
+      .mockRejectedValueOnce(new Error("https://proxy.invalid/?token=private-token"));
+    await expect(getCodexRateLimitResetCredits("private-token")).rejects.toThrow(/^Codex reset credits API unavailable \(401\)\.$/);
+    await expect(getCodexRateLimitResetCredits("private-token")).rejects.toThrow(/^Provider quota request failed\.$/);
   });
 
   it("GET refreshes OAuth credentials before returning reset credit details", async () => {

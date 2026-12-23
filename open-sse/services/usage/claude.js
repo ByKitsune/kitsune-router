@@ -2,13 +2,13 @@
  * Claude usage handler
  */
 
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { ANTHROPIC_API_VERSION } from "../../providers/shared.js";
 import { UPSTREAM_QUOTA_TIMEOUT_MS } from "../../config/runtimeConfig.js";
-import { U, parseResetTime } from "./shared.js";
+import { U, fetchQuotaJson, parseResetTime } from "./shared.js";
 import { setBounded, sweepExpired, CACHE_LIMITS } from "../../utils/boundedCache.js";
 import { getRefreshProxyKey } from "../tokenRefresh/dedup.js";
-import { parseUpstreamError } from "../../utils/error.js";
+import { MAX_UPSTREAM_ERROR_BYTES } from "../../utils/error.js";
+import { classifyClaudeRequestDenial, claudeAccessDetails } from "../claudeAccountPolicy.js";
 
 // Claude API config (urls from registry, apiVersion is header logic kept here)
 const CLAUDE_CONFIG = {
@@ -33,6 +33,7 @@ const USAGE_CACHE_TTL_MS = 300000;
 const usageCache = new Map(); // token -> { promise } | { result, expiresAt }
 
 export async function getClaudeUsage(accessToken, proxyOptions = null, options = {}) {
+  options?.signal?.throwIfAborted();
   // A strict selector has its own scoped in-flight cache. Never share
   // malformed-window sentinels or a stale dashboard observation with it.
   if (options?.strict) return fetchClaudeUsageRaw(accessToken, proxyOptions, options.signal ?? AbortSignal.timeout(UPSTREAM_QUOTA_TIMEOUT_MS), true);
@@ -88,9 +89,9 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = f
     if (cooldownUntil) sweepExpired(oauthCooldown, (until) => until);
 
     // Primary: OAuth usage endpoint (Claude Code consumer OAuth tokens)
-    const oauthResponse = await proxyAwareFetch(CLAUDE_CONFIG.oauthUsageUrl, {
-      method: "GET",
+    const { status, data, authError } = await fetchQuotaJson(CLAUDE_CONFIG.oauthUsageUrl, {
       signal,
+      authErrorMaxBytes: MAX_UPSTREAM_ERROR_BYTES,
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "anthropic-beta": "oauth-2025-04-20",
@@ -98,9 +99,7 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = f
       },
     }, proxyOptions);
 
-    if (oauthResponse.ok) {
-      const data = await oauthResponse.json();
-      signal.throwIfAborted();
+    if (data) {
       const quotas = {};
 
       // utilization = % USED (e.g. 87 means 87% used, 13% remaining)
@@ -162,24 +161,24 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = f
       };
     }
 
-    if (oauthResponse.status === 401 || oauthResponse.status === 403) {
-      const diagnostics = await parseUpstreamError(oauthResponse, { provider: "claude" }, null, { signal });
-      if (diagnostics.claudeAccessFailure) {
-        return { message: diagnostics.message, claudeAccessFailure: diagnostics.claudeAccessFailure };
+    if (status === 401 || status === 403) {
+      const claudeAccessFailure = classifyClaudeRequestDenial(status, authError);
+      if (claudeAccessFailure) {
+        return { message: claudeAccessDetails(claudeAccessFailure).message, claudeAccessFailure };
       }
-      return { message: oauthResponse.status === 401 ? "Claude authorization expired" : "Claude usage access was denied." };
+      return { message: status === 401 ? "Claude authorization expired" : "Claude usage access was denied." };
     }
-    void oauthResponse.body?.cancel().catch(() => {});
     // Cool down OAuth usage polling after a 429 (quota endpoint only)
-    if (oauthResponse.status === 429) {
+    if (status === 429) {
       setBounded(oauthCooldown, accessToken, Date.now() + OAUTH_429_COOLDOWN_MS, CACHE_LIMITS.oauthCooldown);
     }
 
     // Fallback: legacy settings + org usage endpoint
-    console.warn(`[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`);
-    return strict ? {} : await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
-  } catch (error) {
-    if (signal.aborted) throw error;
+    if (strict) return {};
+    console.warn(`[Claude Usage] OAuth endpoint returned ${status}, falling back to legacy`);
+    return await getClaudeUsageLegacy(accessToken, proxyOptions, signal);
+  } catch {
+    signal.throwIfAborted();
     return { message: "Unable to load Claude usage." };
   }
 }
@@ -189,55 +188,35 @@ async function fetchClaudeUsageRaw(accessToken, proxyOptions, signal, strict = f
  */
 async function getClaudeUsageLegacy(accessToken, proxyOptions, signal) {
   try {
-    const settingsResponse = await proxyAwareFetch(CLAUDE_CONFIG.settingsUrl, {
-      method: "GET",
-      signal,
-      headers: {
-        "Authorization": `Bearer ${accessToken}`,
-        "anthropic-version": CLAUDE_CONFIG.apiVersion,
-      },
-    }, proxyOptions);
+    const headers = {
+      "Authorization": `Bearer ${accessToken}`,
+      "anthropic-version": CLAUDE_CONFIG.apiVersion,
+    };
+    const { data: settings } = await fetchQuotaJson(CLAUDE_CONFIG.settingsUrl, { headers, signal }, proxyOptions);
+    if (!settings) return { message: "Claude connected. Usage API requires admin permissions." };
 
-    if (settingsResponse.ok) {
-      const settings = await settingsResponse.json();
-      signal.throwIfAborted();
-
-      if (settings.organization_id) {
-        const usageResponse = await proxyAwareFetch(
-          CLAUDE_CONFIG.usageUrl.replace("{org_id}", settings.organization_id),
-          {
-            method: "GET",
-            signal,
-            headers: {
-              "Authorization": `Bearer ${accessToken}`,
-              "anthropic-version": CLAUDE_CONFIG.apiVersion,
-            },
-          },
-          proxyOptions
-        );
-
-        if (usageResponse.ok) {
-          const usage = await usageResponse.json();
-          signal.throwIfAborted();
-          return {
-            plan: settings.plan || "Unknown",
-            organization: settings.organization_name,
-            quotas: usage,
-          };
-        }
-        void usageResponse.body?.cancel().catch(() => {});
+    if (settings.organization_id) {
+      const { data: usage } = await fetchQuotaJson(
+        CLAUDE_CONFIG.usageUrl.replace("{org_id}", encodeURIComponent(settings.organization_id)),
+        { headers, signal },
+        proxyOptions
+      );
+      if (usage) {
+        return {
+          plan: settings.plan || "Unknown",
+          organization: settings.organization_name,
+          quotas: usage,
+        };
       }
-
-      return {
-        plan: settings.plan || "Unknown",
-        organization: settings.organization_name,
-        message: "Claude connected. Usage details require admin access.",
-      };
     }
 
-    void settingsResponse.body?.cancel().catch(() => {});
-    return { message: "Claude connected. Usage API requires admin permissions." };
-  } catch (error) {
-    return { message: `Claude connected. Unable to fetch usage: ${error.message}` };
+    return {
+      plan: settings.plan || "Unknown",
+      organization: settings.organization_name,
+      message: "Claude connected. Usage details require admin access.",
+    };
+  } catch {
+    signal.throwIfAborted();
+    return { message: "Claude connected. Unable to fetch usage." };
   }
 }

@@ -57,6 +57,76 @@ describe("Claude quota failures recover without force or process restart", () =>
   });
 });
 
+describe("Claude quota response ownership", () => {
+  it("uses the same transport and signal for the legacy fallback, never as strict evidence", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const proxy = { strictProxy: true };
+    const { signal } = new AbortController();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    network.fetch.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ organization_id: "org", plan: "Team" }))
+      .mockResolvedValueOnce(Response.json({ weekly: { used: 21 } }));
+    expect(await getClaudeUsage("fallback", proxy, { signal })).toMatchObject({ plan: "Team", quotas: { weekly: { used: 21 } } });
+    expect(await getClaudeUsage("fallback", proxy, { strict: true })).not.toHaveProperty("quotas");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(network.fetch).toHaveBeenCalledTimes(3);
+    for (const [, init, route] of network.fetch.mock.calls) {
+      expect(init.signal).toBe(signal);
+      expect(init.redirect).toBe("error");
+      expect(route).toBe(proxy);
+    }
+  });
+
+  it("does not cache a failed transfer, expose legacy errors or log malformed reset values", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    network.fetch.mockResolvedValueOnce(new Response('{"five_hour":{"utilization":0},'))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ organization_id: "org" }))
+      .mockRejectedValueOnce(new Error("https://proxy.invalid/?token=fixture-private"))
+      .mockResolvedValueOnce(Response.json({
+        five_hour: { utilization: 5, resets_at: "fixture-private" },
+        seven_day: { utilization: 11, resets_at: "2030-01-01T00:00:00Z" },
+      }));
+    expect(await getClaudeUsage("retry")).not.toHaveProperty("quotas");
+    const legacy = await getClaudeUsage("retry");
+    expect(legacy.message).not.toContain("fixture-private");
+    const { quotas } = await getClaudeUsage("retry", null, { strict: true });
+    expect(quotas["session (5h)"]).toBeNull();
+    expect(quotas["weekly (7d)"].resetAt).toBe("2030-01-01T00:00:00.000Z");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("fixture-private");
+  });
+
+  it("trusts only complete structured denials and never echoes private diagnostics", async () => {
+    const denial = { error: { code: "account_on_hold", message: "fixture-private" } };
+    network.fetch.mockResolvedValueOnce(Response.json(denial, { status: 403, headers: { "content-length": "2000" } }))
+      .mockResolvedValueOnce(Response.json(denial, { status: 403 }));
+    expect(await getClaudeUsage("denied")).not.toHaveProperty("claudeAccessFailure");
+    const result = await getClaudeUsage("denied");
+    expect(result.claudeAccessFailure).toBe("claude_account_on_hold");
+    expect(result.message).not.toContain("fixture-private");
+  });
+
+  it("cancels a stalled legacy body without scheduling another request or awaiting cleanup", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { promise: reading, resolve } = Promise.withResolvers();
+    const controller = new AbortController();
+    const cancel = vi.fn(() => new Promise(() => {}));
+    const stream = new ReadableStream({
+      pull() { resolve(); },
+      cancel,
+    }, { highWaterMark: 0 });
+    network.fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(stream));
+    const pending = getClaudeUsage("cancel", null, { signal: controller.signal });
+    await reading;
+    controller.abort(new Error("caller stopped"));
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(controller.signal.reason);
+    expect(stream.locked).toBe(false);
+    expect(network.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 it("isolates malformed and duplicate scoped windows from dashboard usage", async () => {
   const scoped = { kind: "weekly_scoped", scope: { model: { display_name: "Opus" } }, percent: 1 };
   for (const entry of [

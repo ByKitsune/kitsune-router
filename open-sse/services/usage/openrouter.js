@@ -1,21 +1,14 @@
 // OpenRouter /key counters and optional /credits, adapted from 9router 0f4689c.
 // https://openrouter.ai/openapi.json — KeyBudget and FreeModelDailyRequests.
-import { proxyAwareFetch } from "../../utils/proxyFetch.js";
-import { parseResetTime } from "./shared.js";
+import { fetchQuotaJson, parseResetTime } from "./shared.js";
 
 async function fetchCounter(path, apiKey, proxyOptions, signal) {
-  const response = await proxyAwareFetch(`https://openrouter.ai/api/v1/${path}`, {
-    method: "GET",
+  const { status, data: envelope } = await fetchQuotaJson(`https://openrouter.ai/api/v1/${path}`, {
     headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
-    redirect: "error",
     signal,
   }, proxyOptions);
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    return { status: response.status };
-  }
-  const { data } = await response.json();
-  return { data: data && typeof data === "object" && !Array.isArray(data) ? data : null };
+  const data = envelope?.data;
+  return { status, data: data && typeof data === "object" && !Array.isArray(data) ? data : null };
 }
 
 function addQuota(quotas, id, name, unit, total, used, resetAt = null) {

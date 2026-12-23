@@ -167,13 +167,6 @@ const expectedWarningsByTest = {
   ],
   "Antigravity independent family account selection > retains a future exhausted reset when a fresh zero reading has reset=invalid-reset": [
     [
-      "Failed to parse reset time: invalid-reset",
-      {
-        "name": "RangeError",
-        "message": "Invalid time value"
-      }
-    ],
-    [
       "[00:00:30] ⚠️  [AUTH] antigravity | accounts locked for gemini-4-argon-medium (reset after 129h 42m 1s)"
     ]
   ],
@@ -242,12 +235,9 @@ const expectedWarningsByTest = {
 
 afterEach(() => {
   try {
-    // JSON.parse and Date error wording differs between Node and Bun
-    // ("Unexpected token ... is not valid JSON" vs "JSON Parse error: ...";
-    // "Invalid time value" vs "Invalid Date"): canonicalize before comparing.
+    // JSON.parse error wording differs between Node and Bun.
     const canonicalMessage = message => /Unexpected token|not valid JSON|JSON Parse error/.test(message)
-      ? "<json-parse-error>"
-      : /^Invalid (time value|Date)$/.test(message) ? "<invalid-date>" : message;
+      ? "<json-parse-error>" : message;
     const canonical = value => {
       if (value instanceof Error) return { name: value.name, message: canonicalMessage(value.message) };
       if (value && typeof value === "object" && typeof value.message === "string") {
@@ -447,6 +437,7 @@ describe("Antigravity independent family account selection", () => {
     await refreshAntigravityQuota(id, connection.accessToken, {});
     expect(await getProviderCredentials("antigravity", null, ARGON)).toMatchObject({ allRateLimited: true, retryAfter: WEEKLY_RESET });
     expect(getAntigravityQuotaCache().get(id).argon_weekly.resetAt).toBe(WEEKLY_RESET);
+    expect(JSON.stringify(warningSpy.mock.calls)).not.toContain("invalid-reset");
   });
 
   it("skips Argon weekly exhaustion even when its exact model is healthy, without blocking ordinary Gemini", async () => {
