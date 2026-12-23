@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
-import { UI_TEST_PASSWORD } from "./test-settings.mjs";
+import { UI_BACKUP_TEST_ORIGIN, UI_TEST_PASSWORD } from "./test-settings.mjs";
+
+test.use({ baseURL: UI_BACKUP_TEST_ORIGIN });
 
 // Both cases use the same disposable database. A concurrent restore revokes
 // the export session and can race with deletion of the export fixture key.

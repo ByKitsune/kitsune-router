@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 import { fileURLToPath } from "node:url";
-import { UI_TEST_ORIGIN } from "./test-settings.mjs";
+import { UI_BACKUP_TEST_ORIGIN, UI_TEST_ORIGIN } from "./test-settings.mjs";
 import { normalizePlaywrightColorEnvironment } from "../../scripts/playwright-environment.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -33,12 +33,14 @@ export default defineConfig({
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
-  webServer: {
-    command: "bun --no-env-file scripts/ui-test-server.mjs",
+  // Importing a database revokes all dashboard sessions and replaces the
+  // provider inventory. Do not race an unrelated test on the same DATA_DIR.
+  webServer: [UI_TEST_ORIGIN, UI_BACKUP_TEST_ORIGIN].map(origin => ({
+    command: `bun --no-env-file scripts/ui-test-server.mjs${origin === UI_BACKUP_TEST_ORIGIN ? " --backup" : ""}`,
     cwd: root,
-    url: `${UI_TEST_ORIGIN}/api/health`,
+    url: `${origin}/api/health`,
     reuseExistingServer: false,
     timeout: 45000,
     gracefulShutdown: { signal: "SIGTERM", timeout: 12000 },
-  },
+  })),
 });

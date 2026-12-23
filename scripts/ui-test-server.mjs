@@ -5,10 +5,11 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UI_TEST_HOST, UI_TEST_PORT, UI_TEST_PASSWORD } from "../tests/browser/test-settings.mjs";
+import { UI_TEST_HOST, UI_TEST_PORT, UI_BACKUP_TEST_PORT, UI_TEST_PASSWORD } from "../tests/browser/test-settings.mjs";
 import { resolveUiTestServer } from "./ui-test-build.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const port = process.argv.includes("--backup") ? UI_BACKUP_TEST_PORT : UI_TEST_PORT;
 let server;
 try { server = resolveUiTestServer(root, process.env.NEXT_DIST_DIR || ".next"); }
 catch (error) {
@@ -34,8 +35,8 @@ const child = spawn(process.execPath, runtimeArgs, {
     DATA_DIR: data,
     NODE_ENV: "production",
     HOSTNAME: UI_TEST_HOST,
-    PORT: String(UI_TEST_PORT),
-    BASE_URL: `http://${UI_TEST_HOST}:${UI_TEST_PORT}`,
+    PORT: String(port),
+    BASE_URL: `http://${UI_TEST_HOST}:${port}`,
     JWT_SECRET: randomBytes(32).toString("hex"),
     API_KEY_SECRET: randomBytes(32).toString("hex"),
     MACHINE_ID_SALT: randomBytes(32).toString("hex"),
