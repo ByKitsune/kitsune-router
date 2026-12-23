@@ -6,6 +6,10 @@ on:
       tag:
         description: "Stable release tag (must match all package versions)"
         required: true
+      candidate:
+        description: "Promote an already tested CI package: run ID, colon, tarball SHA-256. Leave empty for a new build."
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -94,8 +98,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bun scripts/release-publication-helpers.mjs prepare "${RELEASE_TAG#v}"
 
+      - name: Promote verified CI package
+        if: inputs.candidate != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_CANDIDATE: ${{ inputs.candidate }}
+          TARBALL_FILE: ${{ steps.tarball.outputs.file }}
+          RECOVERED: ${{ steps.tarball.outputs.recovered }}
+        run: bun --no-env-file scripts/release-recovery-source.mjs
+
       - name: Build and pack CLI package
-        if: steps.tarball.outputs.build == 'true'
+        if: steps.tarball.outputs.build == 'true' && inputs.candidate == ''
         env:
           TARBALL_FILE: ${{ steps.tarball.outputs.file }}
           NEXT_PHASE: phase-production-build
@@ -125,7 +138,7 @@ jobs:
 
       - name: Publish exact CLI tarball to npm
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
           TARBALL_FILE: ${{ steps.tarball.outputs.file }}
         run: bun scripts/release-publication-helpers.mjs publish "${RELEASE_TAG#v}" "$TARBALL_FILE"
 

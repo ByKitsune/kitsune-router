@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   eligibleCiRun,
   extractReleaseArchive,
   recoverReleaseFiles,
+  stageCiCandidate,
   validateArtifact,
   validateOriginalRun,
   verifiedCiJobs,
@@ -44,11 +48,11 @@ function zipEntries(entries) {
     "import io,json,sys,zipfile",
     "out=io.BytesIO()",
     "with zipfile.ZipFile(out,'w') as archive:",
-    " for name,kind in json.load(sys.stdin):",
+    " for name,kind,*custom in json.load(sys.stdin):",
     "  info=zipfile.ZipInfo(name)",
     "  info.create_system=3",
     "  info.external_attr=(0o120777 if kind=='link' else 0o100644) << 16",
-    "  archive.writestr(info, bytes.fromhex(sys.argv[1]))",
+    "  archive.writestr(info, custom[0] if custom else bytes.fromhex(sys.argv[1]))",
     "sys.stdout.buffer.write(out.getvalue())",
   ].join("\n");
   return execFileSync("python3", ["-c", script, contents.toString("hex")], { input: JSON.stringify(entries) });
@@ -66,6 +70,66 @@ function artifact(zip) {
 }
 
 const archive = zipEntries([[file, "file"]]);
+
+describe("promotion of a deployed CI tarball", () => {
+  const digest = createHash("sha256").update(contents).digest("hex");
+  const candidateFile = "bykitsune-router-1.2.3.tgz";
+  const candidateName = `candidate-package-${sha}`;
+  const meta = {
+    file: candidateFile, runId: String(runId), sourceSha: sha, sourceTree: "c".repeat(40),
+    bun: process.versions.bun, platform: "linux", arch: "x64", sha256: digest,
+  };
+  function exercise(changes = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "tested-package-"));
+    const env = {
+      GITHUB_REPOSITORY: repository.full_name, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: `refs/tags/${tag}`,
+      GITHUB_SHA: sha, RELEASE_TAG: tag, RELEASE_CANDIDATE: `${runId}:${digest}`, TARBALL_FILE: file,
+    };
+    const zip = zipEntries([[candidateFile, "file", ...(changes.bytes ? [changes.bytes] : [])],
+      ["candidate-build.json", "file", JSON.stringify({ ...meta, ...changes.meta })], ...(changes.extra || [])]);
+    const lookup = new Map([
+      ["actions/workflows/ci.yml", { id: workflowId }],
+      [`actions/runs/${runId}`, { ...run, path: ".github/workflows/ci.yml", head_branch: "master", conclusion: "success", ...changes.source }],
+      [`actions/runs/${runId}/jobs?per_page=100`, { jobs: ["test", "docs", "dependency-security", "candidate-package"].map(name => ({
+        name, head_sha: sha, run_id: runId, status: "completed", conclusion: name === changes.failed ? "failure" : "success",
+      })) }],
+      [`actions/runs/${runId}/artifacts?per_page=100`, { artifacts: [{ ...artifact(zip), name: candidateName, workflow_run: { ...workflowRun, head_branch: "master" } }] }],
+      [`git/commits/${sha}`, { tree: { sha: meta.sourceTree } }],
+    ]);
+    const command = (program, args, options) => {
+      if (program === "python3") return execFileSync(program, args, { ...options, stdio: "pipe" });
+      const key = args[1].replace(`repos/${repository.full_name}/`, "");
+      if (key === "actions/artifacts/500/zip") return zip;
+      if (!lookup.has(key)) throw Error("Unexpected CI request");
+      return JSON.stringify(lookup.get(key));
+    };
+    try {
+      try { stageCiCandidate({ env, run: command, directory: dir }); }
+      catch (error) {
+        expect(existsSync(join(dir, file))).toBe(false);
+        throw error;
+      }
+      const result = readFileSync(join(dir, file));
+      expect(() => stageCiCandidate({ env: { ...env, RECOVERED: "true", RELEASE_CANDIDATE: `${runId}:${"d".repeat(64)}` }, run: command, directory: dir }))
+        .toThrow(/differs from deployed/);
+      return result;
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+
+  it("preserves the exact deployed package across promotion and rejects a different recovery digest", () => {
+    expect(exercise()).toEqual(contents);
+  });
+  it.each([
+    ["mismatched commit", { source: { head_sha: "b".repeat(40) } }, /successful CI run/],
+    ["failed tests", { failed: "test" }, /Incomplete candidate gates/],
+    ["skipped package", { failed: "candidate-package" }, /Incomplete candidate gates/],
+    ["different build tree", { meta: { sourceTree: "d".repeat(40) } }, /unexpected CI package metadata/],
+    ["modified tarball", { bytes: "different build" }, /differs from deployed/],
+    ["extra ZIP entry", { extra: [["other", "file"]] }, /unexpected archive entries/],
+  ])("refuses a %s before materializing release bytes", (_name, delta, message) => {
+    expect(() => exercise(delta)).toThrow(message);
+  });
+});
 
 describe("immutable recovery source", () => {
   it.each([

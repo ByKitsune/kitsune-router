@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { command } from "./release-publication-helpers.mjs";
 
@@ -44,11 +44,12 @@ function verifiedReleaseJob(job, runId, sha) {
     "Verify exact source with shared CI gates",
     "Test documentation",
     "Build documentation export",
-    "Build and pack CLI package",
-    "Verify Bun SQLite and forced SQL.js fallback in the packed CLI",
     "Persist original tarball before immutable npm publication",
   ];
-  return successfulSteps.every(name => job.steps.some(step => step.name === name && step.conclusion === "success")) &&
+  const passed = name => job.steps.some(step => step.name === name && step.conclusion === "success");
+  return successfulSteps.every(passed) &&
+    (passed("Build and pack CLI package") || passed("Promote verified CI package")) &&
+    (passed("Verify Bun SQLite in the packed CLI") || passed("Verify Bun SQLite and forced SQL.js fallback in the packed CLI")) &&
     job.steps.some(step => step.name === "Publish exact CLI tarball to npm" && ["success", "failure"].includes(step.conclusion));
 }
 
@@ -63,32 +64,84 @@ export function validateArtifact(artifact, { runId, repositoryId, tag, sha, name
 }
 
 const READ_MEMBER = `
-import io, stat, sys, zipfile
-data = sys.stdin.buffer.read()
-name, limit = sys.argv[1], int(sys.argv[2])
-with zipfile.ZipFile(io.BytesIO(data)) as archive:
-    members = archive.infolist()
-    if len(members) != 1:
-        raise ValueError("expected a single tarball")
-    member = members[0]
-    kind = stat.S_IFMT(member.external_attr >> 16)
-    if (member.orig_filename != name or member.is_dir() or kind not in (0, stat.S_IFREG)
-            or member.flag_bits & 1 or not 0 < member.file_size <= limit):
-        raise ValueError("invalid tarball entry")
-    with archive.open(member) as stream:
-        contents = stream.read(limit + 1)
-    if len(contents) != member.file_size:
-        raise ValueError("tarball size mismatch")
-    sys.stdout.buffer.write(contents)
+import io, json, stat, sys, zipfile
+name, limit, expected = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
+with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
+    names = [name, "candidate-build.json"] if expected else [name]
+    if sorted(item.orig_filename for item in archive.infolist()) != sorted(names):
+        raise ValueError("unexpected archive entries")
+    def read(file, bound):
+        member = archive.getinfo(file)
+        kind = stat.S_IFMT(member.external_attr >> 16)
+        if (member.is_dir() or kind not in (0, stat.S_IFREG)
+                or member.flag_bits & 1 or not 0 < member.file_size <= bound):
+            raise ValueError("invalid tarball entry")
+        with archive.open(member) as stream:
+            contents = stream.read(bound + 1)
+        if len(contents) != member.file_size:
+            raise ValueError("tarball size mismatch")
+        return contents
+    if expected:
+        actual = json.loads(read("candidate-build.json", 16384))
+        if any(actual.get(key) != value for key, value in expected.items()):
+            raise ValueError("unexpected CI package metadata")
+    sys.stdout.buffer.write(read(name, limit))
 `;
 
 export function extractReleaseArchive(zip, artifact, file, run = command) {
+  return readPackage(zip, artifact, file, run, null);
+}
+
+function readPackage(zip, artifact, file, run, metadata) {
   assert(Buffer.isBuffer(zip) && zip.length === artifact.size_in_bytes && zip.length > 0 && zip.length <= MAX_PACKAGE_BYTES,
     "GitHub archive size mismatch");
   assert.equal("sha256:" + sha256(zip), artifact.digest, "GitHub archive digest mismatch");
-  return run("python3", ["-I", "-c", READ_MEMBER, file, String(MAX_PACKAGE_BYTES)],
+  return run("python3", ["-I", "-c", READ_MEMBER, file, String(MAX_PACKAGE_BYTES), JSON.stringify(metadata)],
     { input: zip, encoding: "buffer", maxBuffer: MAX_PACKAGE_BYTES });
 }
+
+// A Next build embeds a unique BUILD_ID. Promote the exact bytes that ran on
+// the deployment target, never a rebuild or a different run on the same ref.
+export function stageCiCandidate({ env = process.env, run = command, directory = process.cwd() } = {}) {
+  const { GITHUB_SHA: sha, RELEASE_TAG: tag, RELEASE_CANDIDATE: selector } = env;
+  assert(env.GITHUB_REPOSITORY === REPOSITORY && env.GITHUB_EVENT_NAME === "workflow_dispatch", "Invalid release source");
+  assert(exact(tag, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/) && env.GITHUB_REF === `refs/tags/${tag}` &&
+    exact(sha, /^[0-9a-f]{40}$/), "Invalid release tag or commit");
+  assert(exact(selector, /^[1-9]\d*:[0-9a-f]{64}$/), "Expected candidate run ID and SHA-256");
+  const [id, digest] = selector.split(":");
+  const runId = Number(id);
+  assert(positiveId(runId), "Invalid CI run ID");
+  const file = `bykitsune-router-${tag.slice(1)}.tgz`;
+  const target = `bykitsune-router-${tag.slice(1)}-${sha}.tgz`;
+  assert.equal(env.TARBALL_FILE, target, "Unexpected release filename");
+  const destination = join(directory, target);
+  if (env.RECOVERED === "true") {
+    assert.equal(sha256(readFileSync(destination)), digest, "Recovered artifact differs from deployed candidate");
+    return;
+  }
+  const api = endpoint => JSON.parse(run("gh", ["api", `repos/${REPOSITORY}/${endpoint}`]));
+  const workflowId = api("actions/workflows/ci.yml").id;
+  const source = api(`actions/runs/${id}`);
+  const event = "workflow_dispatch";
+  assert(source.id === runId && eligibleCiRun(source, { sha, event, workflowId }), "Candidate must be a successful CI run on master at the release SHA");
+  const { jobs } = api(`actions/runs/${id}/jobs?per_page=100`);
+  assert(verifiedCiJobs(jobs, { runId, event, sha }), "Incomplete candidate gates");
+  const name = `candidate-package-${sha}`;
+  const matches = api(`actions/runs/${id}/artifacts?per_page=100`).artifacts.filter(a => a.name === name);
+  assert.equal(matches.length, 1, "Expected one candidate package");
+  const [artifact] = matches;
+  validateArtifact(artifact, { runId, repositoryId: source.repository.id, tag: "master", sha, name });
+  const zip = run("gh", ["api", `repos/${REPOSITORY}/actions/artifacts/${artifact.id}/zip`],
+    { encoding: "buffer", maxBuffer: MAX_PACKAGE_BYTES });
+  const bytes = readPackage(zip, artifact, file, run, {
+    sourceSha: sha, sourceTree: api(`git/commits/${sha}`).tree.sha, runId: id,
+    platform: "linux", arch: "x64", bun: process.versions.bun, file, sha256: digest,
+  });
+  assert.equal(sha256(bytes), digest, "Candidate tarball differs from deployed bytes");
+  writeFileSync(destination, bytes, { flag: "wx", mode: 0o600 });
+}
+
+if (import.meta.main) stageCiCandidate();
 
 export function recoverReleaseFiles({ env = process.env, run = command, directory }) {
   assert.equal(env.GITHUB_REPOSITORY, REPOSITORY, "Recovery must run in the canonical repository");
