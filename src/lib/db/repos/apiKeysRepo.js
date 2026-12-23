@@ -35,26 +35,24 @@ export async function getApiKeyById(id) {
   return rowToKey(row);
 }
 
-export async function createApiKey(name, machineId) {
+export async function createApiKey(name, machineId, { onlyIfEmpty = false } = {}) {
   if (!machineId) throw new Error("machineId is required");
   const db = await getAdapter();
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
-  const result = generateApiKeyWithMachine(machineId);
-  const apiKey = {
-    id: uuidv4(),
-    name,
-    key: result.key,
-    machineId,
-    isActive: true,
-    createdAt: new Date().toISOString(),
-  };
-  db.transaction(() => {
-    db.run(`INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?, ?, ?, ?, ?, ?)`,
-      [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt]);
+  const created = db.transaction(() => {
+    // Several first-run tabs or workers may all have read an empty list.
+    // A paused key also counts: never grant a replacement behind its owner's back.
+    if (onlyIfEmpty && db.get("SELECT 1 FROM apiKeys LIMIT 1")) return null;
+    const { key } = generateApiKeyWithMachine(machineId);
+    const id = uuidv4();
+    const createdAt = new Date().toISOString();
+    db.run(`INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?, ?, ?, ?, 1, ?)`,
+      [id, key, name, machineId, createdAt]);
     bumpScopeRevisions(db, ["apiKeys"]);
+    return { id, name, key, machineId, isActive: true, createdAt };
   });
-  invalidateApiKeyCache();
-  return apiKey;
+  if (created) invalidateApiKeyCache();
+  return created;
 }
 
 export async function updateApiKey(id, data) {
