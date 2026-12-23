@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import QuotaTable from "./QuotaTable";
+import { connectionVisibilityLabel, useConnectionVisibility, visibleConnections } from "./connectionVisibility";
 import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
 import {
@@ -25,9 +26,6 @@ import {
   getPaginationPageValue,
   getProviderOptions,
   reconcileConnectionsPage,
-  getQuotaCache,
-  setQuotaCache,
-  QUOTA_CACHE_KEY,
   REFRESH_INTERVAL_MS,
   CLAUDE_REFRESH_INTERVAL_MS,
   createQuotaAutoRefresh,
@@ -40,7 +38,7 @@ import {
   QUOTA_SORT_OPTIONS,
 } from "./utils";
 import Card from "@/shared/components/Card";
-import { ConfirmModal, EditConnectionModal } from "@/shared/components";
+import { ConfirmModal, EditConnectionModal, Modal } from "@/shared/components";
 import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
@@ -99,10 +97,32 @@ function kiroRegion(conn) {
   return seg || "";
 }
 
-function getCodexResetCreditCount(quota) {
-  const value = quota?.raw?.resetCredits?.availableCount;
-  const count = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(count) ? Math.max(0, count) : 0;
+const RESET_MESSAGES = {
+  reset: "Codex reset confirmed.",
+  no_credit: "The selected Codex reset credit is unavailable. Review the latest credits before trying again.",
+  reset_in_progress: "A Codex reset is already in progress for this account.",
+  connection_changed: "The Codex connection changed. Review the account before trying again.",
+  codex_auth_required: "Re-authorize the Codex connection.",
+  unauthorized: "Sign in again to manage Codex reset credits.",
+  forbidden: "Request denied. Open the dashboard at its original address.",
+  uncertain: "Could not confirm the Codex reset. Check usage and credits before trying again.",
+};
+
+function codexResetDenial(status, result) {
+  if (status === 401) return result?.code === "codex_auth_required" ? "codex_auth_required" : "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "connection_changed";
+  if (status === 409 && ["no_credit", "reset_in_progress", "connection_changed"].includes(result?.code)) {
+    return result.code;
+  }
+  return null;
+}
+
+function codexResetOutcome(status, result) {
+  if (status === 200 && result?.reset === true && result.code === "reset" && result.error == null
+    && Number.isSafeInteger(result.windows_reset) && result.windows_reset >= 0
+    && typeof result.redeemRequestId === "string" && result.redeemRequestId.trim()) return "reset";
+  return codexResetDenial(status, result) || "uncertain";
 }
 
 function formatCreditDate(value) {
@@ -147,6 +167,9 @@ export default function ProviderLimits() {
   const [resettingLimitId, setResettingLimitId] = useState(null);
   const [resetConfirmState, setResetConfirmState] = useState(null);
   const [resetCreditsState, setResetCreditsState] = useState(null);
+  const [resetNotices, setResetNotices] = useState({});
+  const resetRequestRef = useRef(null);
+  const creditReadRef = useRef(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
@@ -155,6 +178,11 @@ export default function ProviderLimits() {
   const [accountFilter, setAccountFilter] = useState("all");
   const [quotaSortMode, setQuotaSortMode] = useState("default");
   const [quotaVisibility, setQuotaVisibility] = useState({});
+  const { hidden, unsaved, update: updateHidden, acceptPage } = useConnectionVisibility();
+  const [hiddenMenuOpen, setHiddenMenuOpen] = useState(false);
+  const hiddenButtonRef = useRef(null);
+  const accountFilterRef = useRef(null);
+  const pageRequestRef = useRef(null);
   const [expiringFirst, setExpiringFirst] = useState(false);
   const [providerMenuOpen, setProviderMenuOpen] = useState(false);
   const [bulkToggling, setBulkToggling] = useState(false);
@@ -178,6 +206,9 @@ export default function ProviderLimits() {
 
   const fetchConnections = useCallback(
     async (targetPage = page) => {
+      pageRequestRef.current?.abort();
+      const request = new AbortController();
+      pageRequestRef.current = request;
       try {
         const params = new URLSearchParams({
           page: String(targetPage),
@@ -192,11 +223,14 @@ export default function ProviderLimits() {
 
         const response = await fetch(
           `/api/providers/client?${params.toString()}`,
+          { signal: request.signal },
         );
         if (!response.ok) throw new Error("Failed to fetch connections");
 
         const data = await response.json();
-        const connectionList = data.connections || [];
+        if (request.signal.aborted) return null;
+        const connectionList = data.connections;
+        if (!Array.isArray(connectionList)) throw new Error("Invalid connections response");
         const nextPagination = getSafePagination(data.pagination, pageSize);
         const nextTotals = getSafeTotals(data.totals, connectionList.length);
 
@@ -205,21 +239,24 @@ export default function ProviderLimits() {
         setPagination(nextPagination);
         setTotals(nextTotals);
         setPage(getPaginationPageValue(data.pagination, targetPage));
-        return connectionList;
+        return acceptPage(connectionList, data.totals?.eligibleConnections);
       } catch (error) {
+        if (request.signal.aborted) return null;
         console.error("Error fetching connections:", error);
         setConnections([]);
         setProviderOptions([]);
         setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
         setTotals({ eligibleConnections: 0, providerFilteredConnections: 0 });
         return [];
+      } finally {
+        if (!request.signal.aborted) setConnectionsLoading(false);
       }
     },
-    [accountFilter, page, pageSize, providerFilter],
+    [acceptPage, accountFilter, page, pageSize, providerFilter],
   );
 
   // Fetch quota for a specific connection
-  const fetchQuota = useCallback(async (connectionId, provider, { force = false } = {}) => {
+  const fetchQuota = useCallback(async (connectionId, provider, { force = false, signal } = {}) => {
     setLoading((prev) => ({ ...prev, [connectionId]: true }));
     setErrors((prev) => ({ ...prev, [connectionId]: null }));
 
@@ -228,10 +265,11 @@ export default function ProviderLimits() {
         `[ProviderLimits] Fetching quota for ${provider} (${connectionId})`,
       );
       const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const response = await fetch(url);
+      const response = await fetch(url, { signal });
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
+        if (signal?.aborted) return;
         const errorMsg = errorData.error || response.statusText;
 
         // Handle different error types gracefully
@@ -257,7 +295,6 @@ export default function ProviderLimits() {
             ...prev,
             [connectionId]: quotaEntry,
           }));
-          setQuotaCache(connectionId, quotaEntry);
           return;
         }
 
@@ -265,7 +302,7 @@ export default function ProviderLimits() {
       }
 
       const data = await response.json();
-      console.log(`[ProviderLimits] Got quota for ${provider}:`, data);
+      if (signal?.aborted) return;
 
       // Parse quota data using provider-specific parser
       const parsedQuotas = parseQuotaData(provider, data);
@@ -274,15 +311,16 @@ export default function ProviderLimits() {
         quotas: parsedQuotas,
         plan: data.plan || null,
         message: data.message || null,
-        raw: data,
+        resetCreditCount: Number.isSafeInteger(data.resetCredits?.availableCount)
+          ? Math.max(0, data.resetCredits.availableCount) : 0,
       };
 
       setQuotaData((prev) => ({
         ...prev,
         [connectionId]: quotaEntry,
       }));
-      setQuotaCache(connectionId, quotaEntry);
     } catch (error) {
+      if (signal?.aborted) return;
       console.error(
         `[ProviderLimits] Error fetching quota for ${provider} (${connectionId}):`,
         error,
@@ -292,9 +330,33 @@ export default function ProviderLimits() {
         [connectionId]: error.message || "Failed to fetch quota",
       }));
     } finally {
-      setLoading((prev) => ({ ...prev, [connectionId]: false }));
+      if (!signal?.aborted) setLoading((prev) => ({ ...prev, [connectionId]: false }));
     }
   }, []);
+
+  function changeConnectionVisibility(next) {
+    updateHidden(next);
+    if (!next.size) setHiddenMenuOpen(false);
+    // The action just taken removes its own button from the document.
+    requestAnimationFrame(() => (hiddenButtonRef.current || accountFilterRef.current)?.focus());
+  }
+
+  function hideConnection(connection) {
+    const next = new Map(hidden);
+    next.set(connection.id, connectionVisibilityLabel(connection));
+    changeConnectionVisibility(next);
+  }
+
+  function showConnections(id) {
+    const next = id ? new Map(hidden) : new Map();
+    if (id) next.delete(id);
+    changeConnectionVisibility(next);
+    for (const connection of connections) {
+      if (hidden.has(connection.id) && !next.has(connection.id) && !loading[connection.id]) {
+        void fetchQuota(connection.id, connection.provider);
+      }
+    }
+  }
 
   // Refresh quota for a specific provider
   const refreshProvider = useCallback(
@@ -305,51 +367,88 @@ export default function ProviderLimits() {
     [fetchQuota],
   );
 
-  const handleResetCodexLimit = useCallback(
-    async (connectionId, provider) => {
-      if (provider !== "codex" || resettingLimitId) return;
+  useEffect(() => () => {
+    creditReadRef.current?.abort();
+    resetRequestRef.current?.controller.abort();
+  }, []);
 
-      setResettingLimitId(connectionId);
-      setErrors((prev) => ({ ...prev, [connectionId]: null }));
+  function closeResetCredits() {
+    creditReadRef.current?.abort();
+    creditReadRef.current = null;
+    setResetCreditsState(null);
+  }
 
-      try {
-        const response = await fetch(`/api/usage/${connectionId}/codex-reset-credits`, { method: "POST" });
-        const result = await response.json().catch(() => ({}));
-
-        if (!response.ok) {
-          throw new Error(result.message || result.error || result.code || "Failed to reset Codex limit");
-        }
-
-        await fetchQuota(connectionId, provider);
-        setLastUpdated(new Date());
-      } catch (error) {
-        setErrors((prev) => ({ ...prev, [connectionId]: error.message || "Failed to reset Codex limit" }));
-      } finally {
-        setResettingLimitId(null);
-      }
-    },
-    [fetchQuota, resettingLimitId],
-  );
-
-  const handleViewCodexResetCredits = useCallback(async (connection) => {
-    setResetCreditsState({ connection, loading: true, error: null, data: null });
+  async function handleViewCodexResetCredits(connection, notice = null) {
+    creditReadRef.current?.abort();
+    const read = new AbortController();
+    creditReadRef.current = read;
+    setResetCreditsState({ connection, notice, loading: true });
+    const unavailable = "Unable to load Codex reset credits.";
     try {
-      const response = await fetch(`/api/usage/${connection.id}/codex-reset-credits`, { cache: "no-store" });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(result.error || result.message || "Failed to load Codex reset credits");
+      const response = await fetch(`/api/usage/${connection.id}/codex-reset-credits`, {
+        cache: "no-store", redirect: "error", signal: read.signal,
+      });
+      const result = await response.json();
+      if (read.signal.aborted) return;
+      if (response.status !== 200 || !Number.isSafeInteger(result?.availableCount) || result.availableCount < 0
+        || !Array.isArray(result.credits) || !result.credits.every((credit) => typeof credit?.status === "string")) {
+        const error = RESET_MESSAGES[codexResetDenial(response.status, result)] || unavailable;
+        setResetCreditsState({ connection, notice, error });
+        return;
       }
-      const credits = Array.isArray(result.credits) ? [...result.credits] : [];
-      credits.sort((a, b) => {
-        const aTime = a.expiresAt ? new Date(a.expiresAt).getTime() : Number.POSITIVE_INFINITY;
-        const bTime = b.expiresAt ? new Date(b.expiresAt).getTime() : Number.POSITIVE_INFINITY;
+      result.credits.sort((a, b) => {
+        const aTime = a.expiresAt ? Date.parse(a.expiresAt) : Number.POSITIVE_INFINITY;
+        const bTime = b.expiresAt ? Date.parse(b.expiresAt) : Number.POSITIVE_INFINITY;
         return aTime - bTime;
       });
-      setResetCreditsState({ connection, loading: false, error: null, data: { ...result, credits } });
-    } catch (error) {
-      setResetCreditsState({ connection, loading: false, error: error.message || "Failed to load Codex reset credits", data: null });
+      setResetCreditsState({ connection, notice, data: result });
+    } catch {
+      if (!read.signal.aborted) setResetCreditsState({ connection, notice, error: unavailable });
     }
-  }, []);
+  }
+
+  function closeResetConfirmation() {
+    if (resetRequestRef.current) resetRequestRef.current.dismissed = true;
+    setResetConfirmState(null);
+  }
+
+  async function handleResetCodexLimit() {
+    const connection = resetConfirmState?.connection;
+    if (connection?.provider !== "codex" || resetRequestRef.current) return;
+
+    // Acquire before awaiting or rendering: rapid confirmations share one spend.
+    const request = { controller: new AbortController(), dismissed: false };
+    resetRequestRef.current = request;
+    const { signal } = request.controller;
+    const { id, provider } = connection;
+    setResettingLimitId(id);
+    setResetNotices((prev) => ({ ...prev, [id]: null }));
+
+    let outcome;
+    try {
+      const response = await fetch(`/api/usage/${id}/codex-reset-credits`, {
+        method: "POST", redirect: "error", cache: "no-store", signal,
+      });
+      outcome = codexResetOutcome(response.status, await response.json());
+    } catch {
+      // A lost or invalid receipt does not prove the credit was not consumed.
+      outcome = "uncertain";
+    }
+    if (signal.aborted) return;
+    setResetNotices((prev) => ({ ...prev, [id]: outcome }));
+    setResetConfirmState(null);
+    if (outcome === "reset" || outcome === "no_credit") {
+      // Never choose another credit here. Refresh the affected account only.
+      setQuotaData((prev) => ({ ...prev, [id]: { ...prev[id], resetCreditCount: 0 } }));
+      if (outcome === "no_credit" && !request.dismissed) {
+        void handleViewCodexResetCredits(connection, RESET_MESSAGES.no_credit);
+      }
+      await fetchQuota(id, provider, { force: true, signal });
+      if (signal.aborted) return;
+    }
+    resetRequestRef.current = null;
+    setResettingLimitId(null);
+  }
 
   const handleDeleteConnection = useCallback(
     async (id) => {
@@ -373,21 +472,6 @@ export default function ProviderLimits() {
             delete next[id];
             return next;
           });
-
-          if (typeof window !== "undefined") {
-            try {
-              const cache = getQuotaCache();
-              if (cache[id]) {
-                delete cache[id];
-                window.localStorage.setItem(
-                  QUOTA_CACHE_KEY,
-                  JSON.stringify(cache),
-                );
-              }
-            } catch (e) {
-              console.error("Error deleting cache entry:", e);
-            }
-          }
 
           await reconcileConnectionsPage(fetchConnections, page);
         }
@@ -480,8 +564,10 @@ export default function ProviderLimits() {
 
     try {
       const visibleConnections = await fetchConnections(page);
+      if (!visibleConnections) return;
 
-      setLoading(buildLoadingState(visibleConnections));
+      const toRefresh = visibleConnections.filter(shouldFetch);
+      setLoading(buildLoadingState(toRefresh));
       setErrors((prev) =>
         filterQuotaStateByConnections(prev, visibleConnections),
       );
@@ -490,9 +576,7 @@ export default function ProviderLimits() {
       );
 
       await Promise.all(
-        visibleConnections
-          .filter(shouldFetch)
-          .map((conn) => fetchQuota(conn.id, conn.provider)),
+        toRefresh.map((conn) => fetchQuota(conn.id, conn.provider)),
       );
 
       setLastUpdated(new Date());
@@ -507,7 +591,7 @@ export default function ProviderLimits() {
     const initializeData = async () => {
       setConnectionsLoading(true);
       const visibleConnections = await fetchConnections(page);
-      setConnectionsLoading(false);
+      if (!visibleConnections) return;
 
       // Always fetch fresh quota on mount, no cache display
       setLoading(buildLoadingState(visibleConnections));
@@ -525,19 +609,29 @@ export default function ProviderLimits() {
     };
 
     initializeData();
+    return () => pageRequestRef.current?.abort();
   }, [fetchConnections, fetchQuota, page]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
-    setAutoRefresh(stored === null ? true : stored === "true");
+    try {
+      const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
+      setAutoRefresh(stored === null ? true : stored === "true");
+      // Quotas are always read fresh. Retire the unused raw response cache.
+      window.localStorage.removeItem("quotaCacheData");
+    } catch {
+      // Browser storage is optional; the tracker still works in memory.
+    }
     setHasHydratedAutoRefresh(true);
   }, []);
 
   // Persist auto-refresh preference
   useEffect(() => {
-    if (typeof window === "undefined" || !hasHydratedAutoRefresh) return;
-    window.localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, String(autoRefresh));
+    if (!hasHydratedAutoRefresh) return;
+    try {
+      window.localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, String(autoRefresh));
+    } catch {
+      // Keep the current tab's preference when storage is unavailable.
+    }
   }, [autoRefresh, hasHydratedAutoRefresh]);
 
   // Load auto-ping per-connection maps
@@ -643,13 +737,13 @@ export default function ProviderLimits() {
   const sortedConnections = useMemo(
     () =>
       sortVisibleConnections(
-        connections,
+        visibleConnections(connections, hidden),
         quotaData,
         expiringFirst,
         providerFilter,
         quotaSortMode,
       ),
-    [connections, quotaData, expiringFirst, providerFilter, quotaSortMode],
+    [connections, hidden, quotaData, expiringFirst, providerFilter, quotaSortMode],
   );
 
   // Connection is depleted when any quota entry hit the threshold
@@ -704,6 +798,7 @@ export default function ProviderLimits() {
     providerFilter === "all" ? "All providers" : providerFilter;
   const hasEligibleConnections = totals.eligibleConnections > 0;
   const hasVisibleConnections = sortedConnections.length > 0;
+  const hiddenOnPage = connections.length - sortedConnections.length;
   const emptyState = getConnectionsEmptyMessage(
     totals,
     providerFilter,
@@ -726,24 +821,6 @@ export default function ProviderLimits() {
           <p className="mt-2 text-sm text-text-muted max-w-md mx-auto">
             Connect to providers with OAuth to track your API quota limits and
             usage.
-          </p>
-        </div>
-      </Card>
-    );
-  }
-
-  if (!connectionsLoading && !hasVisibleConnections) {
-    return (
-      <Card padding="lg">
-        <div className="text-center py-12">
-          <span className="material-symbols-outlined text-[64px] text-text-muted opacity-20">
-            {emptyState.icon}
-          </span>
-          <h3 className="mt-4 text-lg font-semibold text-text-primary">
-            {emptyState.title}
-          </h3>
-          <p className="mt-2 text-sm text-text-muted max-w-md mx-auto">
-            {emptyState.description}
           </p>
         </div>
       </Card>
@@ -855,6 +932,7 @@ export default function ProviderLimits() {
             )}
           </div>
           <select
+            ref={accountFilterRef}
             value={accountFilter}
             onChange={(event) => {
               const nextValue = event.target.value;
@@ -905,7 +983,7 @@ export default function ProviderLimits() {
           <button
             type="button"
             onClick={handleDisableDepleted}
-            disabled={bulkToggling}
+            disabled={bulkToggling || !hasVisibleConnections}
             className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-red-500/30 px-2 text-xs text-red-500 transition-colors hover:bg-red-500/10 disabled:opacity-50"
             title="Disable connections with depleted quota on the current page"
           >
@@ -917,7 +995,7 @@ export default function ProviderLimits() {
           <button
             type="button"
             onClick={handleEnableAvailable}
-            disabled={bulkToggling}
+            disabled={bulkToggling || !hasVisibleConnections}
             className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 px-2 text-xs text-emerald-500 transition-colors hover:bg-emerald-500/10 disabled:opacity-50"
             title="Enable connections that still have quota on the current page"
           >
@@ -955,7 +1033,7 @@ export default function ProviderLimits() {
           <button
             type="button"
             onClick={() => refreshAll(true)}
-            disabled={refreshingAll}
+            disabled={refreshingAll || connectionsLoading}
             className="flex min-h-10 shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2 text-xs text-text-primary transition-colors hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5 disabled:opacity-50"
             title="Refresh all"
           >
@@ -966,7 +1044,80 @@ export default function ProviderLimits() {
             </span>
           </button>
         </div>
+
+        {hidden.size > 0 && (
+          <div className="min-w-0 border-t border-border-subtle pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-3">
+              <button
+                ref={hiddenButtonRef}
+                type="button"
+                aria-expanded={hiddenMenuOpen}
+                onClick={() => setHiddenMenuOpen((open) => !open)}
+                className="flex min-h-11 max-w-full items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-text-main hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-primary sm:min-h-9"
+              >
+                <span aria-hidden="true" className="material-symbols-outlined text-[17px] text-text-muted">visibility_off</span>
+                <span>Hidden connections</span>
+                <span className="tabular-nums">({hidden.size})</span>
+                <span aria-hidden="true" className="material-symbols-outlined text-[16px]">
+                  {hiddenMenuOpen ? "expand_less" : "expand_more"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => showConnections()}
+                className="min-h-11 rounded-lg px-2 text-xs font-medium text-primary hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-primary sm:min-h-9"
+              >
+                Show all connections
+              </button>
+            </div>
+            {hiddenMenuOpen && (
+              <div className="min-w-0 px-2 pb-1">
+                <p className="mb-2 text-xs text-text-muted">
+                  Hidden only in this browser. Routing and auto-ping are unchanged.
+                </p>
+                <ul className="max-h-64 divide-y divide-border-subtle overflow-y-auto">
+                  {[...hidden].map(([id, label]) => label && (
+                    <li key={id}>
+                      <button
+                        type="button"
+                        onClick={() => showConnections(id)}
+                        className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-text-main hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary sm:min-h-9"
+                      >
+                        <span aria-hidden="true" className="material-symbols-outlined shrink-0 text-[17px] text-primary">visibility</span>
+                        <span className="sr-only">Show connection</span>
+                        <span data-i18n-skip="" className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+        {unsaved && (
+          <p role="status" className="text-xs text-text-muted">
+            Browser storage is unavailable. Visibility changes will last until you leave this page.
+          </p>
+        )}
       </div>
+
+      {!connectionsLoading && !hasVisibleConnections && (
+        <Card padding="lg">
+          <div role="status" className="text-center py-6">
+            <span aria-hidden="true" className="material-symbols-outlined text-[40px] text-text-muted">
+              {hiddenOnPage ? "visibility_off" : emptyState.icon}
+            </span>
+            {hiddenOnPage ? (
+              <p className="mt-2 text-sm text-text-main">All connections on this page are hidden.</p>
+            ) : (
+              <>
+                <h3 className="mt-4 text-lg font-semibold text-text-primary">{emptyState.title}</h3>
+                <p className="mt-2 text-sm text-text-muted max-w-md mx-auto">{emptyState.description}</p>
+              </>
+            )}
+          </div>
+        </Card>
+      )}
 
       {/* Provider cards: 2 columns, compact */}
       {expiringFirst && (
@@ -985,7 +1136,8 @@ export default function ProviderLimits() {
           // Use table layout for all providers
           const isInactive = conn.isActive === false;
           const isCodex = conn.provider === "codex";
-          const resetCreditCount = getCodexResetCreditCount(quota);
+          const resetCreditCount = quota?.resetCreditCount ?? 0;
+          const resetNotice = isCodex && resetNotices[conn.id];
           const isResettingLimit = resettingLimitId === conn.id;
           const rowBusy = deletingId === conn.id || togglingId === conn.id || isResettingLimit;
           const rawQuotas = quota?.quotas || [];
@@ -1082,7 +1234,7 @@ export default function ProviderLimits() {
                           <button
                             type="button"
                             onClick={() => setResetConfirmState({ connection: conn, resetCreditCount })}
-                            disabled={resetCreditCount <= 0 || isLoading || rowBusy}
+                            disabled={isInactive || resetCreditCount <= 0 || isLoading || rowBusy || Boolean(resettingLimitId)}
                             aria-label={
                               resetCreditCount > 0
                                 ? `Use one Codex reset credit. ${resetCreditCount} available.`
@@ -1140,6 +1292,18 @@ export default function ProviderLimits() {
                         </span>
                       </button>
                     </Tooltip>
+                    <Tooltip text="Hide from quota tracker">
+                      <button
+                        type="button"
+                        onClick={() => hideConnection(conn)}
+                        disabled={rowBusy}
+                        className="flex size-9 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-2 hover:text-primary focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
+                      >
+                        <span aria-hidden="true" className="material-symbols-outlined text-[18px]">visibility_off</span>
+                        <span className="sr-only">Hide connection</span>
+                        <span data-i18n-skip="" className="sr-only">{connectionVisibilityLabel(conn)}</span>
+                      </button>
+                    </Tooltip>
                     <Tooltip text="Edit connection">
                       <button
                         type="button"
@@ -1193,6 +1357,14 @@ export default function ProviderLimits() {
               </div>
 
               <div className="min-w-0 px-3 py-3">
+                {resetNotice && (
+                  <p
+                    role={resetNotice === "reset" ? "status" : "alert"}
+                    className={`mb-2 rounded-lg px-3 py-2 text-xs ${resetNotice === "reset" ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-amber-500/10 text-amber-800 dark:text-amber-300"}`}
+                  >
+                    {RESET_MESSAGES[resetNotice]}
+                  </p>
+                )}
                 {isLoading ? (
                   <div className="text-center py-5 text-text-muted">
                     <span className="material-symbols-outlined text-[28px] animate-spin">
@@ -1255,7 +1427,10 @@ export default function ProviderLimits() {
 
       <div className="quota-pagination rounded-xl border border-border-subtle bg-surface px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs text-text-muted">{connectionsPageSummary}</span>
+            <span className="text-xs text-text-muted">
+              {connectionsPageSummary}
+              {hiddenOnPage > 0 && <> · {hiddenOnPage} <span>hidden on this page</span></>}
+            </span>
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={isCustomPageSize ? "custom" : String(pageSize)}
@@ -1378,95 +1553,71 @@ export default function ProviderLimits() {
 
       <ConfirmModal
         isOpen={Boolean(resetConfirmState)}
-        onClose={() => {
-          if (!resettingLimitId) setResetConfirmState(null);
-        }}
-        onConfirm={async () => {
-          const connection = resetConfirmState?.connection;
-          if (!connection) return;
-          await handleResetCodexLimit(connection.id, connection.provider);
-          setResetConfirmState(null);
-        }}
+        onClose={closeResetConfirmation}
+        onConfirm={handleResetCodexLimit}
         title="Reset Codex limit?"
-        message={`Use 1 Codex reset credit for ${getConnectionLabel(resetConfirmState?.connection || {}) || "this account"}. This cannot be undone. Remaining credits: ${resetConfirmState?.resetCreditCount ?? 0}.`}
+        message={
+          <>
+            <strong data-i18n-skip="" className="mb-2 block text-text-main [overflow-wrap:anywhere]">
+              {getConnectionLabel(resetConfirmState?.connection || {}) || "Codex account"}
+            </strong>
+            <span>Use the eligible Codex reset credit that expires first. This cannot be undone.</span>
+            <span className="mt-2 block text-sm"><span>Available credits:</span> {resetConfirmState?.resetCreditCount}</span>
+          </>
+        }
         confirmText="Reset limit"
         cancelText="Cancel"
         variant="danger"
         loading={Boolean(resettingLimitId)}
       />
 
-      {resetCreditsState && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 backdrop-blur-sm">
-          <div className="w-full max-w-2xl overflow-hidden rounded-2xl border border-black/15 bg-white shadow-2xl ring-1 ring-black/10 dark:border-white/15 dark:bg-neutral-950 dark:ring-white/10">
-            <div className="flex items-start justify-between gap-3 border-b border-black/10 bg-black/[0.03] px-4 py-3 dark:border-white/10 dark:bg-white/[0.04]">
-              <div className="min-w-0">
-                <h3 className="text-base font-semibold text-text-primary">Codex Reset Credit Expiry</h3>
-                <p className="mt-0.5 truncate text-xs text-text-muted">
-                  {getConnectionLabel(resetCreditsState.connection) || "Codex account"}
-                </p>
+      <Modal
+        isOpen={Boolean(resetCreditsState)}
+        onClose={closeResetCredits}
+        title="Codex Reset Credit Expiry"
+        size="xl"
+      >
+        {resetCreditsState && (
+          <div className="min-w-0 space-y-3">
+            <p data-i18n-skip="" className="text-sm font-medium text-text-main [overflow-wrap:anywhere]">
+              {getConnectionLabel(resetCreditsState.connection) || "Codex account"}
+            </p>
+            {resetCreditsState.notice && (
+              <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+                {resetCreditsState.notice}
+              </p>
+            )}
+            {resetCreditsState.loading ? (
+              <div role="status" className="flex items-center justify-center gap-2 py-10 text-sm text-text-muted">
+                <span aria-hidden="true" className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
+                Loading reset credits...
               </div>
-              <button
-                type="button"
-                onClick={() => setResetCreditsState(null)}
-                className="flex size-9 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-black/5 hover:text-text-primary dark:hover:bg-white/5"
-                aria-label="Close reset credit expiry modal"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
-
-            <div className="max-h-[70vh] overflow-auto bg-white p-4 dark:bg-neutral-950">
-              {resetCreditsState.loading ? (
-                <div className="flex items-center justify-center gap-2 py-10 text-sm text-text-muted">
-                  <span className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
-                  Loading reset credits...
-                </div>
-              ) : resetCreditsState.error ? (
-                <div className="rounded-xl border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-300">
-                  {resetCreditsState.error}
-                </div>
-              ) : resetCreditsState.data?.credits?.length ? (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between rounded-xl border border-black/10 bg-black/[0.02] px-3 py-2 text-xs text-text-muted dark:border-white/10 dark:bg-white/[0.03]">
-                    <span>{resetCreditsState.data.credits.length} reset credit{resetCreditsState.data.credits.length === 1 ? "" : "s"}</span>
-                    <span>{resetCreditsState.data.availableCount ?? 0} available</span>
-                  </div>
-                  <div className="overflow-x-auto rounded-xl border border-black/10 dark:border-white/10">
-                    <table className="w-full min-w-[560px] text-left text-sm">
-                      <thead className="bg-black/[0.03] text-xs uppercase tracking-wide text-text-muted dark:bg-white/[0.04]">
-                        <tr>
-                          <th className="px-3 py-2 font-medium">Status</th>
-                          <th className="px-3 py-2 font-medium">Granted At</th>
-                          <th className="px-3 py-2 font-medium">Expires At</th>
-                          <th className="px-3 py-2 font-medium">Remaining</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {resetCreditsState.data.credits.map((credit, index) => (
-                          <tr key={`${credit.status}-${credit.expiresAt || index}`} className="border-t border-black/5 dark:border-white/5">
-                            <td className="px-3 py-2">
-                              <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
-                                {credit.status || "unknown"}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2 text-text-muted">{formatCreditDate(credit.grantedAt)}</td>
-                            <td className="px-3 py-2 text-text-primary">{formatCreditDate(credit.expiresAt)}</td>
-                            <td className="px-3 py-2 font-medium text-text-primary">{formatTimeRemaining(credit.expiresAt)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-black/10 bg-black/[0.02] px-3 py-8 text-center text-sm text-text-muted dark:border-white/10 dark:bg-white/[0.03]">
-                  No reset credit details returned for this account.
-                </div>
-              )}
-            </div>
+            ) : resetCreditsState.error ? (
+              <div role="alert" className="rounded-xl border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-300">
+                {resetCreditsState.error}
+              </div>
+            ) : (
+              <>
+                <p className="text-sm text-text-muted"><span>Available credits:</span> {resetCreditsState.data.availableCount}</p>
+                {resetCreditsState.data.credits.length ? (
+                  <ul className="divide-y divide-border-subtle">
+                    {resetCreditsState.data.credits.map((credit, index) => (
+                      <li key={index} className="grid grid-cols-2 gap-3 py-3 text-xs sm:grid-cols-4">
+                        <div><span className="block text-text-muted">Status</span><span className="capitalize">{credit.status}</span></div>
+                        <div><span className="block text-text-muted">Remaining</span>{formatTimeRemaining(credit.expiresAt)}</div>
+                        <div><span className="block text-text-muted">Granted At</span>{formatCreditDate(credit.grantedAt)}</div>
+                        <div><span className="block text-text-muted">Expires At</span>{formatCreditDate(credit.expiresAt)}</div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="py-6 text-center text-sm text-text-muted">No reset credit details returned for this account.</p>
+                )}
+              </>
+            )}
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
 
       <EditConnectionModal
         isOpen={showEditModal}
