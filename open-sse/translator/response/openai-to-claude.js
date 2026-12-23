@@ -202,15 +202,13 @@ export function openaiToClaudeResponse(chunk, state) {
       if (!tool.started) {
         if (tc.id) tool.id = tc.id;
         if (tc.function?.name) tool.name += tc.function.name;
-        const name = state.toolNameMap?.get(tool.name) || tool.name;
-        if ((state.targetFormat && state.targetFormat !== FORMATS.OPENAI) || isCompleteToolName(name, state.declaredToolNames)) tool.ready = true;
+        tool.ready = isCompleteToolName(state, tool.name, !!tc.function?.arguments || state.toolArgBuffers?.has(idx));
       }
       if (typeof tc.function?.arguments === "string" && tc.function.arguments) {
         state.toolArgBuffers ??= new Map();
         let parts = state.toolArgBuffers.get(idx);
         if (!parts) { parts = []; state.toolArgBuffers.set(idx, parts); }
         parts.push(tc.function.arguments);
-        tool.ready = true;
         if (tool.started && tool.name !== "Read") activeTools.set(idx, tool);
       }
     }

@@ -118,6 +118,7 @@ export function lowerResponsesNamespaces(body) {
     return { type: tool.type, name: wire };
   }
 
+  let selectedNames;
   if (allowed) {
     if (choice.namespace != null || allowed.namespace != null || !Array.isArray(allowed.tools)) unsupported("tool_choice");
     // Leave mode/shape and declaration validation to the target's existing
@@ -125,17 +126,22 @@ export function lowerResponsesNamespaces(body) {
     const tools = allowed.tools.map(resolveSelector);
     const subset = { ...allowed, tools };
     body.tool_choice = allowed === choice ? subset : { ...choice, allowed_tools: subset };
-    const selected = new Set(tools.map(tool => tool?.function?.name ?? tool?.name));
-    for (const name of byWireName.keys()) if (!selected.has(name)) byWireName.delete(name);
-    for (const name of custom) if (!selected.has(name)) custom.delete(name);
+    selectedNames = new Set(tools.map(tool => tool?.function?.name ?? tool?.name));
   } else if (named.has(choice?.type)) {
     const selected = resolveSelector(choice);
     const name = selected.function?.name ?? selected.name;
     if (choice.namespace == null && !entries.some(tool =>
       tool?.type === choice.type && (tool.function?.name ?? tool.name) === name)) unsupported("tool_choice");
     body.tool_choice = selected;
+    selectedNames = new Set([name]);
   } else if (choice?.namespace != null) {
     unsupported("tool_choice");
+  } else if (choice === "none") {
+    selectedNames = new Set();
+  }
+  if (selectedNames) {
+    for (const name of byWireName.keys()) if (!selectedNames.has(name)) byWireName.delete(name);
+    for (const name of custom) if (!selectedNames.has(name)) custom.delete(name);
   }
   return { byWireName, custom };
 }

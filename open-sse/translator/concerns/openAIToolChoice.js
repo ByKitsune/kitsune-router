@@ -17,22 +17,25 @@ export function translateOpenAIToolChoice(choice, declarations, target) {
     if (!chat && choice.function?.name) return { type: TOOL.FUNCTION, name: choice.function.name };
     return choice;
   }
-  const custom = chat && choice?.type === TOOL.CUSTOM;
+  const custom = choice?.type === TOOL.CUSTOM;
   if (!custom && choice?.type !== TOOL.ALLOWED_TOOLS) return choice;
 
   if (!Array.isArray(declarations)) unsupportedChoice();
   const declared = new Map();
+  const toolName = tool => !chat && tool?.type === TOOL.CUSTOM
+    ? tool.custom?.name ?? tool.name : tool?.function?.name ?? tool?.name;
   for (const tool of declarations) {
-    const name = tool?.function?.name ?? tool?.name;
+    const name = toolName(tool);
     // Two distinct declarations would be indistinguishable once lowered.
     declared.set(name, declared.has(name) ? null : tool?.type);
   }
   const selector = tool => {
-    const name = tool?.function?.name ?? tool?.name;
+    const name = toolName(tool);
     if (typeof name !== "string" || !name.trim() || tool.namespace != null ||
         (tool.name != null && tool.name !== name) || declared.get(name) !== tool.type ||
-        (tool.type !== TOOL.FUNCTION && !(chat && tool.type === TOOL.CUSTOM))) unsupportedChoice();
-    return chat ? { type: TOOL.FUNCTION, function: { name } } : { type: TOOL.FUNCTION, name };
+        (tool.type !== TOOL.FUNCTION && tool.type !== TOOL.CUSTOM) ||
+        (tool.type === TOOL.CUSTOM && (tool.function != null || tool.custom?.namespace != null))) unsupportedChoice();
+    return chat ? { type: TOOL.FUNCTION, function: { name } } : { type: tool.type, name };
   };
   if (custom) return selector(choice);
   const nested = choice.allowed_tools !== undefined;

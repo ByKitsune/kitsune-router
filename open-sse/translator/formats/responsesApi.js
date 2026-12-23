@@ -1,5 +1,5 @@
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
-import { generateToolCallId } from "../concerns/toolCall.js";
+import { generateToolCallId, pairMissingToolReplies } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
 import { FORMATS } from "../formats.js";
 import { readOutputTokenCap, requiresMaxCompletionTokens } from "./maxTokens.js";
@@ -74,12 +74,12 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
 
   // Group items by conversation turn
   let currentAssistantMsg = null;
-  let pendingToolResults = [];
+  let missing;
+  let customKinds;
   let pendingReasoning = "";
   let pendingReasoningEncrypted = "";
   const additionalTools = [];
   const customToolNames = new Set();
-  const pendingToolCallIds = [];
   let toolCallSeq = 0;
 
   const inputItems = normalizeResponsesInput(body.input);
@@ -116,27 +116,14 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         result.messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
       }
-      // Flush pending tool results
-      if (pendingToolResults.length > 0) {
-        for (const tr of pendingToolResults) {
-          result.messages.push(tr);
-        }
-        pendingToolResults = [];
-      }
 
       // Convert content: input_text → text, output_text → text, input_image → image_url
       const content = normalizeResponsesContent(item.content);
       const msg = { role: item.role, content };
-      if (item.role === ROLE.TOOL && !item.tool_call_id) {
-        const repairedToolId = pendingToolCallIds.shift();
-        if (repairedToolId) {
-          msg.tool_call_id = repairedToolId;
-        } else {
-          msg.role = ROLE.USER;
-          msg.content = typeof content === "string"
-            ? `[Tool result: ${content}]`
-            : [{ type: OPENAI_BLOCK.TEXT, text: "[Tool result]" }, ...(Array.isArray(content) ? content : [])];
-        }
+      if (item.role === ROLE.TOOL) {
+        if (typeof item.tool_call_id === "string" && item.tool_call_id) msg.tool_call_id = item.tool_call_id;
+        else (missing ??= []).push(result.messages.length);
+        if (typeof item.is_error === "boolean") msg.is_error = item.is_error;
       }
       // Attach buffered reasoning to assistant turn (required by xiaomi-mimo + store=false continuity)
       if (item.role === ROLE.ASSISTANT) attachPendingReasoning(msg);
@@ -164,15 +151,16 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         ? { input: typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "") }
         : item.arguments;
       const callId = item.call_id || generateToolCallId(toolCallSeq++, currentAssistantMsg.tool_calls.length, item.name);
-      currentAssistantMsg.tool_calls.push({
+      const call = {
         id: callId,
         type: OPENAI_BLOCK.FUNCTION,
         function: {
           name: item.name,
           arguments: typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput ?? {})
         }
-      });
-      pendingToolCallIds.push(callId);
+      };
+      currentAssistantMsg.tool_calls.push(call);
+      if (itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) (customKinds ??= new Map()).set(call, true);
     }
     else if (itemType === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
       // Flush assistant message first if exists
@@ -182,30 +170,18 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         }
         currentAssistantMsg = null;
       }
-      // Flush any pending tool results first
-      if (pendingToolResults.length > 0) {
-        for (const tr of pendingToolResults) {
-          result.messages.push(tr);
-        }
-        pendingToolResults = [];
-      }
       const outputContent = Array.isArray(item.output)
         ? normalizeResponsesContent(item.output)
         : typeof item.output === "string" ? item.output : JSON.stringify(item.output);
-      let outputCallId = typeof item.call_id === "string" && item.call_id ? item.call_id : "";
-      if (outputCallId) {
-        const queued = pendingToolCallIds.indexOf(outputCallId);
-        if (queued >= 0) pendingToolCallIds.splice(queued, 1);
-      } else {
-        outputCallId = pendingToolCallIds.shift() || "";
+      const reply = { role: ROLE.TOOL, content: outputContent,
+        ...(typeof item.is_error === "boolean" ? { is_error: item.is_error }
+          : typeof outputContent === "string" && outputContent.startsWith(TOOL_ERROR_PREFIX) ? { is_error: true } : {}) };
+      if (typeof item.call_id === "string" && item.call_id) reply.tool_call_id = item.call_id;
+      else {
+        (missing ??= []).push(result.messages.length);
+        (customKinds ??= new Map()).set(reply, itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT);
       }
-      // True orphan outputs have no valid call to answer; drop them rather
-      // than emit a role:tool message every strict upstream rejects.
-      if (outputCallId) {
-        result.messages.push({ role: ROLE.TOOL, tool_call_id: outputCallId, content: outputContent,
-          ...(typeof item.is_error === "boolean" ? { is_error: item.is_error }
-            : typeof outputContent === "string" && outputContent.startsWith(TOOL_ERROR_PREFIX) ? { is_error: true } : {}) });
-      }
+      result.messages.push(reply);
     }
     else if (itemType === RESPONSES_ITEM.ADDITIONAL_TOOLS) {
       if (Array.isArray(item.tools)) additionalTools.push(...item.tools);
@@ -230,10 +206,22 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
       result.messages.push(currentAssistantMsg);
     }
   }
-  if (pendingToolResults.length > 0) {
-    for (const tr of pendingToolResults) {
-      result.messages.push(tr);
+  if (missing) {
+    pairMissingToolReplies(result.messages, missing, customKinds);
+    let orphans = false;
+    for (const index of missing) {
+      const msg = result.messages[index];
+      if (msg.tool_call_id) continue;
+      // Native orphan outputs are invalid. Retain a hybrid tool message
+      // as user context, as before, but never bind it to a previous turn.
+      if (customKinds?.has(msg)) { orphans = true; continue; }
+      msg.role = ROLE.USER;
+      delete msg.is_error;
+      msg.content = typeof msg.content === "string"
+        ? `[Tool result: ${msg.content}]`
+        : [{ type: OPENAI_BLOCK.TEXT, text: "[Tool result]" }, ...(Array.isArray(msg.content) ? msg.content : [])];
     }
+    if (orphans) result.messages = result.messages.filter(msg => msg.role !== ROLE.TOOL || msg.tool_call_id);
   }
 
   // Convert tools format.
@@ -307,7 +295,21 @@ export function convertResponsesApiFormat(body, { model = body.model, stream = b
         code: "unsupported_parameter", param: "tools",
       });
     }
-    result._customToolNames = [...customToolNames];
+    // The Chat pivot retains all declarations, but only enabled tools may
+    // turn a provider-supplied name back into a custom call.
+    const choice = body.tool_choice;
+    if (choice?.type === RESPONSES_TOOL.ALLOWED_TOOLS) {
+      const allowed = (choice.allowed_tools ?? choice).tools;
+      if (Array.isArray(allowed)) {
+        const selected = new Set(allowed.map(tool => tool?.function?.name ?? tool?.name));
+        for (const name of customToolNames) if (!selected.has(name)) customToolNames.delete(name);
+      }
+    } else if (choice?.type === RESPONSES_TOOL.CUSTOM) {
+      for (const name of customToolNames) if (name !== choice.name) customToolNames.delete(name);
+    } else if (choice === "none" || choice?.type === RESPONSES_TOOL.FUNCTION) {
+      customToolNames.clear();
+    }
+    if (customToolNames.size) result._customToolNames = [...customToolNames];
   }
 
   // Cleanup Responses API specific fields

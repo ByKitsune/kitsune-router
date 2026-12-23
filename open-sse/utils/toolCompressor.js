@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { FORMATS } from "../translator/formats.js";
 import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL } from "../translator/schema/index.js";
 import { getClaudeToolReferenceNames, renameClaudeToolReferences } from "./claudeToolReferences.js";
+import { SSE_LIMITS } from "./sse.js";
 
 /**
  * Maximum function/tool name length supported across providers (Gemini, Vertex, OpenAI).
@@ -15,6 +16,8 @@ const RESPONSE_NAMED_ITEMS = new Set([
 ]);
 const RESPONSE_CALL_ITEMS = new Set([RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL]);
 const RESPONSE_OUTPUT_ITEMS = new Set([RESPONSES_ITEM.FUNCTION_CALL_OUTPUT, RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT]);
+
+const chatToolKind = tool => tool?.custom && !tool.function ? RESPONSES_TOOL.CUSTOM : OPENAI_BLOCK.FUNCTION;
 
 function namespacedCallIds(items) {
   const ids = new Set();
@@ -66,11 +69,12 @@ export function compressToolNames(sourceFormat, body) {
     // Namespace wrappers and their local identities belong to a different
     // scope; a global alias must never capture or rename them.
     if (isResponses && (t.namespace != null || ![RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(t.type))) return undefined;
-    return isClaude ? t.name : t.function?.name || t.name;
+    return isClaude ? t.name : t[chatToolKind(t)]?.name || t.name;
   };
   const setToolName = (t, name) => {
-    if (isClaude || !t.function) return { ...t, name };
-    return { ...t, function: { ...t.function, name } };
+    const kind = chatToolKind(t);
+    if (isClaude || !t[kind]) return { ...t, name };
+    return { ...t, [kind]: { ...t[kind], name } };
   };
   // The common case needs no history scan when every declaration already fits.
   if (!declarations.some(tool => {
@@ -96,7 +100,7 @@ export function compressToolNames(sourceFormat, body) {
       if (block?.type === CLAUDE_BLOCK.TOOL_USE) usedNames.add(block.name);
       for (const name of getClaudeToolReferenceNames(block)) usedNames.add(name);
     }
-    if (Array.isArray(message.tool_calls)) for (const call of message.tool_calls) usedNames.add(call.function?.name);
+    if (Array.isArray(message.tool_calls)) for (const call of message.tool_calls) usedNames.add(call?.[chatToolKind(call)]?.name);
     if (message.role === "tool") usedNames.add(message.name);
   }
 
@@ -170,9 +174,11 @@ export function compressToolNames(sourceFormat, body) {
       if (Array.isArray(msg.tool_calls)) {
         let callsChanged = false;
         const newCalls = msg.tool_calls.map((tc) => {
-          if (tc?.function?.name && originalToShort.has(tc.function.name)) {
+          const kind = chatToolKind(tc);
+          const name = originalToShort.get(tc?.[kind]?.name);
+          if (name) {
             callsChanged = true;
-            return { ...tc, function: { ...tc.function, name: originalToShort.get(tc.function.name) } };
+            return { ...tc, [kind]: { ...tc[kind], name } };
           }
           return tc;
         });
@@ -209,7 +215,7 @@ export function compressToolNames(sourceFormat, body) {
       newToolChoice = { ...body.tool_choice, name: originalToShort.get(body.tool_choice.name) };
     } else if (Array.isArray(allowed?.tools)) {
       const renamed = allowed.tools.map(tool =>
-        isResponses || (tool?.type === OPENAI_BLOCK.FUNCTION && tool.namespace == null) ? renameTool(tool) : tool);
+        isResponses || (tool?.type === chatToolKind(tool) && tool.namespace == null) ? renameTool(tool) : tool);
       if (renamed.some((tool, index) => tool !== allowed.tools[index])) {
         const group = { ...allowed, tools: renamed };
         newToolChoice = allowed === body.tool_choice ? group : { ...body.tool_choice, allowed_tools: group };
@@ -218,11 +224,8 @@ export function compressToolNames(sourceFormat, body) {
       && [RESPONSES_TOOL.FUNCTION, RESPONSES_TOOL.CUSTOM].includes(body.tool_choice.type)
       && originalToShort.has(body.tool_choice.name)) {
       newToolChoice = { ...body.tool_choice, name: originalToShort.get(body.tool_choice.name) };
-    } else if (body.tool_choice.type === OPENAI_BLOCK.FUNCTION && originalToShort.has(body.tool_choice.function?.name)) {
-      newToolChoice = {
-        ...body.tool_choice,
-        function: { ...body.tool_choice.function, name: originalToShort.get(body.tool_choice.function.name) },
-      };
+    } else if (body.tool_choice.type === chatToolKind(body.tool_choice) && body.tool_choice.namespace == null) {
+      newToolChoice = renameTool(body.tool_choice);
     }
   }
 
@@ -243,12 +246,13 @@ function restoreMessageTools(message, names) {
   if (!Array.isArray(message?.tool_calls)) return message;
   let calls;
   for (const [index, call] of message.tool_calls.entries()) {
-    const fn = call?.function;
+    const kind = chatToolKind(call);
+    const fn = call?.[kind];
     if (!fn?.name || !names.has(fn.name)) continue;
     const name = names.get(fn.name);
     if (name === fn.name) continue;
     calls ??= message.tool_calls.slice();
-    calls[index] = { ...call, function: { ...fn, name } };
+    calls[index] = { ...call, [kind]: { ...fn, name } };
   }
   return calls ? { ...message, tool_calls: calls } : message;
 }
@@ -319,57 +323,108 @@ export function decloakOpenAIChunk(chunk, toolNameMap) {
   return { ...chunk, choices: newChoices };
 }
 
-// A name complete in one set can be a fragment of a longer tool in
-// another. Both Sets and wire-name Maps expose the relevant names as keys.
-export function isCompleteToolName(name, ...collections) {
-  if (!name || !collections.some(names => names?.has(name))) return false;
-  for (const names of collections) {
-    if (!names) continue;
-    for (const candidate of names.keys()) {
-      if (candidate?.length > name.length && candidate.startsWith(name)) return false;
+// The first key strictly after a fragment is the only one we need to check.
+// Index immutable declarations once per stream, not once per call or delta.
+function hasLongerToolName(state, name, ...collections) {
+  if (!state.sortedToolNames) {
+    const names = [];
+    for (const collection of collections) {
+      if (collection) for (const key of collection.keys()) if (typeof key === "string") names.push(key);
     }
+    state.sortedToolNames = names.sort();
   }
-  return true;
+  const names = state.sortedToolNames;
+  let low = 0;
+  let high = names.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (names[mid] <= name) low = mid + 1;
+    else high = mid;
+  }
+  return low < names.length && names[low].startsWith(name);
 }
 
-// Keep whole provider frames until their tool names are resolved. Replaying the
-// original opener, rather than moving its name to a continuation, preserves both
-// strict SDK initialization and opaque provider metadata.
+export function isCompleteToolName(state, name, hasArguments) {
+  if (!name) return false;
+  if (state.targetFormat && state.targetFormat !== FORMATS.OPENAI) return true;
+  const { customToolNames, declaredToolNames, toolNameMap } = state;
+  if (!hasArguments && !customToolNames?.has(name) && !declaredToolNames?.has(name) && !toolNameMap?.has(name)) return false;
+  return !hasLongerToolName(state, name, customToolNames, declaredToolNames, toolNameMap);
+}
+
+// Copy a changed choice and its call list only once, even if many aliases
+// share an opener. Arguments and opaque provider fields are never rewritten.
+function restoreToolNameFrame(frame) {
+  let choices = frame.chunk.choices;
+  for (const { choiceIndex, callIndex, entry, opener, fragment } of frame.calls) {
+    const choice = choices[choiceIndex];
+    const call = choice.delta.tool_calls[callIndex];
+    const { kind, name } = entry;
+    if (opener ? !name || call[kind]?.name === name : !fragment) continue;
+    if (choices === frame.chunk.choices) choices = choices.slice();
+    if (choice === frame.chunk.choices[choiceIndex]) {
+      choices[choiceIndex] = { ...choice, delta: { ...choice.delta, tool_calls: choice.delta.tool_calls.slice() } };
+    }
+    const fn = { ...call[kind] };
+    if (opener) fn.name = name;
+    else delete fn.name;
+    choices[choiceIndex].delta.tool_calls[callIndex] = { ...call, [kind]: fn };
+  }
+  return choices === frame.chunk.choices ? frame.chunk : { ...frame.chunk, choices };
+}
+
+function waitForFrame(frame, previous) {
+  (previous.next ??= []).push(frame);
+  frame.waiting++;
+}
+
+// Each tool owns a chain of its pending frames. A multi-call frame waits
+// for every owner; unrelated text and other choices can pass immediately.
+function queueToolNameFrame(state, frame) {
+  for (const entry of frame.owners) {
+    if (entry.last === frame) continue;
+    if (entry.last) {
+      waitForFrame(frame, entry.last);
+    } else if (!entry.resolved) {
+      entry.first = frame;
+      frame.waiting++;
+    }
+    entry.last = frame;
+  }
+  if (!frame.waiting) {
+    state.frames.push(frame);
+    return;
+  }
+  frame.chars = JSON.stringify(frame.chunk).length;
+  state.bufferedChars = (state.bufferedChars || 0) + frame.chars;
+  state.bufferedFrames = (state.bufferedFrames || 0) + 1;
+  if (state.bufferedChars > SSE_LIMITS.eventChars || state.bufferedFrames > SSE_LIMITS.outputItems) {
+    throw new RangeError("Pending upstream tool names exceed limit");
+  }
+}
+
 function drainToolNameFrames(state) {
-  const ready = [];
-  const pending = [];
-  const blocked = new Set();
-  for (const frame of state.frames) {
-    if (frame.owners.some(entry => !entry.resolved || blocked.has(entry))) {
-      pending.push(frame);
-      for (const entry of frame.owners) blocked.add(entry);
-      continue;
+  const ready = state.frames;
+  for (const frame of ready) {
+    if (frame.chars) {
+      state.bufferedChars -= frame.chars;
+      state.bufferedFrames--;
     }
-    let choices = frame.chunk.choices;
-    for (const { choiceIndex, callIndex, entry, opener, fragment } of frame.calls) {
-      const choice = choices[choiceIndex];
-      const call = choice.delta.tool_calls[callIndex];
-      const name = opener ? entry.name : undefined;
-      if (opener ? !name || call.function?.name === name : !fragment) continue;
-      const fn = { ...call.function };
-      if (opener) fn.name = name;
-      else delete fn.name;
-      if (choices === frame.chunk.choices) choices = [...choices];
-      const tool_calls = [...choice.delta.tool_calls];
-      tool_calls[callIndex] = { ...call, function: fn };
-      choices[choiceIndex] = { ...choice, delta: { ...choice.delta, tool_calls } };
-    }
-    ready.push(choices === frame.chunk.choices ? frame.chunk : { ...frame.chunk, choices });
+    for (const entry of frame.owners) if (entry.last === frame) entry.last = null;
+    if (frame.openers) for (const group of frame.openers) if (group.lastOpener === frame) group.lastOpener = null;
+    if (frame.next) for (const next of frame.next) if (--next.waiting === 0) ready.push(next);
   }
-  state.frames = pending;
-  return ready;
+  if (ready.length > 1) ready.sort((a, b) => a.order - b.order);
+  if (!ready.length) return [];
+  state.frames = [];
+  return ready.map(restoreToolNameFrame);
 }
 
-function resolveToolName(entry, toolNameMap) {
-  const name = entry.fragments.join("");
-  entry.name = toolNameMap.get(name) || name;
-  entry.fragments = [];
+function resolveToolName(entry, toolNameMap, state) {
+  entry.name = toolNameMap.get(entry.name) || entry.name;
   entry.resolved = true;
+  if (entry.first && --entry.first.waiting === 0) state.frames.push(entry.first);
+  entry.first = null;
 }
 
 // State belongs to one stream. An absent tool index never acquires ownership of
@@ -378,54 +433,59 @@ function resolveToolName(entry, toolNameMap) {
 export function restoreOpenAIToolNameDeltas(chunk, toolNameMap, state, wireToolNames) {
   if (!toolNameMap?.size) return chunk ? [decloakOpenAIChunk(chunk, toolNameMap)] : [];
   if (!chunk) {
-    for (const entry of state.names.values()) if (!entry.resolved) resolveToolName(entry, toolNameMap);
+    for (const group of state.names.values()) {
+      for (const entry of group.tools.values()) if (!entry.resolved) resolveToolName(entry, toolNameMap, state);
+    }
     return drainToolNameFrames(state);
   }
   if (!Array.isArray(chunk.choices)) return [decloakOpenAIChunk(chunk, toolNameMap)];
 
-  const frame = { chunk, calls: [], owners: [] };
+  const frame = { chunk, calls: [], owners: [], waiting: 0, order: state.order ?? 0 };
+  state.order = frame.order + 1;
   for (let choiceIndex = 0; choiceIndex < chunk.choices.length; choiceIndex++) {
     const choice = chunk.choices[choiceIndex];
     if (!choice || typeof choice !== "object") continue;
     const choiceId = choice.index ?? 0;
+    let group = state.names.get(choiceId);
     const calls = choice.delta?.tool_calls;
     if (Array.isArray(calls)) for (let callIndex = 0; callIndex < calls.length; callIndex++) {
       const call = calls[callIndex];
       if (!Number.isInteger(call?.index) || call.index < 0) continue;
-      const key = `${choiceId}:${call.index}`;
-      let entry = state.names.get(key);
+      let entry = group?.tools.get(call.index);
       if (entry) frame.owners.push(entry);
       if (entry?.resolved) continue;
-      const fragment = call.function?.name;
+      const kind = chatToolKind(call);
+      const fragment = call[kind]?.name;
       if (!entry) {
-        if (typeof fragment !== "string") continue;
-        entry = { choiceId, fragments: [], resolved: false, name: "" };
-        state.names.set(key, entry);
+        if (typeof fragment !== "string" && !call.id) continue;
+        state.toolCount = (state.toolCount || 0) + 1;
+        if (state.toolCount > SSE_LIMITS.outputItems) throw new RangeError("Upstream tool name count exceeds limit");
+        if (!group) state.names.set(choiceId, group = { tools: new Map() });
+        if (group.lastOpener !== frame) {
+          if (group.lastOpener) waitForFrame(frame, group.lastOpener);
+          group.lastOpener = frame;
+          (frame.openers ??= []).push(group);
+        }
+        entry = { kind, resolved: false, name: "" };
+        group.tools.set(call.index, entry);
         frame.owners.push(entry);
         frame.calls.push({ choiceIndex, callIndex, entry, opener: true, fragment });
-      } else {
+      } else if (fragment) {
         frame.calls.push({ choiceIndex, callIndex, entry, opener: false, fragment });
       }
-      if (typeof fragment === "string" && fragment) entry.fragments.push(fragment);
-      const name = entry.fragments.join("");
-      if (!name) continue;
-      let hasLongerName = false;
-      for (const candidate of wireToolNames || toolNameMap.keys()) {
-        if (candidate.length > name.length && candidate.startsWith(name)) {
-          hasLongerName = true;
-          break;
-        }
-      }
-      if (!hasLongerName) resolveToolName(entry, toolNameMap);
+      if (typeof fragment !== "string" || !fragment) continue;
+      entry.kind = kind;
+      entry.name += fragment;
+      if (!hasLongerToolName(state, entry.name, wireToolNames || toolNameMap)) resolveToolName(entry, toolNameMap, state);
     }
-    if (choice.finish_reason) {
-      for (const entry of state.names.values()) {
-        if (entry.choiceId !== choiceId) continue;
+    if (choice.finish_reason && group) {
+      for (const entry of group.tools.values()) {
         frame.owners.push(entry);
-        if (!entry.resolved) resolveToolName(entry, toolNameMap);
+        if (!entry.resolved) resolveToolName(entry, toolNameMap, state);
       }
     }
   }
-  state.frames.push(frame);
+  if (!frame.owners.length) return [chunk];
+  queueToolNameFrame(state, frame);
   return drainToolNameFrames(state);
 }

@@ -51,14 +51,82 @@ function sanitizeToolId(id) {
   return sanitized.length > 0 ? sanitized : null;
 }
 
+// Only malformed histories need pairing. Reserve explicit replies across the
+// whole run first, then consume each unclaimed call once in declaration order.
+// Responses retains the function/custom distinction until this repair is over.
+export function pairMissingToolReplies(messages, missing, customKinds) {
+  let end = 0;
+  for (const index of missing) {
+    if (index < end) continue;
+    let start = index;
+    while (messages[start - 1]?.role === ROLE.TOOL) start--;
+    end = index + 1;
+    while (messages[end]?.role === ROLE.TOOL) end++;
+    const assistant = messages[start - 1];
+    const calls = assistant?.tool_calls;
+    if (assistant?.role !== ROLE.ASSISTANT || !Array.isArray(calls)) continue;
+
+    const supplied = new Map();
+    for (let i = start; i < end; i++) {
+      const id = messages[i].tool_call_id;
+      if (typeof id === "string" && id) supplied.set(id, (supplied.get(id) || 0) + 1);
+    }
+    const functions = [];
+    const custom = [];
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i];
+      if (!call?.id) continue;
+      const answered = supplied.get(call.id);
+      if (answered) supplied.set(call.id, answered - 1);
+      else (customKinds?.get(call) ? custom : functions).push(i);
+    }
+    // Count typed reservations only among replies that can still fit.
+    // A trailing orphan must not displace a valid earlier answer.
+    let remaining = functions.length + custom.length;
+    let neededFunctions = 0;
+    let neededCustom = 0;
+    if (customKinds) for (let i = index; i < end && remaining; i++) {
+      const reply = messages[i];
+      if (reply.tool_call_id) continue;
+      const kind = customKinds.get(reply);
+      if (kind === true) {
+        if (neededCustom === custom.length) continue;
+        neededCustom++;
+      } else if (kind === false) {
+        if (neededFunctions === functions.length) continue;
+        neededFunctions++;
+      }
+      remaining--;
+    }
+    let fn = 0;
+    let raw = 0;
+    for (let i = index; i < end; i++) {
+      const reply = messages[i];
+      if (typeof reply.tool_call_id === "string" && reply.tool_call_id) continue;
+      let isCustom = customKinds?.get(reply);
+      if (isCustom === undefined) {
+        const spareCustom = raw + neededCustom < custom.length;
+        const spareFunction = fn + neededFunctions < functions.length;
+        if (!spareCustom && !spareFunction) continue;
+        isCustom = spareCustom && (!spareFunction || custom[raw] < functions[fn]);
+      } else if (isCustom) {
+        if (!neededCustom) continue;
+        neededCustom--;
+      } else {
+        if (!neededFunctions) continue;
+        neededFunctions--;
+      }
+      const position = isCustom ? custom[raw++] : functions[fn++];
+      if (position !== undefined) reply.tool_call_id = calls[position].id;
+    }
+  }
+}
+
 // Fill missing IDs/arguments; Anthropic's character restriction is target-specific.
 export function ensureToolCallIds(body, { sanitizeIds = true } = {}) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
-  // Assistant call ids awaiting a result. Missing tool_call_id values must be
-  // paired here; otherwise JSON serialization drops the undefined key and
-  // strict providers reject the whole request (#4091).
-  const pendingToolCallIds = [];
+  let missing;
   let mappedIds;
   let usedIds;
   const normalizeId = (id, messageIndex, callIndex, name) => {
@@ -92,7 +160,6 @@ export function ensureToolCallIds(body, { sanitizeIds = true } = {}) {
         if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
           tc.function.arguments = JSON.stringify(tc.function.arguments);
         }
-        pendingToolCallIds.push(tc.id);
       }
     }
 
@@ -101,10 +168,8 @@ export function ensureToolCallIds(body, { sanitizeIds = true } = {}) {
       if (typeof msg.tool_call_id === "string" && msg.tool_call_id) {
         const id = normalizeId(msg.tool_call_id, i, 0);
         if (msg.tool_call_id !== id) msg.tool_call_id = id;
-        const queued = pendingToolCallIds.indexOf(msg.tool_call_id);
-        if (queued >= 0) pendingToolCallIds.splice(queued, 1);
       } else {
-        msg.tool_call_id = pendingToolCallIds.shift() || normalizeId(null, i, 0);
+        (missing ??= []).push(i);
       }
     }
 
@@ -125,6 +190,13 @@ export function ensureToolCallIds(body, { sanitizeIds = true } = {}) {
     }
   }
 
+  if (missing) {
+    pairMissingToolReplies(body.messages, missing);
+    for (const i of missing) {
+      const msg = body.messages[i];
+      if (typeof msg.tool_call_id !== "string" || !msg.tool_call_id) msg.tool_call_id = normalizeId(null, i, 0);
+    }
+  }
   return body;
 }
 

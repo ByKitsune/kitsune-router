@@ -16,6 +16,7 @@ import { isCompleteToolName } from "../../utils/toolCompressor.js";
 import { extractResponseError, responseErrorToClient } from "../concerns/responseError.js";
 import { getResponseServiceTier } from "../../providers/serviceTiers.js";
 import { normalizeResponseIdentity } from "../../utils/streamHelpers.js";
+import { SSE_LIMITS } from "../../utils/sse.js";
 
 /**
  * Translate OpenAI chunk to Responses API events
@@ -65,13 +66,6 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
   state.msgItemDone ??= {};
   state.msgContentAdded ??= {};
   state.msgTextBuf ??= {};
-  state.funcCallIds ??= {};
-  state.funcNames ??= {};
-  state.funcItemAdded ??= {};
-  state.funcArgsDone ??= {};
-  state.funcItemDone ??= {};
-  state.funcArgsBuf ??= {};
-  state.toolOutputIndexes ??= {};
   if (state.completedSent) return [];
 
   if (!chunk) {
@@ -85,7 +79,7 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
   const latestUsage = toResponsesUsage(chunk.usage, true);
   if (latestUsage) state.responsesUsage = latestUsage;
 
-  if (!chunk.choices?.length) {
+  if (!chunk.choices?.length || state.completionPending) {
     return state.completionPending && state.responsesUsage ? flushEvents(state) : [];
   }
 
@@ -168,10 +162,7 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
 
     if (state.inThinking && content) {
       emitReasoningDelta(state, emit, content);
-      return events;
-    }
-
-    if (content) {
+    } else if (content) {
       emitTextContent(state, emit, idx, content);
     }
   }
@@ -185,9 +176,8 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
     closeReasoning(state, emit);
     state.inThinking = false;
     closeMessage(state, emit, idx);
-    for (const tc of delta.tool_calls) {
-      emitToolCall(state, emit, tc);
-    }
+    for (const tc of delta.tool_calls) emitToolCall(state, emit, tc);
+    startReadyTools(state, emit);
   }
 
   // Handle finish_reason
@@ -197,7 +187,8 @@ export function openaiToOpenAIResponsesResponse(chunk, state = {}) {
     if (!state.responsesSchemaError) {
       for (const i in state.msgItemAdded) closeMessage(state, emit, i);
       closeReasoning(state, emit);
-      for (const i in state.funcCallIds) closeToolCall(state, emit, i);
+      startReadyTools(state, emit, true);
+      if (state.responseCalls) for (const tool of state.responseCalls.values()) closeToolCall(state, emit, tool);
     }
     // Every leg receives EOF, so pivots can wait for a separate usage trailer too.
     if (responseUsage) sendCompleted(state, emit);
@@ -363,10 +354,6 @@ function closeMessage(state, emit, idx) {
   }
 }
 
-function isCustomTool(state, name) {
-  return !!name && state.customToolNames?.has(name);
-}
-
 function extractCustomToolInput(argumentsText) {
   if (typeof argumentsText !== "string") return "";
   try {
@@ -376,115 +363,101 @@ function extractCustomToolInput(argumentsText) {
   return argumentsText;
 }
 
-function startToolCall(state, emit, idx) {
-  const callId = state.funcCallIds[idx];
-  if (state.funcItemAdded[idx] || !callId || !state.funcNames[idx]) return;
-  state.funcItemAdded[idx] = true;
-  state.funcNames[idx] = state.toolNameMap?.get(state.funcNames[idx]) || state.funcNames[idx];
-  const custom = isCustomTool(state, state.funcNames[idx]);
-  emit("response.output_item.added", {
-    type: "response.output_item.added", output_index: state.funcOutputIndexes[idx],
-    item: { id: `${custom ? "ctc" : "fc"}_${callId}`,
-      type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-      status: "in_progress", ...(custom ? { input: "" } : { arguments: "" }),
-      call_id: callId, ...responsesToolIdentity(state.toolNameMap, state.funcNames[idx]) }
+function emitArguments(emit, tool, delta) {
+  emit("response.function_call_arguments.delta", {
+    type: "response.function_call_arguments.delta", item_id: `fc_${tool.id}`,
+    output_index: tool.outputIndex, delta
   });
-  const pending = state.funcArgsBuf[idx];
-  if (pending?.length && !custom) {
-    emit("response.function_call_arguments.delta", {
-      type: "response.function_call_arguments.delta", item_id: `fc_${callId}`,
-      output_index: state.funcOutputIndexes[idx], delta: pending.join("")
+}
+
+// A later parallel call may already have arguments while the first name is
+// still fragmented. Announce immutable starts in arrival order, never by the
+// numeric value of a sparse Chat index or by the order arguments arrived.
+function startReadyTools(state, emit, finishing = false) {
+  const pending = state.pendingResponseStarts;
+  if (!pending) return;
+  while (state.nextResponseStart < pending.length) {
+    const tool = pending[state.nextResponseStart];
+    if (!finishing && (!tool.id || !tool.ready)) break;
+    state.nextResponseStart++;
+    if (!tool.id || !tool.name) continue;
+    tool.started = true;
+    tool.name = state.toolNameMap?.get(tool.name) || tool.name;
+    tool.custom = state.customToolNames?.has(tool.name);
+    const { custom, id, outputIndex } = tool;
+    emit("response.output_item.added", {
+      type: "response.output_item.added", output_index: outputIndex,
+      item: { id: `${custom ? "ctc" : "fc"}_${id}`,
+        type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
+        status: "in_progress", ...(custom ? { input: "" } : { arguments: "" }),
+        call_id: id, ...responsesToolIdentity(state.toolNameMap, tool.name) }
     });
+    if (!custom && tool.args.length) emitArguments(emit, tool, tool.args.join(""));
+  }
+  if (state.nextResponseStart === pending.length) {
+    pending.length = 0;
+    state.nextResponseStart = 0;
   }
 }
 
 function emitToolCall(state, emit, tc) {
   const idx = tc.index ?? 0;
-  state.funcOutputIndexes ??= {};
-  if (state.funcOutputIndexes[idx] === undefined) {
-    state.funcOutputIndexes[idx] = state.nextOutputIndex ?? 0;
-    state.nextOutputIndex = state.funcOutputIndexes[idx] + 1;
-  }
-  if (!state.funcItemAdded[idx]) {
-    if (tc.function?.name) state.funcNames[idx] = (state.funcNames[idx] || "") + tc.function.name;
-    if (tc.id) state.funcCallIds[idx] = tc.id;
+  const calls = state.responseCalls ??= new Map();
+  let tool = calls.get(idx);
+  if (!tool) {
+    if (calls.size >= SSE_LIMITS.outputItems) throw new RangeError("Upstream tool count exceeds limit");
+    const outputIndex = state.nextOutputIndex ?? 0;
+    state.nextOutputIndex = outputIndex + 1;
+    tool = { outputIndex, name: "", args: [], started: false };
+    calls.set(idx, tool);
+    (state.pendingResponseStarts ??= []).push(tool);
+    state.nextResponseStart ??= 0;
   }
   const args = tc.function?.arguments;
-  if (!state.funcItemAdded[idx]) {
-    const name = state.toolNameMap?.get(state.funcNames[idx]) || state.funcNames[idx];
-    if (args || (state.targetFormat && state.targetFormat !== FORMATS.OPENAI) ||
-        isCompleteToolName(name, state.customToolNames, state.declaredToolNames, state.toolNameMap)) {
-      startToolCall(state, emit, idx);
-    }
-  }
-  state.funcArgsBuf[idx] ??= [];
   if (args) {
-    if (state.funcItemAdded[idx] && !isCustomTool(state, state.funcNames[idx])) {
-      emit("response.function_call_arguments.delta", {
-        type: "response.function_call_arguments.delta", item_id: `fc_${state.funcCallIds[idx]}`,
-        output_index: state.funcOutputIndexes[idx], delta: args
-      });
-    }
-    state.funcArgsBuf[idx].push(args);
+    tool.args.push(args);
+    if (tool.started && !tool.custom) emitArguments(emit, tool, args);
+  }
+  if (!tool.started) {
+    if (tc.id) tool.id = tc.id;
+    if (tc.function?.name) tool.name += tc.function.name;
+    tool.ready = isCompleteToolName(state, tool.name, tool.args.length > 0);
   }
 }
 
-function closeToolCall(state, emit, idx) {
-  const callId = state.funcCallIds[idx];
-  if (callId && !state.funcItemDone[idx]) {
-    state.funcOutputIndexes ??= {};
-    if (state.funcOutputIndexes[idx] === undefined) {
-      state.funcOutputIndexes[idx] = state.nextOutputIndex ?? 0;
-      state.nextOutputIndex = state.funcOutputIndexes[idx] + 1;
-    }
-    startToolCall(state, emit, idx);
-    const outputIndex = state.funcOutputIndexes[idx];
-    const args = state.funcArgsBuf[idx]?.length ? state.funcArgsBuf[idx].join("") : "{}";
-    const custom = isCustomTool(state, state.funcNames[idx]);
-
-    if (custom) {
-      const input = extractCustomToolInput(args);
-      emit("response.custom_tool_call_input.delta", {
-        type: "response.custom_tool_call_input.delta",
-        item_id: `ctc_${callId}`,
-        output_index: outputIndex,
-        delta: input
-      });
-      emit("response.custom_tool_call_input.done", {
-        type: "response.custom_tool_call_input.done",
-        item_id: `ctc_${callId}`,
-        output_index: outputIndex,
-        input
-      });
-    } else {
-      emit("response.function_call_arguments.done", {
-        type: "response.function_call_arguments.done",
-        item_id: `fc_${callId}`,
-        output_index: outputIndex,
-        arguments: args
-      });
-    }
-
-    const item = {
-      id: `${custom ? "ctc" : "fc"}_${callId}`,
-      type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
-      status: "completed",
-      ...(custom ? { input: extractCustomToolInput(args) } : { arguments: args }),
-      call_id: callId,
-      ...responsesToolIdentity(state.toolNameMap, state.funcNames[idx])
-    };
-
-    emit("response.output_item.done", {
-      type: "response.output_item.done",
-      output_index: outputIndex,
-      item
+function closeToolCall(state, emit, tool) {
+  if (!tool.started) return;
+  const { custom, id, outputIndex } = tool;
+  const args = tool.args.length ? tool.args.join("") : "{}";
+  tool.args = null;
+  const input = custom ? extractCustomToolInput(args) : null;
+  const itemId = `${custom ? "ctc" : "fc"}_${id}`;
+  if (custom) {
+    emit("response.custom_tool_call_input.delta", {
+      type: "response.custom_tool_call_input.delta", item_id: itemId, output_index: outputIndex, delta: input
     });
-
-    recordCompletedOutputItem(state, outputIndex, item);
-
-    state.funcItemDone[idx] = true;
-    state.funcArgsDone[idx] = true;
+    emit("response.custom_tool_call_input.done", {
+      type: "response.custom_tool_call_input.done", item_id: itemId, output_index: outputIndex, input
+    });
+  } else {
+    emit("response.function_call_arguments.done", {
+      type: "response.function_call_arguments.done", item_id: itemId, output_index: outputIndex, arguments: args
+    });
   }
+  const item = {
+    id: itemId, type: custom ? RESPONSES_ITEM.CUSTOM_TOOL_CALL : RESPONSES_ITEM.FUNCTION_CALL,
+    status: incompleteReason(state) ? "incomplete" : "completed",
+    ...(custom ? { input } : { arguments: args }),
+    call_id: id, ...responsesToolIdentity(state.toolNameMap, tool.name)
+  };
+  emit("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
+  recordCompletedOutputItem(state, outputIndex, item);
+}
+
+function incompleteReason(state) {
+  if (state.responsesFinishReason === OPENAI_FINISH.LENGTH) return "max_output_tokens";
+  if (state.responsesFinishReason === OPENAI_FINISH.CONTENT_FILTER) return OPENAI_FINISH.CONTENT_FILTER;
+  return null;
 }
 
 // response.completed carries the finished Response object, so response.output has
@@ -514,7 +487,7 @@ function collectCompletedOutputItems(state) {
 function sendCompleted(state, emit) {
   if (!state.completedSent) {
     state.completedSent = true;
-    const incomplete = state.responsesFinishReason === OPENAI_FINISH.LENGTH;
+    const incomplete = incompleteReason(state);
     const error = state.responsesSchemaError ?? null;
     const event = error ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
     emit(event, {
@@ -524,7 +497,7 @@ function sendCompleted(state, emit) {
         object: "response",
         created_at: state.created,
         status: error ? "failed" : incomplete ? "incomplete" : "completed",
-        ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+        ...(incomplete ? { incomplete_details: { reason: incomplete } } : {}),
         background: false,
         error,
         output: error ? [] : collectCompletedOutputItems(state),
@@ -545,43 +518,61 @@ function flushEvents(state) {
     events.push({ event: eventType, data });
   };
 
-  if (!state.responsesSchemaError) {
-    for (const i in state.msgItemAdded) closeMessage(state, emit, i);
-    closeReasoning(state, emit);
-    for (const i in state.funcCallIds) closeToolCall(state, emit, i);
-  }
   sendCompleted(state, emit);
   
   return events;
 }
 
-// currentToolCallId is intentionally sticky for the current turn so flush/completion
-  // can still finalize as tool_calls even if the tool call was emitted before stream end.
-function computeFinishReason(state) {
-   return state.toolCallIndex > 0 || state.currentToolCallId
-    ? OPENAI_FINISH.TOOL_CALLS
-    : OPENAI_FINISH.STOP;
+function responsesFinishReason(response, hasTools, incomplete = false) {
+  if (incomplete || response?.status === "incomplete") {
+    return response?.incomplete_details?.reason === OPENAI_FINISH.CONTENT_FILTER
+      ? OPENAI_FINISH.CONTENT_FILTER : OPENAI_FINISH.LENGTH;
+  }
+  return hasTools ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP;
 }
 
-function responseTool(state, data, item = data.item) {
+function responseTool(state, data) {
+  const { item, output_index: outputIndex } = data;
+  const itemId = data.item_id || item?.id;
+  // Item IDs and execution IDs are different key spaces. A provider may
+  // legitimately use one call's ID as the next call's item ID.
   state.responsesToolsByIndex ??= new Map();
   state.responsesToolsById ??= new Map();
-  let tool = state.responsesToolsById.get(data.item_id)
-    || state.responsesToolsById.get(item?.id)
-    || state.responsesToolsById.get(item?.call_id)
-    || state.responsesToolsByIndex.get(data.output_index);
-  if (!tool && !item && data.output_index === undefined && !data.item_id) tool = state.responsesCurrentTool;
-  if (!tool && item) {
-    tool = { index: state.toolCallIndex++, id: item.call_id || fallbackToolCallId(),
-      name: item.name || "", custom: item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL,
-      started: false, argumentsSeen: false, inputParts: [], inputEmitted: false };
+  state.responsesToolsByCall ??= new Map();
+  state.responsesOpenTools ??= new Set();
+  let tool = state.responsesToolsById.get(itemId) || state.responsesToolsByCall.get(item?.call_id);
+  if (!tool && outputIndex != null) {
+    const indexed = state.responsesToolsByIndex.get(outputIndex);
+    if (indexed && (!itemId || !indexed.itemId || indexed.itemId === itemId) &&
+        (!item?.call_id || !indexed.callId || indexed.callId === item.call_id)) tool = indexed;
   }
-  if (!tool) return null;
-  if (!tool.started && item?.name) tool.name = state.toolNameMap?.get(item.name) || item.name;
-  if (data.output_index !== undefined) state.responsesToolsByIndex.set(data.output_index, tool);
-  for (const id of [data.item_id, item?.id, item?.call_id]) if (id) state.responsesToolsById.set(id, tool);
-  state.responsesCurrentTool = tool;
-  state.currentToolCallId = tool.id;
+  if (!tool && !item && outputIndex == null && !itemId && state.responsesOpenTools.size === 1) {
+    tool = state.responsesOpenTools.values().next().value;
+  }
+  if (!tool && item) {
+    const index = state.toolCallIndex++;
+    if (index >= SSE_LIMITS.outputItems) throw new RangeError("Upstream tool count exceeds limit");
+    const custom = item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL;
+    const initial = custom ? item.input : item.arguments;
+    tool = { index, id: item.call_id || itemId || fallbackToolCallId(index),
+      name: state.toolNameMap?.get(item.name) || item.name || "", custom,
+      initial, parts: [], chars: 0 };
+    if (typeof initial === "string" && initial) reserveArgumentChars(state, initial.length);
+    state.responsesOpenTools.add(tool);
+  }
+  if (!tool || tool.done) return null;
+  if (itemId && !tool.itemId) {
+    tool.itemId = itemId;
+    state.responsesToolsById.set(itemId, tool);
+  }
+  if (item?.call_id && !tool.callId) {
+    tool.callId = item.call_id;
+    state.responsesToolsByCall.set(item.call_id, tool);
+  }
+  if (outputIndex != null && tool.outputIndex == null) {
+    tool.outputIndex = outputIndex;
+    state.responsesToolsByIndex.set(outputIndex, tool);
+  }
   return tool;
 }
 
@@ -595,21 +586,50 @@ function responseToolChunks(tool, state, args) {
       type: OPENAI_BLOCK.FUNCTION, function: { name: tool.name, arguments: "" } }] }));
   }
   if (typeof args === "string" && args) {
-    tool.argumentsSeen = true;
     results.push(buildChunk(meta, { tool_calls: [{ index: tool.index, function: { arguments: args } }] }));
   }
   return results;
 }
 
-function completeResponseTool(tool, state, item = {}) {
+function reserveArgumentChars(state, chars) {
+  state.pendingArgumentChars = (state.pendingArgumentChars || 0) + chars;
+  if (state.pendingArgumentChars > SSE_LIMITS.eventChars) throw new RangeError("Pending upstream tool arguments exceed limit");
+}
+
+function responseToolDelta(tool, state, delta, custom) {
+  if (!tool || tool.custom !== custom || typeof delta !== "string" || !delta) return null;
+  reserveArgumentChars(state, delta.length);
+  state.pendingArgumentParts = (state.pendingArgumentParts || 0) + 1;
+  if (state.pendingArgumentParts > SSE_LIMITS.outputItems) throw new RangeError("Pending upstream tool arguments exceed limit");
+  tool.parts.push(delta);
+  tool.chars += delta.length;
+  return custom ? null : responseToolChunks(tool, state, delta);
+}
+
+function completeResponseTool(tool, state, item) {
   if (!tool) return [];
-  if (tool.custom) {
-    if (tool.inputEmitted) return [];
-    tool.inputEmitted = true;
-    const input = tool.inputParts.length ? tool.inputParts.join("") : item.input ?? "";
-    return responseToolChunks(tool, state, JSON.stringify({ input }));
+  // Only a native snapshot can supply a missing suffix. Never deduplicate
+  // actual argument deltas or splice together inconsistent JSON spellings.
+  const snapshot = (tool.custom ? item.input : item.arguments) ?? tool.initial;
+  let value = snapshot;
+  if (tool.parts.length) {
+    let offset = 0;
+    const extendsDeltas = typeof snapshot === "string" && snapshot.length > tool.chars &&
+      tool.parts.every(part => {
+        const matches = snapshot.startsWith(part, offset);
+        offset += part.length;
+        return matches;
+      });
+    if (tool.custom) value = extendsDeltas ? snapshot : tool.parts.join("");
+    else value = extendsDeltas ? snapshot.slice(tool.chars) : null;
+    state.pendingArgumentChars -= tool.chars;
+    state.pendingArgumentParts -= tool.parts.length;
   }
-  return responseToolChunks(tool, state, tool.argumentsSeen ? null : item.arguments);
+  if (typeof tool.initial === "string" && tool.initial) state.pendingArgumentChars -= tool.initial.length;
+  tool.done = true;
+  state.responsesOpenTools.delete(tool);
+  tool.parts = tool.initial = null;
+  return responseToolChunks(tool, state, tool.custom ? JSON.stringify({ input: value ?? "" }) : value);
 }
 
 /**
@@ -617,7 +637,7 @@ function completeResponseTool(tool, state, item = {}) {
  * This is for when Codex returns data and we need to send it to an OpenAI-compatible client
  */
 export function openaiResponsesToOpenAIResponse(chunk, state) {
-  if (!chunk) return null;
+  if (!chunk || state.finishReasonSent) return null;
 
   // Handle different event types from Responses API
   const eventType = chunk.type || chunk.event;
@@ -630,16 +650,15 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     state.chatId = `chatcmpl-${Date.now()}`;
     state.created = Math.floor(Date.now() / 1000);
     state.toolCallIndex = 0;
-    state.currentToolCallId = null;
   }
 
   const terminalEvent = ["response.completed", "response.done", "response.incomplete"].includes(eventType);
-  const reasoning = state.finishReasonSent || terminalEvent ? "" : captureResponsesReasoning(chunk, state);
+  const reasoning = terminalEvent ? "" : captureResponsesReasoning(chunk, state);
   const reasoningChunk = reasoning ? buildChunk(
     { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
     reasoningDelta(reasoning)
   ) : null;
-  const textChunks = state.finishReasonSent || terminalEvent ? [] : captureResponsesText(chunk, state).map(part => buildChunk(
+  const textChunks = terminalEvent ? [] : captureResponsesText(chunk, state).map(part => buildChunk(
     { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
     part.type === RESPONSES_ITEM.REFUSAL ? { refusal: part.text } : { content: part.text }
   ));
@@ -649,16 +668,14 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
   if (eventType === "response.output_item.added" && isToolItem) {
     return responseToolChunks(responseTool(state, data), state);
   }
-  if (eventType === "response.function_call_arguments.delta") {
-    return responseToolChunks(responseTool(state, data), state, data.delta);
-  }
-  if (eventType === "response.custom_tool_call_input.delta") {
-    const tool = responseTool(state, data);
-    if (tool && typeof data.delta === "string") tool.inputParts.push(data.delta);
-    return null;
+  if (eventType === "response.function_call_arguments.delta" || eventType === "response.custom_tool_call_input.delta") {
+    return responseToolDelta(responseTool(state, data), state, data.delta, eventType === "response.custom_tool_call_input.delta");
   }
   if (eventType === "response.function_call_arguments.done" || eventType === "response.custom_tool_call_input.done") {
-    return completeResponseTool(responseTool(state, data), state, data);
+    const custom = eventType === "response.custom_tool_call_input.done";
+    const tool = responseTool(state, data);
+    if (tool?.custom !== custom || typeof (custom ? data.input : data.arguments) !== "string") return null;
+    return completeResponseTool(tool, state, data);
   }
   if (eventType === "response.output_item.done" && isToolItem) {
     return completeResponseTool(responseTool(state, data), state, toolItem);
@@ -666,7 +683,6 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
 
   // Response completed
   if (terminalEvent) {
-    if (state.finishReasonSent) return null;
     const pendingOutput = [];
     for (const [outputIndex, item] of (data.response?.output || []).entries()) {
       if (item.type === RESPONSES_ITEM.FUNCTION_CALL || item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
@@ -685,6 +701,11 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
         ));
       }
     }
+    // Some compatible providers omit output_item.done and do not repeat
+    // streamed tools in the terminal output array.
+    if (state.responsesOpenTools) for (const tool of state.responsesOpenTools) {
+      if (tool.parts.length || tool.initial) pendingOutput.push(...completeResponseTool(tool, state, {}));
+    }
     // Extract usage from response.completed event
     const responseUsage = data.response?.usage;
     if (responseUsage && typeof responseUsage === "object") {
@@ -697,39 +718,22 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
       }, "responses");
     }
     
-    if (!state.finishReasonSent) {
-      const incomplete = data.response?.incomplete_details?.reason;
-      const finishReason = eventType === "response.incomplete" && incomplete === "max_output_tokens"
-        ? OPENAI_FINISH.LENGTH : eventType === "response.incomplete" && incomplete === "content_filter"
-          ? OPENAI_FINISH.CONTENT_FILTER : computeFinishReason(state);
-
-      state.finishReasonSent = true;
-      state.finishReason = finishReason; // Mark for usage injection in stream.js
-      
-      const finalChunk = buildChunk(
-        { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
-        {},
-        finishReason
-      );
-
-      // Include usage in final chunk if available
-      if (state.usage && typeof state.usage === "object") {
-        finalChunk.usage = state.usage;
-      }
-      if (state.serviceTier) finalChunk.service_tier = state.serviceTier;
-      
-      const results = [...pendingOutput];
-      results.push(finalChunk);
-      return results.length === 1 ? finalChunk : results;
-    }
-    return null;
+    state.finishReasonSent = true;
+    state.finishReason = responsesFinishReason(data.response, state.toolCallIndex > 0, eventType === "response.incomplete");
+    const finalChunk = buildChunk(
+      { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
+      {},
+      state.finishReason
+    );
+    if (state.usage && typeof state.usage === "object") finalChunk.usage = state.usage;
+    if (state.serviceTier) finalChunk.service_tier = state.serviceTier;
+    if (!pendingOutput.length) return finalChunk;
+    pendingOutput.push(finalChunk);
+    return pendingOutput;
   }
 
   // Error events from Responses API (e.g. model_not_found)
   if (eventType === "error" || eventType === "response.failed") {
-    // Avoid emitting duplicate errors (error + response.failed arrive back-to-back)
-    if (state.finishReasonSent) return null;
-
     const failure = extractResponseError(data);
     if (!failure) return null;
     state.error = failure.error;
@@ -767,8 +771,8 @@ export function openaiResponsesObjectToCompletion(body) {
       reasoning += extractResponsesReasoningText(item);
     } else if (item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
       toolCalls.push({
-        id: item.call_id || item.id || `call_${item.name}_${Date.now()}`,
-        type: "function",
+        id: item.call_id || item.id || fallbackToolCallId(toolCalls.length),
+        type: OPENAI_BLOCK.FUNCTION,
         function: {
           name: item.name,
           arguments: item.type === RESPONSES_ITEM.CUSTOM_TOOL_CALL
@@ -795,9 +799,7 @@ export function openaiResponsesObjectToCompletion(body) {
     choices: [{
       index: 0,
       message,
-      finish_reason: body.status === "incomplete" && body.incomplete_details?.reason === "max_output_tokens"
-        ? OPENAI_FINISH.LENGTH : body.status === "incomplete" && body.incomplete_details?.reason === "content_filter"
-          ? OPENAI_FINISH.CONTENT_FILTER : toolCalls.length > 0 ? OPENAI_FINISH.TOOL_CALLS : OPENAI_FINISH.STOP,
+      finish_reason: responsesFinishReason(body, toolCalls.length > 0),
     }],
   };
   if (usageIn != null || usageOut != null) {

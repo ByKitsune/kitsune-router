@@ -406,12 +406,6 @@ export function initState(sourceFormat) {
       reasoningPartAdded: false,
       reasoningDone: false,
       inThinking: false,
-      funcArgsBuf: {},
-      funcNames: {},
-      funcCallIds: {},
-      funcItemAdded: {},
-      funcArgsDone: {},
-      funcItemDone: {},
       customToolNames: new Set(),
       // Chat Completions usage for response.completed. Not state.usage: other translators in
       // the same pipeline overwrite that in their own shapes.

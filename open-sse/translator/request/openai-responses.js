@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { convertResponsesApiFormat, normalizeToolParameters } from "../formats/responsesApi.js";
-import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, TOOL_ERROR_PREFIX } from "../schema/index.js";
+import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, RESPONSES_ITEM, RESPONSES_TOOL, TOOL_ERROR_PREFIX } from "../schema/index.js";
 import { normalizeMediaPart, splitToolResultContent } from "../concerns/multimodal.js";
 import { expandToolResultMessages } from "../concerns/toolCall.js";
 import { translateOpenAIToolChoice } from "../concerns/openAIToolChoice.js";
@@ -121,6 +121,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
   let hasSystemMessage = false;
   const messages = body.messages || [];
   const clampCallId = callIdMapper(messages);
+  let customCalls;
   let pendingToolMedia = [];
   const flushToolMedia = () => {
     if (pendingToolMedia.length > 0) {
@@ -200,6 +201,14 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
     // Convert tool calls
     if (msg.role === ROLE.ASSISTANT && msg.tool_calls) {
       for (const tc of msg.tool_calls) {
+        if (tc.type === RESPONSES_TOOL.CUSTOM && tc.custom) {
+          (customCalls ??= new Set()).add(tc.id);
+          result.input.push({
+            type: RESPONSES_ITEM.CUSTOM_TOOL_CALL, call_id: clampCallId(tc.id),
+            name: tc.custom.name, input: tc.custom.input,
+          });
+          continue;
+        }
         result.input.push({
           type: RESPONSES_ITEM.FUNCTION_CALL,
           call_id: clampCallId(tc.id),
@@ -221,7 +230,7 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
         }
       }
       result.input.push({
-        type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
+        type: customCalls?.delete(msg.tool_call_id) ? RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT : RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
         call_id: clampCallId(msg.tool_call_id),
         output
       });
@@ -237,6 +246,9 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials,
   // Convert tools format
   if (body.tools && Array.isArray(body.tools)) {
     result.tools = body.tools.map(tool => {
+      if (tool.type === RESPONSES_TOOL.CUSTOM && tool.custom) {
+        return { ...tool.custom, type: RESPONSES_TOOL.CUSTOM };
+      }
       if (tool.type === OPENAI_BLOCK.FUNCTION) {
         return {
           type: OPENAI_BLOCK.FUNCTION,
