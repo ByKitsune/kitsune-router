@@ -51,6 +51,18 @@ describe("provider-owned live catalog contracts", () => {
     expect(io.fetch.mock.calls[1][1].headers["x-api-key"]).toBe("synthetic-pages");
   });
 
+  it("keeps a paginated request on its initial transport when the caller changes options", async () => {
+    const proxyOptions = { connectionProxyEnabled: true, connectionProxyUrl: "http://first.invalid" };
+    const first = Promise.withResolvers();
+    io.fetch.mockReturnValueOnce(first.promise);
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [native("second")], has_more: false }));
+    const read = fetchProviderLiveModels("anthropic", "synthetic-policy", { proxyOptions });
+    proxyOptions.connectionProxyUrl = "http://replacement.invalid";
+    first.resolve(Response.json({ data: [native("first")], has_more: true, last_id: "first" }));
+    expect((await read).map(model => model.id)).toEqual(["first", "second"]);
+    expect(io.fetch.mock.calls[1][2].connectionProxyUrl).toBe("http://first.invalid");
+  });
+
   it("rejects incomplete pagination rather than caching a partial availability list", async () => {
     io.fetch.mockResolvedValueOnce(Response.json({ data: [native("first")], has_more: true }));
     expect(await fetchProviderLiveModels("anthropic", "synthetic-incomplete")).toBeNull();
@@ -156,6 +168,45 @@ describe("provider-owned live catalog contracts", () => {
     io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "fresh-openai" }] }));
     expect((await fetchProviderLiveModels("openai", "synthetic-lru"))[0].id).toBe("fresh-openai");
     expect(io.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("bounds active GETs, preserves existing subscribers and releases capacity after failure", async () => {
+    const load = (key, options) => fetchProviderLiveModels("openai", key, options);
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    io.fetch.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const ordinary = load("A");
+    const forced = load("A", { useCache: false });
+    const joined = load("A");
+    expect(await load("B")).toBeNull();
+    await expect(load("B", { throwHttpErrors: true })).rejects.toMatchObject({ status: 503 });
+    await expect(load("B", { proxyOptions: { strictProxy: true } })).rejects.toMatchObject({ status: 503 });
+    expect(io.fetch).toHaveBeenCalledTimes(2);
+    second.resolve(new Response(null, { status: 503 }));
+    expect(await forced).toBeNull();
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "other" }] }));
+    expect((await load("B"))[0].id).toBe("other");
+    first.resolve(Response.json({ data: [{ id: "shared" }] }));
+    expect((await ordinary)[0].id).toBe("shared");
+    expect((await joined)[0].id).toBe("shared");
+    expect((await load("A"))[0].id).toBe("shared");
+    expect(io.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not republish an older flight after the newer catalog has been evicted", async () => {
+    const load = (key, options) => fetchProviderLiveModels("openai", key, options);
+    const slow = Promise.withResolvers();
+    io.fetch.mockReturnValueOnce(slow.promise);
+    const old = load("A");
+    for (const key of ["A", "B", "C"]) {
+      io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: `new-${key}` }] }));
+      expect((await load(key, { useCache: false }))[0].id).toBe(`new-${key}`);
+    }
+    slow.resolve(Response.json({ data: [{ id: "obsolete" }] }));
+    await old;
+    io.fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "next" }] }));
+    expect((await load("A"))[0].id).toBe("next");
+    expect(io.fetch).toHaveBeenCalledTimes(5);
   });
 
   it("does not let a returned model list mutate another request's cached facts", async () => {

@@ -12,6 +12,8 @@ import REGISTRY from "open-sse/providers/registry/index.js";
 import { publisherModelKind, publisherRetirementDate } from "open-sse/providers/models/publisherCatalog.js";
 import { inferModelKind, modelKind } from "open-sse/providers/models/schema.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { getAccountRoutingPolicy, hasAccountProxyPolicy } from "open-sse/utils/accountTransport.js";
+import { waitForRefresh } from "open-sse/services/tokenRefresh/dedup.js";
 import { createHash } from "node:crypto";
 import { getDbImportGeneration } from "@/lib/db/helpers/importGeneration.js";
 import { readModelCatalogResponse } from "open-sse/utils/modelCatalog.js";
@@ -45,40 +47,49 @@ export function normalizeLiveModel(providerId, model, native = model) {
 
 const KNOWN_URL_SUFFIXES = ["/chat/completions", "/completions", "/messages"];
 
-const cache = new Map();
-const pending = new Map();
-let cacheBytes = 0;
-let generation = 0;
-let importGeneration = getDbImportGeneration();
+// Dashboard refresh and public discovery can be in different Next server bundles.
+const state = globalThis[Symbol.for("kitsunerouter.providerLiveModels.v1")] ||= {
+  cache: new Map(), pending: new Map(), cacheBytes: 0, inFlight: 0,
+  generation: 0, importGeneration: getDbImportGeneration(),
+};
+const { cache, pending } = state;
 
 function cacheKey(providerId, apiKey, authProfile) {
   const credential = createHash("sha256").update(String(apiKey)).digest("hex");
   return JSON.stringify([providerId, authProfile, credential]);
 }
 
+function invalidatePending(key) {
+  const group = pending.get(key);
+  if (!group) return;
+  pending.delete(key);
+  for (const operation of group.running) operation.controller.abort();
+}
+
 export function invalidateApiKeyCatalog(providerId, apiKey) {
   const key = cacheKey(providerId, apiKey);
-  pending.delete(key);
   removeCachedCatalog(key);
+  invalidatePending(key);
 }
 
 function removeCachedCatalog(key) {
   const previous = cache.get(key);
-  if (previous) cacheBytes -= previous.bytes;
+  if (previous) state.cacheBytes -= previous.bytes;
   cache.delete(key);
 }
 
 function cacheModels(key, models) {
-  removeCachedCatalog(key);
   const bytes = Buffer.byteLength(JSON.stringify(models));
+  removeCachedCatalog(key);
   if (bytes > MAX_CACHE_BYTES) return;
   const now = Date.now();
   for (const [id, previous] of cache) if (previous.expiresAt <= now) removeCachedCatalog(id);
-  while (cache.size && (cache.size >= MAX_CACHE_ENTRIES || cacheBytes + bytes > MAX_CACHE_BYTES)) {
+  while (cache.size && (cache.size >= MAX_CACHE_ENTRIES || state.cacheBytes + bytes > MAX_CACHE_BYTES)) {
     removeCachedCatalog(cache.keys().next().value);
   }
-  cache.set(key, { models: structuredClone(models), bytes, expiresAt: now + (models === null ? ERROR_COOLDOWN_MS : CACHE_TTL_MS) });
-  cacheBytes += bytes;
+  // The operation owns this snapshot; every direct caller gets its own copy.
+  cache.set(key, { models, bytes, expiresAt: now + (models === null ? ERROR_COOLDOWN_MS : CACHE_TTL_MS) });
+  state.cacheBytes += bytes;
 }
 
 function discoveryConfig(entry) {
@@ -143,6 +154,61 @@ export function deriveModelsUrl(providerId) {
   return null;
 }
 
+function transientFailure(error) {
+  return error?.status === 429 || error?.status >= 500 || error?.name === "AbortError"
+    || error?.name === "TimeoutError" || error?.name === "TypeError";
+}
+
+function startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProfile) {
+  let group = pending.get(key);
+  if (!group) {
+    group = { running: new Set(), started: 0, published: 0 };
+    pending.set(key, group);
+  }
+  // Start the GET immediately. As with OAuth refresh, subscribers own their
+  // waits; only the last departing subscriber cancels the transport.
+  const operation = {
+    controller: new AbortController(), waiters: 0, subscriptions: 0, settled: false, order: ++group.started,
+  };
+  if (lane) group[lane] = operation;
+  group.running.add(operation);
+  state.inFlight++;
+  const imported = state.importGeneration;
+  const signal = operation.controller.signal;
+  const coolDown = () => {
+    if (lane !== "ordinary" || operation.order <= group.published || imported !== getDbImportGeneration()) return;
+    const current = cache.get(key);
+    if (!current?.models || current.expiresAt <= Date.now()) cacheModels(key, null);
+  };
+  const onTimeout = () => {
+    if (signal.aborted) return;
+    coolDown();
+    operation.controller.abort();
+  };
+  operation.promise = requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout })
+    .then(models => {
+      if (signal.aborted || imported !== getDbImportGeneration()) return null;
+      if (key && operation.order > group.published) {
+        // A failed or cancelled refresh never displaces a successful read.
+        // Keep the watermark until all overlapping reads finish, even on LRU eviction.
+        cacheModels(key, models);
+        group.published = operation.order;
+      }
+      return models;
+    }, error => {
+      if (signal.aborted || imported !== getDbImportGeneration()) return null;
+      if (transientFailure(error)) coolDown();
+      throw error;
+    }).finally(() => {
+      operation.settled = true;
+      state.inFlight--;
+      group.running.delete(operation);
+      if (lane && group[lane] === operation) group[lane] = null;
+      if (!group.running.size && pending.get(key) === group) pending.delete(key);
+    });
+  return operation;
+}
+
 /**
  * Fetch the live model catalog for an API-key provider.
  * @returns {Promise<Array<{id: string, name?: string}>|null>} null on failure; strict transport errors propagate
@@ -152,18 +218,20 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
 } = {}) {
   callerSignal?.throwIfAborted();
   if (!apiKey) return null;
-  if (importGeneration !== getDbImportGeneration()) clearProviderLiveModelsCache();
-  const version = generation;
-  const importedVersion = importGeneration;
+  if (state.importGeneration !== getDbImportGeneration()) clearProviderLiveModelsCache();
+  const { generation, importGeneration } = state;
   const url = deriveModelsUrl(providerId);
   if (!url || (authProfile !== undefined && typeof authProfile !== "string")) return null;
-  const key = cacheKey(providerId, apiKey, authProfile);
 
-  // No cross-account or cross-egress reuse. A caller-owned signal cannot
-  // cancel a shared read, and explicit refresh always starts a new one.
-  const cacheAllowed = !proxyOptions?.strictProxy && !proxyOptions?.connectionProxyEnabled && !proxyOptions?.vercelRelayUrl;
-  const share = cacheAllowed && useCache && !callerSignal && !throwHttpErrors;
-  if (useCache && cacheAllowed) {
+  // ProxyFetch accepts both enabled flags and both pool-id spellings. A
+  // configured or unavailable route must never hit a direct cache or flight.
+  const proxied = proxyOptions && (proxyOptions.enabled || hasAccountProxyPolicy(getAccountRoutingPolicy(null, proxyOptions)));
+  const key = proxied ? null : cacheKey(providerId, apiKey, authProfile);
+  // Manual refreshes always dispatch separately. Interactive reads can share
+  // with one another without inheriting discovery's transient-failure policy.
+  const lane = key && useCache ? (callerSignal || throwHttpErrors ? "interactive" : "ordinary") : null;
+  let operation;
+  if (lane) {
     const cached = cache.get(key);
     if (cached && Date.now() < cached.expiresAt && (cached.models || !throwHttpErrors)) {
       cache.delete(key);
@@ -171,47 +239,49 @@ export async function fetchProviderLiveModels(providerId, apiKey, {
       if (!cached.models || (!cached.models.length && !allowEmptyCatalog)) return null;
       return structuredClone(cached.models);
     }
-    const active = pending.get(key);
-    if (share && active?.share) {
-      const models = await active.promise.catch(() => null);
-      if (version !== generation || importedVersion !== getDbImportGeneration()) return null;
-      return models && (models.length || allowEmptyCatalog) ? structuredClone(models) : null;
-    }
+    const group = pending.get(key);
+    const active = group?.[lane];
+    if (active && !active.controller.signal.aborted && active.order > group.published) operation = active;
   }
 
-  const operation = { share, promise: null };
-  const tracked = cacheAllowed && (pending.has(key) || pending.size < MAX_CACHE_ENTRIES);
-  if (tracked) pending.set(key, operation);
-  try {
-    operation.promise = requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, callerSignal });
-    const models = await operation.promise;
-    callerSignal?.throwIfAborted();
-    if (version !== generation || importedVersion !== getDbImportGeneration()) return null;
-    // An earlier in-flight read must not overwrite a newer manual refresh.
-    if (pending.get(key) === operation) cacheModels(key, models);
-    return models.length || allowEmptyCatalog ? models : null;
-  } catch (error) {
-    callerSignal?.throwIfAborted();
-    const httpError = Number.isInteger(error?.status);
-    if ((httpError && throwHttpErrors) || (!httpError && proxyOptions?.strictProxy)) throw error;
-    const transient = error?.status === 429 || error?.status >= 500 || error?.name === "AbortError" || error?.name === "TimeoutError" || error?.name === "TypeError";
-    if (share && pending.get(key) === operation && transient) {
-      cacheModels(key, null);
+  // Count real transports, including forced, proxied and invalidated reads,
+  // until settlement. Never evict an active identity to start untracked I/O.
+  if (operation ? operation.subscriptions >= MAX_CACHE_ENTRIES : state.inFlight >= MAX_CACHE_ENTRIES) {
+    if (throwHttpErrors || proxyOptions?.strictProxy) {
+      throw Object.assign(new Error("Model catalog request capacity exceeded"), { status: 503 });
     }
     return null;
-  } finally {
-    if (pending.get(key) === operation) pending.delete(key);
+  }
+  operation ||= startCatalog(key, lane, providerId, apiKey, url, proxyOptions, authProfile);
+  // Cancelled waits leave promise reactions until settlement, so bound total
+  // subscriptions, not only the live waiter count. The deadline releases each
+  // caller even if transport setup has not yet observed the abort.
+  operation.subscriptions++;
+  const transportSignal = operation.controller.signal;
+  const waitSignal = callerSignal ? AbortSignal.any([callerSignal, transportSignal]) : transportSignal;
+  try {
+    const models = await waitForRefresh(operation, waitSignal);
+    callerSignal?.throwIfAborted();
+    if (generation !== state.generation || importGeneration !== getDbImportGeneration() || transportSignal.aborted) return null;
+    if (!models || (!models.length && !allowEmptyCatalog)) return null;
+    return key ? structuredClone(models) : models;
+  } catch (error) {
+    callerSignal?.throwIfAborted();
+    if (generation !== state.generation || importGeneration !== getDbImportGeneration()) return null;
+    const httpError = Number.isInteger(error?.status);
+    if ((httpError && throwHttpErrors) || (!httpError && proxyOptions?.strictProxy)) throw error;
+    return null;
   }
 }
 
-async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, callerSignal }) {
+async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfile, signal, imported, onTimeout }) {
   let tid;
   try {
     const provider = REGISTRY.find(entry => entry.id === providerId);
     const fetcher = selectAuthProfile(discoveryConfig(provider), authProfile);
-    const controller = new AbortController();
-    const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
-    tid = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    // Later pages must use the same account route as the first dispatch.
+    const route = fetcher.pagination && proxyOptions ? { ...proxyOptions } : proxyOptions;
+    tid = setTimeout(onTimeout, TIMEOUT_MS);
     const authHeader = fetcher.authHeader || "Authorization";
     const authPrefix = fetcher.authPrefix ?? (authHeader.toLowerCase() === "authorization" ? "Bearer " : "");
     let pageUrl = new URL(url);
@@ -228,15 +298,19 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
     const cursors = new Set();
     const budget = { remaining: MAX_CATALOG_BYTES };
     for (let page = 0; ; page++) {
+      signal.throwIfAborted();
+      if (imported !== getDbImportGeneration()) return null;
       if (page >= MAX_CATALOG_PAGES) throw new Error("Catalog pagination exceeds page limit");
       const res = await proxyAwareFetch(pageUrl.toString(), {
         headers, cache: "no-store", signal,
         // Native x-api-key headers are not automatically stripped by fetch on
         // every redirect. A fixed catalog contract must not redirect its proof.
         redirect: "error",
-      }, proxyOptions);
-      if (!res.ok) {
+      }, route);
+      if (signal.aborted || imported !== getDbImportGeneration() || !res.ok) {
         void res.body?.cancel().catch(() => {});
+        signal.throwIfAborted();
+        if (imported !== getDbImportGeneration()) return null;
         const error = new Error(`Model catalog request failed (${res.status})`);
         error.status = res.status;
         throw error;
@@ -357,8 +431,8 @@ async function requestCatalog(providerId, apiKey, url, { proxyOptions, authProfi
 
 export function clearProviderLiveModelsCache() {
   cache.clear();
-  pending.clear();
-  cacheBytes = 0;
-  generation++;
-  importGeneration = getDbImportGeneration();
+  state.cacheBytes = 0;
+  state.generation++;
+  state.importGeneration = getDbImportGeneration();
+  for (const key of pending.keys()) invalidatePending(key);
 }
