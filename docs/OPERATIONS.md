@@ -16,7 +16,7 @@ For measured usage-admission limits, queue drain times and the workload used for
 
 ### Automatic schema updates
 
-The current source upgrades existing SQLite state to schema version 7 at startup. It preserves pending usage indexes and dated model pricing observations, and adds a partial index for per-key usage reports. Allow time and disk space for the initial backup and index build. Keep the same absolute `DATA_DIR` and installation secrets. Startup copies validated legacy pricing observations into SQLite with their original observation times. It keeps the original files, pricing overrides and settled usage. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
+The current source upgrades SQLite to **schema 8**. Stop every writer before upgrading. Allow time and disk space for a verified backup, conversion of usage records and the new key-ID index. Keys in usage history, daily summaries and queued receipts become masked labels and non-secret identifiers. The configuration and old backups still contain credentials. Keep the same absolute `DATA_DIR` and installation secrets. Startup preserves dated pricing observations, original legacy files, overrides and settled charges. [Migration and rollback](MIGRATION.md#sqlite-schema-upgrades)
 
 Integrity checks run before mutation. Schema changes require a verified pre-change
 backup. Startup stops if it cannot create that backup. Keep a separately verified
@@ -103,11 +103,11 @@ curl http://localhost:20128/v1/models \
   -H "Authorization: Bearer $KITSUNE_ROUTER_API_KEY"
 ```
 
-Health can fail with 503 when storage is unavailable. Successful health/catalog responses do not make a live provider call or prove entitlement. Inspect the installed `/api/metrics` output and its current authentication policy before writing alerts; historical metric names may differ. Do not apply `rate()`/`increase()` to rolling-window snapshots. Alert on storage failure, positive reauthentication counts, and scoped latency samples, keeping unknown prices separate from complete costs.
+Health can fail with 503 when storage is unavailable. A catalog rebuild can query up to four live providers concurrently per process. The published order does not depend on which probe finishes first. Ordinary discovery and cancelable interactive requests share matching reads separately. An explicit refresh or configured proxy uses a separate request. Admission limits can reject excess work rather than publish an incomplete list. Neither health nor discovery proves entitlement. Inspect the installed `/api/metrics` output and its current authentication policy before writing alerts; historical metric names may differ. Do not apply `rate()`/`increase()` to rolling-window snapshots. Alert on storage failure, positive reauthentication counts and scoped latency samples, keeping unknown prices separate from complete costs.
 
 The startup scheduler and manual models.dev refresh share one active fetch per process and catalog path. Manual refresh joins a refresh already in progress, and shutdown cancels the shared job. [OmniRoute #22427](https://github.com/cheaper-inference/OmniRoute/issues/22427)
 
-The bundled December 12 snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. New validated refreshes append observations to SQLite. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-12-modelsdev-refresh.md)
+The bundled models.dev snapshot compares exact provider products and model IDs. Its compatible text-token estimates have a 24-hour observation window. New validated refreshes append observations to SQLite. Historical usage retains the tariff recorded at acceptance. Public API, Codex and ChatGPT plan pricing remain separate. [Catalog and pricing review](audit/2026-12-22-model-pricing.md)
 
 Usage Overview also estimates recorded requests at the rates available now. The comparison uses the latest catalog observations and saved overrides, then applies the original request's delivered tier, token counts and cache counters. It rechecks prices while the dashboard is open. The comparison uses individual request histories because a daily legacy total cannot establish each request's tier or token thresholds. Incomplete quotes remain unknown. Recorded cost and provider-reported charges stay available separately. The authenticated `/api/usage/current-pricing` endpoint supports `today`, `24h`, `7d`, `30d`, `60d` and `all` through its `period` query parameter.
 
@@ -117,7 +117,17 @@ Usage Overview also estimates recorded requests at the rates available now. The 
 
 **Providers → Codex or Claude Code → Edit → Account usage limits** sets separate percentages of usage for five-hour and weekly windows. Empty fields leave the corresponding window unrestricted. At 50%, the router stops selecting that account once a fresh observation shows half the allowance used. The router also skips capped accounts when it cannot verify the configured windows. An unavailable usage endpoint can therefore prevent routing. Concurrent requests and delayed provider reports can exceed the observed threshold. Background auto-ping skips capped accounts.
 
-Both settings are optional. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
+Both settings are optional. Auto-ping checks up to four eligible accounts at a time. Simultaneous quota selectors can share an observation, but one caller's cancellation does not cancel a sibling. Claude, Codex and OpenRouter quota reads reject incomplete or oversized responses rather than treating missing counters as available quota. [Examples, API payloads and limitations](audit/2026-12-22-reliability.md)
+
+## Image references
+
+Antigravity accepts up to 16 reference images. Each decoded reference is
+limited to 10 MiB and the combined limit is 32 MiB. Antigravity and Cloudflare
+AI fetch independent references in input order with at most three downloads
+in progress per request. A failed download or client cancellation stops the
+remaining downloads before generation. Use inline data when an account proxy
+prevents a direct, address-validated download. Cloudflare multipart routes
+reject unsupported references instead of silently generating from text alone.
 
 ## Diagnose safely
 

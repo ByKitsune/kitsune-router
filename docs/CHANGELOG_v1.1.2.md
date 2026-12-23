@@ -4,11 +4,15 @@ These changes describe the source candidate. Package and container publication h
 
 ## 9Router follow-up
 
-The [second review](audit/2026-12-22-reliability.md) adds optional chat attempt limits and fresh quota checks for capped Claude and Codex accounts. It extends scoped tool selections, corrects Ollama custom calls, completes TokenRouter model discovery and avoids redundant catalog reads. SQLite schema 7 indexes retained usage by key and timestamp. Paused readers of the live Usage stream consume a bounded queue.
+[Schema 8](MIGRATION.md#schema-8-client-keys-in-usage-records) adapts [9Router #6159](https://github.com/decolua/9router/pull/6159) to Kitsune's durable queue. Client credentials in usage records become key IDs or distinct digests with masked labels. The indexed reports follow key IDs across rotation. The dashboard subscribes to activity without receiving all-time breakdowns on each change. Backups and configured credentials remain sensitive.
+
+The [second review](audit/2026-12-22-reliability.md) adds optional chat attempt limits and fresh quota checks for capped Claude and Codex accounts. Live discovery, auto-ping and Fusion panels now overlap independent calls within separate limits. Account fallback remains ordered, and queued work stops on cancellation. Interleaved tool calls retain their own arguments and names. Incomplete buffered responses retain observed usage without replay. Claude-backed Antigravity history joins split thought text to its own trailing signature without changing Gemini history ([9Router #6257](https://github.com/decolua/9router/pull/6257)).
+
+Concurrent Codex and Claude API comparisons share settings reads without sharing mutable pricing overrides. Long-context output overrides apply to reasoning billed as output, including zero and unknown rates. Explicit reasoning prices stay independent.
 
 The [upstream review](audit/2026-12-22-9router-ports.md) records the original PRs, the local reproductions and differences in behavior. Nested combos now exhaust compatible branches first. Tool selection survives name compression and compatible format changes. Messages usage separates cache reads consistently in JSON and streaming. The dashboard tracks overlapping calls independently and reports prefix conflicts before saving.
 
-Jina Reader gains web and news search. OpenRouter gains account quota reporting and 54 speech models on the dedicated speech endpoint. Existing connections and stored usage records require no conversion.
+Jina Reader gains web and news search. OpenRouter gains account quota reporting and 54 speech models on the dedicated speech endpoint. These providers require no connection edits.
 
 ## Administration and credentials
 

@@ -248,10 +248,20 @@ model, service tier and timestamp. See [native SQLite measurements and queue
 metrics](audit/2026-12-22-usage-throughput.md).
 
 Usage stats aggregate recent requests by minute in SQLite and compute exact
-latency ranks from grouped counts. Concurrent requests for the same period can
-share a read before its SQLite snapshot begins. A subsequent call opens a fresh
-snapshot. Health probes use account counts and cooldown timestamps, so routine
-rotation activity does not rebuild the dashboard's full account list.
+latency ranks from grouped counts. Concurrent requests for the same period and
+key can share a read before its SQLite snapshot begins. A subsequent call
+opens a fresh snapshot. Display labels come from the same snapshot, without
+loading connection metadata or credentials. Since [schema 8](MIGRATION.md#schema-8-client-keys-in-usage-records),
+per-key reads seek by configured key ID, never by display mask or raw key.
+Unregistered keys retain separate digest identities. Treat `byApiKey` map
+keys as opaque; use the row's `keyId` for configured-key filters.
+
+The Usage dashboard subscribes to `/api/usage/stream?mode=activity` for
+`pending`, `activeRequests`, `recentRequests` and `errorProvider`. This mode
+never builds an all-time report. Concurrent listeners can share a recent-history
+read. Both stream modes send `usage-updated` after a committed projection.
+The dashboard refreshes the selected period's statistics and chart in parallel.
+Omitting `mode` retains the full snapshots expected by older subscribers.
 
 Per adapter, up to 256 admissions can obtain pricing and await persistence.
 SQLite serializes their write transactions.
@@ -838,7 +848,7 @@ The 2026-09-27–2026-10-02 upstream audit adapted [#4143](https://github.com/de
 - valid deltas are emitted as soon as demand permits; finalization waits for durable usage acceptance. Native Gemini finish candidates retain a bounded3000ms grace for a following usage-only trailer. Caller cancellation releases readers/listeners and retains observed usage.
 - Chat Completions clients receive OpenAI order: the withheld `finish_reason` frame (with any usage the upstream put on it), then a requested usage-only chunk (`choices: []`), then `[DONE]`. A usage-only trailer that arrives while a finish is still withheld is held until that finish is released. Groq's `x_groq.usage` counts the request when no top-level `usage` is present.
 - usage estimation fallback when provider usage metadata is missing; unknown or truncated accounting on an upstream HTTP error remains explicit uncertainty, not a zero-cost success. Known-usage acceptance failure is terminal503 even with concurrent cancellation; an aborted error-body read without observed usage returns499 without retry or account-health mutation.
-- Codex and Qoder inspect complete SSE events before committing response headers, bounded by 1000 ms and 256 KiB. Deadline handoff preserves consumed bytes and the outstanding read; cancellation closes the upstream reader/socket.
+- Codex and Qoder inspect complete SSE events before committing response headers, bounded by 1000 ms and 256 KiB. Command Code applies the same time and byte limits plus a 1,024-chunk limit to its NDJSON preamble. Reaching a limit transfers the partial frame and any outstanding read to the live stream; it does not trigger a retry. Cancellation closes the upstream reader without waiting for transport cleanup.
 - Qoder queue code `10605` returns HTTP 429 with available retry timing; quota codes `110`/`112` remain 403. Errors after output terminate in-band as structured SSE errors, never fabricated assistant text or a replayed request.
 
 ## 4) Legacy Services
