@@ -5,6 +5,8 @@ import "open-sse/index.js";
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getUsageForProvider } from "open-sse/services/usage.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
+import { getAcquiredRefreshResult } from "open-sse/services/tokenRefresh/dedup.js";
+import { mergeRefreshedCredentials } from "open-sse/services/oauthCredentialManager.js";
 import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
@@ -29,12 +31,15 @@ function isAuthExpiredMessage(usage) {
  * @param {boolean} force - Skip needsRefresh check and always attempt refresh
  * @param {object|null} proxyOptions - Egress policy resolved for this connection
  * @param {((latest: object) => boolean)|null} admit - Optional admission check before acquiring a rotating grant
+ * @param {AbortSignal|null} signal - Stop before acquisition; a received rotation still needs to commit
  * @returns Promise<{ connection, refreshed: boolean }>
  */
-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, admit = null) {
+export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, admit = null, signal = null) {
+  signal?.throwIfAborted();
   // Re-read latest tokens: OpenAI rotates the refresh token on every refresh, and
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   const latest = await getProviderConnectionById(connection.id);
+  signal?.throwIfAborted();
   // A new token for the same account is safe to adopt, but a replacement
   // connection must not inherit the previous caller's proxy or permissions.
   if (!latest || latest.provider !== connection.provider || latest.authType !== connection.authType
@@ -72,7 +77,17 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
   }
 
   // Use executor's refreshCredentials method (with optional proxy)
-  const refreshResult = await executor.refreshCredentials(credentials, console, proxyOptions);
+  let refreshResult;
+  try {
+    refreshResult = await executor.refreshCredentials(credentials, console, proxyOptions, signal);
+  } catch (error) {
+    if (connection.provider !== "codex" || !signal?.aborted || !credentials.refreshToken) throw error;
+    // Cancellation can detach the last waiter as a rotating grant settles.
+    // Observe that grant without ever starting a second network request.
+    const acquired = await getAcquiredRefreshResult("codex", credentials.refreshToken, proxyOptions);
+    if (!acquired) throw error;
+    refreshResult = mergeRefreshedCredentials("codex", credentials, acquired);
+  }
   if (connection.provider === "claude" && refreshResult?.claudeAccessFailure) {
     await recordClaudeAccessFailure(connection.id, refreshResult.claudeAccessFailure, connection._writeFence);
     throw claudeAccessError(refreshResult.claudeAccessFailure);
@@ -142,6 +157,7 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
     throw Object.assign(new Error("Connection removed during refresh"), { code: "STALE_CONNECTION_WRITE" });
   }
 
+  signal?.throwIfAborted();
   return {
     connection: updatedConnection,
     refreshed: true,

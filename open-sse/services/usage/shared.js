@@ -13,7 +13,7 @@ export const U = (id) => PROVIDERS[id]?.usage || {};
 
 // A complete JSON prefix is not evidence of quota if the transfer was partial.
 // Fetch returns decoded bytes, so only compare lengths for identity encoding.
-async function readQuotaJson(response, signal, maxBytes) {
+export async function readQuotaJson(response, signal, maxBytes) {
   if (response.status === 206 || response.headers.has("content-range")) {
     discardAccountResponse(response);
     throw new Error("Partial quota response");
