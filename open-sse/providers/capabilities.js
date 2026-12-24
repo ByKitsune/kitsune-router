@@ -220,6 +220,14 @@ const CODEX_GPT_56_DEFAULT_CAPS = { vision: true, reasoning: true, search: true,
 // a SMALLER window than the base id it extends. It now mirrors the API maximum.
 const CODEX_EXTENDED_CAPS = { ...CODEX_GPT_56_DEFAULT_CAPS, contextWindow: 1050000 };
 
+// Groq publishes exact efforts per model and answers 400 to any other value.
+// These models always reason. "Off" uses the lowest effort because omitting the
+// field would select a higher default (https://console.groq.com/docs/reasoning).
+const GROQ_ALWAYS_REASONING = {
+  reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, thinkingOffEffort: "low",
+  thinkingEffortSupported: true, thinkingEfforts: ["low", "medium", "high"],
+};
+
 /**
  * Provider-specific capability overrides. Keyed by provider alias/id.
  */
@@ -242,6 +250,11 @@ export const PROVIDER_CAPABILITIES = {
     "z-ai/glm-5.2": { reasoning: true, thinkingFormat: "openai" },
     "deepseek-ai/deepseek-v4-pro": { reasoning: true, thinkingFormat: "openai" },
     "deepseek-ai/deepseek-v4-flash": { reasoning: true, thinkingFormat: "openai" },
+  },
+  "groq": {
+    "openai/gpt-oss-120b": GROQ_ALWAYS_REASONING,
+    "openai/gpt-oss-20b": GROQ_ALWAYS_REASONING,
+    "meta-models/muse-spark-open": { ...GROQ_ALWAYS_REASONING, thinkingEfforts: ["low", "medium", "high", "xhigh"] },
   },
   // Codex deliberately has NO numeric entry here.
   //

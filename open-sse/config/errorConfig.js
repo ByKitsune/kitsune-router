@@ -50,6 +50,9 @@ export const REQUEST_SAFETY_ERROR_CODES = new Set(Object.keys(REQUEST_SAFETY_ERR
 export const UPSTREAM_ACCOUNT_POLICY_DENIED = "upstream_account_policy_denied";
 export const NON_RETRYABLE_ROUTER_CODES = new Set(["usage_acceptance_failed", "usage_accounting_uncertain", "upstream_incomplete_choices", UPSTREAM_ACCOUNT_POLICY_DENIED, ...REQUEST_SAFETY_ERROR_CODES]);
 export const UPSTREAM_ERROR_BODY_TIMEOUT_MS = 10_000;
+// Bounds for validation-style `detail` lists and for the operator-only shape of
+// an error body without a readable message.
+export const UPSTREAM_ERROR_DETAIL_LIMITS = { entries: 5, pathSegments: 6, keys: 12 };
 export const NONFINAL_CHAT_FINISH_REASONS = new Set([null, undefined, "in_progress", "incomplete"]);
 
 // Exponential backoff config for rate limits

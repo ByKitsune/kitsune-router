@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/) and Conventional
 
 **History boundary:** 0.x entries retain their original ZenRouter names, package records, release URLs, evidence paths and dated verification. They are not Kitsune publications or proof about the current source. Use the [current installation guide](docs/INSTALLATION.md) and [migration guide](docs/MIGRATION.md), not archived upgrade commands.
 
+## [Unreleased]
+
+- Read the `detail` text or validation list that some upstream services return instead of `error.message`. Clients and logs now show that reason after the usual redaction and length limit. If an upstream error still has no readable message, the operator log records only its size, content type and top-level JSON key names.
+- Send the lowest supported reasoning effort to Groq GPT-OSS and Muse Spark Open when a client turns reasoning off, and keep other efforts within the levels Groq publishes for each model. Groq previously rejected `none` with HTTP 400.
+
 ## [1.1.2]
 
 See the [technical changelog](docs/CHANGELOG_v1.1.2.md) and [release notes](releases/RELEASE_NOTES_v1.1.2.md).

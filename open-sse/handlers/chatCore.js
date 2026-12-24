@@ -19,7 +19,7 @@ import { codexQuotaCode, codexQuotaResetAtMs } from "../utils/codexQuota.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
-import { createClaudeAccessError, createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { createClaudeAccessError, createErrorResult, parseUpstreamError, formatProviderError, unreadErrorBodyShape } from "../utils/error.js";
 import { exhaustedAnthropicRateLimitReset, preserveAnthropicRateLimitHeaders } from "../utils/anthropicRateLimits.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
@@ -877,6 +877,8 @@ export async function handleChatCore({ attemptBudget, body, modelInfo, credentia
       if (statusCode === 403 && message === "HTTP 403" && unmarkedManagedRelayDenials.has(providerResponse)) {
         detail = "\n    The managed relay returned HTTP 403 with no local rejection marker. Check relay deployment access and provider model access.";
       }
+      const unreadBody = unreadErrorBodyShape(providerResponse);
+      if (unreadBody) detail += `\n    Upstream error body has no readable message: ${unreadBody}`;
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${detail}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message));

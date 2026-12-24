@@ -1,5 +1,5 @@
 import { googlePolicyDenial } from "../services/googleEligibility.js";
-import { CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS } from "../config/errorConfig.js";
+import { CLAUDE_EXTRA_USAGE_DENIAL, ERROR_TYPES, DEFAULT_ERROR_MESSAGES, GOOGLE_QUOTA_RESET_HINTS, GROQ_REQUEST_TOKEN_BUDGET_CODE, MAX_RATE_LIMIT_COOLDOWN_MS, NON_RETRYABLE_ROUTER_CODES, OPENCODE_FREE_LIMIT_MESSAGE, OPENCODE_QUOTA_CODES, OPENCODE_QUOTA_PROVIDERS, UPSTREAM_ACCOUNT_POLICY_DENIED, UPSTREAM_ERROR_BODY_TIMEOUT_MS, UPSTREAM_ERROR_DETAIL_LIMITS } from "../config/errorConfig.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { classifyAvailabilityError, extractResetsAtMs, isRequestValidationError, retryAfterDateMs } from "../services/accountFallback.js";
 import { classifyClaudeRequestDenial, claudeAccessDetails } from "../services/claudeAccountPolicy.js";
@@ -14,7 +14,7 @@ export const MAX_UPSTREAM_ACCOUNTING_BYTES = 128 * 1024;
 
 async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTES, signal) {
   const reader = response.body?.getReader?.();
-  if (!reader) return { body: "", diagnostic: "", complete: true };
+  if (!reader) return { body: "", diagnostic: "", complete: true, bytes: 0 };
   const decoder = new TextDecoder();
   const diagnosticDecoder = new TextDecoder();
   const chunks = [];
@@ -57,7 +57,7 @@ async function readBoundedErrorBody(response, maxBytes = MAX_UPSTREAM_ERROR_BYTE
   // An aborted read is a deliberate stop, not truncated input: the caller left,
   // so the body is treated as complete-but-uncertain rather than as a stall.
   if (signal?.aborted) complete = true;
-  return { body: chunks.join(""), diagnostic: diagnosticChunks.join(""), complete, truncated: bytesRead >= maxBytes };
+  return { body: chunks.join(""), diagnostic: diagnosticChunks.join(""), complete, truncated: bytesRead >= maxBytes, bytes: bytesRead };
 }
 
 const usageFields = new Set([
@@ -249,6 +249,7 @@ export async function parseUpstreamError(response, executor = null, onResponseBo
     onResponseBody(object ? accountingEvidence(parsed) : null, { complete: capture.complete, uncertain });
   }
   const generic = parseUpstreamErrorBody(response, bodyText);
+  if (!generic.message) unreadErrorBodies.set(response, describeErrorBody(response, capture));
   if (inspectExtraUsage && isClaudeExtraUsageDenial(parsed)) {
     return {
       statusCode: response.status, type: ERROR_TYPES[HTTP_STATUS.PAYMENT_REQUIRED].type,
@@ -449,12 +450,54 @@ function parseQuotaTimestamp(value) {
   return parsed + (fraction?.length > 3 && /[1-9]/.test(fraction.slice(3)) ? 1 : 0);
 }
 
+const DETAIL_PATH_SEGMENT = /^[A-Za-z0-9_.-]{1,64}$/;
+
+// FastAPI-style errors use `detail`: a string, or a list of { loc, msg, type }.
+// Entries can also carry the rejected `input` and `ctx`; never read those.
+function readErrorDetail(detail) {
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail)) return "";
+  const { entries, pathSegments } = UPSTREAM_ERROR_DETAIL_LIMITS;
+  return detail.slice(0, entries).map(entry => {
+    const message = typeof entry?.msg === "string" ? entry.msg.trim() : "";
+    if (!message || !Array.isArray(entry.loc)) return message;
+    const path = entry.loc.slice(0, pathSegments).filter(segment => DETAIL_PATH_SEGMENT.test(segment)).join(".");
+    return path ? `${path}: ${message}` : message;
+  }).filter(Boolean).join("; ");
+}
+
+// Operator-only evidence, held by response so it can never join the client
+// diagnostics: size, media type and top-level key names, without any value.
+const unreadErrorBodies = new WeakMap();
+
+function describeErrorBody(response, { body, bytes, complete, truncated }) {
+  const mediaType = (response.headers.get("content-type") || "").split(";", 1)[0].trim();
+  let keys = "none";
+  try {
+    const json = JSON.parse(body);
+    if (json && typeof json === "object" && !Array.isArray(json)) {
+      const names = Object.keys(json);
+      const { keys: limit } = UPSTREAM_ERROR_DETAIL_LIMITS;
+      keys = names.slice(0, limit)
+        .map(name => DETAIL_PATH_SEGMENT.test(name) && safeDiagnostic(name) === name ? name : "[unprintable]")
+        .concat(names.length > limit ? [`+${names.length - limit} more`] : []).join(", ") || "none";
+    }
+  } catch { /* Not JSON: the size and media type still identify the shape. */ }
+  return `${bytes}${truncated || !complete ? "+" : ""} bytes, content-type ${/^[\w.+-]{1,64}\/[\w.+-]{1,64}$/.test(mediaType) ? mediaType : "unknown"}, JSON keys: ${keys}`;
+}
+
+/** Shape of an upstream error body that had no readable message, for the operator log only. */
+export function unreadErrorBodyShape(response) {
+  return unreadErrorBodies.get(response);
+}
+
 export function parseUpstreamErrorBody(response, bodyText) {
   try {
     const json = JSON.parse(bodyText);
     const source = json?.error && typeof json.error === "object" && !Array.isArray(json.error) ? json.error : json;
     return {
-      message: safeMessageDiagnostic(source?.message || json?.message || (typeof json?.error === "string" ? json.error : typeof json === "string" ? json : "")),
+      message: safeMessageDiagnostic(source?.message || json?.message || (typeof json?.error === "string" ? json.error : typeof json === "string" ? json : "")
+        || readErrorDetail(json?.detail)),
       type: safeDiagnostic(source?.type || source?.status),
       param: safeDiagnostic(source?.param),
       code: safeDiagnosticCode(source?.code),
