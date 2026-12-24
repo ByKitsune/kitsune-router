@@ -499,7 +499,11 @@ function applyFormat(fmt, body, cfg, caps, supportedLevels, display, provider, i
       // Upstreams that reject "none" (e.g. gpt-6-astra accepts only
       // low/medium/high, #4031) must never receive it — omit the field so the
       // upstream default applies. Same precedent as the tokenrouter branch.
-      if (none) break;
+      // A route whose default reasons more declares the effort to send instead.
+      if (none) {
+        if (caps.thinkingOffEffort) body.reasoning_effort = caps.thinkingOffEffort;
+        break;
+      }
       if (eff.mode === "auto") break;
       const level = toLevel(eff);
       if (level) body.reasoning_effort = normalizeOpenAILevel(level, supportedLevels);
